@@ -23,7 +23,7 @@
 //!
 //! # The walk
 //!
-//! Three steps over dominator-tree positions, the last two split across the workers:
+//! Three steps over dominator-tree positions, each split across the workers:
 //!
 //! 1. **Dominated**: the members' subtrees (contiguous position ranges). When one subtree
 //!    holds every member it is the whole answer: a path from a root to anything outside it
@@ -154,30 +154,77 @@ struct Subtrees {
     retained_bytes: u64,
 }
 
+/// Words of the member positions per task of [`subtrees_of`].
+const SUBTREE_WORDS: usize = if cfg!(test) { 1 } else { 1 << 12 };
+
 /// The subtrees of the members at `members` (positions): members in position order, each
-/// skipping the subtree of the last one counted.
+/// skipping the subtree of the last one counted. In two passes split across the workers, by
+/// position ranges: first each range's end of its last subtree counted from the range alone,
+/// which gives what the ranges before cover of each range (subtrees nest, so one that starts
+/// inside a covered part ends inside it); then each range's subtrees past that.
 fn subtrees_of(t: Tree<'_>, members: &[u64]) -> Subtrees {
-    let mut s = Subtrees {
-        dominated: vec![0u64; members.len()],
-        count: 0,
-        objects: 0,
-        retained_bytes: 0,
+    let words = members.len();
+    let tasks = words.div_ceil(SUBTREE_WORDS);
+    // Calls `f(position, top, end)` for each subtree counted in task `task`'s range past
+    // `cover`; returns the end of the last.
+    let each = |task: usize, mut cover: u32, f: &mut dyn FnMut(u32, u32, u32)| {
+        let lo = task * SUBTREE_WORDS;
+        let part = members.get(lo..(lo + SUBTREE_WORDS).min(words));
+        let base = u32::try_from(lo * 64).unwrap_or(u32::MAX);
+        each_bit(part.unwrap_or_default(), |k| {
+            let p = base.saturating_add(k);
+            if p < cover {
+                return;
+            }
+            let Some(&v) = t.dom_order.get(p as usize) else {
+                return;
+            };
+            cover = t.end(v, p);
+            f(p, v, cover);
+        });
+        cover
     };
+    let ends = crate::par::map_tasks(tasks, |task| each(task, 0, &mut |_, _, _| {}));
+    let mut covers = Vec::with_capacity(tasks);
     let mut cover = 0u32;
-    each_bit(members, |p| {
-        if p < cover {
-            return;
-        }
-        let Some(&v) = t.dom_order.get(p as usize) else {
-            return;
+    for e in ends {
+        covers.push(cover);
+        cover = cover.max(e);
+    }
+    // Each task writes its own words: the part of its range the ranges before cover (by one
+    // subtree, as they do not overlap), then its own subtrees, clipped to the range.
+    let mut dominated = vec![0u64; words];
+    let sums = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+    crate::par::for_chunks_mut(&mut dominated, SUBTREE_WORDS, |task, part| {
+        let base = u32::try_from(task * SUBTREE_WORDS * 64).unwrap_or(u32::MAX);
+        let len = u32::try_from(part.len() * 64).unwrap_or(u32::MAX);
+        let mut fill = |lo: u32, hi: u32| {
+            set_range(
+                part,
+                lo.saturating_sub(base),
+                hi.saturating_sub(base).min(len),
+            );
         };
-        cover = t.end(v, p);
-        set_range(&mut s.dominated, p, cover);
-        s.count += 1;
-        s.objects += u64::from(cover - p);
-        s.retained_bytes += t.retained.get(v as usize).copied().unwrap_or(0);
+        let cover = covers.get(task).copied().unwrap_or(0);
+        fill(base, cover);
+        let mut sum = [0u64; 3];
+        each(task, cover, &mut |p, v, end| {
+            fill(p, end);
+            sum[0] += 1;
+            sum[1] += u64::from(end - p);
+            sum[2] += t.retained.get(v as usize).copied().unwrap_or(0);
+        });
+        for (a, s) in sums.iter().zip(sum) {
+            a.fetch_add(s, Ordering::Relaxed);
+        }
     });
-    s
+    let [count, objects, retained_bytes] = sums.map(AtomicU64::into_inner);
+    Subtrees {
+        dominated,
+        count,
+        objects,
+        retained_bytes,
+    }
 }
 
 /// Steps 2 and 3: the candidates left dead, as bits over positions, or `None` when the work
@@ -411,16 +458,24 @@ fn shallow_of_ids(view: &IndexView<'_>, ids: &[u64]) -> u64 {
 }
 
 /// The members' positions in the dominator-tree order as bits, and how many are reachable.
+/// Split across the workers by id ranges.
 fn member_positions(set: &ObjectSet, dom_pos: &[u32], reachable: usize) -> (Vec<u64>, u64) {
     let mut words = vec![0u64; reachable.div_ceil(64)];
-    let mut n = 0u64;
-    for id in set {
-        let p = dom_pos.get(id as usize).copied().unwrap_or(NONE);
-        if p != NONE {
-            set_bit(&mut words, p);
-            n += 1;
-        }
-    }
+    let bits = crate::par::atomic_words(&mut words);
+    let n = set
+        .map_ranges(|ids| {
+            let mut n = 0u64;
+            for id in ids {
+                let p = dom_pos.get(id as usize).copied().unwrap_or(NONE);
+                if p != NONE {
+                    crate::par::or_bit(bits, p);
+                    n += 1;
+                }
+            }
+            n
+        })
+        .into_iter()
+        .sum();
     (words, n)
 }
 

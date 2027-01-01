@@ -266,3 +266,15 @@ mod marking {
         Some(work)
     }
 }
+
+/// Shared view of a bitmap for setting bits from several threads (with [`or_bit`]).
+pub(crate) fn atomic_words(words: &mut [u64]) -> &[std::sync::atomic::AtomicU64] {
+    std::sync::atomic::AtomicU64::from_mut_slice(words)
+}
+
+/// Sets bit `i` (ignored past the end).
+pub(crate) fn or_bit(bits: &[std::sync::atomic::AtomicU64], i: u32) {
+    if let Some(w) = bits.get(i as usize / 64) {
+        w.fetch_or(1 << (i % 64), std::sync::atomic::Ordering::Relaxed);
+    }
+}
