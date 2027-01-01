@@ -62,6 +62,8 @@ pub(crate) fn run(a: &Args<'_>) -> anyhow::Result<()> {
         + array_bytes(g.targets().len())
         + array_bytes(g.shallow().len());
     let size = src.len();
+    let cap = verne_index::size_cap(size);
+    let layout_offsets = layout_offsets(&fe.classes);
     let t = &fe.times;
     let value = json!({
         "dump": { "path": a.dump.display().to_string(), "size_bytes": size, "mapped": src.is_mapped() },
@@ -85,6 +87,12 @@ pub(crate) fn run(a: &Args<'_>) -> anyhow::Result<()> {
         "address_index": {
             "chunks_1mib": fe.index.bitmap().chunks(),
             "heap_bytes": fe.index.heap_bytes(),
+            "cap_bytes": cap,
+        },
+        "class_layouts": {
+            "offsets": layout_offsets,
+            "bytes": layout_offsets * 4,
+            "cap_bytes": cap,
         },
         "timing": {
             "scan_s": scan_s,
@@ -324,4 +332,11 @@ fn write_graph(dir: &Path, fe: &FrontEnd<'_>) -> anyhow::Result<Json> {
     serde_json::to_writer_pretty(BufWriter::new(f), &meta)?;
     put("meta.json", std::fs::metadata(&meta_path)?.len());
     Ok(Json::Object(files))
+}
+
+/// Reference-field offsets in the class table's layouts, all classes together.
+fn layout_offsets(classes: &verne_index::ClassTable) -> u64 {
+    (0..u32::try_from(classes.len()).unwrap_or(u32::MAX))
+        .map(|c| classes.ref_offsets(c).len() as u64)
+        .sum()
 }
