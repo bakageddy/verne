@@ -47,6 +47,10 @@ app-check:
 app-selfcheck dump:
     cargo run --release -p verne-app -- --selfcheck "{{ dump }}"
 
+# The same for the object views (instances, object panel, path, navigation, threads).
+app-selfcheck-views dump:
+    cargo run --release -p verne-app -- --selfcheck-views "{{ dump }}"
+
 # Build the fixture heap dumps (JDK 21) into target/fixtures and check them.
 fixtures *args:
     java fixtures/Generate.java {{ args }}

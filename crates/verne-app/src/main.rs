@@ -4,7 +4,10 @@
 //! ```text
 //! verne-app                      start screen (file dialog)
 //! verne-app <dump.hprof>         open a dump directly
-//! verne-app --selfcheck <dump>   scripted run with checks, one JSON object on stdout
+//! verne-app --selfcheck <dump>   scripted run of the tables, one JSON object on stdout
+//! verne-app --selfcheck-views <dump>
+//!                                scripted run of the object views (instances, object panel,
+//!                                path, dominator navigation, history, threads)
 //! ```
 //!
 //! Layout: [`scroll`], [`paging`] and [`lazy_tree`] are the widgets' logic without GPUI (tested
@@ -42,28 +45,30 @@ use gpui_kit::{AppContext as _, Bounds, TitlebarOptions, WindowBounds, WindowOpt
 use selfcheck::SelfCheck;
 use ui::shell::Shell;
 
-const USAGE: &str = "usage: verne-app [<dump.hprof>] | --selfcheck <dump.hprof>";
+const USAGE: &str =
+    "usage: verne-app [<dump.hprof>] | --selfcheck <dump.hprof> | --selfcheck-views <dump.hprof>";
 
 struct Args {
     dump: Option<PathBuf>,
-    selfcheck: bool,
+    selfcheck: Option<selfcheck::Mode>,
 }
 
 fn parse_args() -> Result<Args, String> {
     let mut args = Args {
         dump: None,
-        selfcheck: false,
+        selfcheck: None,
     };
     for a in std::env::args_os().skip(1) {
         match a.to_str() {
-            Some("--selfcheck") => args.selfcheck = true,
+            Some("--selfcheck") => args.selfcheck = Some(selfcheck::Mode::Tables),
+            Some("--selfcheck-views") => args.selfcheck = Some(selfcheck::Mode::Views),
             Some("-h" | "--help") => return Err(USAGE.into()),
             Some(s) if s.starts_with('-') => return Err(format!("unknown option {s}\n{USAGE}")),
             _ if args.dump.is_none() => args.dump = Some(PathBuf::from(a)),
             _ => return Err(USAGE.into()),
         }
     }
-    if args.selfcheck && args.dump.is_none() {
+    if args.selfcheck.is_some() && args.dump.is_none() {
         return Err(format!("--selfcheck needs a dump\n{USAGE}"));
     }
     Ok(args)
@@ -82,7 +87,8 @@ fn main() {
         }
     };
     gpu::watch(started);
-    let selfcheck = args.selfcheck;
+    let mode = args.selfcheck;
+    let selfcheck = mode.is_some();
     let dump = args.dump;
 
     let app = gpui_kit::application();
@@ -96,6 +102,7 @@ fn main() {
         ui::style::warm_first_font(cx);
         ui::vtable::bind_keys(cx);
         ui::main_view::bind_keys(cx);
+        ui::shell::bind_keys(cx);
         let bounds = Bounds::centered(None, size(px(1280.), px(820.)), cx);
         let opts = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -111,7 +118,18 @@ fn main() {
             low_power_frame_interval: None,
             ..Default::default()
         };
-        let check = selfcheck.then(|| SelfCheck::new(started, before_main));
+        let check = mode.map(|m| SelfCheck::new(m, started, before_main));
+        // The self-check opens the dump through the start screen's button and the file dialog
+        // seam, and its copies never reach the user's clipboard: both go through `Scripted`.
+        let dump = if selfcheck {
+            cx.set_global(platform::Scripted {
+                dialog_answer: dump,
+                ..platform::Scripted::default()
+            });
+            None
+        } else {
+            dump
+        };
         metrics::mark("window_requested");
         let task = gpui_kit::open_window(opts, cx, move |window, cx| {
             metrics::mark("window_created");
