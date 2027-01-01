@@ -1,0 +1,107 @@
+# verne
+
+A fast, low-memory analyzer for JVM heap dumps (HPROF), written in Rust.
+
+verne answers the questions Eclipse MAT answers (what is on the heap, what keeps it alive, what
+is leaking) in seconds instead of minutes. It is one engine with three faces: a command line
+meant for scripts and AI agents, a desktop app, and a core that also builds for WebAssembly.
+
+The name joins the Tamil *ver* and the Japanese *ne*. Both mean "root", as in GC roots.
+
+## Status
+
+Early, and moving. What exists today:
+
+- HPROF parsing, the object reference graph, the dominator tree and retained sizes, all computed
+  in memory.
+- Developer commands that run the pipeline and print timings, counts, and the largest retained
+  objects and threads as JSON.
+- Results identical to Eclipse MAT 1.17 on a 46-million-object dump: the same immediate
+  dominator, retained size and class for every reachable object.
+
+Not built yet: the on-disk index (every run starts from zero), the stable command set, SQL, the
+desktop app and the browser build.
+
+## Speed
+
+Measured on one 2.7 GB dump (46.2 million objects, 134 million references) on a Ryzen 7 8840HS
+laptop with 8 cores, using 8 threads, with the dump in the page cache.
+
+| Step | verne | Eclipse MAT 1.17 |
+|---|---|---|
+| Reference graph (enough for the class histogram and references) | 0.8 s | |
+| Full analysis (dominators and retained sizes) | 4.2 to 4.4 s | 70 s |
+
+Peak memory for the full analysis is 3.1 GB, with everything held in RAM. MAT was configured
+with a 16 GB heap.
+
+## Build and try
+
+You need [rustup](https://rustup.rs) and [just](https://github.com/casey/just). The Rust version
+is pinned in `rust-toolchain.toml`.
+
+```
+cargo build --release
+./target/release/verne debug index /path/to/dump.hprof
+```
+
+`debug index` runs the whole pipeline and prints one JSON object: per-stage timings, memory,
+object and edge counts, the 20 objects and the 20 threads that retain the most memory, and the
+unreachable objects by class.
+
+Two smaller developer commands exist: `verne debug graph` stops after the reference graph, and
+`verne debug scan` stops after the first pass over the file.
+
+Heap dumps contain whatever was in the process's memory, including secrets. verne only reads
+them, and `.gitignore` excludes dump and index files.
+
+## Repository layout
+
+| Path | What it is |
+|---|---|
+| `crates/verne-hprof` | HPROF parser over byte slices. No I/O, no dependencies, no unsafe code, no panics on malformed input. |
+| `crates/verne-store` | Storage: dump sources, huge-page arrays, prefetch hints, CPU topology. The only crate allowed to use `unsafe`. |
+| `crates/verne-graph` | Graph kernels on plain slices: DFS, Semi-NCA dominators, retained sizes, dominator order, transpose. |
+| `crates/verne-index` | The indexing pipeline: scan, address index, class table, reference graph, and the full in-memory index. |
+| `crates/verne-cli` | The `verne` binary. |
+| `fixtures/` | Java programs that produce small heap dumps with known contents, under nine JVM configurations. |
+| `tools/mat-check` | Compares verne's results with Eclipse MAT's own index files for the same dump. |
+| `spikes/` | Throwaway experiments behind design decisions (GPUI table, DataFusion). Results are in `docs/spikes.md`. |
+
+## Development
+
+```
+just ci          # format check, clippy with warnings as errors, tests, wasm32 build
+just fixtures    # generate the fixture dumps (needs JDK 21)
+cargo test -p verne-index --release --test fixtures -- --ignored
+just mat-check /path/to/dump.hprof   # needs MAT's index files next to the dump
+```
+
+CI runs `just ci` on Ubuntu, Fedora, Windows and macOS.
+
+## Design notes
+
+- **Same object model as MAT.** Every object's first reference is its class, objects held only
+  by a stack frame belong to their thread, and unreachable objects are reported separately. This
+  is what makes the numbers comparable.
+- **Stable ids.** Objects are numbered in file order and never renumbered. Dominator order is
+  stored as a separate permutation.
+- **Staged index (planned).** The default index will stop at the reference graph, which is
+  enough for histograms, instances, fields and references. Dominators and the leak report are
+  computed on request.
+- **Borrow, do not copy.** Parsed records borrow from the input, and stages hand each other
+  slices.
+- **Untrusted input.** A malformed dump produces an error, never a panic.
+
+## Roadmap
+
+1. On-disk staged index, so reopening a dump is instant.
+2. Stable commands: index, histogram, dominators, references, paths to GC roots, and a leak
+   report by object and by thread.
+3. SQL over the index (Apache DataFusion), for agents.
+4. Desktop app (GPUI).
+5. Browser build, served by a small axum server.
+
+## License
+
+No license has been chosen yet.
