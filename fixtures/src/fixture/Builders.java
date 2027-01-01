@@ -37,7 +37,9 @@ public final class Builders {
     // 1
     private static void linkedList() {
         LinkedList<Item> list = new LinkedList<>();
-        for (int i = 0; i < Spec.ITEMS; i++) {
+        // The grow variant adds items (the same shape, later ids) to compare two dumps.
+        int items = Spec.ITEMS + Integer.getInteger("fixture.extraItems", 0);
+        for (int i = 0; i < items; i++) {
             list.add(new Item(i, Spec.ITEM_BYTES));
         }
         Roots.ITEMS = list;

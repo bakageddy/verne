@@ -123,12 +123,17 @@ public final class ExpectedWriter {
 
     // ---- classes ---------------------------------------------------------------------------
 
+    /** Items in the list: Spec.ITEMS plus the grow variant's extra ones (system property). */
+    static int items() {
+        return Spec.ITEMS + Integer.getInteger("fixture.extraItems", 0);
+    }
+
     private static Map<String, Object> classes(boolean collected, boolean softOnly) {
         Map<String, Object> m = obj();
         cls(m, "fixture.Main", 0);
         cls(m, "fixture.Roots", 0);
         cls(m, "fixture.Builders", 0);
-        cls(m, "fixture.Item", Spec.ITEMS);
+        cls(m, "fixture.Item", items());
         cls(m, "fixture.DList", 1);
         cls(m, "fixture.DNode", Spec.DNODES);
         cls(m, "fixture.Value", Spec.MAP_ENTRIES);
@@ -172,15 +177,15 @@ public final class ExpectedWriter {
         Map<String, Object> m = obj();
         Map<String, Object> rootsClass = idomClass("fixture.Roots");
 
-        m.put(R + "ITEMS", obj("item", 1, "class", "java.util.LinkedList", "size", Spec.ITEMS,
-                "element", obj("class", "fixture.Item", "id_range", arr(0, Spec.ITEMS - 1),
+        m.put(R + "ITEMS", obj("item", 1, "class", "java.util.LinkedList", "size", items(),
+                "element", obj("class", "fixture.Item", "id_range", arr(0, items() - 1),
                         "order", "list index == id",
                         "data", "byte[" + Spec.ITEM_BYTES + "], every byte == (byte) id"),
                 "idom", rootsClass,
-                "retained_objects", 1 + 3 * Spec.ITEMS,
+                "retained_objects", 1 + 3 * items(),
                 "retained_by_class", obj("java.util.LinkedList", 1,
-                        "java.util.LinkedList$Node", Spec.ITEMS, "fixture.Item", Spec.ITEMS,
-                        "byte[]", Spec.ITEMS)));
+                        "java.util.LinkedList$Node", items(), "fixture.Item", items(),
+                        "byte[]", items())));
 
         m.put(R + "DLIST", obj("item", 2, "class", "fixture.DList", "id", Spec.DLIST_ID,
                 "nodes", Spec.DNODES,

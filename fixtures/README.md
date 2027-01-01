@@ -69,7 +69,10 @@ Every structure hangs off its own static field of `fixture.Roots`.
 
 ## Variants
 
-All variants add `-Xmx256m -Xms64m`.
+All variants add `-Xmx256m -Xms64m`. One more, `g1-grow`, is built only when named
+(`just fixtures --out=target/fixtures-pair --variants=g1,g1-grow`): g1 with 5,000 more items in
+`ITEMS` (ids 10000 to 14999, property `fixture.extraItems`), the newer dump of a pair with a
+known difference for the comparison tests (`crates/verne-engine/tests/compare_fixtures.rs`).
 
 | Variant | Flags | `dumpHeap(live)` | Notes |
 |---|---|---|---|
