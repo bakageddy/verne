@@ -11,12 +11,19 @@ license.workspace = true
 name = "verne-app"
 path = "src/main.rs"
 
+[features]
+default = ["sql"]
+# The SQL view (Apache DataFusion, through verne-sql). Without it the app builds without
+# DataFusion and the sidebar has no Query group.
+sql = ["dep:verne-sql"]
+
 [dependencies]
 verne-store.workspace = true
 # The parallel pipeline: without it the indexer runs on one thread.
 verne-index = { workspace = true, features = ["parallel"] }
 verne-engine.workspace = true
 verne-hprof.workspace = true
+verne-sql = { workspace = true, optional = true }
 anyhow.workspace = true
 gpui-kit.workspace = true
 rayon.workspace = true

@@ -9,6 +9,8 @@ pub(crate) mod instances;
 pub(crate) mod leaks;
 pub(crate) mod overview;
 pub(crate) mod pie;
+#[cfg(feature = "sql")]
+pub(crate) mod sql;
 pub(crate) mod strings;
 pub(crate) mod summaries;
 pub(crate) mod summary;

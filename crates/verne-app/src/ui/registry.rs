@@ -40,6 +40,8 @@ pub(crate) enum ViewKind {
     HistogramDiff,
     DominatorDiff,
     ThreadDiff,
+    #[cfg(feature = "sql")]
+    Sql,
 }
 
 /// The sidebar's groups, in order.
@@ -52,16 +54,19 @@ pub(crate) enum Group {
     Classes,
     /// Listed only while a baseline is open.
     Comparison,
+    /// SQL over the index (the `sql` feature).
+    Query,
 }
 
 impl Group {
-    pub(crate) const ALL: [Self; 6] = [
+    pub(crate) const ALL: [Self; 7] = [
         Self::Summary,
         Self::Memory,
         Self::Threads,
         Self::Classes,
         Self::Collections,
         Self::Comparison,
+        Self::Query,
     ];
 
     pub(crate) fn title(self) -> &'static str {
@@ -72,6 +77,7 @@ impl Group {
             Self::Threads => "Threads",
             Self::Classes => "Roots and classes",
             Self::Comparison => "Compared with the baseline",
+            Self::Query => "Query",
         }
     }
 }
@@ -127,7 +133,7 @@ pub(crate) struct ViewSpec {
     pub open: Open,
 }
 
-pub(crate) static VIEWS: [ViewSpec; 23] = [
+pub(crate) static VIEWS: &[ViewSpec] = &[
     ViewSpec {
         kind: ViewKind::Overview,
         title: "Overview",
@@ -359,6 +365,17 @@ pub(crate) static VIEWS: [ViewSpec; 23] = [
         panel: true,
         open: compare::open_thread_diff,
     },
+    #[cfg(feature = "sql")]
+    ViewSpec {
+        kind: ViewKind::Sql,
+        title: "SQL",
+        group: Some(Group::Query),
+        icon: IconName::SquareTerminal,
+        needs: Stage::Graph,
+        takes: Takes::Nothing,
+        panel: true,
+        open: crate::ui::views::sql::open,
+    },
 ];
 
 /// The spec of `kind`.
@@ -393,7 +410,7 @@ mod tests {
 
     #[test]
     fn views_opened_for_an_argument_are_not_in_the_sidebar() {
-        for s in &VIEWS {
+        for s in VIEWS {
             let sidebar = matches!(
                 s.takes,
                 Takes::Nothing | Takes::OptionalClass | Takes::OptionalObject
