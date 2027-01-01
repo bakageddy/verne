@@ -94,6 +94,11 @@ fn main() {
                     ..Default::default()
                 }),
                 app_id: Some(verne_store::config::APP_ID.into()),
+                // GPUI halves the frame rate (to 30 Hz) while the system's power profile is
+                // "power-saver". The app only draws on demand (input, data arriving), so the
+                // saving is small and scrolling at half the display rate is not: draw at the
+                // display's rate. Unfocused windows keep GPUI's 30 Hz limit.
+                low_power_frame_interval: None,
                 ..Default::default()
             };
             let check = selfcheck.then(|| SelfCheck::new(started));

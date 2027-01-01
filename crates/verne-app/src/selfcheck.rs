@@ -72,6 +72,8 @@ struct Sample {
     group: &'static str,
     interval: f64,
     cpu: f64,
+    /// Whether the window had focus when the frame was drawn (GPUI limits unfocused windows).
+    active: bool,
 }
 
 /// What a checked frame showed.
@@ -180,7 +182,94 @@ pub(crate) struct SelfCheck {
     saved: (u64, f64, Option<u64>),
     unfiltered: u64,
     anchor_node: Option<(DomNode, u64, DomNode)>,
+    power: PowerSeen,
     pub done: bool,
+}
+
+/// The power and thermal states GPUI reported during the run (both can limit the frame rate).
+#[derive(Debug, Default)]
+struct PowerSeen {
+    power: Vec<&'static str>,
+    thermal: Vec<&'static str>,
+}
+
+impl PowerSeen {
+    fn note(&mut self, cx: &App) {
+        let p = match cx.power_mode() {
+            gpui_kit::PowerMode::LowPower => "low_power",
+            gpui_kit::PowerMode::Balanced => "balanced",
+            gpui_kit::PowerMode::HighPower => "high_power",
+            gpui_kit::PowerMode::Unknown => "unknown",
+        };
+        let t = match cx.thermal_state() {
+            gpui_kit::ThermalState::Nominal => "nominal",
+            gpui_kit::ThermalState::Fair => "fair",
+            gpui_kit::ThermalState::Serious => "serious",
+            gpui_kit::ThermalState::Critical => "critical",
+        };
+        if !self.power.contains(&p) {
+            self.power.push(p);
+        }
+        if !self.thermal.contains(&t) {
+            self.thermal.push(t);
+        }
+    }
+}
+
+/// Why frames arrived at the pace they did: GPUI's own limits (unfocused window, thermal
+/// pressure; the app turns the power-saver limit off) or the compositor's frame callbacks.
+fn pacing(samples: &[Sample], power: &PowerSeen) -> Value {
+    let mut all: Vec<f64> = samples.iter().map(|x| x.interval).collect();
+    all.sort_by(f64::total_cmp);
+    let interval = |active: bool| {
+        let mut v: Vec<f64> = samples
+            .iter()
+            .filter(|s| s.group == "scrolling" && s.active == active)
+            .map(|s| s.interval)
+            .collect();
+        v.sort_by(f64::total_cmp);
+        (v.len(), quantile(&v, 0.5))
+    };
+    let (n_active, active_ms) = interval(true);
+    let (n_inactive, inactive_ms) = interval(false);
+    let median = quantile(&all, 0.5).unwrap_or(0.0);
+    let thermal = power
+        .thermal
+        .iter()
+        .any(|t| matches!(*t, "serious" | "critical"));
+    let diagnosis = if median > 200.0 {
+        format!(
+            "frames arrived every {median:.0} ms (median): the window was probably hidden or the \
+             screen locked, so the compositor throttled it; rerun with the window visible"
+        )
+    } else if let Some(a) = active_ms.filter(|&a| a > 20.0) {
+        if thermal {
+            format!("focused frames every {a:.1} ms under thermal pressure (GPUI's thermal limit)")
+        } else {
+            format!(
+                "focused frames every {a:.1} ms with no GPUI limit in force: the compositor \
+                 delivered fewer frame callbacks"
+            )
+        }
+    } else if n_active == 0 && inactive_ms.is_some_and(|i| i > 20.0) {
+        format!(
+            "the window never had focus while scrolling: GPUI limits unfocused windows to 30 Hz \
+             (inactive_frame_interval), so frames came every {:.1} ms",
+            inactive_ms.unwrap_or(0.0)
+        )
+    } else {
+        "frames at the display's rate".to_owned()
+    };
+    json!({
+        "diagnosis": diagnosis,
+        "median_interval_ms": round3(median),
+        "scrolling_frames_focused": n_active,
+        "scrolling_interval_ms_focused_p50": active_ms.map(round3),
+        "scrolling_frames_unfocused": n_inactive,
+        "scrolling_interval_ms_unfocused_p50": inactive_ms.map(round3),
+        "power_modes_seen": power.power,
+        "thermal_states_seen": power.thermal,
+    })
 }
 
 fn view(shell: &Shell) -> Option<Entity<MainView>> {
@@ -268,6 +357,7 @@ impl SelfCheck {
             saved: (0, 0.0, None),
             unfiltered: 0,
             anchor_node: None,
+            power: PowerSeen::default(),
             done: false,
         }
     }
@@ -312,8 +402,10 @@ impl SelfCheck {
                 group,
                 interval,
                 cpu,
+                active: window.is_window_active(),
             });
         }
+        self.power.note(cx);
         let main = view(shell);
         let vis = match (&main, self.drawn) {
             (Some(m), Some(tab)) => self.verify_drawn(m, tab, cx),
@@ -1062,19 +1154,9 @@ impl SelfCheck {
             && self.errors.is_empty()
             && self.error_frames == 0
             && self.checks.iter().all(|c| c.1);
-        // Wayland compositors slow a hidden window (screen locked or blanked, other workspace)
-        // to about one frame a second; the script advances per frame, so it then times out.
-        let mut intervals: Vec<f64> = self.samples.iter().map(|x| x.interval).collect();
-        intervals.sort_by(f64::total_cmp);
-        let pacing = quantile(&intervals, 0.5).filter(|&p| p > 200.0).map(|p| {
-            format!(
-                "frames arrived every {p:.0} ms (median): the window was probably hidden or the \
-                 screen locked, so the compositor throttled it; rerun with the window visible"
-            )
-        });
         let value = json!({
             "status": status,
-            "frame_pacing_warning": pacing,
+            "frame_pacing": pacing(&self.samples, &self.power),
             "all_ok": all_ok,
             "restarted_without_vk_icd_filenames": crate::gpu::is_retry(),
             "ms_spent_before_restart": u64::try_from(crate::gpu::time_before_retry().as_millis()).unwrap_or(u64::MAX),
