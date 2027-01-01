@@ -1,4 +1,6 @@
-//! The stable commands: `index`, `info`, `histogram`, `cache`, `config`.
+//! The stable commands: `index`, `info`, `histogram`, `report`, `inspect`, `refs`, `path`,
+//! `dominators`, `instances`, `threads`, `cache`, `config`. Their JSON is documented in
+//! `docs/cli-json.md`.
 //!
 //! Each command resolves the configuration and the index root the same way ([`Context`]),
 //! prints its result on stdout in the chosen [`Format`], and reports failures through
@@ -6,14 +8,23 @@
 
 pub(crate) mod cache;
 pub(crate) mod config;
+pub(crate) mod dominators;
 pub(crate) mod histogram;
 pub(crate) mod index;
 pub(crate) mod info;
+pub(crate) mod inspect;
+pub(crate) mod instances;
+pub(crate) mod path;
+pub(crate) mod refs;
+pub(crate) mod report;
+pub(crate) mod threads;
 
 use std::path::{Path, PathBuf};
 
+use std::fmt::Write as _;
+
 use anyhow::Context as _;
-use verne_index::disk::{BuildOptions, BuildReport, PlacementPolicy, ensure_index};
+use verne_index::disk::{BuildOptions, BuildReport, PlacementPolicy, StoredIndex, ensure_index};
 use verne_index::{FrontOptions, IndexOptions};
 use verne_store::config::Config;
 use verne_store::index::{IndexRoot, Stage};
@@ -57,8 +68,10 @@ the OS cache directory.";
 /// Failures with their own exit code.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum CliError {
-    #[error("{0} needs the full stage; run `verne index --full {1}` first")]
+    #[error("{0} needs the full stage; run `verne index --full {1}` first, or pass --full")]
     NeedsFull(&'static str, String),
+    #[error("not an object: {0:?} (give a decimal object id or a 0x address)")]
+    BadObject(String),
 }
 
 /// The exit code for an error: the first known kind in its chain.
@@ -79,6 +92,11 @@ pub(crate) fn exit_code(err: &anyhow::Error) -> u8 {
             return exit::LOCKED;
         }
         if let Some(CliError::NeedsFull(..)) = cause.downcast_ref::<CliError>() {
+            return exit::NEEDS_FULL;
+        }
+        if let Some(verne_engine::QueryError::NoFullStage) =
+            cause.downcast_ref::<verne_engine::QueryError>()
+        {
             return exit::NEEDS_FULL;
         }
     }
@@ -191,6 +209,141 @@ impl Dump {
     }
 }
 
+/// A dump with its index opened for a query.
+#[derive(Debug)]
+pub(crate) struct Opened {
+    pub(crate) dump: Dump,
+    pub(crate) index: StoredIndex,
+}
+
+/// Which stage a query needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Needs {
+    /// Works on the graph stage (and uses the full stage when it is there).
+    Graph,
+    /// Needs the full stage: builds it when `build` (the `--full` flag), else fails with exit
+    /// code 5. `what` names the query for the message.
+    Full { what: &'static str, build: bool },
+}
+
+impl Opened {
+    /// Opens `path`'s index, building the graph stage if there is none (and the full stage when
+    /// asked to).
+    pub(crate) fn open(
+        ctx: &Context,
+        path: &Path,
+        needs: Needs,
+        threads: Option<usize>,
+    ) -> anyhow::Result<Self> {
+        let dump = Dump::open(ctx, path)?;
+        let want = match needs {
+            Needs::Full { build: true, .. } => Stage::Full,
+            _ => Stage::Graph,
+        };
+        let report = dump.ensure(want, false, ctx.threads(threads), PlacementPolicy::Auto)?;
+        let index = StoredIndex::open(&report.dir)?;
+        if let Needs::Full { what, .. } = needs
+            && index.stage() < Stage::Full
+        {
+            return Err(CliError::NeedsFull(what, path.display().to_string()).into());
+        }
+        Ok(Self { dump, index })
+    }
+
+    pub(crate) fn stage(&self) -> &'static str {
+        self.index.stage().name()
+    }
+}
+
+/// An object named on the command line: a decimal id, or a `0x` address.
+pub(crate) fn object_id(view: &verne_index::HeapView<'_>, arg: &str) -> anyhow::Result<u32> {
+    let bad = || CliError::BadObject(arg.to_owned());
+    let id = if let Some(hex) = arg.strip_prefix("0x").or_else(|| arg.strip_prefix("0X")) {
+        let a = u64::from_str_radix(hex, 16).map_err(|_| bad())?;
+        view.address_index
+            .raw_id(a)
+            .ok_or(verne_engine::QueryError::NoAddress(a))?
+    } else {
+        arg.parse::<u32>().map_err(|_| bad())?
+    };
+    if id >= view.objects {
+        return Err(verne_engine::QueryError::NoObject(id).into());
+    }
+    Ok(id)
+}
+
+/// The JSON document of a query: its format name, the dump, the stage used, then the result's
+/// own fields.
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct Envelope<'a, T: serde::Serialize> {
+    pub(crate) format: &'static str,
+    pub(crate) dump: &'a Path,
+    pub(crate) stage: &'static str,
+    #[serde(flatten)]
+    pub(crate) result: &'a T,
+}
+
+/// An object in one line: `java.lang.String @ 0x7f001020 (id 123) "text"`.
+pub(crate) fn brief(b: &verne_engine::ObjectBrief<'_>) -> String {
+    let mut s = match b.describes {
+        Some(d) => format!("class {d} @ 0x{:x} (id {})", b.address, b.id),
+        None => format!("{} @ 0x{:x} (id {})", b.class, b.address, b.id),
+    };
+    if let Some(t) = &b.string {
+        let _ = write!(s, " {:?}", t.text);
+        if !t.complete {
+            s.push_str("...");
+        }
+    }
+    s
+}
+
+/// A field's or element's value in one line.
+pub(crate) fn value(v: &verne_engine::ValueView<'_>) -> String {
+    use verne_engine::ValueView;
+    use verne_hprof::Value;
+    match v {
+        ValueView::Null => "null".to_owned(),
+        ValueView::Object(b) => brief(b),
+        ValueView::Unresolved(a) => format!("0x{a:x} (not in the dump)"),
+        ValueView::Primitive(p) => match *p {
+            Value::Char(c) => format!("'{}' ({c})", verne_engine::CharText(c)),
+            Value::Object(a) => format!("0x{a:x}"),
+            Value::Boolean(b) => b.to_string(),
+            Value::Float(f) => format!("{f:?}"),
+            Value::Double(d) => format!("{d:?}"),
+            Value::Byte(b) => b.to_string(),
+            Value::Short(x) => x.to_string(),
+            Value::Int(x) => x.to_string(),
+            Value::Long(x) => x.to_string(),
+        },
+    }
+}
+
+/// Milliseconds since the Unix epoch as a UTC date and time: `2026-11-22T23:56:02.123Z`.
+pub(crate) fn utc_date(ms: u64) -> String {
+    let secs = ms / 1000;
+    let days = i64::try_from(secs / 86_400).unwrap_or(i64::MAX / 2);
+    let rem = secs % 86_400;
+    // Days to a civil date (proleptic Gregorian), after Howard Hinnant's `civil_from_days`.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:03}Z",
+        rem / 3600,
+        rem / 60 % 60,
+        rem % 60,
+        ms % 1000
+    )
+}
+
 /// Milliseconds since the Unix epoch of a time, 0 before it.
 pub(crate) fn unix_ms(t: std::time::SystemTime) -> u64 {
     t.duration_since(std::time::UNIX_EPOCH)
@@ -207,5 +360,18 @@ pub(crate) fn age(t: std::time::SystemTime) -> String {
         60..3600 => format!("{} min", s / 60),
         3600..86_400 => format!("{} h", s / 3600),
         _ => format!("{} d", s / 86_400),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn dates_are_utc() {
+        assert_eq!(super::utc_date(0), "1970-01-01T00:00:00.000Z");
+        assert_eq!(super::utc_date(951_782_400_000), "2000-02-29T00:00:00.000Z");
+        assert_eq!(
+            super::utc_date(1_795_392_962_123),
+            "2026-11-23T00:16:02.123Z"
+        );
     }
 }

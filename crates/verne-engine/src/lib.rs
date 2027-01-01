@@ -96,7 +96,7 @@ pub use report::{
     KeptAlive, LinkedRun, Local, ObjectKind, ObjectRef, Options, PathStatus, Report, Rest,
     RootCount, Summary, Suspect, SuspectKind, Text, Thread, ThreadHold, ThreadNames,
 };
-pub use text::{Bytes, Count, TextReport, Verdict};
+pub use text::{At, Bytes, Count, TextReport, Verdict};
 pub use view::{Children, ClassLookup, HeapView, Stacks, Strings};
 
 /// Errors building a [`HeapView`].

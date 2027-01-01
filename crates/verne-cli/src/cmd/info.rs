@@ -34,6 +34,7 @@ pub(crate) fn run(ctx: &Context, path: &Path) -> anyhow::Result<()> {
                 "format": header.version.as_str(),
                 "id_size": header.id_size.bytes(),
                 "timestamp_ms": header.timestamp_ms,
+                "written": super::utc_date(header.timestamp_ms),
             },
             "index": {
                 "state": state,
@@ -62,7 +63,9 @@ pub(crate) fn run(ctx: &Context, path: &Path) -> anyhow::Result<()> {
                 ("id size", header.id_size.bytes().to_string()),
                 (
                     "written",
-                    format!("{} ms after the Unix epoch", header.timestamp_ms),
+                    super::utc_date(header.timestamp_ms)
+                        .replace('T', " ")
+                        .replace('Z', " UTC"),
                 ),
                 ("index", format!("{state} ({})", dump.dir.display())),
             ];
