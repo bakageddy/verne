@@ -22,7 +22,7 @@ use verne_hprof::{BasicType, FieldDecl, IdSize};
 
 use crate::address::{AddressBitmap, ClassAddressMap};
 use crate::error::IndexError;
-use crate::pass1::{IdMap, Pass1, StaticValue};
+use crate::pass1::{ClassDumpRecord, IdMap, Pass1, StaticValue};
 use crate::scan::Scan;
 
 /// One class.
@@ -247,7 +247,8 @@ impl Builder<'_> {
 }
 
 impl ClassTable {
-    /// Builds the table from the scan's `LOAD_CLASS` names and pass 1's class dumps.
+    /// Builds the table from the scan's `LOAD_CLASS` names and pass 1's class dumps, whose
+    /// field and static lists it takes over.
     ///
     /// `instance_sizes` holds, for instance classes without a `CLASS_DUMP`, the field byte
     /// length of their last instance (see [`crate::pass1`]); other classes need no entry.
@@ -255,6 +256,7 @@ impl ClassTable {
     pub(crate) fn build(
         scan: &Scan,
         p1: &Pass1,
+        class_dumps: Vec<ClassDumpRecord>,
         instance_sizes: &IdMap<u32>,
     ) -> Result<Self, IndexError> {
         let id_size = p1.layout.id_size;
@@ -264,7 +266,7 @@ impl ClassTable {
             names.insert(lc.class_id, lc.name_id);
         }
         let mut b = Builder {
-            classes: Vec::with_capacity(p1.class_dumps.len() + 16),
+            classes: Vec::with_capacity(class_dumps.len() + 16),
             by_address: IdMap::default(),
             bitmap: &p1.bitmap,
             next_free: 0,
@@ -272,7 +274,7 @@ impl ClassTable {
             unknown: 0,
         };
         let mut duplicate_class_dumps = 0u64;
-        for cd in &p1.class_dumps {
+        for cd in class_dumps {
             let name_id = names.get(&cd.class_id).copied();
             let name = match name_id.and_then(|n| scan.strings.get(n)) {
                 Some(raw) => display_name(raw),
@@ -290,8 +292,8 @@ impl ClassTable {
                 super_index: None,
                 loader_address: cd.class_loader_id,
                 declared_instance_size: cd.instance_size,
-                fields: cd.fields.clone(),
-                statics: cd.statics.clone(),
+                fields: cd.fields,
+                statics: cd.statics,
                 is_array,
                 placeholder: false,
                 instance_shallow: 0,
