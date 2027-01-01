@@ -356,7 +356,7 @@ struct Reference {
     roots: Vec<RawRoot>,
     addresses: Vec<u64>,
     instance_classes: Vec<u64>,
-    array_classes: HashSet<u64>,
+    array_classes: Vec<u64>,
     /// Longest sub-record other than an instance or array (those are streamed).
     longest_small: u64,
 }
@@ -422,7 +422,9 @@ fn reference(data: &[u8], s: &Scan) -> Option<Reference> {
                     c.object_arrays += 1;
                     c.object_array_elements += a.elements.len_u64();
                     r.addresses.push(a.array_id);
-                    r.array_classes.insert(a.array_class_id);
+                    if !r.array_classes.contains(&a.array_class_id) {
+                        r.array_classes.push(a.array_class_id);
+                    }
                 }
                 SubRecord::PrimitiveArray(p) => {
                     c.sub_records += 1;
@@ -516,10 +518,7 @@ pub fn walker(data: &[u8]) {
         assert_eq!(p.roots, r.roots, "roots (window {window})");
         assert_eq!(p.bitmap.iter().collect::<Vec<_>>(), sorted, "addresses");
         assert_eq!(p.instance_classes, r.instance_classes);
-        assert_eq!(
-            p.array_classes.iter().copied().collect::<HashSet<_>>(),
-            r.array_classes
-        );
+        assert_eq!(p.array_classes, r.array_classes);
         assert_eq!(p.units.len(), p.unit_objects.len());
         assert_eq!(
             p.unit_objects.iter().map(|&n| u64::from(n)).sum::<u64>(),
