@@ -21,74 +21,58 @@ use verne_store::Borrowed;
 /// `[objects, shallow bytes]` of reachable objects per class, and retained bytes per class.
 pub type ClassSummary<'a> = (&'a [[u64; 2]], &'a [u64]);
 
-/// The arrays the accessors read, by position in [`ARRAYS`]: their names are looked up in the
-/// metadata once, at open, so the accessors (called for every view) index a table instead of
-/// comparing names.
-mod at {
-    pub(super) const TABLES: usize = 0;
-    pub(super) const FULL_TABLES: usize = 1;
-    pub(super) const OUT_LOW: usize = 2;
-    pub(super) const OUT_BASE: usize = 3;
-    pub(super) const OUT_TARGETS: usize = 4;
-    pub(super) const SHALLOW: usize = 5;
-    pub(super) const HIST: usize = 6;
-    pub(super) const HIST_REACHABLE: usize = 7;
-    pub(super) const CLASS_RETAINED: usize = 8;
-    pub(super) const ADDR_KEYS: usize = 9;
-    pub(super) const ADDR_DIR: usize = 10;
-    pub(super) const ADDR_BITS: usize = 11;
-    pub(super) const ADDR_RANK: usize = 12;
-    pub(super) const ADDR_FILE_INDEX: usize = 13;
-    pub(super) const ADDR_RANK_OF_FILE: usize = 14;
-    pub(super) const CLASS_MAP_KEYS: usize = 15;
-    pub(super) const CLASS_MAP_VALUES: usize = 16;
-    pub(super) const CLASS_ADDR: usize = 17;
-    pub(super) const STR_SPANS: usize = 18;
-    pub(super) const STR_BYTES: usize = 19;
-    pub(super) const STR_IDS: usize = 20;
-    pub(super) const IN_LOW: usize = 21;
-    pub(super) const IN_BASE: usize = 22;
-    pub(super) const IN_SOURCES: usize = 23;
-    pub(super) const IDOM: usize = 24;
-    pub(super) const RETAINED: usize = 25;
-    pub(super) const SUBTREE: usize = 26;
-    pub(super) const DOM_POS: usize = 27;
-    pub(super) const DOM_ORDER: usize = 28;
-    pub(super) const OBJ_CHECKPOINTS: usize = 29;
+/// Declares the arrays the accessors read: `at::NAME` is the position of `names::NAME` in
+/// [`ARRAYS`]. Their names are looked up in the metadata once, at open, so the accessors
+/// (called for every view) index a table instead of comparing names. One list, so a position
+/// and its name cannot drift apart.
+macro_rules! arrays {
+    ($($name:ident),* $(,)?) => {
+        #[allow(non_camel_case_types, clippy::upper_case_acronyms)]
+        #[repr(usize)]
+        enum Slot {
+            $($name),*
+        }
+
+        mod at {
+            $(pub(super) const $name: usize = super::Slot::$name as usize;)*
+        }
+
+        const ARRAYS: [&str; [$(names::$name),*].len()] = [$(names::$name),*];
+    };
 }
 
-const ARRAYS: [&str; 30] = [
-    names::TABLES,
-    names::FULL_TABLES,
-    names::OUT_LOW,
-    names::OUT_BASE,
-    names::OUT_TARGETS,
-    names::SHALLOW,
-    names::HIST,
-    names::HIST_REACHABLE,
-    names::CLASS_RETAINED,
-    names::ADDR_KEYS,
-    names::ADDR_DIR,
-    names::ADDR_BITS,
-    names::ADDR_RANK,
-    names::ADDR_FILE_INDEX,
-    names::ADDR_RANK_OF_FILE,
-    names::CLASS_MAP_KEYS,
-    names::CLASS_MAP_VALUES,
-    names::CLASS_ADDR,
-    names::STR_SPANS,
-    names::STR_BYTES,
-    names::STR_IDS,
-    names::IN_LOW,
-    names::IN_BASE,
-    names::IN_SOURCES,
-    names::IDOM,
-    names::RETAINED,
-    names::SUBTREE,
-    names::DOM_POS,
-    names::DOM_ORDER,
-    names::OBJ_CHECKPOINTS,
-];
+arrays!(
+    TABLES,
+    FULL_TABLES,
+    OUT_LOW,
+    OUT_BASE,
+    OUT_TARGETS,
+    SHALLOW,
+    HIST,
+    HIST_REACHABLE,
+    CLASS_RETAINED,
+    ADDR_KEYS,
+    ADDR_DIR,
+    ADDR_BITS,
+    ADDR_RANK,
+    ADDR_FILE_INDEX,
+    ADDR_RANK_OF_FILE,
+    CLASS_MAP_KEYS,
+    CLASS_MAP_VALUES,
+    CLASS_ADDR,
+    STR_SPANS,
+    STR_BYTES,
+    STR_IDS,
+    IN_LOW,
+    IN_BASE,
+    IN_SOURCES,
+    IDOM,
+    RETAINED,
+    SUBTREE,
+    DOM_POS,
+    DOM_ORDER,
+    OBJ_CHECKPOINTS,
+);
 
 /// An index folder, opened for reading.
 ///
