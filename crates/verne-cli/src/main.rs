@@ -437,6 +437,47 @@ enum Command {
         #[command(flatten)]
         common: CommonArgs,
     },
+    /// Texts held by several strings, the most wasteful first (Eclipse MAT's Group By Value
+    /// on strings): strings, distinct character arrays and the bytes one copy would save.
+    #[command(name = "duplicate-strings", after_help = SET_HELP)]
+    DuplicateStrings {
+        /// Path to the `.hprof` file (read only).
+        dump: PathBuf,
+        /// Texts held by at least this many strings.
+        #[arg(long, default_value_t = 2)]
+        min_count: u64,
+        /// Texts shown.
+        #[arg(long, default_value_t = 25)]
+        limit: usize,
+        /// Characters of each text shown.
+        #[arg(long, default_value_t = 100)]
+        chars: usize,
+        #[command(flatten)]
+        set: cmd::select::SetArgs,
+        #[command(flatten)]
+        query: QueryArgs,
+    },
+    /// Strings whose text matches a regular expression (Eclipse MAT's Find Strings), by object
+    /// id, paged. Matches anywhere in the first 1,024 characters (--whole: all of them).
+    #[command(name = "find-strings", after_help = SET_HELP)]
+    FindStrings {
+        /// Path to the `.hprof` file (read only).
+        dump: PathBuf,
+        /// The regular expression.
+        pattern: String,
+        /// Match the whole text (as MAT does), not anywhere in it.
+        #[arg(long)]
+        whole: bool,
+        #[command(flatten)]
+        page: PageArgs,
+        /// Characters of each string shown.
+        #[arg(long, default_value_t = 200)]
+        chars: usize,
+        #[command(flatten)]
+        set: cmd::select::SetArgs,
+        #[command(flatten)]
+        query: QueryArgs,
+    },
     /// One collection's contents, paged (Eclipse MAT's Hash Entries, Extract List Values and
     /// Hash Set Values): a map's entries, a list's or set's elements, in storage order, with
     /// its size, capacity, fill and collision ratios. An object array reads as a list.
@@ -1205,6 +1246,52 @@ fn main() -> ExitCode {
                     diff: &diff,
                     full,
                     workers,
+                },
+            )
+        }),
+        Command::DuplicateStrings {
+            dump,
+            min_count,
+            limit,
+            chars,
+            set,
+            query,
+        } => query.context().and_then(|ctx| {
+            cmd::strings::run(
+                &ctx,
+                &cmd::strings::Args {
+                    dump: &dump,
+                    query: cmd::strings::Query::Duplicates { min_count, limit },
+                    chars,
+                    set: &set,
+                    full: query.full,
+                    threads: query.threads,
+                },
+            )
+        }),
+        Command::FindStrings {
+            dump,
+            pattern,
+            whole,
+            page,
+            chars,
+            set,
+            query,
+        } => query.context().and_then(|ctx| {
+            cmd::strings::run(
+                &ctx,
+                &cmd::strings::Args {
+                    dump: &dump,
+                    query: cmd::strings::Query::Find {
+                        pattern: &pattern,
+                        whole,
+                        offset: page.offset,
+                        limit: page.limit,
+                    },
+                    chars,
+                    set: &set,
+                    full: query.full,
+                    threads: query.threads,
                 },
             )
         }),

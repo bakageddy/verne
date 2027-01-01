@@ -630,6 +630,8 @@ fn json_matches_cli_json_md() {
     let list = format!("0x{LIST:x}");
     for args in [
         &["collection", d, &list][..],
+        &["duplicate-strings", d],
+        &["find-strings", d, "i"],
         &["collections-by-size", d],
         &["collection-fill", d],
         &["map-collisions", d],
@@ -640,7 +642,7 @@ fn json_matches_cli_json_md() {
         formats.insert(cli_schema::validate(&c.json(args)));
     }
     // Every format of docs/cli-json.md and the report.
-    assert_eq!(formats.len(), 35, "{formats:?}");
+    assert_eq!(formats.len(), 37, "{formats:?}");
 }
 
 #[test]
@@ -1217,6 +1219,10 @@ const NODE_1: u64 = 0x4_2000;
 const NODE_2: u64 = 0x4_2100;
 const ITEM_A: u64 = 0x4_3000;
 const ITEM_B: u64 = 0x4_3100;
+const C_STR: u64 = 0x2000;
+const STR_1: u64 = 0x4_5000;
+const STR_2: u64 = 0x4_5100;
+const STR_3: u64 = 0x4_5200;
 const SEVENS: u64 = 0x4_4000;
 const MIXED: u64 = 0x4_4100;
 
@@ -1235,6 +1241,7 @@ fn collections_dump() -> Vec<u8> {
         (C_NODE_HM, "java/util/HashMap$Node"),
         (C_NODES, "[Ljava/util/HashMap$Node;"),
         (C_MY_LIST, "com/example/MyList"),
+        (C_STR, "java/lang/String"),
     ];
     for (serial, (c, n)) in (1u32..).zip(names) {
         b.utf8(u64::from(serial), n);
@@ -1253,11 +1260,18 @@ fn collections_dump() -> Vec<u8> {
         (0x64, "key"),
         (0x65, "value"),
         (0x66, "next"),
+        (0x67, "value"),
+        (0x68, "coder"),
     ] {
         b.utf8(id, s);
     }
     b.begin_segment();
     for (c, sup, fields) in [
+        (
+            C_STR,
+            C_OBJECT,
+            &[(0x67, BasicType::Object), (0x68, BasicType::Byte)][..],
+        ),
         (C_OBJECT, 0, &[][..]),
         (C_CLASS, C_OBJECT, &[][..]),
         (C_OBJECTS, C_OBJECT, &[][..]),
@@ -1326,6 +1340,13 @@ fn collections_dump() -> Vec<u8> {
     }
     b.instance(MY_LIST, 0, C_MY_LIST, &[]);
     b.primitive_array(SEVENS, 0, BasicType::Int, &[Value::Int(7); 3]);
+    // Two strings "twice" with their own arrays, one "once".
+    for (i, (s, text)) in (0u32..).zip([(STR_1, "twice"), (STR_2, "twice"), (STR_3, "once")]) {
+        let array = 0x4_6000 + 0x100 * u64::from(i);
+        let len = u32::try_from(text.len()).unwrap();
+        b.primitive_array_raw(array, 0, BasicType::Byte, len, text.as_bytes());
+        b.instance(s, 0, C_STR, &[Value::Object(array), Value::Byte(0)]);
+    }
     b.primitive_array(MIXED, 0, BasicType::Int, &[Value::Int(1), Value::Int(2)]);
     b.instance(ITEM_A, 0, C_OBJECT, &[]);
     b.instance(ITEM_B, 0, C_OBJECT, &[]);
@@ -1393,10 +1414,14 @@ fn collection_commands_read_the_jdk_layouts() {
     let m = e.checked(&["map-collisions", d, "--class", "java.util.HashMap"]);
     assert_eq!(m["collections"], 1);
     assert_eq!(m["set"]["objects"], 1);
-    // Arrays: three object arrays (lengths 5, 0 and 4) and two int arrays.
+    // Arrays: three object arrays (lengths 5, 0 and 4), two int arrays, the strings' three
+    // byte arrays (two of length 5). Addresses 0x100 apart make every object 256 bytes, so
+    // arrays group by length alone here.
     let a = e.checked(&["arrays-by-size", d]);
-    assert_eq!(a["arrays"], 5);
+    assert_eq!(a["arrays"], 8);
     assert_eq!(a["rows"].as_array().unwrap().len(), 5, "{a}");
+    assert_eq!(a["rows"][0]["length"], 5);
+    assert_eq!(a["rows"][0]["objects"], 3);
     let f = e.checked(&["array-fill", d]);
     assert_eq!(f["collections"], 3);
     assert_eq!(
@@ -1404,13 +1429,36 @@ fn collection_commands_read_the_jdk_layouts() {
         [(0.399_999_999_999_999_9, 1), (0.6, 1), (1.0, 1)]
     );
     let k = e.checked(&["constant-arrays", d]);
-    assert_eq!(k["candidates"], 2);
+    assert_eq!(k["candidates"], 5);
     assert_eq!(k["rows"].as_array().unwrap().len(), 1);
     assert_eq!(k["rows"][0]["element"], "int");
     assert_eq!(k["rows"][0]["value"], 7);
     assert_eq!(k["rows"][0]["length"], 3);
     let t = e.table(&["constant-arrays", d]);
     assert!(t.contains("int"), "{t}");
+
+    // Strings: one text twice.
+    let dup = e.checked(&["duplicate-strings", d]);
+    assert_eq!(
+        (dup["strings"].as_u64(), dup["groups"].as_u64()),
+        (Some(3), Some(1))
+    );
+    assert_eq!(dup["rows"][0]["text"], "twice");
+    assert_eq!(dup["rows"][0]["strings"], 2);
+    assert_eq!(dup["rows"][0]["value_arrays"], 2);
+    assert_eq!(dup["min_count"], 2);
+    let t = e.table(&["duplicate-strings", d]);
+    assert!(t.contains("\"twice\""), "{t}");
+    let f = e.checked(&["find-strings", d, "ic"]);
+    assert_eq!(f["matches"], 2);
+    assert_eq!(f["page"][0]["string"]["text"], "twice");
+    let f = e.checked(&["find-strings", d, "o.c", "--whole"]);
+    assert_eq!(f["matches"], 0);
+    let f = e.checked(&["find-strings", d, "o.ce", "--whole", "--limit", "1"]);
+    assert_eq!(f["matches"], 1);
+    assert_eq!(e.code(&["find-strings", d, "("]), Some(2));
+    let t = e.table(&["find-strings", d, "e"]);
+    assert!(t.contains("3 of 3 strings match"), "{t}");
 
     // One collection, a page at a time.
     let list = format!("0x{LIST:x}");

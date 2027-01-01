@@ -30,6 +30,7 @@ pub(crate) mod schema;
 pub(crate) mod select;
 #[cfg(feature = "sql")]
 pub(crate) mod sql;
+pub(crate) mod strings;
 pub(crate) mod threads;
 pub(crate) mod top;
 

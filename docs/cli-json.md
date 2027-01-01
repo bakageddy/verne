@@ -760,6 +760,76 @@ practice; this one does what its description says.
 | `objects` | integer | Arrays in the group. |
 | `shallow_bytes` | integer | Their shallow sizes. |
 
+## Strings
+
+The string commands read the text of every `java.lang.String` of the heap or of a set (its
+strings) in two passes over records: the strings, then the arrays holding their characters.
+They know the three layouts of `String`: `byte[] value` with `coder` (JDK 9 and later),
+`char[] value` (JDK 7u6 to 8), and `char[] value` with `offset` and `count` (older JDKs). With
+the graph stage only, every string in the dump is read, unreachable ones included; with the
+full stage, the reachable ones.
+
+### `DuplicateStrings`
+
+`verne duplicate-strings <dump> [--min-count N] [--limit N] [--chars N] [<selectors>]`: texts
+held by several strings, the most wasteful first (MAT's "Group By Value" on strings, whose
+rows are the groups of at least one string). Texts are grouped by a 64-bit hash of their
+characters and length: two different texts merge only if their hashes collide (about once
+in 10^6 dumps of six million strings).
+
+| Field | Type | Meaning |
+|---|---|---|
+| `format` | string ("verne-duplicate-strings/1") | Version of this structure. |
+| `dump` | string | The dump's path. |
+| `stage` | string ("graph", "full") | The index stage used. |
+| `set` | SetSummary or null | The set, when selectors were given. |
+| `reachable_only` | boolean | Whether only reachable strings were read (the full stage). |
+| `layout` | string ("compact", "chars", "char_slices") | How the dump's strings hold their text (see above). |
+| `strings` | integer | Strings read. |
+| `unreadable` | integer | Strings whose characters could not be read (no array, or none in the dump). |
+| `min_count` | integer | `--min-count` (default and least 2). |
+| `groups` | integer | Texts held by at least `min_count` strings. |
+| `duplicated_strings` | integer | Their strings. |
+| `wasted_bytes` | integer | What one copy of each would save, added up. |
+| `rows` | array of DuplicateRow | The first `--limit` (default 25) texts, most waste first. |
+
+### `DuplicateRow`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `text` | string | The text, at most `--chars` characters (default 100). |
+| `length` | integer | Its length in UTF-16 units. |
+| `complete` | boolean | Whether `text` is all of it. |
+| `strings` | integer | Strings with this text. |
+| `shallow_bytes` | integer | Their shallow sizes (the `String` objects, as MAT's Shallow Heap). |
+| `value_arrays` | integer | Distinct character arrays they use. |
+| `wasted_bytes` | integer | Every string but one, and every distinct array but one. |
+| `example` | integer | The id of one of the strings (the lowest). |
+
+### `FindStrings`
+
+`verne find-strings <dump> <regex> [--whole] [--offset N] [--limit N] [--chars N]
+[<selectors>]`: strings whose text matches a regular expression (MAT's "Find Strings"), by
+ascending object id, paged. The expression is matched against a string's first 1,024
+characters, anywhere in them, or against all of them with `--whole` (MAT's way: Java's
+`Matcher.matches` on the string's label, which is cut at 1,024 characters). A pattern with no
+special characters is searched for as plain text.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `format` | string ("verne-find-strings/1") | Version of this structure. |
+| `dump` | string | The dump's path. |
+| `stage` | string ("graph", "full") | The index stage used. |
+| `set` | SetSummary or null | The set, when selectors were given. |
+| `reachable_only` | boolean | Whether only reachable strings were read (the full stage). |
+| `pattern` | string | The expression as given. |
+| `whole` | boolean | `--whole`. |
+| `strings` | integer | Strings read. |
+| `unreadable` | integer | Strings whose characters could not be read. |
+| `matches` | integer | Strings that match. |
+| `offset` | integer | Matches skipped (`--offset`). |
+| `page` | array of Brief | At most `--limit` (default 25) matches, texts cut at `--chars` (default 200). |
+
 ## Index and settings
 
 ### `Index`
