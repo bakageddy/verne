@@ -14,6 +14,8 @@
 //! - [`dominators`]: the dominator tree, optionally grouped by class, loader or package.
 //! - [`instances`]: the objects of a class, largest retained first.
 //! - [`threads`] and [`thread`]: the report's thread section on its own.
+//! - [`ObjectSet`]: a set of objects (explicit ids, the instances of classes or of a class
+//!   loader's classes, a dominator subtree), the input and output of the set queries.
 //!
 //! Queries return data (ids, borrowed names, decoded values); they never print.
 //!
@@ -25,7 +27,8 @@
 //! - Builds for wasm32 and gives the same result on one thread (the `parallel` feature only
 //!   splits the whole-heap pass across workers).
 //! - No allocation proportional to the object count: per-class arrays, and stacks as deep as
-//!   the dominator tree.
+//!   the dominator tree. The exceptions hold at most one bit per object: an [`ObjectSet`] in
+//!   its bitmap form, and the marks of the set queries' passes.
 //!
 //! # The report
 //!
@@ -65,10 +68,13 @@ mod par;
 mod paths;
 mod refs;
 mod report;
+mod sets;
 mod text;
 mod totals;
 mod view;
 
+#[cfg(test)]
+mod testheap;
 #[cfg(test)]
 mod tests;
 
@@ -98,6 +104,7 @@ pub use report::{
     KeptAlive, LinkedRun, Local, ObjectKind, ObjectRef, Options, PathStatus, Report, Rest,
     RootCount, Summary, Suspect, SuspectKind, Text, Thread, ThreadHold, ThreadNames,
 };
+pub use sets::{Iter as SetIter, ObjectSet, SetBuilder};
 pub use text::{At, Bytes, Count, TextReport, Verdict};
 pub use view::{Children, ClassLookup, HeapView, Stacks, Strings};
 
