@@ -11,6 +11,7 @@ pub mod cpu;
 mod element;
 pub mod hint;
 mod huge;
+pub mod mem;
 mod source;
 
 pub use element::{Element, ElementType, as_bytes, as_bytes_mut, from_bytes, from_bytes_mut};
