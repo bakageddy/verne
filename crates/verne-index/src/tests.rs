@@ -1583,3 +1583,318 @@ fn walker_matches_parser() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// The full pipeline.
+
+fn index_of(data: &[u8], threads: usize) -> (FrontEnd, HeapIndex) {
+    let src = MemorySource::new(data.to_vec());
+    let s = scan(&src).unwrap();
+    let fe = build_raw_graph(&src, &s, &opts(threads)).unwrap();
+    let io = IndexOptions {
+        front: opts(threads),
+        ..IndexOptions::default()
+    };
+    let mut stages = Vec::new();
+    let hi = build_index(&src, &s, &io, &mut |st| stages.push(st)).unwrap();
+    assert_eq!(stages.first(), Some(&"front"));
+    assert_eq!(stages.last(), Some(&"done"));
+    (fe, hi)
+}
+
+/// Checks every array of `hi` against the raw graph of `fe` with the naive dominator
+/// definition.
+#[allow(clippy::many_single_char_names)]
+fn check_index(fe: &FrontEnd, hi: &HeapIndex) {
+    use verne_graph::reference::idom_naive;
+    use verne_graph::{Csr, NONE, Offsets, VIRTUAL_ROOT};
+
+    let g = &fe.graph;
+    let offsets = Offsets::<Vec<u32>, Vec<u64>>::from_degrees(g.degree()).unwrap();
+    let csr = Csr::new(offsets.view(), g.targets()).unwrap();
+    let roots: Vec<u32> = fe.roots.entries.iter().map(|r| r.object).collect();
+    let idom = idom_naive(csr, &roots);
+    let n = idom.len();
+    let nodes = u32::try_from(n).unwrap();
+    let reached: Vec<u32> = (0..nodes).filter(|&i| idom[i as usize].is_some()).collect();
+    assert_eq!(hi.objects, nodes);
+    assert_eq!(hi.reachable as usize, reached.len());
+    assert_eq!(hi.outbound.edge_count(), g.edge_count());
+    assert_eq!(&*hi.shallow, g.shallow());
+
+    // Naive retained sizes and counts: every node adds itself to all its dominators.
+    let mut ret = vec![0u64; n];
+    let mut cnt = vec![0u32; n];
+    for &w in &reached {
+        let size = g.shallow_of(w).unwrap();
+        let mut d = w;
+        loop {
+            ret[d as usize] += size;
+            cnt[d as usize] += 1;
+            match idom[d as usize] {
+                Some(x) if x != NONE => d = x,
+                _ => break,
+            }
+        }
+    }
+
+    for id in 0..nodes {
+        let i = id as usize;
+        assert_eq!(hi.outbound.of(id), g.outbound_slow(id));
+        assert_eq!(hi.class_of(id), g.outbound_slow(id).first().copied());
+        assert_eq!(hi.address_of(id), fe.index.address(id));
+        assert_eq!(hi.shallow_of(id), g.shallow_of(id));
+        let Some(dom) = idom[i] else {
+            assert_eq!(hi.idom[i], NONE, "{id} is unreachable");
+            assert_eq!(hi.dom_pos[i], NONE);
+            assert_eq!(hi.retained_set(id), &[] as &[u32]);
+            assert!(!hi.is_reachable(id));
+            continue;
+        };
+        let want = if dom == NONE { VIRTUAL_ROOT } else { dom };
+        assert_eq!(hi.idom[i], want, "idom of {id}");
+        assert_eq!(hi.retained[i], ret[i], "retained of {id}");
+        assert_eq!(hi.subtree[i], cnt[i], "subtree of {id}");
+        assert_eq!(hi.dom_order[hi.dom_pos[i] as usize], id);
+        // The retained set is exactly the nodes with `id` on their dominator chain.
+        let mut set: Vec<u32> = hi.retained_set(id).to_vec();
+        set.sort_unstable();
+        let want_set: Vec<u32> = reached
+            .iter()
+            .copied()
+            .filter(|&w| {
+                let mut d = w;
+                loop {
+                    if d == id {
+                        return true;
+                    }
+                    match idom[d as usize] {
+                        Some(x) if x != NONE => d = x,
+                        _ => return false,
+                    }
+                }
+            })
+            .collect();
+        assert_eq!(set, want_set, "retained set of {id}");
+        // Inbound: reachable sources, ascending.
+        let mut want_in: Vec<u32> = reached
+            .iter()
+            .flat_map(|&u| {
+                g.outbound_slow(u)
+                    .iter()
+                    .filter(move |&&t| t == id)
+                    .map(move |_| u)
+            })
+            .collect();
+        want_in.sort_unstable();
+        assert_eq!(hi.inbound.of(id), want_in.as_slice(), "inbound of {id}");
+    }
+
+    // Unreachable summary.
+    let unreached: Vec<u32> = (0..nodes).filter(|&i| idom[i as usize].is_none()).collect();
+    assert_eq!(hi.unreachable_objects, unreached.len() as u64);
+    let bytes: u64 = unreached.iter().map(|&i| g.shallow_of(i).unwrap()).sum();
+    assert_eq!(hi.unreachable_bytes, bytes);
+    assert_eq!(
+        hi.unreachable.iter().map(|u| u.objects).sum::<u64>(),
+        hi.unreachable_objects
+    );
+    let reachable: u64 = reached.iter().map(|&i| g.shallow_of(i).unwrap()).sum();
+    assert_eq!(hi.reachable_bytes, reachable);
+    let top: u64 = (0..nodes)
+        .filter(|&v| hi.idom[v as usize] == VIRTUAL_ROOT)
+        .map(|v| hi.retained[v as usize])
+        .sum();
+    assert_eq!(top, reachable);
+    assert_eq!(hi.roots.entries, fe.roots.entries);
+}
+
+fn assert_same_index(a: &HeapIndex, b: &HeapIndex) {
+    assert_eq!(&*a.idom, &*b.idom);
+    assert_eq!(&*a.retained, &*b.retained);
+    assert_eq!(&*a.subtree, &*b.subtree);
+    assert_eq!(&*a.dom_pos, &*b.dom_pos);
+    assert_eq!(&*a.dom_order, &*b.dom_order);
+    assert_eq!(&*a.outbound.targets, &*b.outbound.targets);
+    assert_eq!(&*a.inbound.targets, &*b.inbound.targets);
+    assert_eq!(a.unreachable, b.unreachable);
+}
+
+#[test]
+fn full_pipeline_matches_naive_dominators() {
+    for id in [IdSize::U4, IdSize::U8] {
+        let (fe, hi) = index_of(&graph_dump(id), 1);
+        check_index(&fe, &hi);
+        assert!(hi.unreachable_objects > 0);
+    }
+    for descending in [false, true] {
+        let data = multi_segment_dump(descending, 6, 40);
+        let (fe, one) = index_of(&data, 1);
+        check_index(&fe, &one);
+        let (_, many) = index_of(&data, 4);
+        assert_same_index(&one, &many);
+    }
+}
+
+#[test]
+fn full_pipeline_adds_the_size_of_huge_objects_to_their_dominators() {
+    let mut b = HprofBuilder::new(IdSize::U8);
+    names(&mut b);
+    b.utf8(0x98, "[J");
+    b.load_class(&LoadClass {
+        class_serial: 98,
+        class_id: 0x1a10,
+        stack_trace_serial: 0,
+        name_id: 0x98,
+    });
+    b.begin_segment();
+    plain_class(&mut b, C_OBJECT, 0);
+    plain_class(&mut b, C_CLASS, C_OBJECT);
+    plain_class(&mut b, C_LOADER, C_OBJECT);
+    plain_class(&mut b, C_OBJ_ARR, C_OBJECT);
+    plain_class(&mut b, 0x1a10, C_OBJECT);
+    // 2^29 longs: 4 GiB of elements, more than a u32 shallow size holds.
+    b.primitive_array_nodata(0x3_0000, 0, BasicType::Long, 1 << 29);
+    b.object_array(0x2_0000, 0, C_OBJ_ARR, &[0x3_0000]);
+    b.simple_root(GcRootKind::JniGlobal, 0x2_0000);
+    b.end_segment();
+    let data = b.finish();
+    let (fe, hi) = index_of(&data, 1);
+    assert_eq!(fe.graph.shallow_overflow.len(), 1);
+    check_index(&fe, &hi);
+    let holder = id_of(&fe, 0x2_0000);
+    let big = id_of(&fe, 0x3_0000);
+    let big_size = hi.shallow_of(big).unwrap();
+    assert!(big_size > u64::from(u32::MAX));
+    assert_eq!(
+        hi.retained[holder as usize],
+        hi.shallow_of(holder).unwrap() + big_size
+    );
+}
+
+/// Threads named through `java.lang.String`: JDK 9+ LATIN1 and UTF16 `byte[]`, JDK 8 `char[]`,
+/// and a thread subclass whose own fields come first in the instance data.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn thread_names_are_read_back_from_the_dump() {
+    const S_NAME: u64 = 0x80;
+    const S_VALUE: u64 = 0x81;
+    const S_CODER: u64 = 0x82;
+    const S_STRING: u64 = 0x83;
+    const S_BYTES: u64 = 0x84;
+    const S_CHARS: u64 = 0x85;
+    const S_WORKER: u64 = 0x86;
+    const C_STRING: u64 = 0x1700;
+    const C_BYTES: u64 = 0x1800;
+    const C_CHARS: u64 = 0x1900;
+    const C_WORKER: u64 = 0x1a00;
+    let mut b = HprofBuilder::new(IdSize::U8);
+    names(&mut b);
+    for (s, c, n) in [
+        (S_STRING, C_STRING, "java/lang/String"),
+        (S_BYTES, C_BYTES, "[B"),
+        (S_CHARS, C_CHARS, "[C"),
+        (S_WORKER, C_WORKER, "Worker"),
+    ] {
+        b.utf8(s, n);
+        b.load_class(&LoadClass {
+            class_serial: u32::try_from(s).unwrap(),
+            class_id: c,
+            stack_trace_serial: 0,
+            name_id: s,
+        });
+    }
+    b.utf8(S_NAME, "name")
+        .utf8(S_VALUE, "value")
+        .utf8(S_CODER, "coder");
+    b.begin_segment();
+    plain_class(&mut b, C_OBJECT, 0);
+    plain_class(&mut b, C_CLASS, C_OBJECT);
+    plain_class(&mut b, C_LOADER, C_OBJECT);
+    plain_class(&mut b, C_BYTES, C_OBJECT);
+    plain_class(&mut b, C_CHARS, C_OBJECT);
+    b.class_dump(&ClassDumpSpec {
+        class_id: C_THREAD,
+        super_class_id: C_OBJECT,
+        instance_fields: &[(S_FIELD, BasicType::Int), (S_NAME, BasicType::Object)],
+        ..ClassDumpSpec::default()
+    });
+    b.class_dump(&ClassDumpSpec {
+        class_id: C_WORKER,
+        super_class_id: C_THREAD,
+        // A field called `name` in the subclass must not be taken for Thread.name.
+        instance_fields: &[(S_NAME, BasicType::Object)],
+        ..ClassDumpSpec::default()
+    });
+    b.class_dump(&ClassDumpSpec {
+        class_id: C_STRING,
+        super_class_id: C_OBJECT,
+        instance_fields: &[(S_VALUE, BasicType::Object), (S_CODER, BasicType::Byte)],
+        ..ClassDumpSpec::default()
+    });
+    let bytes =
+        |s: &[u8]| -> Vec<Value> { s.iter().map(|&x| Value::Byte(x.cast_signed())).collect() };
+    let latin1: Vec<u8> = vec![b'm', b'a', b'i', b'n', b'-', 0xe9];
+    let utf16: Vec<u8> = "வேர்-根".encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let chars: Vec<Value> = "jdk8".encode_utf16().map(Value::Char).collect();
+    b.primitive_array(0x4_0000, 0, BasicType::Byte, &bytes(&latin1));
+    b.primitive_array(0x4_0100, 0, BasicType::Byte, &bytes(&utf16));
+    b.primitive_array(0x4_0200, 0, BasicType::Char, &chars);
+    b.instance(
+        0x5_0000,
+        0,
+        C_STRING,
+        &[Value::Object(0x4_0000), Value::Byte(0)],
+    );
+    b.instance(
+        0x5_0100,
+        0,
+        C_STRING,
+        &[Value::Object(0x4_0100), Value::Byte(1)],
+    );
+    b.instance(
+        0x5_0200,
+        0,
+        C_STRING,
+        &[Value::Object(0x4_0200), Value::Byte(0)],
+    );
+    b.instance(
+        0x6_0000,
+        0,
+        C_THREAD,
+        &[Value::Int(1), Value::Object(0x5_0000)],
+    );
+    b.instance(
+        0x6_0100,
+        0,
+        C_WORKER,
+        &[
+            Value::Object(0x5_0000),
+            Value::Int(2),
+            Value::Object(0x5_0100),
+        ],
+    );
+    b.instance(
+        0x6_0200,
+        0,
+        C_THREAD,
+        &[Value::Int(3), Value::Object(0x5_0200)],
+    );
+    b.instance(0x6_0300, 0, C_THREAD, &[Value::Int(4), Value::Object(0)]);
+    for (serial, t) in (1u32..).zip([0x6_0000u64, 0x6_0100, 0x6_0200, 0x6_0300]) {
+        b.root(&thread_root(GcRootKind::ThreadObject, t, serial, 0));
+    }
+    b.end_segment();
+    let data = b.finish();
+    let src = MemorySource::new(data);
+    let s = scan(&src).unwrap();
+    let hi = build_index(&src, &s, &IndexOptions::default(), &mut |_| {}).unwrap();
+    let mut buf = Vec::new();
+    let mut name = |a: u64| hi.thread_name(&src, &s, a, &mut buf).unwrap();
+    assert_eq!(name(0x6_0000).as_deref(), Some("main-\u{e9}"));
+    assert_eq!(name(0x6_0100).as_deref(), Some("வேர்-根"));
+    assert_eq!(name(0x6_0200).as_deref(), Some("jdk8"));
+    assert_eq!(name(0x6_0300), None);
+    assert_eq!(name(0x4_0000), None, "not an instance");
+    assert_eq!(name(C_THREAD), None, "class objects have no record");
+}

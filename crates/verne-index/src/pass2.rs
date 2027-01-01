@@ -278,6 +278,31 @@ impl RawGraph {
         out
     }
 
+    /// Takes the graph apart without copying: out-degrees, targets (exactly the used edges),
+    /// shallow sizes, the shallow-size overflow list and the counters.
+    pub fn into_parts(self) -> RawGraphParts {
+        let Self {
+            degree,
+            mut targets,
+            edges,
+            shallow,
+            shallow_overflow,
+            stats,
+            unresolved_by_class,
+            histogram,
+        } = self;
+        targets.truncate(edges);
+        RawGraphParts {
+            degree,
+            targets,
+            shallow,
+            shallow_overflow,
+            stats,
+            unresolved_by_class,
+            histogram,
+        }
+    }
+
     /// Adjacency list of raw id `id` (computes offsets by scanning: for tests and tools).
     pub fn outbound_slow(&self, id: u32) -> &[u32] {
         let i = id as usize;
@@ -291,6 +316,24 @@ impl RawGraph {
         let d = self.degree.get(i).copied().unwrap_or(0) as usize;
         self.targets().get(start..start + d).unwrap_or_default()
     }
+}
+
+/// The pieces of a [`RawGraph`], from [`RawGraph::into_parts`].
+#[derive(Debug)]
+pub struct RawGraphParts {
+    /// Out-degree per raw id.
+    pub degree: HugePageArray<u32>,
+    /// All adjacency lists concatenated, exactly the edge count long.
+    pub targets: HugePageArray<u32>,
+    /// Shallow size per raw id ([`SHALLOW_OVERFLOW`] → `shallow_overflow`).
+    pub shallow: HugePageArray<u32>,
+    /// `(raw id, size)` of objects of 4 GiB or more, ascending ids.
+    pub shallow_overflow: Vec<(u32, u64)>,
+    pub stats: Pass2Stats,
+    /// See [`RawGraph::unresolved_by_class`].
+    pub unresolved_by_class: Vec<(u32, u64)>,
+    /// See [`RawGraph::histogram`].
+    pub histogram: ClassHistogram,
 }
 
 /// Per-class data the hot loop reads.

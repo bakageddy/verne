@@ -8,12 +8,15 @@
 //!
 //! The front end ([`build_raw_graph`]) runs: stage 0 [`scan`] (done by the caller), unit
 //! planning ([`plan_units`]), [`pass1`], the [`AddressIndex`], the [`ClassTable`], [`Roots`] and
-//! [`pass2`], which yields the [`RawGraph`].
+//! [`pass2`], which yields the [`RawGraph`]. [`build_index`] runs the front end and the graph
+//! kernels together and returns the [`HeapIndex`] (object ids = raw ids).
 
 mod address;
 mod classes;
 mod error;
 mod front;
+mod index;
+mod object;
 mod par;
 mod pass1;
 mod pass2;
@@ -29,16 +32,20 @@ pub use address::{AddressBitmap, AddressIndex, CHUNK_SHIFT, ClassAddressMap};
 pub use classes::{ClassInfo, ClassTable, display_name, primitive_array_name};
 pub use error::IndexError;
 pub use front::{FrontEnd, FrontOptions, StageTimes, build_raw_graph};
+pub use index::{Graph, HeapIndex, IndexOptions, StageTime, UnreachableClass, build_index};
+pub use object::{MAX_OBJECT_READ, MAX_STRING_CHARS};
 pub use pass1::{
     ClassDumpRecord, DEFAULT_FINE_UNIT, HeapLayout, Pass1, Pass1Options, RawRoot, StaticValue,
     SubRecordCounts, pass1,
 };
 pub use pass2::{
     ClassHistogram, DEFAULT_PENDING_LIMIT, Pass2Input, Pass2Options, Pass2Stats, RawGraph,
-    SHALLOW_OVERFLOW, pass2,
+    RawGraphParts, SHALLOW_OVERFLOW, pass2,
 };
 pub use roots::{GcRootEntry, Roots, ThreadLocal};
 pub use scan::{Scan, Segment, StackTraceRef, StackTraces, StringTable, TagStats, scan};
+/// The graph kernels, re-exported for the types in [`HeapIndex`].
+pub use verne_graph;
 pub use walk::{
     DEFAULT_SPLIT_ABOVE, DEFAULT_UNIT_TARGET, DEFAULT_WINDOW, MIN_WINDOW, Unit, UnitOptions,
     plan_units,

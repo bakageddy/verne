@@ -75,6 +75,8 @@ impl StageTimes {
 #[derive(Debug)]
 pub struct FrontEnd {
     pub units: Vec<Unit>,
+    /// Instances and arrays per unit (raw-id order within the non-class objects).
+    pub unit_objects: Vec<u32>,
     pub counts: SubRecordCounts,
     pub layout: HeapLayout,
     pub classes: ClassTable,
@@ -230,6 +232,7 @@ pub fn build_raw_graph<S: DumpSource + ?Sized>(
 
     Ok(FrontEnd {
         units,
+        unit_objects,
         counts,
         layout,
         classes,

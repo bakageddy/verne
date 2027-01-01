@@ -1,0 +1,18 @@
+# Cross-check of verne's index against Eclipse MAT's index files for the same dump.
+# A separate workspace so that it never becomes part of the product.
+[workspace]
+
+[package]
+name = "mat-check"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+verne-index = { path = "../../crates/verne-index" }
+verne-store = { path = "../../crates/verne-store" }
+rayon = "1.12.0"
+
+[profile.release]
+lto = "thin"
+debug = "line-tables-only"

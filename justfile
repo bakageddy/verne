@@ -37,3 +37,13 @@ bench-scan dump=env("VERNE_SAMPLE_DUMP"):
 # Build the fixture heap dumps (JDK 21) into target/fixtures and check them.
 fixtures *args:
     java fixtures/Generate.java {{ args }}
+
+# Compare verne's dominators, retained sizes, classes and array sizes with MAT's index files
+# next to the dump (`<dump>.domIn.index` and friends). Prints counts only.
+mat-check dump=env("VERNE_SAMPLE_DUMP"):
+    cargo run --release --manifest-path tools/mat-check/Cargo.toml -- "{{ dump }}"
+
+# Lints and unit tests of the MAT cross-check tool (its own workspace, not part of `ci`).
+mat-check-test:
+    cargo clippy --manifest-path tools/mat-check/Cargo.toml --all-targets -- -D warnings
+    cargo test --manifest-path tools/mat-check/Cargo.toml

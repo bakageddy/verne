@@ -23,7 +23,9 @@
 //!
 //! [`dfs`] → [`predecessors`] → [`dominators`] → [`retained_sizes`] → [`renumber`] →
 //! [`outbound_final`] and [`inbound_final`]. [`pipeline::run`] chains them with owned memory;
-//! each kernel can also be called on caller-owned slices.
+//! each kernel can also be called on caller-owned slices. [`dominance::dominance`] is the
+//! variant that keeps node ids: per-node dominator columns, the dominator-tree order as a
+//! side permutation, and the inbound graph from reached sources ([`transpose_from`]).
 
 // Hot-loop helpers are inlined on purpose; each use was measured.
 #![allow(clippy::inline_always)]
@@ -31,6 +33,7 @@
 #![allow(clippy::many_single_char_names)]
 
 mod dfs;
+pub mod dominance;
 mod dominators;
 mod final_graph;
 mod offsets;
@@ -48,15 +51,19 @@ pub use final_graph::{inbound_final, outbound_final};
 pub use offsets::{BLOCK, BLOCK_SHIFT, Offsets, OffsetsRef, base_len, build as build_offsets};
 pub use par::{threads, with_threads, worker_threads};
 pub use renumber::{
-    RenumberOut, RenumberScratch, dominator_children, final_ids, final_ids_from_children,
-    map_dominators, map_nodes, map_nodes_and_dominators, permute_sizes, permute_u32, permute_u64,
-    renumber,
+    NodeColumns, RenumberOut, RenumberScratch, dominator_children, final_ids,
+    final_ids_from_children, map_dominators, map_nodes, map_nodes_and_dominators, node_columns,
+    permute_sizes, permute_u32, permute_u64, renumber,
 };
 pub use retained::{retained_sizes, retained_sizes_accumulate, retained_sizes_prepare};
-pub use transpose::{predecessors, transpose};
+pub use transpose::{predecessors, transpose, transpose_from};
 
 /// Sentinel for "unreached", "no parent" and "no dominator".
 pub const NONE: u32 = u32::MAX;
+
+/// In per-node dominator columns ([`node_columns`]): "immediate dominator is the virtual root",
+/// as opposed to [`NONE`] for unreached nodes. Node ids stay below it ([`Csr::new`]).
+pub const VIRTUAL_ROOT: u32 = u32::MAX - 1;
 
 /// Errors from the kernels. Each is a caller bug or a graph too large for the format.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]

@@ -1,8 +1,9 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
-# Spikes and fuzz targets are separate workspaces so their dependencies never leak into the product.
-exclude = ["spikes", "fuzz"]
+# Spikes, fuzz targets and tools are separate workspaces so their dependencies never leak into
+# the product.
+exclude = ["spikes", "fuzz", "tools"]
 
 [workspace.package]
 version = "0.1.0"
@@ -15,6 +16,7 @@ publish = false
 verne-hprof = { path = "crates/verne-hprof" }
 verne-store = { path = "crates/verne-store" }
 verne-index = { path = "crates/verne-index" }
+verne-graph = { path = "crates/verne-graph", default-features = false }
 anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive"] }
 libc = "0.2.192"

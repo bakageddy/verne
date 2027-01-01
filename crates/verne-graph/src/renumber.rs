@@ -232,6 +232,90 @@ pub fn map_nodes_and_dominators(
     Ok(())
 }
 
+/// Per-node columns of [`node_columns`] (`n` entries each, except `dom_order`).
+#[derive(Debug)]
+pub struct NodeColumns<'a> {
+    /// Immediate dominator's node id, [`VIRTUAL_ROOT`](crate::VIRTUAL_ROOT) for nodes dominated
+    /// only by the virtual root, [`NONE`] for unreached nodes.
+    pub idom: &'a mut [u32],
+    /// Retained bytes (0 when unreached).
+    pub retained: &'a mut [u64],
+    /// Nodes retained, itself included (0 when unreached).
+    pub subtree: &'a mut [u32],
+    /// Position in dominator-tree preorder ([`NONE`] when unreached).
+    pub dom_pos: &'a mut [u32],
+    /// Per position (`r` entries): node id. The nodes retained by `v` are
+    /// `dom_order[dom_pos[v]..dom_pos[v] + subtree[v]]`.
+    pub dom_order: &'a mut [u32],
+}
+
+/// The results of the kernels indexed by node id instead of preorder, from `fin` (of
+/// [`final_ids`]), `order` (preorder to node), `idom` (preorder, `r + 1` entries) and the
+/// retained sizes and counts (preorder). One parallel scatter pass after filling the
+/// unreached defaults.
+pub fn node_columns(
+    fin: &[u32],
+    order: &[u32],
+    idom: &[u32],
+    retained: &[u64],
+    subtree: &[u32],
+    out: NodeColumns<'_>,
+) -> Result<(), GraphError> {
+    let NodeColumns {
+        idom: node_idom,
+        retained: node_retained,
+        subtree: node_subtree,
+        dom_pos,
+        dom_order,
+    } = out;
+    let nodes = fin.len();
+    let r = nodes.saturating_sub(1) as u64;
+    check_len("idom", nodes as u64, idom.len())?;
+    check_len("retained", nodes as u64, retained.len())?;
+    check_len("subtree", nodes as u64, subtree.len())?;
+    check_len("dom_order", r, dom_order.len())?;
+    let n = node_idom.len() as u64;
+    check_len("node retained", n, node_retained.len())?;
+    check_len("node subtree", n, node_subtree.len())?;
+    check_len("dom_pos", n, dom_pos.len())?;
+    if order.len() < nodes {
+        check_len("order", nodes as u64, order.len())?;
+    }
+    par::join(
+        || {
+            par::join(
+                || par::fill(node_idom, NONE),
+                || par::fill(node_retained, 0),
+            )
+        },
+        || par::join(|| par::fill(node_subtree, 0), || par::fill(dom_pos, NONE)),
+    );
+    let dom = par::atomic_u32(node_idom);
+    let ret = par::atomic_u64(node_retained);
+    let sub = par::atomic_u32(node_subtree);
+    let pos = par::atomic_u32(dom_pos);
+    let ord = par::atomic_u32(dom_order);
+    for_preorder(nodes, |p| {
+        let node = order[p] as usize;
+        let f = fin[p];
+        let d = idom[p];
+        par::put32(
+            dom,
+            node,
+            if d == 0 {
+                crate::VIRTUAL_ROOT
+            } else {
+                order[d as usize]
+            },
+        );
+        par::put64(ret, node, retained[p]);
+        par::put32(sub, node, subtree[p]);
+        par::put32(pos, node, f);
+        par::put32(ord, f as usize, order[p]);
+    });
+    Ok(())
+}
+
 /// [`permute_u64`] of the retained sizes and [`permute_u32`] of the subtree counts in one pass.
 pub fn permute_sizes(
     fin: &[u32],

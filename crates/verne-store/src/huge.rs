@@ -88,6 +88,17 @@ impl<T: Zeroable> HugePageArray<T> {
         a
     }
 
+    /// Shortens the array to `len` elements (no effect if it is not longer). Nothing is copied
+    /// and the memory is kept until the array is dropped; pages past `len` that were never
+    /// written were never resident in the first place.
+    pub fn truncate(&mut self, len: usize) {
+        match &mut self.inner {
+            #[cfg(target_os = "linux")]
+            Inner::Mapped(m) => m.truncate(len),
+            Inner::Heap(v) => v.truncate(len),
+        }
+    }
+
     /// The backing actually in use.
     pub fn backing(&self) -> Backing {
         match &self.inner {
@@ -235,6 +246,11 @@ mod mapped {
             unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
         }
 
+        pub(super) fn truncate(&mut self, len: usize) {
+            // Only the visible length shrinks; `Drop` unmaps `base..base + map_len` as before.
+            self.len = self.len.min(len);
+        }
+
         pub(super) fn as_mut_slice(&mut self) -> &mut [T] {
             // SAFETY: as in `as_slice`; `&mut self` guarantees exclusive access.
             unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
@@ -282,5 +298,20 @@ mod tests {
         }
         let b = HugePageArray::from_slice(&[1u16, 2, 3], Backing::HugePages);
         assert_eq!(&*b, &[1, 2, 3]);
+    }
+
+    #[test]
+    fn truncate_keeps_the_prefix_in_both_backings() {
+        for backing in [Backing::HugePages, Backing::Heap] {
+            let mut a = HugePageArray::<u32>::with_backing(3 << 20, backing);
+            a[5] = 7;
+            a.truncate(10);
+            assert_eq!(a.len(), 10);
+            assert_eq!(a[5], 7);
+            a.truncate(100);
+            assert_eq!(a.len(), 10);
+            a.truncate(0);
+            assert!(a.is_empty());
+        }
     }
 }

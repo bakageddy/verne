@@ -5,8 +5,9 @@
 
 use verne_store::{Backing, HugePageArray};
 
+use crate::dominance::{Dominance, DominanceStage, dominance};
 use crate::pipeline::{self, Input, Output};
-use crate::{Csr, NONE, Offsets, Tuning, reference, synth};
+use crate::{Csr, NONE, Offsets, Tuning, VIRTUAL_ROOT, reference, synth};
 
 fn input(adj: &[Vec<u32>], shallow: &[u32], roots: &[u32]) -> Input {
     let degree: Vec<u32> = adj.iter().map(|l| l.len() as u32).collect();
@@ -492,5 +493,101 @@ fn transpose_matches_naive() {
         for (d, list) in naive.iter().enumerate() {
             assert_eq!(t.targets_of(d as u32), &list[..]);
         }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Node-id results (`dominance`): the same answers as the renumbering pipeline, kept by node.
+
+fn dominance_of(degree: &[u32], targets: &[u32], shallow: &[u32], roots: &[u32]) -> Dominance {
+    let off = Offsets::from_degrees(degree).unwrap();
+    let graph = Csr::new(off.view(), targets).unwrap();
+    let mut stages = Vec::new();
+    let d = dominance(
+        graph,
+        shallow,
+        roots,
+        Backing::HugePages,
+        Tuning::default(),
+        &mut |s| stages.push(s),
+    )
+    .unwrap();
+    assert_eq!(stages.last(), Some(&DominanceStage::Done));
+    d
+}
+
+/// `d` agrees with the renumbering pipeline's `out` on every node, and its inbound graph is
+/// the transpose of the edges from reached sources.
+fn check_dominance(degree: &[u32], targets: &[u32], out: &Output, d: &Dominance) {
+    let n = degree.len();
+    assert_eq!(d.dfs, out.dfs);
+    assert_eq!(*d.dom_pos, *out.node_to_final);
+    assert_eq!(*d.dom_order, *out.final_to_node);
+    for (v, want) in dominators_by_node(out).into_iter().enumerate() {
+        let got = d.idom[v];
+        match want {
+            None => {
+                assert_eq!(got, NONE);
+                assert_eq!((d.retained[v], d.subtree[v]), (0, 0));
+            }
+            Some(w) => {
+                assert_eq!(got, if w == NONE { VIRTUAL_ROOT } else { w }, "node {v}");
+                let f = out.node_to_final[v] as usize;
+                assert_eq!(d.retained[v], out.retained[f]);
+                assert_eq!(d.subtree[v], out.subtree[f]);
+            }
+        }
+    }
+    let mut inbound: Vec<Vec<u32>> = vec![Vec::new(); n];
+    let mut start = 0usize;
+    for (u, &k) in degree.iter().enumerate() {
+        let list = &targets[start..start + k as usize];
+        start += k as usize;
+        if d.dom_pos[u] != NONE {
+            for &w in list {
+                inbound[w as usize].push(u as u32);
+            }
+        }
+    }
+    let got = Csr::new(d.in_offsets.view(), &d.in_sources).unwrap();
+    for (w, want) in inbound.iter().enumerate() {
+        assert_eq!(got.targets_of(w as u32), want.as_slice(), "inbound of {w}");
+    }
+}
+
+#[test]
+fn dominance_matches_the_renumbering_pipeline_on_random_graphs() {
+    let mut rng = Rng(0x0DD_BA11_5EED);
+    for case in 0..800 {
+        let n = 1 + rng.below(if case % 10 == 0 { 60 } else { 14 });
+        let mut adj: Vec<Vec<u32>> = vec![Vec::new(); n as usize];
+        for u in 0..n {
+            for _ in 0..rng.below(5) {
+                adj[u as usize].push(rng.below(n));
+            }
+        }
+        let roots: Vec<u32> = (0..=rng.below(3.min(n))).map(|_| rng.below(n)).collect();
+        let shallow: Vec<u32> = (0..n).map(|i| 8 + i % 5).collect();
+        let degree: Vec<u32> = adj.iter().map(|l| l.len() as u32).collect();
+        let flat: Vec<u32> = adj.iter().flatten().copied().collect();
+        let out = run(input(&adj, &shallow, &roots));
+        let d = dominance_of(&degree, &flat, &shallow, &roots);
+        check_dominance(&degree, &flat, &out, &d);
+    }
+}
+
+#[cfg(feature = "parallel")]
+#[test]
+fn dominance_matches_on_synthetic_graphs_for_any_thread_count() {
+    let (inp, degree, targets, shallow) = synth_input(400_000, 5);
+    let roots = inp.roots.clone();
+    let out = run(inp);
+    for t in [1usize, 3, 8] {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(t)
+            .build()
+            .unwrap();
+        let d = pool.install(|| dominance_of(&degree, &targets, &shallow, &roots));
+        check_dominance(&degree, &targets, &out, &d);
     }
 }

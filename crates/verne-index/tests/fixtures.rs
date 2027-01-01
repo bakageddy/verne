@@ -1,6 +1,8 @@
 //! Checks the raw graph of the `target/fixtures/graph-*.hprof` dumps against their
 //! `*.expected.json` (class and instance counts, reachability, array lengths and elements,
-//! the objects owned by named structures, and thread-local roots).
+//! the objects owned by named structures, and thread-local roots), and the full pipeline's
+//! dominators and retained sets against the expectations verified with Eclipse MAT
+//! (`dominators`, and `idom`, `retained_objects` and `retained_by_class` under `roots`).
 //!
 //! The dumps are generated, not checked in, so the test is ignored by default:
 //! `cargo test -p verne-index --release --test fixtures -- --ignored --nocapture`.
@@ -21,7 +23,10 @@ use std::path::PathBuf;
 
 use serde_json::Value as Json;
 use verne_hprof::{BasicType, SubRecord, SubRecords};
-use verne_index::{FrontEnd, FrontOptions, Scan, build_raw_graph, scan};
+use verne_index::verne_graph::{NONE, VIRTUAL_ROOT};
+use verne_index::{
+    FrontEnd, FrontOptions, HeapIndex, IndexOptions, Scan, build_index, build_raw_graph, scan,
+};
 use verne_store::{DumpSource, FileSource};
 
 const VARIANTS: [&str; 9] = [
@@ -418,6 +423,240 @@ fn fixtures_match_expected() {
     let mut fails = Vec::new();
     for v in VARIANTS {
         for f in check_variant(v) {
+            fails.push(format!("{v}: {f}"));
+        }
+    }
+    assert!(fails.is_empty(), "{}", fails.join("\n"));
+}
+
+/// The full pipeline's view of a fixture, with the raw-id lookups of [`Fixture`].
+struct Indexed {
+    f: Fixture,
+    hi: HeapIndex,
+    /// (class name, `id` field) → raw ids.
+    by_name_id: HashMap<(String, i32), Vec<u32>>,
+}
+
+impl Indexed {
+    fn load(path: &std::path::Path) -> Self {
+        let f = Fixture::load(path);
+        let src = FileSource::open(path).unwrap();
+        let hi = build_index(&src, &f.scan, &IndexOptions::default(), &mut |_| {}).unwrap();
+        let mut by_name_id: HashMap<(String, i32), Vec<u32>> = HashMap::new();
+        for (&o, &id) in &f.ids {
+            by_name_id
+                .entry((f.class_name(f.class_of[&o]).to_owned(), id))
+                .or_default()
+                .push(o);
+        }
+        Self { f, hi, by_name_id }
+    }
+
+    fn by_id(&self, class: &str, id: i64) -> u32 {
+        let id = i32::try_from(id).unwrap();
+        let hits = self
+            .by_name_id
+            .get(&(class.to_owned(), id))
+            .map_or(&[][..], Vec::as_slice);
+        assert_eq!(hits.len(), 1, "{class} id {id}: {hits:?}");
+        hits[0]
+    }
+
+    /// Raw id of the object a `fixture.Roots` static refers to, if not null.
+    fn static_target(&self, field: &str) -> Option<u32> {
+        let key = field.strip_prefix("fixture.Roots.").unwrap();
+        let fe = &self.f.fe;
+        let roots: Vec<u32> = fe.classes.by_name("fixture.Roots").collect();
+        let st = fe
+            .classes
+            .get(roots[0])
+            .unwrap()
+            .statics
+            .iter()
+            .find(|s| self.f.string(s.name_id) == key)
+            .unwrap_or_else(|| panic!("no static {key}"));
+        (st.value != 0).then(|| fe.index.raw_id(st.value).unwrap())
+    }
+
+    /// The selected objects (raw ids).
+    fn select(&self, sel: &Json) -> Vec<u32> {
+        if let Some(field) = sel["static"].as_str() {
+            return self.static_target(field).into_iter().collect();
+        }
+        let class = sel["class"].as_str().unwrap();
+        if let Some(id) = sel["id"].as_i64() {
+            return vec![self.by_id(class, id)];
+        }
+        let range = sel["id_range"].as_array().unwrap();
+        let (a, b) = (range[0].as_i64().unwrap(), range[1].as_i64().unwrap());
+        let step = sel["id_step"].as_i64().unwrap_or(1);
+        let mut out = Vec::new();
+        let mut id = a;
+        while id <= b {
+            out.push(self.by_id(class, id));
+            id += step;
+        }
+        out
+    }
+
+    /// The expected immediate dominator of `raw` ([`VIRTUAL_ROOT`] = the virtual root).
+    fn expected_idom(&self, raw: u32, idom: &Json) -> u32 {
+        match idom["kind"].as_str().unwrap() {
+            "root" => VIRTUAL_ROOT,
+            "class" => {
+                let name = idom["class"].as_str().unwrap();
+                let v: Vec<u32> = self.f.fe.classes.by_name(name).collect();
+                assert_eq!(v.len(), 1, "class {name}");
+                v[0]
+            }
+            "static" => self.static_target(idom["field"].as_str().unwrap()).unwrap(),
+            "object" => {
+                let class = idom["class"].as_str().unwrap();
+                let id = idom["id"].as_i64().unwrap_or_else(|| {
+                    i64::from(self.f.ids[&raw]) + idom["id_offset"].as_i64().unwrap()
+                });
+                self.by_id(class, id)
+            }
+            k => panic!("idom kind {k}"),
+        }
+    }
+
+    fn describe_id(&self, raw: u32) -> String {
+        if raw == VIRTUAL_ROOT {
+            return "<root>".into();
+        }
+        if raw == NONE {
+            return "<unreachable>".into();
+        }
+        let (class, id) = if raw < self.f.fe.index.class_count() {
+            (format!("class {}", self.f.class_name(raw)), None)
+        } else {
+            self.f.describe(raw)
+        };
+        match id {
+            Some(id) => format!("{class} id {id}"),
+            None => class,
+        }
+    }
+
+    fn class_name_of(&self, v: u32) -> &str {
+        &self
+            .hi
+            .classes
+            .get(self.hi.class_of(v).unwrap())
+            .unwrap()
+            .name
+    }
+
+    /// Checks one object: immediate dominator and retained object count.
+    fn check_object(
+        &self,
+        what: &str,
+        raw: u32,
+        idom: &Json,
+        retained: Option<u64>,
+        fails: &mut Vec<String>,
+    ) {
+        let v = raw as usize;
+        if !self.hi.is_reachable(raw) {
+            fails.push(format!("{what}: unreachable"));
+            return;
+        }
+        let want = self.expected_idom(raw, idom);
+        let got = self.hi.idom[v];
+        if got != want {
+            fails.push(format!(
+                "{what}: idom {}, expected {}",
+                self.describe_id(got),
+                self.describe_id(want)
+            ));
+        }
+        if let Some(want) = retained {
+            let got = u64::from(self.hi.subtree[v]);
+            if got != want {
+                fails.push(format!("{what}: retains {got} objects, expected {want}"));
+            }
+        }
+    }
+}
+
+/// Returns the failures and the number of objects checked.
+fn check_dominators(variant: &str) -> (Vec<String>, u64) {
+    let dir = fixture_dir();
+    let expected: Json = serde_json::from_str(
+        &std::fs::read_to_string(dir.join(format!("graph-{variant}.expected.json"))).unwrap(),
+    )
+    .unwrap();
+    let x = Indexed::load(&dir.join(format!("graph-{variant}.hprof")));
+    let mut fails = Vec::new();
+    let mut checked = 0u64;
+
+    for d in expected["dominators"].as_array().unwrap() {
+        let name = d["name"].as_str().unwrap();
+        let objects = x.select(&d["select"]);
+        assert!(!objects.is_empty(), "{name} selects nothing");
+        for raw in objects {
+            let retained = d["retained_objects"].as_u64().or_else(|| {
+                let rule = d["retained_objects_rule"].as_str()?;
+                let n: i64 = rule.strip_suffix(" - id")?.parse().ok()?;
+                u64::try_from(n - i64::from(x.f.ids[&raw])).ok()
+            });
+            let what = format!("{name} ({:?})", x.f.describe(raw));
+            x.check_object(&what, raw, &d["idom"], retained, &mut fails);
+            checked += 1;
+        }
+    }
+
+    for (key, exp) in expected["roots"].as_object().unwrap() {
+        if exp.get("idom").is_none() {
+            continue;
+        }
+        let raw = x
+            .static_target(key)
+            .unwrap_or_else(|| panic!("{key} is null but has an idom"));
+        x.check_object(
+            key,
+            raw,
+            &exp["idom"],
+            exp["retained_objects"].as_u64(),
+            &mut fails,
+        );
+        checked += 1;
+        if let Some(rbc) = exp["retained_by_class"].as_object() {
+            let mut got: BTreeMap<&str, u64> = BTreeMap::new();
+            for &w in x.hi.retained_set(raw) {
+                *got.entry(x.class_name_of(w)).or_default() += 1;
+            }
+            let want: BTreeMap<&str, u64> = rbc
+                .iter()
+                .map(|(k, n)| (k.as_str(), n.as_u64().unwrap()))
+                .collect();
+            if got != want {
+                fails.push(format!(
+                    "{key}: retained by class {got:?}, expected {want:?}"
+                ));
+            }
+        }
+    }
+
+    println!(
+        "{variant:>10}: reachable {} unreachable {} ({} bytes) | checked {checked} objects, {} failures",
+        x.hi.reachable,
+        x.hi.unreachable_objects,
+        x.hi.unreachable_bytes,
+        fails.len()
+    );
+    (fails, checked)
+}
+
+#[test]
+#[ignore = "needs the generated fixture dumps in target/fixtures"]
+fn fixture_dominators_match_expected() {
+    let mut fails = Vec::new();
+    for v in VARIANTS {
+        let (f, checked) = check_dominators(v);
+        assert!(checked > 0);
+        for f in f {
             fails.push(format!("{v}: {f}"));
         }
     }
