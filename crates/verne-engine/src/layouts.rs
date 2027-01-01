@@ -655,6 +655,12 @@ const KNOWN: &[Known] = &[
         M,
         Spec::Identity("size", "table"),
     ),
+    // Not in MAT's table (MAT reads `Map.of(k, v)` as an `AbstractMap` with no content).
+    k(
+        "java.util.ImmutableCollections$Map1",
+        M,
+        Spec::Small(SmallSpec::SingletonMap("k0", "v0")),
+    ),
     k(
         "sun.util.resources.ParallelListResourceBundle",
         M,

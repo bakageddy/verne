@@ -80,6 +80,7 @@ mod big_drops;
 mod collquery;
 mod colls;
 mod compare;
+mod contents;
 mod domtree;
 mod fields;
 mod gc_roots;
@@ -126,6 +127,9 @@ pub use compare::{
     DiffTotals, DomDiff, DomDiffNode, DomDiffOptions, DomSide, GrownNode, HistogramDiff, Presence,
     SignedBytes, ThreadDiff, ThreadDiffRow, ThreadSide, compare_suspects, dominator_diff,
     histogram_diff, thread_diff,
+};
+pub use contents::{
+    CollectionContents, ContentEntry, ContentItem, NotACollection, collection_contents,
 };
 pub use domtree::{
     CHILD_CHECKPOINT, DomChildren, DomGroup, DomOptions, DomRow, DomTree, Grouping,
