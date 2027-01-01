@@ -30,6 +30,9 @@
 //!
 //! Queries return data (ids, borrowed names, decoded values); they never print.
 //!
+//! A [`Session`] owns an opened index (on disk or in memory) with its dump and hands each
+//! query its borrowed views ([`Query`]).
+//!
 //! Rules for this crate:
 //! - The input is a [`HeapView`]: borrowed slices of an index, whoever owns them (a
 //!   [`verne_index::HeapIndex`] in memory, a memory-mapped index later). Nothing is copied out
@@ -85,6 +88,7 @@ mod pattern;
 mod refs;
 mod report;
 mod retained_set;
+mod session;
 mod sets;
 mod text;
 mod top;
@@ -135,6 +139,7 @@ pub use report::{
     RootCount, Summary, Suspect, SuspectKind, Text, Thread, ThreadHold, ThreadNames,
 };
 pub use retained_set::{RetainedSet, retained_set_of};
+pub use session::{LOCATOR_POOL, Query, Session};
 pub use sets::{Iter as SetIter, ObjectSet, SetBuilder};
 pub use text::{At, Bytes, Count, TextReport, Verdict};
 pub use top::{TopConsumers, TopGroup, TopObject, TopPackage, top_consumers};

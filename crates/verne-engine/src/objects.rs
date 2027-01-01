@@ -135,12 +135,23 @@ impl<S: ?Sized> fmt::Debug for DumpReader<'_, '_, S> {
 
 impl<'v, 'a, S: DumpSource + ?Sized> DumpReader<'v, 'a, S> {
     pub fn new(view: &'v IndexView<'a>, src: &'v S) -> Self {
+        Self::with_locator(view, src, ObjectLocator::new())
+    }
+
+    /// A reader that goes on from what `locator` learned (offsets inside the units it walked,
+    /// for the same dump and index): a [`crate::Session`] keeps locators between queries.
+    pub fn with_locator(view: &'v IndexView<'a>, src: &'v S, locator: ObjectLocator) -> Self {
         Self {
             view,
             src,
-            locator: RefCell::new(ObjectLocator::new()),
+            locator: RefCell::new(locator),
             last: Cell::new(None),
         }
+    }
+
+    /// The locator, with what it learned, for the next reader.
+    pub fn into_locator(self) -> ObjectLocator {
+        self.locator.into_inner()
     }
 }
 
