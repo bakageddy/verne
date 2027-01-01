@@ -2241,6 +2241,24 @@ fn class_chain_dump(depth: u64, root_refs: u16) -> Vec<u8> {
 }
 
 #[test]
+fn deep_class_chains_get_the_layouts_of_their_whole_chain() {
+    let fe = build(class_chain_dump(2_000, 3), &opts(2));
+    let map = fe.classes.address_map();
+    for i in [0u32, 1, 2, 1_000, 2_000] {
+        let c = map.get(0x10_0000 + u64::from(i) * 0x10).unwrap();
+        let info = fe.classes.get(c).unwrap();
+        // Own int then reference, for each class from this one up; then the root's three.
+        let mut want = Vec::new();
+        for k in 0..i {
+            want.push(k * 12 + 4);
+        }
+        want.extend([0, 8, 16].map(|o| o + i * 12));
+        assert_eq!(fe.classes.ref_offsets(c), want, "class {i}");
+        assert_eq!(info.field_bytes, i * 12 + 24, "class {i}");
+    }
+}
+
+#[test]
 fn planning_reports_a_sub_record_longer_than_the_window() {
     // A class dump of 590 KB: planning through a 4 KiB window cannot see where it ends, which is
     // a window too small, not a truncated dump.
@@ -2266,4 +2284,52 @@ fn planning_reports_a_sub_record_longer_than_the_window() {
             .len()
             > 1
     );
+}
+
+#[test]
+fn class_layouts_past_the_cap_are_refused_before_they_are_built() {
+    // 300 classes under a class with 65,535 reference fields: 20 million offsets, 79 MB of
+    // layouts from a 700 KB dump (200,000 classes would take 50 GB).
+    let data = class_chain_dump(300, u16::MAX);
+    let src = MemorySource::new(data);
+    let s = scan(&src).unwrap();
+    match build_raw_graph(&src, &s, &opts(1)) {
+        Err(IndexError::ClassLayoutTooLarge {
+            offsets,
+            bytes,
+            cap,
+        }) => {
+            assert_eq!(offsets, 301 * 65_535 + 300 * 301 / 2);
+            assert_eq!(bytes, offsets * 4);
+            assert_eq!(cap, MIN_SIZE_CAP);
+        }
+        other => panic!("{:?}", other.map(|fe| fe.classes.len())),
+    }
+    // 200 classes stay below it.
+    let fe = build(class_chain_dump(200, u16::MAX), &opts(1));
+    let last = fe
+        .classes
+        .address_map()
+        .get(0x10_0000 + 200 * 0x10)
+        .unwrap();
+    assert_eq!(fe.classes.ref_offsets(last).len(), 200 + 65_535);
+}
+
+#[test]
+fn class_cycles_are_reported() {
+    let mut b = HprofBuilder::new(IdSize::U8);
+    names(&mut b);
+    b.begin_segment();
+    plain_class(&mut b, C_OBJECT, 0);
+    plain_class(&mut b, 0x5000, 0x5010);
+    plain_class(&mut b, 0x5010, 0x5020);
+    plain_class(&mut b, 0x5020, 0x5000);
+    plain_class(&mut b, 0x5030, 0x5020);
+    b.end_segment();
+    let src = MemorySource::new(b.finish());
+    let s = scan(&src).unwrap();
+    assert!(matches!(
+        build_raw_graph(&src, &s, &opts(1)),
+        Err(IndexError::ClassCycle { .. })
+    ));
 }

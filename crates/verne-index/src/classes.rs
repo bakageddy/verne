@@ -246,6 +246,133 @@ impl Builder<'_> {
     }
 }
 
+/// The superclass of `c` that its instances' field data continues with, if any.
+fn super_of(c: &ClassInfo) -> Option<usize> {
+    c.super_index
+        .and_then(|s| usize::try_from(s).ok())
+        .filter(|_| c.super_address != 0)
+}
+
+/// Sets every class's `ref_start`, `ref_len` and `field_bytes` and returns the reference-field
+/// offsets of all classes, concatenated in class order. A class's layout is its own fields
+/// first, then its superclass's layout (HPROF instance data order), with offsets shifted by the
+/// class's own field bytes.
+///
+/// Linear in classes plus offsets: each layout is built once, from its superclass's, in an
+/// order where superclasses come first. Every class repeats the offsets of its whole chain, so
+/// the table grows with depth times reference fields; above `cap` bytes it is refused before
+/// anything is allocated ([`IndexError::ClassLayoutTooLarge`]).
+fn layouts(classes: &mut [ClassInfo], id_size: IdSize, cap: u64) -> Result<Vec<u32>, IndexError> {
+    let (total_refs, order) = chain_totals(classes)?;
+    let offsets = total_refs.iter().fold(0u64, |a, &t| a.saturating_add(t));
+    let bytes = offsets.saturating_mul(4);
+    if bytes > cap {
+        return Err(IndexError::ClassLayoutTooLarge {
+            offsets,
+            bytes,
+            cap,
+        });
+    }
+    // Starts in class order; `ref_start` is a u32, so the table holds at most 2^32 offsets.
+    let mut start = 0u32;
+    for (c, &t) in classes.iter_mut().zip(&total_refs) {
+        let len = u32::try_from(t).map_err(|_| IndexError::TooManyObjects)?;
+        c.ref_start = start;
+        c.ref_len = len;
+        start = start.checked_add(len).ok_or(IndexError::TooManyObjects)?;
+    }
+    let mut table = vec![0u32; start as usize];
+    for &ci in &order {
+        let Some(c) = classes.get(ci) else { continue };
+        let (at, sup) = (c.ref_start as usize, super_of(c));
+        // Own fields.
+        let mut k = at;
+        let mut own = 0u32;
+        for f in &c.fields {
+            if f.ty == BasicType::Object {
+                if let Some(slot) = table.get_mut(k) {
+                    *slot = own;
+                }
+                k += 1;
+            }
+            own = own.saturating_add(hprof_size(f.ty, id_size));
+        }
+        // Then the superclass's layout, built already, after the own field bytes.
+        let mut field_bytes = own;
+        if let Some(s) = sup.and_then(|s| classes.get(s)) {
+            let (from, len) = (s.ref_start as usize, s.ref_len as usize);
+            // In range by construction (the starts were laid out from the same totals).
+            if from + len <= table.len() && k + len <= table.len() {
+                table.copy_within(from..from + len, k);
+            }
+            for o in table.get_mut(k..k + len).unwrap_or_default() {
+                *o = o.saturating_add(own);
+            }
+            field_bytes = own.saturating_add(s.field_bytes);
+        }
+        if let Some(c) = classes.get_mut(ci) {
+            c.field_bytes = field_bytes;
+        }
+    }
+    Ok(table)
+}
+
+/// Reference fields of every class with its whole superclass chain, and the classes in an order
+/// where superclasses come first. A class met again while its chain is still open closes a
+/// cycle: [`IndexError::ClassCycle`].
+fn chain_totals(classes: &[ClassInfo]) -> Result<(Vec<u64>, Vec<usize>), IndexError> {
+    const UNSEEN: u8 = 0;
+    const OPEN: u8 = 1;
+    const DONE: u8 = 2;
+    let n = classes.len();
+    let own_refs: Vec<u64> = classes
+        .iter()
+        .map(|c| {
+            c.fields
+                .iter()
+                .filter(|f| f.ty == BasicType::Object)
+                .count() as u64
+        })
+        .collect();
+    let mut state = vec![UNSEEN; n];
+    let mut total_refs = vec![0u64; n];
+    let mut order = Vec::with_capacity(n);
+    let mut chain = Vec::new();
+    for i in 0..n {
+        let mut cur = Some(i);
+        while let Some(ci) = cur {
+            match state.get(ci).copied() {
+                Some(UNSEEN) => {
+                    if let Some(st) = state.get_mut(ci) {
+                        *st = OPEN;
+                    }
+                    chain.push(ci);
+                    cur = classes.get(ci).and_then(super_of);
+                }
+                Some(OPEN) => {
+                    return Err(IndexError::ClassCycle {
+                        address: classes.get(i).map_or(0, |c| c.address),
+                    });
+                }
+                _ => cur = None,
+            }
+        }
+        while let Some(ci) = chain.pop() {
+            let above = classes
+                .get(ci)
+                .and_then(super_of)
+                .and_then(|s| total_refs.get(s).copied())
+                .unwrap_or(0);
+            if let (Some(t), Some(st)) = (total_refs.get_mut(ci), state.get_mut(ci)) {
+                *t = own_refs.get(ci).copied().unwrap_or(0).saturating_add(above);
+                *st = DONE;
+            }
+            order.push(ci);
+        }
+    }
+    Ok((total_refs, order))
+}
+
 impl ClassTable {
     /// Builds the table from the scan's `LOAD_CLASS` names and pass 1's class dumps, whose
     /// field and static lists it takes over.
@@ -395,40 +522,12 @@ impl ClassTable {
             }
         }
 
-        // Layouts: own fields first, then each superclass's (HPROF instance data order).
         let n = classes.len();
-        let mut ref_offsets = Vec::new();
-        for i in 0..n {
-            let start = u32::try_from(ref_offsets.len()).map_err(|_| IndexError::TooManyObjects)?;
-            let mut offset: u32 = 0;
-            let mut cur = Some(i);
-            let mut depth = 0usize;
-            while let Some(ci) = cur {
-                depth += 1;
-                if depth > n {
-                    return Err(IndexError::ClassCycle {
-                        address: classes.get(i).map_or(0, |c| c.address),
-                    });
-                }
-                let Some(c) = classes.get(ci) else { break };
-                for f in &c.fields {
-                    if f.ty == BasicType::Object {
-                        ref_offsets.push(offset);
-                    }
-                    offset = offset.saturating_add(hprof_size(f.ty, id_size));
-                }
-                cur = c
-                    .super_index
-                    .and_then(|s| usize::try_from(s).ok())
-                    .filter(|_| c.super_address != 0);
-            }
-            let end = u32::try_from(ref_offsets.len()).map_err(|_| IndexError::TooManyObjects)?;
-            if let Some(c) = classes.get_mut(i) {
-                c.ref_start = start;
-                c.ref_len = end - start;
-                c.field_bytes = offset;
-            }
-        }
+        let ref_offsets = layouts(
+            &mut classes,
+            id_size,
+            crate::limits::size_cap(scan.file_len),
+        )?;
 
         // Shallow sizes (HprofParserHandlerImpl.calculateInstanceSize / calculateClassSize).
         let l = &p1.layout;

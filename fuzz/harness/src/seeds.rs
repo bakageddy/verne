@@ -559,6 +559,41 @@ fn scattered(id: IdSize) -> Vec<u8> {
     b.finish()
 }
 
+/// A 300-class chain under a class with 2,000 reference fields: every class repeats its
+/// chain's layout, 600,000 offsets in all.
+fn wide_hierarchy() -> Vec<u8> {
+    let id = IdSize::U4;
+    let mut b = HprofBuilder::new(id);
+    b.begin_segment();
+    plain_class(&mut b, C_OBJECT, 0);
+    let root = 0x5_0000;
+    let fields = vec![(S_FIELD, BasicType::Object); 2_000];
+    b.class_dump(&ClassDumpSpec {
+        class_id: root,
+        super_class_id: C_OBJECT,
+        instance_size: 8_000,
+        instance_fields: &fields,
+        ..ClassDumpSpec::default()
+    });
+    let mut sup = root;
+    for k in 1..=300u64 {
+        let c = root + k * 0x40;
+        b.class_dump(&ClassDumpSpec {
+            class_id: c,
+            super_class_id: sup,
+            instance_size: 8_000 + u32::try_from(k).unwrap_or(0) * 4,
+            instance_fields: &[(S_FIELD, BasicType::Object)],
+            ..ClassDumpSpec::default()
+        });
+        sup = c;
+    }
+    let values: Vec<Value> = (0..2_300).map(|_| Value::Object(0x20_0000)).collect();
+    b.instance(0x20_0000, 0, sup, &values);
+    b.simple_root(GcRootKind::JniGlobal, 0x20_0000);
+    b.end_segment();
+    b.finish()
+}
+
 /// Edge cases of the empty heap.
 fn empty() -> Vec<Vec<u8>> {
     let header_only = HprofBuilder::new(IdSize::U8).finish();
@@ -586,6 +621,7 @@ pub fn all() -> Vec<(String, Vec<u8>)> {
         out.push((format!("threads-{suffix}"), threads(id)));
     }
     out.push(("scattered-id8".to_owned(), scattered(IdSize::U8)));
+    out.push(("wide-hierarchy-id4".to_owned(), wide_hierarchy()));
     out.push(("compressed-id8".to_owned(), compressed()));
     out.push(("android-id4".to_owned(), android()));
     for (i, d) in empty().into_iter().enumerate() {
