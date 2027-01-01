@@ -1,0 +1,31 @@
+# Every project task lives here. No shell scripts.
+
+# Crates that must build for the browser (no threads, no mmap, 32-bit usize).
+wasm_crates := "-p verne-hprof"
+
+# List the available recipes.
+default:
+    @just --list
+
+# Format all code.
+fmt:
+    cargo fmt --all
+
+# Check formatting without changing files.
+fmt-check:
+    cargo fmt --all -- --check
+
+# Lint with warnings as errors.
+clippy:
+    cargo clippy --workspace --all-targets -- -D warnings
+
+# Run all tests.
+test:
+    cargo test --workspace
+
+# Build the engine crates for wasm32 (single-threaded, no default features).
+wasm-check:
+    cargo build --target wasm32-unknown-unknown --no-default-features {{ wasm_crates }}
+
+# Everything CI runs.
+ci: fmt-check clippy test wasm-check

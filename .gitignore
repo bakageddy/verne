@@ -1,0 +1,13 @@
+# Build output (main workspace, spikes, fuzz)
+target/
+
+# Heap dumps and analyzer indexes are customer data: never commit them.
+*.hprof
+*.hprof.*
+*.index
+*.threads
+*.phd
+
+# Local scratch and environment
+/scratch/
+.env
