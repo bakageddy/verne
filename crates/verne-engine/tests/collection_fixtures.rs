@@ -24,7 +24,7 @@ use std::path::PathBuf;
 
 use serde_json::Value as Json;
 use verne_engine::{
-    Body, CollectionScope, ContentItem, DumpReader, Objects, Pattern, StringsIn,
+    Body, CollectionScope, ContentItem, DumpReader, Labeler, Objects, Pattern, StringsIn,
     collection_contents, collections_by_size, duplicate_strings, find_strings, jvm_info,
     system_properties,
 };
@@ -108,6 +108,33 @@ fn check_variant(variant: &str) -> Option<usize> {
         })
         .unwrap();
     let mut checks = 0;
+    // Labels: the text the program printed, in MAT's form for stack frames
+    // (`class.method() (file:line)`; a native frame without a file shows no line).
+    let mut labels = Labeler::new(&objects);
+    for st in expected["structures"].as_array().unwrap() {
+        if st["kind"] != "label" {
+            continue;
+        }
+        let slot = st["slot"].as_u64().unwrap() as usize;
+        let mut want = st["text"].as_str().unwrap().to_owned();
+        if st["class"] == "java.lang.StackTraceElement" {
+            let (method, rest) = want.split_once('(').unwrap();
+            let rest = rest.trim_end_matches(')');
+            want = if rest == "Native Method" {
+                format!("{method}()")
+            } else {
+                format!("{method}() ({rest})")
+            };
+        }
+        let id = objects.id_at(slots[slot]).unwrap();
+        assert_eq!(
+            labels.label(id).unwrap(),
+            Some(want),
+            "{variant}: label of {}",
+            st["class"]
+        );
+        checks += 1;
+    }
     for st in expected["structures"].as_array().unwrap() {
         let kind = st["kind"].as_str().unwrap();
         if kind != "collection" && kind != "map" {

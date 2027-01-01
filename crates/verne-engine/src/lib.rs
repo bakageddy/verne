@@ -88,6 +88,7 @@ mod histogram;
 mod immediate;
 mod inspect;
 mod instances;
+mod labels;
 mod layouts;
 mod loaders;
 mod objects;
@@ -153,6 +154,7 @@ pub use instances::{
     ClassCount, InstanceOptions, InstanceOrder, InstancePage, classes_named, instances,
     instances_of, sort_instances,
 };
+pub use labels::{LABEL_CHARS, Labeler};
 pub use layouts::{CollectionKind, known_collections};
 pub use loaders::{ClassDefinition, DuplicateClass, LoaderRow, class_loaders, duplicate_classes};
 pub use objects::{
