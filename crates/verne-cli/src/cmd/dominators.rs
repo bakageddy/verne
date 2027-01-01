@@ -4,7 +4,7 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
-use verne_engine::{DomOptions, DomTree, Grouping, HeapView, ObjectKind, ObjectRef, dominators};
+use verne_engine::{DomOptions, DomTree, Grouping, ObjectKind, ObjectRef, dominators};
 
 use super::{Context, Envelope, Needs, Opened, object_id};
 use crate::output::{self, Align, Format, Table};
@@ -37,32 +37,32 @@ pub(crate) fn run(ctx: &Context, a: &Args<'_>) -> anyhow::Result<()> {
         },
         a.threads,
     )?;
-    let view = o.index.view()?;
-    let root = a.object.map(|s| object_id(&view, s)).transpose()?;
-    let heap = HeapView::from_view(&view)?;
-    let t = dominators(
-        &heap,
-        root,
-        &DomOptions {
-            depth: a.depth.max(1),
-            limit: a.limit,
-            grouping: match a.group_by {
-                None => Grouping::None,
-                Some(GroupBy::Class) => Grouping::Class,
-                Some(GroupBy::Loader) => Grouping::ClassLoader,
-                Some(GroupBy::Package) => Grouping::Package,
+    o.with(|q| {
+        let root = a.object.map(|s| object_id(q.index, s)).transpose()?;
+        let t = dominators(
+            q.heap()?,
+            root,
+            &DomOptions {
+                depth: a.depth.max(1),
+                limit: a.limit,
+                grouping: match a.group_by {
+                    None => Grouping::None,
+                    Some(GroupBy::Class) => Grouping::Class,
+                    Some(GroupBy::Loader) => Grouping::ClassLoader,
+                    Some(GroupBy::Package) => Grouping::Package,
+                },
             },
-        },
-    )?;
-    match ctx.format {
-        Format::Json => output::serialize(&Envelope {
-            format: "verne-dominators/1",
-            dump: a.dump,
-            stage: o.stage(),
-            result: &t,
-        }),
-        Format::Table => output::text(&table(&t)),
-    }
+        )?;
+        match ctx.format {
+            Format::Json => output::serialize(&Envelope {
+                format: "verne-dominators/1",
+                dump: a.dump,
+                stage: o.stage(),
+                result: &t,
+            }),
+            Format::Table => output::text(&table(&t)),
+        }
+    })
 }
 
 /// An object of the report's kind in one line.

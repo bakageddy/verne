@@ -36,10 +36,12 @@ pub(crate) mod threads;
 pub(crate) mod top;
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use std::fmt::Write as _;
 
 use anyhow::Context as _;
+use verne_engine::{Query, Session};
 use verne_index::disk::{BuildOptions, BuildReport, PlacementPolicy, StoredIndex, ensure_index};
 use verne_index::{FrontOptions, IndexOptions};
 use verne_store::config::Config;
@@ -259,11 +261,12 @@ impl Dump {
     }
 }
 
-/// A dump with its index opened for a query.
+/// A dump with its index opened for a query: the CLI's side (building or reusing the index,
+/// progress, exit codes) around the engine's [`Session`], through which every query runs, as
+/// the app's do.
 #[derive(Debug)]
 pub(crate) struct Opened {
-    pub(crate) dump: Dump,
-    pub(crate) index: StoredIndex,
+    pub(crate) session: Session,
 }
 
 /// Which stage a query needs.
@@ -298,11 +301,38 @@ impl Opened {
         {
             return Err(CliError::NeedsFull(what, path.display().to_string()).into());
         }
-        Ok(Box::leak(Box::new(Self { dump, index })))
+        // The session reads objects through the source the index was checked against.
+        let session = Session::stored(index, Arc::new(dump.src))?;
+        Ok(Box::leak(Box::new(Self { session })))
+    }
+
+    /// The index folder the session is over.
+    pub(crate) fn index(&self) -> &StoredIndex {
+        self.session
+            .stored_index()
+            .expect("a command's session is over an index folder")
     }
 
     pub(crate) fn stage(&self) -> &'static str {
-        self.index.stage().name()
+        self.index().stage().name()
+    }
+
+    /// Runs `f` over the views of one query ([`Session::with`]).
+    pub(crate) fn with<R>(
+        &self,
+        f: impl FnOnce(&Query<'_, '_>) -> anyhow::Result<R>,
+    ) -> anyhow::Result<R> {
+        self.session.with(f)?
+    }
+
+    /// Runs `f` over the views of one query on this dump and one on `other`
+    /// ([`Session::with_pair`]).
+    pub(crate) fn with_pair<R>(
+        &'static self,
+        other: &'static Self,
+        f: impl FnOnce(&Query<'_, 'static>, &Query<'_, 'static>) -> anyhow::Result<R>,
+    ) -> anyhow::Result<R> {
+        self.session.with_pair(&other.session, f)?
     }
 }
 

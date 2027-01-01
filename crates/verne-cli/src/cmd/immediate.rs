@@ -42,10 +42,20 @@ pub(crate) fn run(ctx: &Context, a: &Args<'_>) -> anyhow::Result<()> {
         },
         a.threads,
     )?;
-    let view = o.index.view()?;
-    let set = a.set.resolve(&view)?;
-    let summary = a.set.summary(&view, &set);
-    let doms = immediate_dominators(&view, &set, skip.as_ref())?;
+    o.with(|q| run_on(ctx, a, o, q.index, skip.as_ref(), skip_source))
+}
+
+fn run_on(
+    ctx: &Context,
+    a: &Args<'_>,
+    o: &Opened,
+    view: &verne_index::HeapView<'_>,
+    skip: Option<&Pattern>,
+    skip_source: Option<&str>,
+) -> anyhow::Result<()> {
+    let set = a.set.resolve(view)?;
+    let summary = a.set.summary(view, &set);
+    let doms = immediate_dominators(view, &set, skip)?;
     let shown = &doms.rows[..a.limit.unwrap_or(usize::MAX).min(doms.rows.len())];
     match ctx.format {
         Format::Json => output::json(&json!({

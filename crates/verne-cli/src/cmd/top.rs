@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use serde_json::json;
-use verne_engine::{DumpReader, Objects, TopGroup, brief, top_consumers};
+use verne_engine::{Query, TopGroup, brief, top_consumers};
 
 use super::select::{SetArgs, summary_line};
 use super::{Context, Needs, Opened};
@@ -29,20 +29,22 @@ pub(crate) fn run(ctx: &Context, a: &Args<'_>) -> anyhow::Result<()> {
         },
         a.threads,
     )?;
-    let view = opened.index.view()?;
+    opened.with(|q| run_on(ctx, a, opened, q))
+}
+
+fn run_on(ctx: &Context, a: &Args<'_>, opened: &Opened, q: &Query<'_, '_>) -> anyhow::Result<()> {
+    let view = q.index;
     let set = if a.set.is_empty() {
         None
     } else {
-        Some(a.set.resolve(&view)?)
+        Some(a.set.resolve(view)?)
     };
-    let summary = set.as_ref().map(|s| a.set.summary(&view, s));
-    let top = top_consumers(&view, set.as_ref(), a.threshold)?;
-    let reader = DumpReader::new(&view, &opened.dump.src);
-    let objects = Objects::new(&view, &reader);
+    let summary = set.as_ref().map(|s| a.set.summary(view, s));
+    let top = top_consumers(view, set.as_ref(), a.threshold)?;
     let biggest = top
         .biggest_objects
         .iter()
-        .map(|o| brief(&objects, o.id, 0))
+        .map(|o| brief(&q.objects, o.id, 0))
         .collect::<Result<Vec<_>, _>>()?;
     match ctx.format {
         Format::Json => output::json(&json!({

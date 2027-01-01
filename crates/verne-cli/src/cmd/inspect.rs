@@ -4,7 +4,7 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
-use verne_engine::{Dominator, DumpReader, InspectOptions, Inspection, Objects, inspect};
+use verne_engine::{Dominator, InspectOptions, Inspection, inspect};
 
 use super::{Context, Envelope, Needs, Opened, brief, object_id, value};
 use crate::output::{self, Align, Format, Table};
@@ -28,27 +28,26 @@ pub(crate) fn run(ctx: &Context, a: &Args<'_>) -> anyhow::Result<()> {
         Needs::Graph
     };
     let o = Opened::open(ctx, a.dump, needs, a.threads)?;
-    let view = o.index.view()?;
-    let reader = DumpReader::new(&view, &o.dump.src);
-    let objects = Objects::new(&view, &reader);
-    let id = object_id(&view, a.object)?;
-    let r = inspect(
-        &objects,
-        id,
-        &InspectOptions {
-            elements: a.elements,
-            string_chars: a.chars,
-        },
-    )?;
-    match ctx.format {
-        Format::Json => output::serialize(&Envelope {
-            format: "verne-inspect/1",
-            dump: a.dump,
-            stage: o.stage(),
-            result: &r,
-        }),
-        Format::Table => output::text(&table(&r)),
-    }
+    o.with(|q| {
+        let id = object_id(q.index, a.object)?;
+        let r = inspect(
+            &q.objects,
+            id,
+            &InspectOptions {
+                elements: a.elements,
+                string_chars: a.chars,
+            },
+        )?;
+        match ctx.format {
+            Format::Json => output::serialize(&Envelope {
+                format: "verne-inspect/1",
+                dump: a.dump,
+                stage: o.stage(),
+                result: &r,
+            }),
+            Format::Table => output::text(&table(&r)),
+        }
+    })
 }
 
 #[allow(clippy::too_many_lines)] // one section per kind of object

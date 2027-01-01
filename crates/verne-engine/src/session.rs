@@ -181,6 +181,20 @@ impl Session {
 
     /// Runs `f` over the views of one query (see the module documentation for their cost).
     pub fn with<R>(&self, f: impl FnOnce(&Query<'_, '_>) -> R) -> Result<R, QueryError> {
+        self.with_in(f)
+    }
+
+    /// Runs `f` over the views of one query on this session and one on `other` at once, with
+    /// the same lifetime: what the queries over two dumps (a comparison) need.
+    pub fn with_pair<'a, R>(
+        &'a self,
+        other: &'a Session,
+        f: impl FnOnce(&Query<'_, 'a>, &Query<'_, 'a>) -> R,
+    ) -> Result<R, QueryError> {
+        self.with_in(|a| other.with_in(|b| f(a, b)))?
+    }
+
+    fn with_in<'a, R>(&'a self, f: impl FnOnce(&Query<'_, 'a>) -> R) -> Result<R, QueryError> {
         let index = self.index()?;
         let heap = match index.full {
             Some(_) => Some(HeapView::from_view(&index)?),

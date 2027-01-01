@@ -1,11 +1,14 @@
 //! `verne roots`: the GC roots by kind, then class, with counts and sizes; or with `--kind`,
 //! the objects of one kind, a page at a time.
 
+// Short names for the arguments, the opened dump and its query, as in every command.
+#![allow(clippy::many_single_char_names)]
+
 use std::fmt::Write as _;
 use std::path::Path;
 
 use serde_json::json;
-use verne_engine::{DumpReader, ObjectBrief, Objects, brief, gc_roots, root_objects};
+use verne_engine::{ObjectBrief, Query, brief, gc_roots, root_objects};
 
 use super::{Context, Needs, Opened};
 use crate::output::{self, Align, Format, Table};
@@ -20,22 +23,26 @@ pub(crate) struct Args<'a> {
 
 pub(crate) fn run(ctx: &Context, a: &Args<'_>) -> anyhow::Result<()> {
     let o = Opened::open(ctx, a.dump, Needs::Graph, a.threads)?;
-    match a.kind {
-        Some(kind) => one_kind(ctx, a, o, kind),
-        None => all_kinds(ctx, a, o),
-    }
+    o.with(|q| match a.kind {
+        Some(kind) => one_kind(ctx, a, o, q, kind),
+        None => all_kinds(ctx, a, o, q),
+    })
 }
 
 /// The objects of one kind.
-fn one_kind(ctx: &Context, a: &Args<'_>, o: &Opened, kind: &str) -> anyhow::Result<()> {
-    let view = o.index.view()?;
-    let set = root_objects(&view, kind)?;
-    let reader = DumpReader::new(&view, &o.dump.src);
-    let objects = Objects::new(&view, &reader);
+fn one_kind(
+    ctx: &Context,
+    a: &Args<'_>,
+    o: &Opened,
+    q: &Query<'_, '_>,
+    kind: &str,
+) -> anyhow::Result<()> {
+    let view = q.index;
+    let set = root_objects(view, kind)?;
     let page: Vec<ObjectBrief<'_>> = set
-        .page(&view, a.offset, a.limit)
+        .page(view, a.offset, a.limit)
         .into_iter()
-        .map(|id| brief(&objects, id, 0))
+        .map(|id| brief(&q.objects, id, 0))
         .collect::<Result<_, _>>()?;
     match ctx.format {
         Format::Json => output::json(&json!({
@@ -77,9 +84,9 @@ fn one_kind(ctx: &Context, a: &Args<'_>, o: &Opened, kind: &str) -> anyhow::Resu
 }
 
 /// Every kind, with its classes.
-fn all_kinds(ctx: &Context, a: &Args<'_>, o: &Opened) -> anyhow::Result<()> {
-    let view = o.index.view()?;
-    let roots = gc_roots(&view);
+fn all_kinds(ctx: &Context, a: &Args<'_>, o: &Opened, q: &Query<'_, '_>) -> anyhow::Result<()> {
+    let view = q.index;
+    let roots = gc_roots(view);
     match ctx.format {
         Format::Json => output::serialize(&super::Envelope {
             format: "verne-roots/1",

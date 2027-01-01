@@ -6,8 +6,7 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use verne_engine::{
-    At, DumpReader, HeapView, Local, Objects, Options, Stacks, Thread, ThreadNames, thread,
-    thread_name, thread_objects, threads,
+    At, Local, Options, Query, Thread, ThreadNames, thread, thread_name, thread_objects, threads,
 };
 
 use super::dominators::object_ref;
@@ -41,19 +40,20 @@ pub(crate) fn run(ctx: &Context, a: &Args<'_>) -> anyhow::Result<()> {
         },
         a.threads,
     )?;
-    let view = o.index.view()?;
-    let reader = DumpReader::new(&view, &o.dump.src);
-    let objects = Objects::new(&view, &reader);
-    let heap = HeapView::from_view(&view)?;
-    let stacks = Stacks::from_tables(&view.strings, o.index.tables()?);
-    let all = thread_objects(&heap);
-    let names = ThreadNames::resolve(&all, |t| thread_name(&objects, t))?;
+    o.with(|q| run_on(ctx, a, o, q))
+}
+
+fn run_on(ctx: &Context, a: &Args<'_>, o: &Opened, q: &Query<'_, '_>) -> anyhow::Result<()> {
+    let heap = q.heap()?;
+    let stacks = q.stacks;
+    let all = thread_objects(heap);
+    let names = ThreadNames::resolve(&all, |t| thread_name(&q.objects, t))?;
     let opts = Options {
         thread_details: 0,
         ..Options::default()
     };
     let Some(arg) = a.thread else {
-        let list = threads(&heap, Some(stacks), &names, &opts);
+        let list = threads(heap, Some(stacks), &names, &opts);
         return match ctx.format {
             Format::Json => output::serialize(&Envelope {
                 format: "verne-threads/1",
@@ -64,7 +64,7 @@ pub(crate) fn run(ctx: &Context, a: &Args<'_>) -> anyhow::Result<()> {
             Format::Table => output::text(&list_table(&list)),
         };
     };
-    let id = match object_id(&view, arg) {
+    let id = match object_id(q.index, arg) {
         Ok(id) => id,
         Err(_) => all
             .iter()
@@ -72,7 +72,7 @@ pub(crate) fn run(ctx: &Context, a: &Args<'_>) -> anyhow::Result<()> {
             .find(|&t| names.get(t) == Some(arg))
             .ok_or_else(|| CliError::BadObject(arg.to_owned()))?,
     };
-    let t = thread(&heap, Some(stacks), &names, id, &opts)
+    let t = thread(heap, Some(stacks), &names, id, &opts)
         .ok_or_else(|| anyhow::anyhow!("object {id} is not a thread (no thread-object root)"))?;
     match ctx.format {
         Format::Json => output::serialize(&Envelope {

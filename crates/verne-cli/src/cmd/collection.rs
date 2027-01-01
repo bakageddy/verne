@@ -5,9 +5,7 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
-use verne_engine::{
-    CollectionContents, ContentItem, DumpReader, NotACollection, Objects, collection_contents,
-};
+use verne_engine::{CollectionContents, ContentItem, NotACollection, collection_contents};
 
 use super::{Context, Envelope, Needs, Opened, brief, object_id};
 use crate::output::{self, Align, Format, Table};
@@ -32,11 +30,17 @@ pub(crate) fn run(ctx: &Context, a: &Args<'_>) -> anyhow::Result<()> {
         Needs::Graph
     };
     let o = Opened::open(ctx, a.dump, needs, a.threads)?;
-    let view = o.index.view()?;
-    let reader = DumpReader::new(&view, &o.dump.src);
-    let objects = Objects::new(&view, &reader);
-    let id = object_id(&view, a.object)?;
-    let page = match collection_contents(&objects, id, a.offset, a.limit, a.chars)? {
+    o.with(|q| run_on(ctx, a, o, q))
+}
+
+fn run_on(
+    ctx: &Context,
+    a: &Args<'_>,
+    o: &Opened,
+    q: &verne_engine::Query<'_, '_>,
+) -> anyhow::Result<()> {
+    let id = object_id(q.index, a.object)?;
+    let page = match collection_contents(&q.objects, id, a.offset, a.limit, a.chars)? {
         Ok(p) => p,
         Err(NotACollection::Unknown) => {
             anyhow::bail!("object {id} is not a collection verne knows (see docs/mat-parity.md)")

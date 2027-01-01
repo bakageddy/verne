@@ -8,9 +8,9 @@ use std::path::Path;
 
 use serde::Serialize;
 use verne_engine::{
-    DiffOptions, DiffRow, DiffSort, DomDiff, DomDiffOptions, DumpReader, HeapView, HistogramDiff,
-    Objects, Pattern, Presence, SignedBytes, ThreadDiff, ThreadNames, dominator_diff,
-    histogram_diff, thread_diff, thread_name, thread_objects,
+    DiffOptions, DiffRow, DiffSort, DomDiff, DomDiffOptions, HeapView, HistogramDiff, Pattern,
+    Presence, Query, SignedBytes, ThreadDiff, ThreadNames, dominator_diff, histogram_diff,
+    thread_diff, thread_name, thread_objects,
 };
 
 use super::histogram::GroupBy;
@@ -140,24 +140,34 @@ pub(crate) fn run(ctx: &Context, a: &Args<'_>) -> anyhow::Result<()> {
     };
     let base = Opened::open(ctx, a.baseline, needs, a.workers)?;
     let cur = Opened::open(ctx, a.dump, needs, a.workers)?;
-    if d.dominators {
-        return dominators(ctx, a, base, cur);
-    }
-    if d.threads {
-        return threads(ctx, a, base, cur);
-    }
-    histogram(ctx, a, base, cur)
+    base.with_pair(cur, |b, c| {
+        let two = Two { base, cur, b, c };
+        if d.dominators {
+            dominators(ctx, a, &two)
+        } else if d.threads {
+            threads(ctx, a, &two)
+        } else {
+            histogram(ctx, a, &two)
+        }
+    })
 }
 
-fn dominators(ctx: &Context, a: &Args<'_>, base: &Opened, cur: &Opened) -> anyhow::Result<()> {
+/// The two dumps, each with the views of its query.
+struct Two<'o, 'q, 'v, 's> {
+    base: &'o Opened,
+    cur: &'o Opened,
+    b: &'q Query<'v, 's>,
+    c: &'q Query<'v, 's>,
+}
+
+fn dominators(ctx: &Context, a: &Args<'_>, two: &Two<'_, '_, '_, '_>) -> anyhow::Result<()> {
     let d = a.diff;
-    let (bv, cv) = (base.index.view()?, cur.index.view()?);
-    let env = |format: &'static str| (format, base.stage(), cur.stage());
+    let env = |format: &'static str| (format, two.base.stage(), two.cur.stage());
     {
-        let (bh, ch) = (HeapView::from_view(&bv)?, HeapView::from_view(&cv)?);
+        let (bh, ch) = (two.b.heap()?, two.c.heap()?);
         let t = dominator_diff(
-            &bh,
-            &ch,
+            bh,
+            ch,
             &DomDiffOptions {
                 depth: d.depth.max(1),
                 limit: d.limit.unwrap_or(25),
@@ -178,20 +188,17 @@ fn dominators(ctx: &Context, a: &Args<'_>, base: &Opened, cur: &Opened) -> anyho
     }
 }
 
-fn threads(ctx: &Context, a: &Args<'_>, base: &Opened, cur: &Opened) -> anyhow::Result<()> {
+fn threads(ctx: &Context, a: &Args<'_>, two: &Two<'_, '_, '_, '_>) -> anyhow::Result<()> {
     let d = a.diff;
-    let (bv, cv) = (base.index.view()?, cur.index.view()?);
-    let env = |format: &'static str| (format, base.stage(), cur.stage());
+    let env = |format: &'static str| (format, two.base.stage(), two.cur.stage());
     {
-        let (bh, ch) = (HeapView::from_view(&bv)?, HeapView::from_view(&cv)?);
-        let names = |o: &Opened, v: &verne_index::HeapView<'_>, h: &HeapView<'_>| {
-            let reader = DumpReader::new(v, &o.dump.src);
-            let objects = Objects::new(v, &reader);
-            ThreadNames::resolve(&thread_objects(h), |t| thread_name(&objects, t))
+        let (bh, ch) = (two.b.heap()?, two.c.heap()?);
+        let names = |q: &Query<'_, '_>, h: &HeapView<'_>| {
+            ThreadNames::resolve(&thread_objects(h), |t| thread_name(&q.objects, t))
         };
-        let bn = names(base, &bv, &bh)?;
-        let cn = names(cur, &cv, &ch)?;
-        let mut t = thread_diff(&bh, &bn, &ch, &cn);
+        let bn = names(two.b, bh)?;
+        let cn = names(two.c, ch)?;
+        let mut t = thread_diff(bh, &bn, ch, &cn);
         t.rows.truncate(d.limit.unwrap_or(usize::MAX));
         let (format, bs, cs) = env("verne-diff-threads/1");
         match ctx.format {
@@ -208,14 +215,13 @@ fn threads(ctx: &Context, a: &Args<'_>, base: &Opened, cur: &Opened) -> anyhow::
     }
 }
 
-fn histogram(ctx: &Context, a: &Args<'_>, base: &Opened, cur: &Opened) -> anyhow::Result<()> {
+fn histogram(ctx: &Context, a: &Args<'_>, two: &Two<'_, '_, '_, '_>) -> anyhow::Result<()> {
     let d = a.diff;
-    let (bv, cv) = (base.index.view()?, cur.index.view()?);
-    let env = |format: &'static str| (format, base.stage(), cur.stage());
+    let env = |format: &'static str| (format, two.base.stage(), two.cur.stage());
     let filter = d.filter.as_deref().map(Pattern::find).transpose()?;
     let h = histogram_diff(
-        &bv,
-        &cv,
+        two.b.index,
+        two.c.index,
         &DiffOptions {
             grouping: super::histogram::grouping(d.group_by),
             sort: match d.sort {

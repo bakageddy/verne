@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use serde_json::{Value as Json, json};
-use verne_engine::{DumpReader, JDK_CLASSES, Objects, Pattern, big_drops, brief};
+use verne_engine::{JDK_CLASSES, Pattern, Query, big_drops, brief};
 
 use super::{Context, Needs, Opened};
 use crate::output::{self, Align, Format, Table};
@@ -35,10 +35,19 @@ pub(crate) fn run(ctx: &Context, a: &Args<'_>) -> anyhow::Result<()> {
         },
         a.threads,
     )?;
-    let view = opened.index.view()?;
-    let reader = DumpReader::new(&view, &opened.dump.src);
-    let objects = Objects::new(&view, &reader);
-    let found = big_drops(&view, a.threshold, skip.as_ref())?;
+    opened.with(|q| run_on(ctx, a, opened, q, skip.as_ref(), skip_source))
+}
+
+fn run_on(
+    ctx: &Context,
+    a: &Args<'_>,
+    opened: &Opened,
+    q: &Query<'_, '_>,
+    skip: Option<&Pattern>,
+    skip_source: Option<&str>,
+) -> anyhow::Result<()> {
+    let objects = q.objects;
+    let found = big_drops(q.index, a.threshold, skip)?;
     let mut rows = Vec::with_capacity(found.drops.len());
     for d in &found.drops {
         rows.push((

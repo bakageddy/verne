@@ -5,7 +5,7 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
-use verne_engine::{DumpReader, InstanceOptions, InstancePage, Objects, instances};
+use verne_engine::{InstanceOptions, InstancePage, instances};
 
 use super::{Context, Envelope, Needs, Opened, brief};
 use crate::output::{self, Align, Format, Table};
@@ -31,28 +31,27 @@ pub(crate) fn run(ctx: &Context, a: &Args<'_>) -> anyhow::Result<()> {
         Needs::Graph
     };
     let o = Opened::open(ctx, a.dump, needs, a.threads)?;
-    let view = o.index.view()?;
-    let reader = DumpReader::new(&view, &o.dump.src);
-    let objects = Objects::new(&view, &reader);
-    let page = instances(
-        &objects,
-        a.class,
-        &InstanceOptions {
-            subclasses: a.subclasses,
-            offset: a.offset,
-            limit: a.limit,
-            string_chars: a.chars,
-        },
-    )?;
-    match ctx.format {
-        Format::Json => output::serialize(&Envelope {
-            format: "verne-instances/1",
-            dump: a.dump,
-            stage: o.stage(),
-            result: &page,
-        }),
-        Format::Table => output::text(&table(&page)),
-    }
+    o.with(|q| {
+        let page = instances(
+            &q.objects,
+            a.class,
+            &InstanceOptions {
+                subclasses: a.subclasses,
+                offset: a.offset,
+                limit: a.limit,
+                string_chars: a.chars,
+            },
+        )?;
+        match ctx.format {
+            Format::Json => output::serialize(&Envelope {
+                format: "verne-instances/1",
+                dump: a.dump,
+                stage: o.stage(),
+                result: &page,
+            }),
+            Format::Table => output::text(&table(&page)),
+        }
+    })
 }
 
 fn table(p: &InstancePage<'_>) -> String {

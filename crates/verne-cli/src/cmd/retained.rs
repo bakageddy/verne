@@ -37,11 +37,19 @@ pub(crate) fn run(ctx: &Context, a: &Args<'_>) -> anyhow::Result<()> {
         },
         a.threads,
     )?;
-    let view = o.index.view()?;
-    let set = a.set.resolve(&view)?;
-    let summary = a.set.summary(&view, &set);
-    let rs = retained_set_of(&view, &set)?;
-    let h = a.hist.query(&view, HistogramScope::Set(&rs.objects))?;
+    o.with(|q| run_on(ctx, a, o, q.index))
+}
+
+fn run_on(
+    ctx: &Context,
+    a: &Args<'_>,
+    o: &Opened,
+    view: &verne_index::HeapView<'_>,
+) -> anyhow::Result<()> {
+    let set = a.set.resolve(view)?;
+    let summary = a.set.summary(view, &set);
+    let rs = retained_set_of(view, &set)?;
+    let h = a.hist.query(view, HistogramScope::Set(&rs.objects))?;
     match ctx.format {
         Format::Json => {
             let mut m = serde_json::Map::new();

@@ -5,7 +5,7 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
-use verne_engine::{DumpReader, Objects, class_loaders, duplicate_classes};
+use verne_engine::{Query, class_loaders, duplicate_classes};
 
 use super::{Context, Envelope, Needs, Opened, brief};
 use crate::output::{self, Align, Format, Table};
@@ -24,10 +24,17 @@ struct Loaders<'r, T> {
 
 pub(crate) fn loaders(ctx: &Context, a: &Args<'_>) -> anyhow::Result<()> {
     let opened = Opened::open(ctx, a.dump, Needs::Graph, a.threads)?;
-    let view = opened.index.view()?;
-    let reader = DumpReader::new(&view, &opened.dump.src);
-    let objects = Objects::new(&view, &reader);
-    let rows = class_loaders(&objects)?;
+    opened.with(|q| print_loaders(ctx, a, opened, q))
+}
+
+fn print_loaders(
+    ctx: &Context,
+    a: &Args<'_>,
+    opened: &Opened,
+    q: &Query<'_, '_>,
+) -> anyhow::Result<()> {
+    let view = q.index;
+    let rows = class_loaders(&q.objects)?;
     let shown = &rows[..a.limit.unwrap_or(usize::MAX).min(rows.len())];
     match ctx.format {
         Format::Json => output::serialize(&Envelope {
@@ -95,8 +102,16 @@ struct Duplicates<'r, T> {
 
 pub(crate) fn duplicates(ctx: &Context, a: &Args<'_>) -> anyhow::Result<()> {
     let opened = Opened::open(ctx, a.dump, Needs::Graph, a.threads)?;
-    let view = opened.index.view()?;
-    let rows = duplicate_classes(&view);
+    opened.with(|q| print_duplicates(ctx, a, opened, q))
+}
+
+fn print_duplicates(
+    ctx: &Context,
+    a: &Args<'_>,
+    opened: &Opened,
+    q: &Query<'_, '_>,
+) -> anyhow::Result<()> {
+    let rows = duplicate_classes(q.index);
     let shown = &rows[..a.limit.unwrap_or(usize::MAX).min(rows.len())];
     match ctx.format {
         Format::Json => output::serialize(&Envelope {

@@ -3,31 +3,30 @@
 
 use std::path::Path;
 
-use verne_engine::{DumpReader, Objects, SystemProperties, system_properties};
+use verne_engine::{SystemProperties, system_properties};
 
 use super::{Context, Envelope, Needs, Opened, brief};
 use crate::output::{self, Format, Table};
 
 pub(crate) fn run(ctx: &Context, dump: &Path, threads: Option<usize>) -> anyhow::Result<()> {
     let o = Opened::open(ctx, dump, Needs::Graph, threads)?;
-    let view = o.index.view()?;
-    let reader = DumpReader::new(&view, &o.dump.src);
-    let objects = Objects::new(&view, &reader);
-    let Some(p) = system_properties(&objects)? else {
-        anyhow::bail!(
-            "the dump has no system properties verne can read (java.lang.System's props is \
-             missing, null or of no known layout)"
-        );
-    };
-    match ctx.format {
-        Format::Json => output::serialize(&Envelope {
-            format: "verne-system-properties/1",
-            dump,
-            stage: o.stage(),
-            result: &p,
-        }),
-        Format::Table => output::text(&table(&p)),
-    }
+    o.with(|q| {
+        let Some(p) = system_properties(&q.objects)? else {
+            anyhow::bail!(
+                "the dump has no system properties verne can read (java.lang.System's props is \
+                 missing, null or of no known layout)"
+            );
+        };
+        match ctx.format {
+            Format::Json => output::serialize(&Envelope {
+                format: "verne-system-properties/1",
+                dump,
+                stage: o.stage(),
+                result: &p,
+            }),
+            Format::Table => output::text(&table(&p)),
+        }
+    })
 }
 
 fn table(p: &SystemProperties<'_>) -> String {

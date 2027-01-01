@@ -7,8 +7,8 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use verne_engine::{
-    At, DumpReader, Excludes, GcRootPath, HeapView, MergedPaths, Objects, PATH_EXCLUDES,
-    PathOptions, PathThread, Stacks, merged_paths, path_to_root, thread_frame,
+    At, Excludes, GcRootPath, MergedPaths, PATH_EXCLUDES, PathOptions, PathThread, Query,
+    merged_paths, path_to_root, thread_frame,
 };
 
 use super::{Context, Envelope, Needs, Opened, brief, object_id};
@@ -35,13 +35,15 @@ pub(crate) fn run(ctx: &Context, a: &Args<'_>) -> anyhow::Result<()> {
         },
         a.threads,
     )?;
-    let view = o.index.view()?;
-    let reader = DumpReader::new(&view, &o.dump.src);
-    let objects = Objects::new(&view, &reader);
-    let id = object_id(&view, a.object)?;
-    let heap = HeapView::from_view(&view)?;
-    let stacks = Stacks::from_tables(&view.strings, o.index.tables()?);
-    let frames = |t: u32, d: u32| thread_frame(&heap, stacks, t, d);
+    o.with(|q| run_on(ctx, a, o, q))
+}
+
+fn run_on(ctx: &Context, a: &Args<'_>, o: &Opened, q: &Query<'_, '_>) -> anyhow::Result<()> {
+    let objects = q.objects;
+    let id = object_id(q.index, a.object)?;
+    let heap = q.heap()?;
+    let stacks = q.stacks;
+    let frames = |t: u32, d: u32| thread_frame(heap, stacks, t, d);
     // MAT's list unless --include-weak, then the --exclude entries.
     let entries: Vec<&str> = (if a.include_weak {
         &[][..]

@@ -186,20 +186,28 @@ pub(crate) fn run(ctx: &Context, a: &Args<'_>) -> anyhow::Result<()> {
         None => Needs::Graph,
     };
     let o = Opened::open(ctx, a.dump, needs, a.threads)?;
-    let view = o.index.view()?;
+    o.with(|q| print(ctx, a, o, q.index))
+}
+
+fn print(
+    ctx: &Context,
+    a: &Args<'_>,
+    o: &Opened,
+    view: &verne_index::HeapView<'_>,
+) -> anyhow::Result<()> {
     let set = if a.set.is_empty() {
         None
     } else {
-        Some(a.set.resolve(&view)?)
+        Some(a.set.resolve(view)?)
     };
     let scope = match &set {
         Some(s) => HistogramScope::Set(s),
         None if a.unreachable => HistogramScope::Unreachable,
         None => HistogramScope::Heap,
     };
-    let h = a.hist.query(&view, scope)?;
-    let summary = set.as_ref().map(|s| a.set.summary(&view, s));
-    let full = o.index.meta().full.as_ref();
+    let h = a.hist.query(view, scope)?;
+    let summary = set.as_ref().map(|s| a.set.summary(view, s));
+    let full = o.index().meta().full.as_ref();
     match ctx.format {
         Format::Json => {
             let mut m = serde_json::Map::new();

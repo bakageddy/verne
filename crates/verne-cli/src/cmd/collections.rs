@@ -10,9 +10,9 @@ use std::path::Path;
 
 use serde_json::{Value as Json, json};
 use verne_engine::{
-    ArraysBySize, CollectionCounts, CollectionScope, ConstantArrays, DumpReader, Objects, Ratios,
-    ValueView, array_fill_ratio, arrays_by_size, collection_fill_ratio, collections_by_size,
-    constant_arrays, map_collision_ratio,
+    ArraysBySize, CollectionCounts, CollectionScope, ConstantArrays, Ratios, ValueView,
+    array_fill_ratio, arrays_by_size, collection_fill_ratio, collections_by_size, constant_arrays,
+    map_collision_ratio,
 };
 
 use super::select::{SetArgs, SetSummary, summary_line};
@@ -52,18 +52,26 @@ pub(crate) fn run(ctx: &Context, a: &Args<'_>) -> anyhow::Result<()> {
         Needs::Graph
     };
     let opened = Opened::open(ctx, a.dump, needs, a.threads)?;
-    let view = opened.index.view()?;
+    opened.with(|q| run_on(ctx, a, opened, q))
+}
+
+fn run_on(
+    ctx: &Context,
+    a: &Args<'_>,
+    opened: &Opened,
+    q: &verne_engine::Query<'_, '_>,
+) -> anyhow::Result<()> {
+    let view = q.index;
     let set = if a.set.is_empty() {
         None
     } else {
-        Some(a.set.resolve(&view)?)
+        Some(a.set.resolve(view)?)
     };
-    let summary = set.as_ref().map(|s| a.set.summary(&view, s));
+    let summary = set.as_ref().map(|s| a.set.summary(view, s));
     let scope = set
         .as_ref()
         .map_or(CollectionScope::Heap, CollectionScope::Set);
-    let reader = DumpReader::new(&view, &opened.dump.src);
-    let objects = Objects::new(&view, &reader);
+    let objects = q.objects;
     let threads = ctx.threads(a.threads);
     let reachable_only = view.full.is_some();
     let (format, result, text) = match a.query {
