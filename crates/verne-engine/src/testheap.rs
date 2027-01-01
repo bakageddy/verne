@@ -22,8 +22,8 @@ struct ClassDef {
     name: String,
     superclass: u64,
     loader: u64,
-    /// Own instance fields (all references), then statics (name, referenced address).
-    fields: Vec<String>,
+    /// Own instance fields, then statics (name, referenced address).
+    fields: Vec<(String, BasicType)>,
     statics: Vec<(String, u64)>,
 }
 
@@ -31,7 +31,7 @@ enum Obj {
     Instance {
         address: u64,
         class: u64,
-        refs: Vec<u64>,
+        values: Vec<Value>,
     },
     Array {
         address: u64,
@@ -41,6 +41,12 @@ enum Obj {
     Bytes {
         address: u64,
         len: u32,
+    },
+    Primitive {
+        address: u64,
+        ty: BasicType,
+        len: u32,
+        data: Vec<u8>,
     },
 }
 
@@ -78,14 +84,103 @@ impl TestHeap {
     }
 
     fn class_at(&mut self, address: u64, name: &str, superclass: u64, fields: &[&str]) {
+        let fields: Vec<(&str, BasicType)> =
+            fields.iter().map(|&f| (f, BasicType::Object)).collect();
+        self.typed_class_at(address, name, superclass, &fields);
+    }
+
+    fn typed_class_at(
+        &mut self,
+        address: u64,
+        name: &str,
+        superclass: u64,
+        fields: &[(&str, BasicType)],
+    ) {
         self.classes.push(ClassDef {
             address,
             name: name.to_owned(),
             superclass,
             loader: 0,
-            fields: fields.iter().map(|&s| s.to_owned()).collect(),
+            fields: fields.iter().map(|&(f, t)| (f.to_owned(), t)).collect(),
             statics: Vec::new(),
         });
+    }
+
+    /// A class with fields of any type; returns its address.
+    pub(crate) fn typed_class(
+        &mut self,
+        name: &str,
+        superclass: u64,
+        fields: &[(&str, BasicType)],
+    ) -> u64 {
+        let a = self.fresh();
+        self.typed_class_at(a, name, superclass, fields);
+        a
+    }
+
+    /// Replaces the instance fields `class` declares.
+    pub(crate) fn set_fields(&mut self, class: u64, fields: &[(&str, BasicType)]) {
+        self.classes
+            .iter_mut()
+            .find(|c| c.address == class)
+            .unwrap()
+            .fields = fields.iter().map(|&(f, t)| (f.to_owned(), t)).collect();
+    }
+
+    /// The address of the class named `name`, if one was defined.
+    pub(crate) fn class_named(&self, name: &str) -> Option<u64> {
+        self.classes
+            .iter()
+            .find(|c| c.name == name)
+            .map(|c| c.address)
+    }
+
+    /// An instance of `class` with field values of any type (its class's own fields, then
+    /// each superclass's).
+    pub(crate) fn typed_object(&mut self, class: u64, values: &[Value]) -> u64 {
+        let a = self.fresh();
+        self.objects.push(Obj::Instance {
+            address: a,
+            class,
+            values: values.to_vec(),
+        });
+        a
+    }
+
+    /// An object array of class `class` (`T[]`, defined with [`TestHeap::class`]).
+    pub(crate) fn typed_array(&mut self, class: u64, elements: &[u64]) -> u64 {
+        let a = self.fresh();
+        self.objects.push(Obj::Array {
+            address: a,
+            class,
+            elements: elements.to_vec(),
+        });
+        a
+    }
+
+    /// A primitive array of `len` elements of `ty` with raw big-endian `data` (its class is
+    /// made by the index, by name).
+    pub(crate) fn primitive(&mut self, ty: BasicType, len: u32, data: &[u8]) -> u64 {
+        let a = self.fresh();
+        self.objects.push(Obj::Primitive {
+            address: a,
+            ty,
+            len,
+            data: data.to_vec(),
+        });
+        a
+    }
+
+    /// A `char[]` holding `text` (UTF-16, big-endian as HPROF writes it).
+    pub(crate) fn chars(&mut self, text: &str) -> u64 {
+        let units: Vec<u16> = text.encode_utf16().collect();
+        let data: Vec<u8> = units.iter().flat_map(|u| u.to_be_bytes()).collect();
+        self.primitive(BasicType::Char, u32::try_from(units.len()).unwrap(), &data)
+    }
+
+    /// A `byte[]` holding `data`.
+    pub(crate) fn byte_array(&mut self, data: &[u8]) -> u64 {
+        self.primitive(BasicType::Byte, u32::try_from(data.len()).unwrap(), data)
     }
 
     /// A class (Java name, `a.b.C`) with reference fields `fields`; returns its address.
@@ -121,7 +216,7 @@ impl TestHeap {
         self.objects.push(Obj::Instance {
             address: a,
             class,
-            refs: refs.to_vec(),
+            values: refs.iter().map(|&r| Value::Object(r)).collect(),
         });
         a
     }
@@ -209,7 +304,7 @@ impl TestHeap {
             let fields: Vec<(u64, BasicType)> = c
                 .fields
                 .iter()
-                .map(|f| (string_id(&mut b, f), BasicType::Object))
+                .map(|(f, t)| (string_id(&mut b, f), *t))
                 .collect();
             let statics: Vec<(u64, Value)> = c
                 .statics
@@ -224,7 +319,10 @@ impl TestHeap {
                 class_id: c.address,
                 super_class_id: c.superclass,
                 class_loader_id: c.loader,
-                instance_size: u32::try_from(8 * fields.len()).unwrap(),
+                instance_size: fields
+                    .iter()
+                    .map(|&(_, t)| u32::from(t.size(IdSize::U8)))
+                    .sum(),
                 instance_fields: fields,
                 static_fields: statics,
                 ..ClassDumpSpec::default()
@@ -235,10 +333,9 @@ impl TestHeap {
                 Obj::Instance {
                     address,
                     class,
-                    refs,
+                    values,
                 } => {
-                    let values: Vec<Value> = refs.iter().map(|&r| Value::Object(r)).collect();
-                    b.instance(*address, 0, *class, &values);
+                    b.instance(*address, 0, *class, values);
                 }
                 Obj::Array {
                     address,
@@ -250,6 +347,14 @@ impl TestHeap {
                 Obj::Bytes { address, len } => {
                     let data = vec![0u8; *len as usize];
                     b.primitive_array_raw(*address, 0, BasicType::Byte, *len, &data);
+                }
+                Obj::Primitive {
+                    address,
+                    ty,
+                    len,
+                    data,
+                } => {
+                    b.primitive_array_raw(*address, 0, *ty, *len, data);
                 }
             }
         }
@@ -285,6 +390,10 @@ fn jvm_name(name: &str) -> String {
         "int" => "I".to_owned(),
         "long" => "J".to_owned(),
         "char" => "C".to_owned(),
+        "boolean" => "Z".to_owned(),
+        "short" => "S".to_owned(),
+        "float" => "F".to_owned(),
+        "double" => "D".to_owned(),
         _ => format!("L{};", base.replace('.', "/")),
     };
     format!("{}{elem}", "[".repeat(dims))

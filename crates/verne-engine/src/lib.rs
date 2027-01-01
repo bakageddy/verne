@@ -76,13 +76,17 @@
 
 mod analyze;
 mod big_drops;
+mod collquery;
+mod colls;
 mod compare;
 mod domtree;
+mod fields;
 mod gc_roots;
 mod histogram;
 mod immediate;
 mod inspect;
 mod instances;
+mod layouts;
 mod loaders;
 mod objects;
 mod par;
@@ -108,6 +112,10 @@ pub use analyze::{
     thread_objects, threads, threshold_bytes,
 };
 pub use big_drops::{BigDrop, BigDrops, big_drops};
+pub use collquery::{
+    CollectionCounts, CollectionScope, CollectionsBySize, RatioRow, Ratios, SizeRow,
+    collection_fill_ratio, collections_by_size, map_collision_ratio, ratio_bucket,
+};
 pub use compare::{
     Comparison, ComparisonOptions, ComparisonText, DiffOptions, DiffRow, DiffSide, DiffSort,
     DiffTotals, DomDiff, DomDiffNode, DomDiffOptions, DomSide, GrownNode, HistogramDiff, Presence,
@@ -133,6 +141,7 @@ pub use instances::{
     ClassCount, InstanceOptions, InstanceOrder, InstancePage, classes_named, instances,
     instances_of, sort_instances,
 };
+pub use layouts::{CollectionKind, known_collections};
 pub use loaders::{ClassDefinition, DuplicateClass, LoaderRow, class_loaders, duplicate_classes};
 pub use objects::{
     ArrayRange, Body, DumpReader, Field, Fields, JavaString, Object, ObjectReader, Objects,
