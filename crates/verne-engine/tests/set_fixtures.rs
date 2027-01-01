@@ -23,7 +23,7 @@ use std::path::PathBuf;
 use serde_json::Value as Json;
 use verne_engine::{
     Body, DumpReader, HistogramGrouping, HistogramOptions, HistogramScope, ObjectSet, Objects,
-    gc_roots, histogram, retained_set_of, root_objects,
+    class_loaders, duplicate_classes, gc_roots, histogram, retained_set_of, root_objects,
 };
 use verne_hprof::Value;
 use verne_index::{HeapView, IndexOptions, build_index, scan};
@@ -230,6 +230,37 @@ fn check_variant(variant: &str) -> Option<usize> {
         "{variant}"
     );
     checks += 3;
+
+    // Loaders: the fixture's two, the plugin one named and with its parent; every class
+    // defined once; fixture.DupName defined by both.
+    let loaders = class_loaders(&objects).unwrap();
+    let defined: u64 = loaders.iter().map(|l| l.classes).sum();
+    assert_eq!(defined, view.classes.len() as u64, "{variant}");
+    let plugin_class = expected["loaders"]["plugin"]["class"].as_str().unwrap();
+    let plugin_name = expected["loaders"]["plugin"]["name"].as_str().unwrap();
+    let plugin = loaders
+        .iter()
+        .find(|l| l.name.as_deref() == Some(plugin_name))
+        .unwrap_or_else(|| panic!("{variant}: no loader named {plugin_name}"));
+    assert_eq!(plugin.loader.class, plugin_class, "{variant}");
+    assert!(plugin.parent.is_some(), "{variant}");
+    assert!(
+        plugin.classes >= 2,
+        "{variant}: PluginObject and its DupName"
+    );
+    let app_class = expected["loaders"]["app"]["class"].as_str().unwrap();
+    let dups = duplicate_classes(&view);
+    let dup = dups.iter().find(|d| d.name == "fixture.DupName").unwrap();
+    let mut loader_classes: Vec<&str> = dup.definitions.iter().map(|x| x.loader_class).collect();
+    loader_classes.sort_unstable();
+    let mut want = vec![app_class, plugin_class];
+    want.sort_unstable();
+    assert_eq!(loader_classes, want, "{variant}");
+    assert!(
+        dup.definitions.iter().all(|x| x.instances == 1),
+        "{variant}"
+    );
+    checks += 2;
     Some(checks)
 }
 

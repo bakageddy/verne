@@ -573,6 +573,7 @@ fn json_matches_cli_json_md() {
         &["roots", d],
         &["roots", d, "--kind", "java_frame"],
         &["loaders", d],
+        &["duplicate-classes", d],
         &["inspect", d, &holder],
         &["inspect", d, &holder_class],
         &["inspect", d, &thread],
@@ -596,7 +597,7 @@ fn json_matches_cli_json_md() {
     let rm = e.json(&["cache", "rm", "00000000000000000000000000000000"]);
     formats.insert(cli_schema::validate(&rm));
     // Every format of docs/cli-json.md and the report.
-    assert_eq!(formats.len(), 22, "{formats:?}");
+    assert_eq!(formats.len(), 23, "{formats:?}");
 }
 
 #[test]
@@ -945,4 +946,8 @@ fn loaders_list_what_they_defined() {
     let out = e.run(&["loaders", d, "--format", "table"]);
     let text = String::from_utf8(out.stdout).unwrap();
     assert!(text.contains("class loaders shown"), "{text}");
+    let dup = e.checked(&["duplicate-classes", d]);
+    assert_eq!(dup["total"], 0);
+    let out = e.run(&["duplicate-classes", d, "--format", "table"]);
+    assert!(out.status.success());
 }

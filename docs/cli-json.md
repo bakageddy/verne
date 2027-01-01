@@ -663,6 +663,35 @@ in MAT) and every instance of `java.lang.ClassLoader` and its subclasses. Most o
 | `instances` | integer | Objects of those classes (reachable ones with the full stage, as `histogram`). |
 | `instances_shallow_bytes` | integer | Their shallow sizes. |
 
+### `DuplicateClasses`
+
+`verne duplicate-classes <dump>`: class names defined by more than one class loader (Eclipse
+MAT's "Duplicate Classes"), most definitions first.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `format` | string ("verne-duplicate-classes/1") | Version of this structure. |
+| `dump` | string | The dump's path. |
+| `stage` | string ("graph", "full") | The index stage used. |
+| `total` | integer | Class names defined more than once. |
+| `classes` | array of DuplicateClass | At most `--limit`. |
+
+### `DuplicateClass`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `name` | string | The class name. |
+| `definitions` | array of ClassDefinition | One per class, in class id order. |
+
+### `ClassDefinition`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `class_id` | integer | The class. |
+| `loader` | integer or null | The loader object that defined it. |
+| `loader_class` | string | The loader's class. |
+| `instances` | integer | Objects of this class (reachable ones with the full stage). |
+
 ### `SetSummary`
 
 The set of objects a command worked on: the union of its selectors, `--object <id|0xADDR>`,

@@ -1,10 +1,11 @@
 //! `verne loaders`: the class loaders, with their parent, the classes each defined and the
-//! objects of those classes (Eclipse MAT's "Class Loader Explorer").
+//! objects of those classes (Eclipse MAT's "Class Loader Explorer"); and
+//! `verne duplicate-classes`: class names several loaders define.
 
 use std::fmt::Write as _;
 use std::path::Path;
 
-use verne_engine::{DumpReader, Objects, class_loaders};
+use verne_engine::{DumpReader, Objects, class_loaders, duplicate_classes};
 
 use super::{Context, Envelope, Needs, Opened, brief};
 use crate::output::{self, Align, Format, Table};
@@ -81,6 +82,61 @@ pub(crate) fn loaders(ctx: &Context, a: &Args<'_>) -> anyhow::Result<()> {
                 } else {
                     ""
                 }
+            );
+            output::text(&s)
+        }
+    }
+}
+#[derive(serde::Serialize)]
+struct Duplicates<'r, T> {
+    total: usize,
+    classes: &'r [T],
+}
+
+pub(crate) fn duplicates(ctx: &Context, a: &Args<'_>) -> anyhow::Result<()> {
+    let opened = Opened::open(ctx, a.dump, Needs::Graph, a.threads)?;
+    let view = opened.index.view()?;
+    let rows = duplicate_classes(&view);
+    let shown = &rows[..a.limit.unwrap_or(usize::MAX).min(rows.len())];
+    match ctx.format {
+        Format::Json => output::serialize(&Envelope {
+            format: "verne-duplicate-classes/1",
+            dump: a.dump,
+            stage: opened.stage(),
+            result: &Duplicates {
+                total: rows.len(),
+                classes: shown,
+            },
+        }),
+        Format::Table => {
+            let mut table = Table::new(&[
+                ("objects", Align::Right),
+                ("class id", Align::Right),
+                ("class / loader", Align::Left),
+            ]);
+            for d in shown {
+                table.row(vec![
+                    String::new(),
+                    String::new(),
+                    format!("{} ({} definitions)", d.name, d.definitions.len()),
+                ]);
+                for x in &d.definitions {
+                    table.row(vec![
+                        output::count(x.instances),
+                        x.class_id.to_string(),
+                        match x.loader {
+                            Some(l) => format!("  {} (id {l})", x.loader_class),
+                            None => "  (no loader)".to_owned(),
+                        },
+                    ]);
+                }
+            }
+            let mut s = table.render();
+            let _ = writeln!(
+                s,
+                "\n{} of {} class names defined by more than one loader shown",
+                shown.len(),
+                rows.len()
             );
             output::text(&s)
         }

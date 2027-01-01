@@ -348,6 +348,21 @@ enum Command {
         #[command(flatten)]
         common: CommonArgs,
     },
+    /// Class names defined by more than one class loader, with each definition's loader and
+    /// object count (Eclipse MAT's Duplicate Classes).
+    #[command(name = "duplicate-classes", after_help = cmd::EXIT_CODES_HELP)]
+    DuplicateClasses {
+        /// Path to the `.hprof` file (read only).
+        dump: PathBuf,
+        /// Show at most this many class names.
+        #[arg(long)]
+        limit: Option<usize>,
+        /// Worker threads, if the index has to be built.
+        #[arg(long)]
+        threads: Option<usize>,
+        #[command(flatten)]
+        common: CommonArgs,
+    },
     /// The indexes in the index root.
     #[command(subcommand)]
     Cache(CacheCommand),
@@ -825,6 +840,21 @@ fn main() -> ExitCode {
             common,
         } => common.context().and_then(|ctx| {
             cmd::loaders::loaders(
+                &ctx,
+                &cmd::loaders::Args {
+                    dump: &dump,
+                    limit,
+                    threads,
+                },
+            )
+        }),
+        Command::DuplicateClasses {
+            dump,
+            limit,
+            threads,
+            common,
+        } => common.context().and_then(|ctx| {
+            cmd::loaders::duplicates(
                 &ctx,
                 &cmd::loaders::Args {
                     dump: &dump,
