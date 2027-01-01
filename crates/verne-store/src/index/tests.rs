@@ -143,6 +143,49 @@ fn threads_write_one_file_array() {
 }
 
 #[test]
+fn extending_adds_a_stage_and_leaves_earlier_files_alone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = folder(&tmp);
+    let w = new_writer(&dir);
+    w.write_array("offset", &values::<u64>(5000)).unwrap();
+    w.write_array("class", &values::<u32>(5000)).unwrap();
+    let first = w
+        .finish(Stage::Graph, &serde_json::json!({"a": 1}))
+        .unwrap();
+
+    let snapshot = |name: &str| {
+        let p = dir.join(array_file(name));
+        let m = std::fs::metadata(&p).unwrap();
+        (std::fs::read(&p).unwrap(), m.modified().unwrap())
+    };
+    let before = [snapshot("offset"), snapshot("class")];
+
+    // Leftovers of an interrupted extension are removed.
+    std::fs::write(dir.join("stray.bin"), b"junk").unwrap();
+    let w = IndexWriter::extend(&dir, WriterOptions { sync: true }).unwrap();
+    assert!(!dir.join("stray.bin").exists());
+    assert_eq!(w.dump(), &first.dump);
+    assert!(matches!(
+        w.write_array("offset", &[1u64]),
+        Err(IndexError::NameTaken { .. })
+    ));
+    // Readers see the first stage while the second is being written.
+    assert_eq!(Index::open(&dir).unwrap().stage(), Stage::Graph);
+    let mut idom = w.array::<u32>("idom", 5000).unwrap();
+    idom.fill(9);
+    drop(idom);
+    let second = w.finish(Stage::Full, &serde_json::json!({"a": 2})).unwrap();
+    assert_eq!(second.created_unix_ms, first.created_unix_ms);
+
+    assert_eq!([snapshot("offset"), snapshot("class")], before);
+    let idx = Index::open(&dir).unwrap();
+    assert_eq!(idx.stage(), Stage::Full);
+    assert_eq!(idx.array::<u64>("offset").unwrap(), values::<u64>(5000));
+    assert!(idx.array::<u32>("idom").unwrap().iter().all(|&x| x == 9));
+    assert_eq!(idx.meta().indexer.get().replace(' ', ""), "{\"a\":2}");
+}
+
+#[test]
 fn damaged_indexes_give_distinct_errors() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = folder(&tmp);
@@ -152,6 +195,10 @@ fn damaged_indexes_give_distinct_errors() {
     w.write_array("offset", &[1u64, 2, 3]).unwrap();
     drop(w);
     assert!(matches!(Index::open(&dir), Err(IndexError::Missing { .. })));
+    assert!(matches!(
+        IndexWriter::extend(&dir, WriterOptions::default()),
+        Err(IndexError::Missing { .. })
+    ));
     assert!(matches!(
         Index::open(&tmp.path().join("absent")),
         Err(IndexError::Missing { .. })
@@ -229,11 +276,8 @@ fn second_writer_on_a_folder_fails_cleanly() {
     // The first writer is undisturbed.
     assert!(dir.join("a.bin").exists());
     first.finish(Stage::Graph, &()).unwrap();
-    // Released by finish: another writer gets as far as finding the index complete.
-    assert!(matches!(
-        IndexWriter::create(&dir, dump_info(), WriterOptions::default()),
-        Err(IndexError::AlreadyComplete { .. })
-    ));
+    // Released by finish: extending works now.
+    IndexWriter::extend(&dir, WriterOptions::default()).unwrap();
 }
 
 #[test]

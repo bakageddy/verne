@@ -12,7 +12,7 @@ use serde::Serialize;
 
 use super::meta::{ArrayEntry, DumpInfo, IndexMeta, Stage};
 use super::{
-    IndexError, LOCK_FILE, META_FILE, TryLock, array_file, byte_len, check_name,
+    IndexError, LOCK_FILE, META_FILE, TryLock, USED_FILE, array_file, byte_len, check_name,
     create_private_dir, io_err, map, now_unix_ms, private_file, try_lock,
 };
 use crate::{Element, INDEX_FORMAT_VERSION, as_bytes, from_bytes, from_bytes_mut};
@@ -40,7 +40,7 @@ pub struct IndexWriter {
     options: WriterOptions,
     dump: DumpInfo,
     created_unix_ms: u64,
-    /// Arrays of earlier stages (none yet). Never reopened for writing.
+    /// Arrays of earlier stages (empty for a new index). Never reopened for writing.
     earlier: Vec<ArrayEntry>,
     added: Mutex<Vec<ArrayEntry>>,
     /// Released when dropped (the OS drops the lock with the handle).
@@ -68,6 +68,34 @@ impl IndexWriter {
             dump,
             created_unix_ms: now,
             earlier: Vec::new(),
+            added: Mutex::new(Vec::new()),
+            lock,
+        })
+    }
+
+    /// Reopens the complete index in `dir` to add arrays for a later stage. Existing arrays are
+    /// validated and kept as they are; files not listed in the metadata (left by an
+    /// interrupted earlier attempt) are removed. The current metadata stays valid until
+    /// [`finish`](Self::finish) replaces it.
+    pub fn extend(dir: &Path, options: WriterOptions) -> Result<Self, IndexError> {
+        if !dir.is_dir() {
+            return Err(IndexError::Missing {
+                dir: dir.to_path_buf(),
+            });
+        }
+        let lock = lock(dir)?;
+        let meta = IndexMeta::read(dir)?;
+        super::read::check_sizes(dir, &meta)?;
+        let listed: Vec<String> = meta.arrays.iter().map(|a| array_file(&a.name)).collect();
+        clear_folder(dir, |name| {
+            [LOCK_FILE, META_FILE, USED_FILE].contains(&name) || listed.iter().any(|l| l == name)
+        })?;
+        Ok(Self {
+            dir: dir.to_path_buf(),
+            options,
+            dump: meta.dump,
+            created_unix_ms: meta.created_unix_ms,
+            earlier: meta.arrays,
             added: Mutex::new(Vec::new()),
             lock,
         })
