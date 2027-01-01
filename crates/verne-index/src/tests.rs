@@ -1583,3 +1583,191 @@ fn walker_matches_parser() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// The full pipeline.
+
+fn index_of(data: &[u8], threads: usize) -> (FrontEnd, HeapIndex) {
+    let src = MemorySource::new(data.to_vec());
+    let s = scan(&src).unwrap();
+    let fe = build_raw_graph(&src, &s, &opts(threads)).unwrap();
+    let io = IndexOptions {
+        front: opts(threads),
+        ..IndexOptions::default()
+    };
+    let mut stages = Vec::new();
+    let hi = build_index(&src, &s, &io, &mut |st| stages.push(st)).unwrap();
+    assert_eq!(stages.first(), Some(&"front"));
+    assert_eq!(stages.last(), Some(&"done"));
+    (fe, hi)
+}
+
+/// Checks every column of `hi` against the raw graph of `fe` with the naive dominator
+/// definition.
+fn check_index(fe: &FrontEnd, hi: &HeapIndex) {
+    use verne_graph::reference::idom_naive;
+    use verne_graph::{Csr, NONE, Offsets};
+
+    let g = &fe.graph;
+    let offsets = Offsets::<Vec<u32>, Vec<u64>>::from_degrees(g.degree()).unwrap();
+    let csr = Csr::new(offsets.view(), g.targets()).unwrap();
+    let roots: Vec<u32> = fe.roots.entries.iter().map(|r| r.object).collect();
+    let idom = idom_naive(csr, &roots);
+    let n = idom.len();
+    let nodes = u32::try_from(n).unwrap();
+    let reached: Vec<u32> = (0..nodes).filter(|&i| idom[i as usize].is_some()).collect();
+    assert_eq!(hi.objects as usize, reached.len());
+    assert_eq!(hi.raw_objects, g.node_count());
+    assert_eq!(hi.raw_edges, g.edge_count());
+
+    // Naive retained sizes and counts: every node adds itself to all its dominators.
+    let mut ret = vec![0u64; n];
+    let mut cnt = vec![0u32; n];
+    for &w in &reached {
+        let size = g.shallow_of(w).unwrap();
+        let mut d = w;
+        loop {
+            ret[d as usize] += size;
+            cnt[d as usize] += 1;
+            match idom[d as usize] {
+                Some(x) if x != NONE => d = x,
+                _ => break,
+            }
+        }
+    }
+
+    let mut seen = vec![false; hi.objects as usize];
+    for raw in 0..nodes {
+        let f = hi.raw_to_final[raw as usize];
+        let Some(dom) = idom[raw as usize] else {
+            assert_eq!(f, NONE, "raw {raw} is unreachable");
+            continue;
+        };
+        assert!(!seen[f as usize]);
+        seen[f as usize] = true;
+        let fi = f as usize;
+        let want_dom = if dom == NONE {
+            NONE
+        } else {
+            hi.raw_to_final[dom as usize]
+        };
+        assert_eq!(hi.dominator[fi], want_dom, "dominator of raw {raw}");
+        assert_eq!(hi.retained[fi], ret[raw as usize], "retained of raw {raw}");
+        assert_eq!(hi.subtree[fi], cnt[raw as usize], "subtree of raw {raw}");
+        assert_eq!(hi.shallow_of(f), g.shallow_of(raw));
+        assert_eq!(hi.address[fi], fe.index.address(raw).unwrap());
+        assert_eq!(hi.class[fi], g.outbound_slow(raw)[0]);
+        // Final outbound list = raw list mapped.
+        let want: Vec<u32> = g
+            .outbound_slow(raw)
+            .iter()
+            .map(|&t| hi.raw_to_final[t as usize])
+            .collect();
+        assert_eq!(hi.outbound.of(f), want.as_slice());
+        // Retained set is the id range.
+        if dom != NONE {
+            let d = want_dom;
+            assert!(d < f && f < d + hi.subtree[d as usize]);
+        }
+    }
+    // Inbound is the transpose.
+    let mut edges_in = 0u64;
+    for v in 0..hi.objects {
+        for &u in hi.inbound.of(v) {
+            assert!(hi.outbound.of(u).contains(&v));
+            edges_in += 1;
+        }
+    }
+    assert_eq!(edges_in, hi.outbound.edge_count());
+
+    // Unreachable summary.
+    let unreached: Vec<u32> = (0..nodes).filter(|&i| idom[i as usize].is_none()).collect();
+    assert_eq!(hi.unreachable_objects, unreached.len() as u64);
+    let bytes: u64 = unreached.iter().map(|&i| g.shallow_of(i).unwrap()).sum();
+    assert_eq!(hi.unreachable_bytes, bytes);
+    assert_eq!(
+        hi.unreachable.iter().map(|u| u.objects).sum::<u64>(),
+        hi.unreachable_objects
+    );
+    let reachable: u64 = reached.iter().map(|&i| g.shallow_of(i).unwrap()).sum();
+    assert_eq!(hi.reachable_bytes, reachable);
+    let top: u64 = (0..hi.objects)
+        .filter(|&v| hi.dominator[v as usize] == NONE)
+        .map(|v| hi.retained[v as usize])
+        .sum();
+    assert_eq!(top, reachable);
+
+    // Roots in final ids.
+    for (a, b) in fe.roots.entries.iter().zip(&hi.roots) {
+        assert_eq!(hi.raw_to_final[a.object as usize], b.object);
+        assert_eq!(a.kind, b.kind);
+    }
+    for (a, b) in fe.roots.thread_locals.iter().zip(&hi.thread_locals) {
+        assert_eq!(hi.raw_to_final[a.thread as usize], b.thread);
+        assert_eq!(hi.raw_to_final[a.object as usize], b.object);
+    }
+}
+
+fn assert_same_index(a: &HeapIndex, b: &HeapIndex) {
+    assert_eq!(&*a.address, &*b.address);
+    assert_eq!(&*a.class, &*b.class);
+    assert_eq!(&*a.shallow, &*b.shallow);
+    assert_eq!(&*a.retained, &*b.retained);
+    assert_eq!(&*a.dominator, &*b.dominator);
+    assert_eq!(&*a.subtree, &*b.subtree);
+    assert_eq!(&*a.outbound.targets, &*b.outbound.targets);
+    assert_eq!(&*a.inbound.targets, &*b.inbound.targets);
+    assert_eq!(a.unreachable, b.unreachable);
+}
+
+#[test]
+fn full_pipeline_matches_naive_dominators() {
+    for id in [IdSize::U4, IdSize::U8] {
+        let (fe, hi) = index_of(&graph_dump(id), 1);
+        check_index(&fe, &hi);
+        assert!(hi.unreachable_objects > 0);
+    }
+    for descending in [false, true] {
+        let data = multi_segment_dump(descending, 6, 40);
+        let (fe, one) = index_of(&data, 1);
+        check_index(&fe, &one);
+        let (_, many) = index_of(&data, 4);
+        assert_same_index(&one, &many);
+    }
+}
+
+#[test]
+fn full_pipeline_adds_the_size_of_huge_objects_to_their_dominators() {
+    let mut b = HprofBuilder::new(IdSize::U8);
+    names(&mut b);
+    b.utf8(0x98, "[J");
+    b.load_class(&LoadClass {
+        class_serial: 98,
+        class_id: 0x1a10,
+        stack_trace_serial: 0,
+        name_id: 0x98,
+    });
+    b.begin_segment();
+    plain_class(&mut b, C_OBJECT, 0);
+    plain_class(&mut b, C_CLASS, C_OBJECT);
+    plain_class(&mut b, C_LOADER, C_OBJECT);
+    plain_class(&mut b, C_OBJ_ARR, C_OBJECT);
+    plain_class(&mut b, 0x1a10, C_OBJECT);
+    // 2^29 longs: 4 GiB of elements, more than a u32 shallow size holds.
+    b.primitive_array_nodata(0x3_0000, 0, BasicType::Long, 1 << 29);
+    b.object_array(0x2_0000, 0, C_OBJ_ARR, &[0x3_0000]);
+    b.simple_root(GcRootKind::JniGlobal, 0x2_0000);
+    b.end_segment();
+    let data = b.finish();
+    let (fe, hi) = index_of(&data, 1);
+    assert_eq!(fe.graph.shallow_overflow.len(), 1);
+    check_index(&fe, &hi);
+    let holder = hi.raw_to_final[id_of(&fe, 0x2_0000) as usize];
+    let big = hi.raw_to_final[id_of(&fe, 0x3_0000) as usize];
+    let big_size = hi.shallow_of(big).unwrap();
+    assert!(big_size > u64::from(u32::MAX));
+    assert_eq!(
+        hi.retained[holder as usize],
+        hi.shallow_of(holder).unwrap() + big_size
+    );
+}

@@ -9,11 +9,12 @@ publish.workspace = true
 [features]
 default = ["parallel"]
 # Use rayon across heap segments. Off for wasm32, where the pipeline runs on one thread.
-parallel = ["dep:rayon"]
+parallel = ["dep:rayon", "verne-graph/parallel"]
 
 [dependencies]
 verne-hprof.workspace = true
 verne-store.workspace = true
+verne-graph.workspace = true
 thiserror.workspace = true
 rayon = { workspace = true, optional = true }
 

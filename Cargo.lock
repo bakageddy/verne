@@ -334,6 +334,7 @@ dependencies = [
  "rayon",
  "serde_json",
  "thiserror",
+ "verne-graph",
  "verne-hprof",
  "verne-store",
 ]

@@ -28,6 +28,9 @@ pub enum IndexError {
     /// A later pass saw different objects than pass 1: the file changed while indexing.
     #[error("the dump changed while it was being indexed")]
     DumpChanged,
+    /// A graph kernel rejected its input (an internal bug or a graph too large for the format).
+    #[error("graph kernels: {0}")]
+    Graph(#[from] verne_graph::GraphError),
     #[error("cannot start thread pool: {0}")]
     ThreadPool(String),
     /// A broken internal invariant.
