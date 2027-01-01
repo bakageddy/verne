@@ -1,0 +1,352 @@
+use std::path::{Path, PathBuf};
+
+use super::*;
+use crate::{Element, Fingerprint, MemorySource};
+
+fn dump_info() -> DumpInfo {
+    let fp =
+        Fingerprint::compute(&MemorySource::new(vec![1u8, 2, 3]), std::time::UNIX_EPOCH).unwrap();
+    DumpInfo::new(Path::new("/dumps/app.hprof"), &fp)
+}
+
+fn folder(tmp: &tempfile::TempDir) -> PathBuf {
+    tmp.path()
+        .join("root")
+        .join("0123456789abcdef0123456789abcdef")
+}
+
+fn new_writer(dir: &Path) -> IndexWriter {
+    IndexWriter::create(dir, dump_info(), WriterOptions::default()).unwrap()
+}
+
+fn values<T: Element + TryFrom<u64>>(n: u64) -> Vec<T> {
+    (0..n)
+        .map(|i| T::try_from(i % 100).ok().unwrap_or(T::ZERO))
+        .collect()
+}
+
+fn check_type<T: Element + TryFrom<u64> + PartialEq + std::fmt::Debug>(w: &IndexWriter) {
+    let want = values::<T>(1000);
+    let name = T::TYPE.name();
+    let mut a = w.array::<T>(&format!("mapped-{name}"), 1000).unwrap();
+    assert!(a.iter().all(|&x| x == T::ZERO));
+    a.copy_from_slice(&want);
+    drop(a);
+    w.write_array(&format!("written-{name}"), &want).unwrap();
+}
+
+fn read_type<T: Element + TryFrom<u64> + PartialEq + std::fmt::Debug>(idx: &Index) {
+    let want = values::<T>(1000);
+    let name = T::TYPE.name();
+    assert_eq!(idx.array::<T>(&format!("mapped-{name}")).unwrap(), want);
+    assert_eq!(idx.array::<T>(&format!("written-{name}")).unwrap(), want);
+}
+
+#[test]
+fn every_element_type_round_trips() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = folder(&tmp);
+    let w = new_writer(&dir);
+    check_type::<u8>(&w);
+    check_type::<u16>(&w);
+    check_type::<u32>(&w);
+    check_type::<u64>(&w);
+    check_type::<i8>(&w);
+    check_type::<i16>(&w);
+    check_type::<i32>(&w);
+    check_type::<i64>(&w);
+    w.array::<u64>("empty-mapped", 0).unwrap();
+    w.write_array::<u32>("empty-written", &[]).unwrap();
+    w.write_bytes("blob", b"hello").unwrap();
+    assert!(w.has_array("blob"));
+    let meta = w
+        .finish(Stage::Graph, &serde_json::json!({"objects": 7}))
+        .unwrap();
+    assert_eq!(meta.arrays.len(), 19);
+
+    let idx = Index::open(&dir).unwrap();
+    assert_eq!(idx.stage(), Stage::Graph);
+    assert_eq!(idx.meta().dump, dump_info());
+    read_type::<u8>(&idx);
+    read_type::<u16>(&idx);
+    read_type::<u32>(&idx);
+    read_type::<u64>(&idx);
+    read_type::<i8>(&idx);
+    read_type::<i16>(&idx);
+    read_type::<i32>(&idx);
+    read_type::<i64>(&idx);
+    assert_eq!(idx.array::<u64>("empty-mapped").unwrap(), &[] as &[u64]);
+    assert_eq!(idx.array::<u32>("empty-written").unwrap(), &[] as &[u32]);
+    assert_eq!(idx.bytes("blob").unwrap(), b"hello");
+    // Mapped once and kept: the same memory both times.
+    let a = idx.array::<u32>("mapped-u32").unwrap().as_ptr();
+    assert_eq!(idx.array::<u32>("mapped-u32").unwrap().as_ptr(), a);
+
+    assert!(matches!(
+        idx.array::<u64>("mapped-u32"),
+        Err(IndexError::TypeMismatch { .. })
+    ));
+    assert!(matches!(
+        idx.array::<u32>("nope"),
+        Err(IndexError::NoSuchArray { .. })
+    ));
+}
+
+#[test]
+fn indexer_section_round_trips_and_borrows() {
+    #[derive(serde::Serialize, serde::Deserialize, PartialEq, Debug)]
+    struct Section<'a> {
+        objects: u64,
+        #[serde(borrow)]
+        id_size: &'a str,
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = folder(&tmp);
+    new_writer(&dir)
+        .finish(
+            Stage::Graph,
+            &Section {
+                objects: 42,
+                id_size: "eight",
+            },
+        )
+        .unwrap();
+    let idx = Index::open(&dir).unwrap();
+    let s: Section<'_> = idx.indexer().unwrap();
+    assert_eq!(s.objects, 42);
+    assert_eq!(s.id_size, "eight");
+}
+
+#[test]
+fn threads_write_one_file_array() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = folder(&tmp);
+    let w = new_writer(&dir);
+    let n = 1u64 << 20;
+    let mut a = w.array::<u32>("ids", n).unwrap();
+    std::thread::scope(|s| {
+        for (c, chunk) in a.chunks_mut(1 << 17).enumerate() {
+            s.spawn(move || {
+                let base = c << 17;
+                for (i, x) in chunk.iter_mut().enumerate() {
+                    *x = u32::try_from(base + i).unwrap();
+                }
+            });
+        }
+    });
+    drop(a);
+    w.finish(Stage::Graph, &()).unwrap();
+    let idx = Index::open(&dir).unwrap();
+    let ids = idx.array::<u32>("ids").unwrap();
+    assert_eq!(ids.len() as u64, n);
+    assert!(ids.iter().enumerate().all(|(i, &x)| x as usize == i));
+}
+
+#[test]
+fn extending_adds_a_stage_and_leaves_earlier_files_alone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = folder(&tmp);
+    let w = new_writer(&dir);
+    w.write_array("offset", &values::<u64>(5000)).unwrap();
+    w.write_array("class", &values::<u32>(5000)).unwrap();
+    let first = w
+        .finish(Stage::Graph, &serde_json::json!({"a": 1}))
+        .unwrap();
+
+    let snapshot = |name: &str| {
+        let p = dir.join(array_file(name));
+        let m = std::fs::metadata(&p).unwrap();
+        (std::fs::read(&p).unwrap(), m.modified().unwrap())
+    };
+    let before = [snapshot("offset"), snapshot("class")];
+
+    // Leftovers of an interrupted extension are removed.
+    std::fs::write(dir.join("stray.bin"), b"junk").unwrap();
+    let w = IndexWriter::extend(&dir, WriterOptions { sync: true }).unwrap();
+    assert!(!dir.join("stray.bin").exists());
+    assert_eq!(w.dump(), &first.dump);
+    assert!(matches!(
+        w.write_array("offset", &[1u64]),
+        Err(IndexError::NameTaken { .. })
+    ));
+    // Readers see the first stage while the second is being written.
+    assert_eq!(Index::open(&dir).unwrap().stage(), Stage::Graph);
+    let mut idom = w.array::<u32>("idom", 5000).unwrap();
+    idom.fill(9);
+    drop(idom);
+    let second = w.finish(Stage::Full, &serde_json::json!({"a": 2})).unwrap();
+    assert_eq!(second.created_unix_ms, first.created_unix_ms);
+
+    assert_eq!([snapshot("offset"), snapshot("class")], before);
+    let idx = Index::open(&dir).unwrap();
+    assert_eq!(idx.stage(), Stage::Full);
+    assert_eq!(idx.array::<u64>("offset").unwrap(), values::<u64>(5000));
+    assert!(idx.array::<u32>("idom").unwrap().iter().all(|&x| x == 9));
+    assert_eq!(idx.meta().indexer.get().replace(' ', ""), "{\"a\":2}");
+}
+
+#[test]
+fn damaged_indexes_give_distinct_errors() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = folder(&tmp);
+
+    // No metadata: an interrupted build.
+    let w = new_writer(&dir);
+    w.write_array("offset", &[1u64, 2, 3]).unwrap();
+    drop(w);
+    assert!(matches!(Index::open(&dir), Err(IndexError::Missing { .. })));
+    assert!(matches!(
+        IndexWriter::extend(&dir, WriterOptions::default()),
+        Err(IndexError::Missing { .. })
+    ));
+    assert!(matches!(
+        Index::open(&tmp.path().join("absent")),
+        Err(IndexError::Missing { .. })
+    ));
+
+    // Creating again clears the leftovers.
+    let w = new_writer(&dir);
+    assert!(!dir.join("offset.bin").exists());
+    w.write_array("offset", &[1u64, 2, 3]).unwrap();
+    w.finish(Stage::Graph, &()).unwrap();
+    assert!(matches!(
+        IndexWriter::create(&dir, dump_info(), WriterOptions::default()),
+        Err(IndexError::AlreadyComplete { .. })
+    ));
+
+    // A truncated array file.
+    let arr = dir.join("offset.bin");
+    let bytes = std::fs::read(&arr).unwrap();
+    std::fs::write(&arr, &bytes[..20]).unwrap();
+    assert!(matches!(
+        Index::open(&dir),
+        Err(IndexError::ArraySize {
+            expected: 24,
+            actual: 20,
+            ..
+        })
+    ));
+    std::fs::write(&arr, &bytes).unwrap();
+    Index::open(&dir).unwrap();
+
+    // Another format version.
+    let meta_path = dir.join(META_FILE);
+    let meta = std::fs::read_to_string(&meta_path).unwrap();
+    let other = meta.replacen(
+        &format!("\"format_version\": {}", crate::INDEX_FORMAT_VERSION),
+        "\"format_version\": 999",
+        1,
+    );
+    assert_ne!(meta, other);
+    std::fs::write(&meta_path, other).unwrap();
+    assert!(matches!(
+        Index::open(&dir),
+        Err(IndexError::FormatVersion { found: 999, .. })
+    ));
+
+    // Garbage metadata.
+    std::fs::write(&meta_path, "{").unwrap();
+    assert!(matches!(
+        Index::open(&dir),
+        Err(IndexError::CorruptMeta { .. })
+    ));
+}
+
+#[test]
+fn second_writer_on_a_folder_fails_cleanly() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = folder(&tmp);
+    let first = new_writer(&dir);
+    first.write_array("a", &[1u8]).unwrap();
+    match IndexWriter::create(&dir, dump_info(), WriterOptions::default()) {
+        Err(IndexError::Locked { holder, .. }) => {
+            // Windows locks are mandatory: the holder's note cannot be read while locked.
+            if cfg!(windows) {
+                assert_eq!(holder, None);
+            } else {
+                let holder = holder.unwrap();
+                assert!(
+                    holder.contains(&format!("pid {}", std::process::id())),
+                    "{holder}"
+                );
+            }
+        }
+        other => panic!("expected Locked, got {other:?}"),
+    }
+    // The first writer is undisturbed.
+    assert!(dir.join("a.bin").exists());
+    first.finish(Stage::Graph, &()).unwrap();
+    // Released by finish: extending works now.
+    IndexWriter::extend(&dir, WriterOptions::default()).unwrap();
+}
+
+#[test]
+fn names_are_checked() {
+    let tmp = tempfile::tempdir().unwrap();
+    let w = new_writer(&folder(&tmp));
+    for bad in [
+        "",
+        "../x",
+        "a/b",
+        "A",
+        ".hidden",
+        "-x",
+        &"x".repeat(65),
+        "meta json",
+    ] {
+        assert!(
+            matches!(w.write_bytes(bad, b""), Err(IndexError::InvalidName { .. })),
+            "{bad:?}"
+        );
+    }
+    for good in ["offset", "graph.out.edges", "class_2", "x-y", "0"] {
+        w.write_bytes(good, b"").unwrap();
+    }
+    assert!(matches!(
+        w.array::<u8>("offset", 3),
+        Err(IndexError::NameTaken { .. })
+    ));
+    assert!(matches!(
+        w.array::<u64>("huge", u64::MAX / 4),
+        Err(IndexError::TooLarge { .. })
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn folders_and_files_are_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = folder(&tmp);
+    let w = new_writer(&dir);
+    w.write_bytes("blob", b"x").unwrap();
+    drop(w.array::<u32>("arr", 10).unwrap());
+    w.finish(Stage::Graph, &()).unwrap();
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&dir), 0o700);
+    assert_eq!(mode(dir.parent().unwrap()), 0o700);
+    for f in ["blob.bin", "arr.bin", META_FILE, LOCK_FILE, USED_FILE] {
+        assert_eq!(mode(&dir.join(f)), 0o600, "{f}");
+    }
+}
+
+/// Opening does not touch array files: one that cannot be read only fails when asked for.
+#[cfg(unix)]
+#[test]
+fn opening_maps_nothing() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = folder(&tmp);
+    let w = new_writer(&dir);
+    w.write_array("a", &[1u32, 2]).unwrap();
+    w.write_array("b", &[3u32]).unwrap();
+    w.finish(Stage::Graph, &()).unwrap();
+    let b = dir.join("b.bin");
+    std::fs::set_permissions(&b, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let idx = Index::open(&dir).unwrap();
+    assert_eq!(idx.array::<u32>("a").unwrap(), [1, 2]);
+    // Root can read anything; only check the failure where permissions apply.
+    if std::fs::File::open(&b).is_err() {
+        assert!(matches!(idx.array::<u32>("b"), Err(IndexError::Io { .. })));
+    }
+}

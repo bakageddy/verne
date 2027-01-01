@@ -1,16 +1,25 @@
 //! Storage layer: where bytes come from and where indexes live.
 //!
 //! Rules for this crate:
-//! - It is the only crate that may use `unsafe` (memory mapping, the core count on macOS and
-//!   Windows). Each use sits in its own small module behind `#[allow(unsafe_code)]` with a
-//!   `SAFETY` comment.
+//! - It is the only crate that may use `unsafe` (memory mapping, element/byte casts, the core
+//!   count and memory size on macOS and Windows). Each use sits in its own small module behind
+//!   `#[allow(unsafe_code)]` with a `SAFETY` comment.
+//! - Index folders (`index`) exist only off wasm32; the browser gets an OPFS store later.
 //! - Offsets and lengths are `u64` in every public signature (wasm32 is a target).
 //! - It must build for `wasm32-unknown-unknown` with no default features.
 
+pub mod config;
 pub mod cpu;
+mod element;
+mod fingerprint;
 pub mod hint;
 mod huge;
+#[cfg(not(target_family = "wasm"))]
+pub mod index;
+pub mod mem;
 mod source;
 
+pub use element::{Element, ElementType, as_bytes, as_bytes_mut, from_bytes, from_bytes_mut};
+pub use fingerprint::{EDGE_BYTES, Fingerprint, INDEX_FORMAT_VERSION, unix_nanos};
 pub use huge::{Backing, HugePageArray, Zeroable};
 pub use source::{DumpSource, FileSource, MemorySource, StoreError};
