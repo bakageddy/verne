@@ -56,6 +56,13 @@ pub(crate) fn show(ctx: &Context) -> anyhow::Result<()> {
     } else {
         "default"
     };
+    // Read by the desktop app only; shown here like the other keys.
+    let theme = c.theme.as_deref().unwrap_or("system");
+    let theme_from = if c.theme.is_some() {
+        "config file"
+    } else {
+        "default"
+    };
     match ctx.format {
         Format::Json => output::json(&json!({
             "format": "verne-config-show/1",
@@ -67,6 +74,8 @@ pub(crate) fn show(ctx: &Context) -> anyhow::Result<()> {
             "memory_budget_bytes": c.memory_budget.resolve(),
             "mmap": c.read_mode() == ReadMode::Mapped,
             "mmap_from": mmap_from,
+            "theme": theme,
+            "theme_from": theme_from,
         })),
         Format::Table => output::text(&output::fields(&[
             (
@@ -89,6 +98,7 @@ pub(crate) fn show(ctx: &Context) -> anyhow::Result<()> {
                 "mmap",
                 format!("{} ({mmap_from})", c.read_mode() == ReadMode::Mapped),
             ),
+            ("theme", format!("{theme} ({theme_from})")),
         ])),
     }
 }
