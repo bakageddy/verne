@@ -6,7 +6,8 @@ use std::io::{IsTerminal, Write};
 
 /// Prints one JSON value on stdout, followed by a newline.
 pub(crate) fn json(value: &serde_json::Value) -> anyhow::Result<()> {
-    let mut out = std::io::stdout().lock();
+    // Buffered: the serializer writes token by token, one system call each otherwise.
+    let mut out = std::io::BufWriter::new(std::io::stdout().lock());
     serde_json::to_writer_pretty(&mut out, value)?;
     writeln!(out)?;
     out.flush()?;
