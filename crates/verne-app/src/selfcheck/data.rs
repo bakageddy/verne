@@ -280,7 +280,7 @@ fn props_want(heap: &Heap) -> Result<Want, String> {
 
 /// The first of class `c`'s instances with two members or more (up to 10,000 looked at), and
 /// its member count.
-fn pick_map(heap: &Heap, c: u32) -> Option<(u32, u64)> {
+pub(super) fn pick_map(heap: &Heap, c: u32) -> Option<(u32, u64)> {
     heap.with(|q| {
         let set = ObjectSet::instances_of(q.index, &[c], false);
         set.iter().take(10_000).find_map(|id| {

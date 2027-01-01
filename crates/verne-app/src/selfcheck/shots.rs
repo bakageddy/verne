@@ -15,7 +15,9 @@ use super::{TAB_DOMINATORS, TAB_HISTOGRAM, TAB_LEAKS, TAB_OVERVIEW, TAB_THREADS}
 use crate::out;
 use crate::platform::Scripted;
 use crate::ui::main_view::MainView;
-use crate::ui::registry::{Arg, Takes, VIEWS, ViewKind, spec};
+use crate::ui::registry::{Arg, Group, Takes, VIEWS, ViewKind, spec};
+use crate::ui::views::strings::FindView;
+use crate::ui::views::summary::SummaryView;
 
 use crate::ui::object_panel::PanelTab;
 use crate::ui::shell::{Screen, Shell};
@@ -60,6 +62,21 @@ const STOPS: [&str; 20] = [
     "error-unreadable",
 ];
 
+/// Stops after the registry's views: a search's results, a collection's contents.
+const MORE: [&str; 3] = [
+    "find-strings-results",
+    "collections-map-collisions",
+    "panel-contents",
+];
+
+/// Stops with the run's baseline open (`VERNE_APP_SELFCHECK_BASELINE`, the pair's g1).
+const COMPARE: [&str; 4] = [
+    "compare-histogram",
+    "compare-histogram-by-package",
+    "compare-dominator-tree",
+    "compare-threads",
+];
+
 /// The wide window size of the "wide-" stops (the usual one is 1280 x 820).
 const WIDE: (f32, f32) = (1560., 960.);
 
@@ -87,12 +104,17 @@ fn stops() -> Vec<Stop> {
     for s in STOPS {
         v.push(Stop::Fixed(s));
         if s == "leak-report" {
+            // The comparison views have stops of their own, with a baseline open.
             v.extend(
                 VIEWS
                     .iter()
-                    .filter(|x| !SHOWN.contains(&x.kind))
+                    .filter(|x| !SHOWN.contains(&x.kind) && x.group != Some(Group::Comparison))
                     .map(|x| Stop::View(x.kind)),
             );
+            v.extend(MORE.map(Stop::Fixed));
+            if super::compare::baseline().is_some() {
+                v.extend(COMPARE.map(Stop::Fixed));
+            }
         }
     }
     v
@@ -261,6 +283,7 @@ impl SelfCheck {
         self.phase_start = std::time::Instant::now();
     }
 
+    #[allow(clippy::too_many_lines)] // one arm per stop
     fn enter(
         name: &str,
         shell: &mut Shell,
@@ -334,6 +357,74 @@ impl SelfCheck {
                 }
             }
             "panel-fields" => panel(main, PanelTab::Fields, cx),
+            "find-strings-results" => {
+                if let Some(m) = main {
+                    m.update(cx, |v, cx| {
+                        v.open_view(ViewKind::FindStrings, Arg::None, window, cx);
+                    });
+                    if let Some(f) = m
+                        .read(cx)
+                        .body_for::<FindView>(ViewKind::FindStrings, Arg::None)
+                    {
+                        f.update(cx, |f, cx| {
+                            f.input
+                                .update(cx, |i, cx| i.set_value("java\\.util", window, cx));
+                            f.search("java\\.util".into(), cx);
+                        });
+                    }
+                }
+            }
+            "collections-map-collisions" => {
+                if let Some(m) = main {
+                    m.update(cx, |v, cx| {
+                        v.open_view(ViewKind::Collections, Arg::None, window, cx);
+                    });
+                    if let Some(c) = m
+                        .read(cx)
+                        .body_for::<SummaryView>(ViewKind::Collections, Arg::None)
+                    {
+                        c.update(cx, |c, cx| c.set_mode(2, cx));
+                    }
+                }
+            }
+            "panel-contents" => {
+                if let Some(m) = main {
+                    let heap = m.read(cx).heap(cx);
+                    let class = heap
+                        .with(|q| {
+                            verne_engine::classes_named(q.index, "java.util.HashMap", false)
+                                .first()
+                                .copied()
+                        })
+                        .ok()
+                        .flatten();
+                    let map = class.and_then(|c| super::data::pick_map(&heap, c).map(|x| (c, x.0)));
+                    if let Some((c, id)) = map {
+                        m.update(cx, |v, cx| {
+                            v.open_view(ViewKind::Instances, Arg::Class(c), window, cx);
+                            v.panel.update(cx, |p, cx| {
+                                p.show(id, cx);
+                                p.set_tab(PanelTab::Contents, cx);
+                            });
+                        });
+                    }
+                }
+            }
+            "compare-histogram" => {
+                if let (Some(m), Some(b)) = (main, super::compare::baseline()) {
+                    m.update(cx, |v, cx| v.open_baseline(b, window, cx));
+                }
+            }
+            "compare-histogram-by-package" => {
+                if let Some(v) = main.and_then(|m| {
+                    m.read(cx)
+                        .body_for::<SummaryView>(ViewKind::HistogramDiff, Arg::None)
+                }) {
+                    v.update(cx, |v, cx| v.set_mode(1, cx));
+                }
+            }
+            "compare-dominator-tree" => tab(main, ViewKind::DominatorDiff, window, cx),
+            "compare-threads" => tab(main, ViewKind::ThreadDiff, window, cx),
             "threads" => tab(main, TAB_THREADS, window, cx),
             "leak-report" => tab(main, TAB_LEAKS, window, cx),
             "wide-histogram" => {
@@ -401,9 +492,37 @@ impl SelfCheck {
         main: Option<&gpui_kit::Entity<MainView>>,
         cx: &mut Context<Shell>,
     ) -> bool {
+        let summary_done = |kind: ViewKind, cx: &mut Context<Shell>| {
+            let t = main
+                .and_then(|m| m.read(cx).body_for::<SummaryView>(kind, Arg::None))
+                .and_then(|v| v.read(cx).table_entity().cloned());
+            match t {
+                Some(t) => {
+                    use crate::ui::body::AnyTable as _;
+                    t.expand_first(cx);
+                    true
+                }
+                None => false,
+            }
+        };
+        match name {
+            "compare-histogram" | "compare-histogram-by-package" => {
+                return main.is_some_and(|m| m.read(cx).comparing(cx))
+                    && summary_done(ViewKind::HistogramDiff, cx);
+            }
+            "compare-dominator-tree" => return summary_done(ViewKind::DominatorDiff, cx),
+            "compare-threads" => return summary_done(ViewKind::ThreadDiff, cx),
+            "collections-map-collisions" => return summary_done(ViewKind::Collections, cx),
+            _ => {}
+        }
         let mv = main.map(|m| m.read(cx));
         let full = mv.is_some_and(|m| m.heap(cx).has_full() && m.queries_pending(cx) == 0);
         match name {
+            "find-strings-results" => mv.is_some_and(|m| {
+                m.body_for::<FindView>(ViewKind::FindStrings, Arg::None)
+                    .is_some_and(|f| f.read(cx).table_entity().is_some())
+            }),
+            "panel-contents" => mv.is_some_and(|m| m.panel.read(cx).contents.is_some()),
             "start" => shell.open_button.get().is_some(),
             "start-with-recents" => {
                 shell.recents.is_some() && !shell.recent_rows.borrow().is_empty()
