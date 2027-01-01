@@ -422,8 +422,7 @@ impl SelfCheck {
         if step == 0 {
             m.update(cx, |v, cx| v.set_tab(ViewKind::Histogram, window, cx));
             // Largest shallow size first (the registry run sorted it by another column).
-            hv.update(cx, |v, cx| {
-                v.table.update(cx, |t, _| t.sort = Some((2, true)));
+            hv.update(cx, |v, _| {
                 v.query.sort = crate::sources::HistCol::Shallow;
                 v.query.descending = true;
             });

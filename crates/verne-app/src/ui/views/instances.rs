@@ -10,7 +10,7 @@ use gpui_kit::{
 
 use crate::adapter::Heap;
 use crate::format::{group_digits, seconds};
-use crate::objects::{InstCol, Instances};
+use crate::objects::Instances;
 use crate::platform;
 use crate::ui::body::{AnyBody, AnyTable, Body, BodyEvent, DumpState, forward_objects};
 use crate::ui::paged::PagedModel;
@@ -76,7 +76,7 @@ impl InstancesView {
     /// Lists the class's instances (or sorts `from` again) in the background.
     fn list(
         &mut self,
-        from: Option<(Arc<Instances>, InstCol, bool)>,
+        from: Option<(Arc<Instances>, usize, bool)>,
         anchor: Anchor,
         cx: &mut Context<Self>,
     ) {
@@ -110,12 +110,9 @@ impl InstancesView {
     }
 
     fn arrived(&mut self, list: Arc<Instances>, anchor: Anchor, cx: &mut Context<Self>) {
-        let (col, desc) = list.sort;
-        let sort = Some((col.index(), desc));
         let note = status(&list);
         if let Work::Done(t) = &self.table {
             t.update(cx, |t, cx| {
-                t.sort = sort;
                 t.status = note;
                 t.mutate(anchor, cx, |m, _| m.set_source(list));
             });
@@ -124,7 +121,6 @@ impl InstancesView {
         }
         let table = cx.new(|cx| {
             let mut t = VTable::new(PagedModel::new(list), cx);
-            t.sort = sort;
             t.status = note;
             t
         });
@@ -133,11 +129,7 @@ impl InstancesView {
             cx.subscribe(&table, |this, t, e: &TableEvent, cx| {
                 if let TableEvent::Sort { col, descending } = *e {
                     let list = t.read(cx).model.source().clone();
-                    this.list(
-                        Some((list, InstCol::from_index(col), descending)),
-                        Anchor::Top,
-                        cx,
-                    );
+                    this.list(Some((list, col, descending)), Anchor::Top, cx);
                 }
             }),
         ];

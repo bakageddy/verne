@@ -8,7 +8,7 @@
 //! full-stage data. Views still holding the old one keep working on the graph stage.
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use verne_engine::{Query, QueryError, Session};
 use verne_hprof::GcRootKind;
@@ -48,6 +48,9 @@ pub(crate) struct RunInfo {
 pub(crate) struct Heap {
     pub session: Arc<Session>,
     pub run: RunInfo,
+    /// Per class index, its rank by name (ties by index): computed once, when a name column
+    /// is first sorted.
+    ranks: OnceLock<Box<[u32]>>,
 }
 
 impl std::fmt::Debug for Heap {
@@ -80,7 +83,39 @@ impl Heap {
         Self {
             session: Arc::new(session),
             run,
+            ranks: OnceLock::new(),
         }
+    }
+
+    /// Per class index, its rank when the classes are ordered by name (ties by index): what
+    /// a name column sorts objects by (their class's rank, then their address), one compare
+    /// of integers per pair instead of one of strings. A class count of entries.
+    pub(crate) fn class_ranks(&self) -> &[u32] {
+        self.ranks.get_or_init(|| {
+            let Ok(v) = self.session.index() else {
+                return Box::default();
+            };
+            let n = u32::try_from(v.classes.len()).unwrap_or(u32::MAX);
+            let name = |c: u32| v.classes.get(c).map_or("", |c| c.name.as_str());
+            let mut order: Vec<u32> = (0..n).collect();
+            order.sort_unstable_by(|&a, &b| name(a).cmp(name(b)).then(a.cmp(&b)));
+            let mut ranks = vec![0u32; order.len()].into_boxed_slice();
+            for (rank, &c) in (0u32..).zip(&order) {
+                if let Some(r) = ranks.get_mut(c as usize) {
+                    *r = rank;
+                }
+            }
+            ranks
+        })
+    }
+
+    /// The name column's key of object `id`: its class's rank by name, then its address.
+    pub(crate) fn name_key(v: &verne_index::HeapView<'_>, ranks: &[u32], id: u32) -> (u32, u64) {
+        let rank = v
+            .class_of(id)
+            .and_then(|c| ranks.get(c as usize).copied())
+            .unwrap_or(u32::MAX);
+        (rank, v.address_of(id).unwrap_or(0))
     }
 
     /// Whether dominators, retained sizes and inbound references are there.

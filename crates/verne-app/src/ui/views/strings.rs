@@ -830,7 +830,6 @@ impl PropsView {
                         let table = cx.new(|cx| {
                             let mut t = VTable::new(PagedModel::new(src), cx);
                             t.status = status;
-                            t.sort = Some((0, false));
                             t
                         });
                         forward_objects(&table, cx).detach();

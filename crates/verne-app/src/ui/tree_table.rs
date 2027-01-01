@@ -16,7 +16,9 @@ use gpui_kit::{Context, SharedString};
 
 use crate::lazy_tree::{ChildList, Expanding, LazyTree, RowRef, Toggle};
 use crate::platform;
-use crate::ui::vtable::{Anchor, ColumnSpec, Row, RowKey, TableModel, Target, TreeInfo, VTable};
+use crate::ui::vtable::{
+    Anchor, ColumnSpec, Row, RowKey, SortKey, TableEvent, TableModel, Target, TreeInfo, VTable,
+};
 
 /// Children of a list looked at for rows to expand again after a sort.
 const REEXPAND_SCAN: u64 = 50_000;
@@ -50,8 +52,21 @@ pub(crate) trait TreeSource: Send + Sync + 'static {
     fn target(&self, _node: Self::Node) -> Option<Target> {
         None
     }
-    /// The same rows in another order (children sorted as they are read); `None` when the
-    /// order is fixed.
+    /// Whether column `col` sorts ([`TableModel::sortable`]).
+    fn sortable(&self, _col: usize) -> bool {
+        false
+    }
+    /// The order children are listed in ([`TableModel::sort_order`]).
+    fn sort_order(&self) -> Option<(usize, bool)> {
+        None
+    }
+    /// `node`'s key in column `col` ([`TableModel::sort_key`]).
+    fn sort_key(&self, _node: Self::Node, _col: usize) -> Option<SortKey> {
+        None
+    }
+    /// The same rows in another order (children sorted as they are read, each level, in the
+    /// background when the level is long: [`cost`](Self::cost) counts the sort); `None` when
+    /// the order is fixed.
     fn sorted_by(&self, _col: usize, _descending: bool) -> Option<Self>
     where
         Self: Sized,
@@ -78,6 +93,9 @@ pub(crate) struct TreeModel<S: TreeSource> {
     in_flight: HashSet<S::Node>,
     /// Bumped when the source is replaced: rows formatted for the old one are dropped.
     generation: u64,
+    /// Bumped when the tree is built again (a sort): child lists computed for the old one
+    /// are dropped.
+    epoch: u64,
     /// Background child computations not back yet.
     pub pending: usize,
     /// Nodes expanded before a sort: expanded again as their parents' lists arrive.
@@ -116,6 +134,7 @@ impl<S: TreeSource> TreeModel<S> {
             shown_rows: 0..0,
             in_flight: HashSet::new(),
             generation: 0,
+            epoch: 0,
             pending: 0,
             reexpand: HashSet::new(),
             reveal: None,
@@ -131,10 +150,11 @@ impl<S: TreeSource> TreeModel<S> {
             self.set_source(src);
             return;
         }
-        let generation = self.generation + 1;
+        let (generation, epoch) = (self.generation + 1, self.epoch + 1);
         let expanded: HashSet<S::Node> = self.tree.expanded_nodes().into_iter().collect();
         *self = Self::new(src);
         self.generation = generation;
+        self.epoch = epoch;
         self.reexpand = expanded;
         self.start(cx);
     }
@@ -179,15 +199,22 @@ impl<S: TreeSource> TreeModel<S> {
             return;
         }
         self.pending += 1;
+        cx.emit(TableEvent::Busy);
         let src = self.src.clone();
         let node = e.node;
+        let epoch = self.epoch;
         let work = platform::background(cx, move || src.children(node));
         cx.spawn(async move |this, cx| {
             let children = work.await;
             let _ = this.update(cx, |table, cx| {
+                // A list of the tree a sort replaced: its pending count went with it.
+                if table.model.epoch != epoch {
+                    return;
+                }
                 table.model.pending -= 1;
                 table.mutate(Anchor::Keep, cx, |m, cx| m.filled(&e, children, cx));
                 table.continue_reveal(cx);
+                cx.emit(TableEvent::Busy);
             });
         })
         .detach();
@@ -270,16 +297,34 @@ impl<S: TreeSource> TableModel for TreeModel<S> {
         self.expand(root, cx);
     }
 
+    fn sortable(&self, col: usize) -> bool {
+        self.src.sortable(col)
+    }
+
+    fn sort_order(&self) -> Option<(usize, bool)> {
+        self.src.sort_order()
+    }
+
+    fn sort_key(&self, row: u64, col: usize) -> Option<SortKey> {
+        self.src.sort_key(self.tree.row(row)?.node, col)
+    }
+
+    fn busy(&self) -> Option<SharedString> {
+        (self.pending > 0).then(|| "Listing the rows".into())
+    }
+
     fn sort_by(&mut self, col: usize, descending: bool, cx: &mut Context<VTable<Self>>) -> bool {
         let Some(src) = self.src.sorted_by(col, descending) else {
-            return false;
+            // A fixed order: nothing to do, and not the owner's either.
+            return true;
         };
         // A new tree: the levels read so far are in the old order. The rows expanded before
         // open again as their parents' lists arrive.
-        let generation = self.generation + 1;
+        let (generation, epoch) = (self.generation + 1, self.epoch + 1);
         let expanded: HashSet<S::Node> = self.tree.expanded_nodes().into_iter().collect();
         *self = Self::new(Arc::new(src));
         self.generation = generation;
+        self.epoch = epoch;
         self.reexpand = expanded;
         self.start(cx);
         true

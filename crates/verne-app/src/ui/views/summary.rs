@@ -278,7 +278,7 @@ impl SummaryView {
             shown.instead = b.instead;
             shown.table.update(cx, |t, cx| {
                 t.status = status;
-                let records = match t.sort {
+                let records = match t.sort() {
                     Some((col, desc)) => b.records.sorted_by(col, desc).unwrap_or(b.records),
                     None => b.records,
                 };

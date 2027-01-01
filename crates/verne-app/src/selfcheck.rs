@@ -1396,7 +1396,7 @@ impl SelfCheck {
                 let tb = hist.read(cx);
                 let src = tb.model.source();
                 let count = src.row_count();
-                let desc = tb.sort == Some((1, true));
+                let desc = tb.sort() == Some((1, true));
                 let mut sorted = true;
                 let mut prev = None;
                 for r in 0..count {
@@ -1411,7 +1411,7 @@ impl SelfCheck {
                 } else {
                     "histogram_sort_objects_ascending"
                 };
-                self.check(name, sorted, format!("{count} rows, sort {:?}", tb.sort));
+                self.check(name, sorted, format!("{count} rows, sort {:?}", tb.sort()));
                 if desc {
                     hist.update(cx, |tb, cx| tb.header_click(1, cx));
                     self.n = 1;

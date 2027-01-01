@@ -22,7 +22,7 @@ use crate::sources::Window;
 use crate::ui::paged::RowSource;
 use crate::ui::style::Kind;
 use crate::ui::tree_table::TreeSource;
-use crate::ui::vtable::{ColumnSpec, Row, TableModel, Target, VTable};
+use crate::ui::vtable::{ColumnSpec, Row, SortKey, TableModel, Target, VTable};
 
 /// Characters of a string shown in a row that names an object.
 pub(crate) const ROW_STRING_CHARS: usize = 80;
@@ -673,40 +673,6 @@ impl TreeSource for PathTree {
 
 // ---- instances ----
 
-/// Instance list columns.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum InstCol {
-    Object,
-    Shallow,
-    Retained,
-}
-
-impl InstCol {
-    pub(crate) fn from_index(col: usize) -> Self {
-        match col {
-            0 => Self::Object,
-            1 => Self::Shallow,
-            _ => Self::Retained,
-        }
-    }
-
-    pub(crate) fn index(self) -> usize {
-        match self {
-            Self::Object => 0,
-            Self::Shallow => 1,
-            Self::Retained => 2,
-        }
-    }
-
-    fn order(self) -> InstanceOrder {
-        match self {
-            Self::Object => InstanceOrder::Id,
-            Self::Shallow => InstanceOrder::Shallow,
-            Self::Retained => InstanceOrder::Retained,
-        }
-    }
-}
-
 /// The objects of one class in display order: one `u32` per instance, the one allocation the
 /// view needs (its sort order). With the full stage, reachable objects, largest retained first
 /// (as `verne instances`); with the graph stage, every object, largest shallow first. Built on
@@ -715,7 +681,8 @@ pub(crate) struct Instances {
     heap: Arc<Heap>,
     pub class: u32,
     pub ids: Vec<u32>,
-    pub sort: (InstCol, bool),
+    /// The column the ids are ordered by, and whether largest first.
+    pub sort: (usize, bool),
     /// Whether the list has the full stage's view (reachable objects, retained sizes).
     pub full: bool,
     /// Seconds the scan and the sort took.
@@ -723,35 +690,78 @@ pub(crate) struct Instances {
     base: u64,
 }
 
+/// Sorts objects by column `col` of an object list (name, shallow, retained, share of
+/// retained), ties by id: the name by class rank then address, in parallel when long.
+pub(crate) fn sort_objects(heap: &Heap, ids: &mut [u32], col: usize, descending: bool) {
+    use rayon::slice::ParallelSliceMut as _;
+    let Ok(v) = heap.session.index() else {
+        return;
+    };
+    let par = ids.len() >= PAR_SORT;
+    match col {
+        0 => {
+            let ranks = heap.class_ranks();
+            let key = |id: u32| (Heap::name_key(&v, ranks, id), id);
+            match (par, descending) {
+                (true, false) => ids.par_sort_unstable_by_key(|&id| key(id)),
+                (true, true) => ids.par_sort_unstable_by_key(|&id| std::cmp::Reverse(key(id))),
+                (false, false) => ids.sort_unstable_by_key(|&id| key(id)),
+                (false, true) => ids.sort_unstable_by_key(|&id| std::cmp::Reverse(key(id))),
+            }
+        }
+        _ => {
+            let order = if col == 1 {
+                InstanceOrder::Shallow
+            } else {
+                InstanceOrder::Retained
+            };
+            sort_instances(&v, ids, order, descending);
+        }
+    }
+}
+
+/// Lists at least this long are sorted on several threads.
+const PAR_SORT: usize = 1 << 15;
+
+/// The key of object `id` in column `col` of an object list (name, shallow, retained, share).
+pub(crate) fn object_key(heap: &Heap, id: u32, col: usize) -> Option<SortKey> {
+    let v = heap.session.index().ok()?;
+    Some(match col {
+        0 => {
+            let (r, a) = Heap::name_key(&v, heap.class_ranks(), id);
+            SortKey::Name(r, a)
+        }
+        1 => SortKey::Num(i128::from(v.shallow_of(id).unwrap_or(0))),
+        _ => SortKey::Num(i128::from(
+            v.full
+                .as_ref()
+                .and_then(|f| f.retained.get(id as usize).copied())
+                .unwrap_or(0),
+        )),
+    })
+}
+
 impl Instances {
     /// Scans the heap for `class`'s objects.
     pub(crate) fn build(heap: Arc<Heap>, class: u32) -> Self {
-        let full = heap.has_full();
-        let sort = if full {
-            (InstCol::Retained, true)
+        let sort = if heap.has_full() {
+            (2, true)
         } else {
-            (InstCol::Shallow, true)
+            (1, true)
         };
         Self::build_sorted(heap, class, sort)
     }
 
-    /// Scans the heap for `class`'s objects in the order `sort`.
-    pub(crate) fn build_sorted(heap: Arc<Heap>, class: u32, sort: (InstCol, bool)) -> Self {
+    /// Scans the heap for `class`'s objects in the order `sort` (column, descending).
+    pub(crate) fn build_sorted(heap: Arc<Heap>, class: u32, sort: (usize, bool)) -> Self {
         let t = std::time::Instant::now();
         let full = heap.has_full();
-        let sort = if full || sort.0 != InstCol::Retained {
-            sort
-        } else {
-            (InstCol::Shallow, true)
-        };
-        let ids = heap.session.index().map_or_else(
-            |_| Vec::new(),
-            |v| {
-                let mut ids = instances_of(&v, class, full);
-                sort_instances(&v, &mut ids, sort.0.order(), sort.1);
-                ids
-            },
-        );
+        let sort = if full || sort.0 < 2 { sort } else { (1, true) };
+        let mut ids = heap
+            .session
+            .index()
+            .map_or_else(|_| Vec::new(), |v| instances_of(&v, class, full));
+        sort_objects(&heap, &mut ids, sort.0, sort.1);
         let base = heap.reachable_bytes();
         Self {
             heap,
@@ -766,12 +776,10 @@ impl Instances {
 
     /// The same instances in another order: a copy of the ids, sorted (the current list stays
     /// on screen, and its pages in flight, until the new one replaces it). No rescan.
-    pub(crate) fn sorted(&self, col: InstCol, descending: bool) -> Self {
+    pub(crate) fn sorted(&self, col: usize, descending: bool) -> Self {
         let t = std::time::Instant::now();
         let mut ids = self.ids.clone();
-        if let Ok(v) = self.heap.session.index() {
-            sort_instances(&v, &mut ids, col.order(), descending);
-        }
+        sort_objects(&self.heap, &mut ids, col, descending);
         Self {
             heap: self.heap.clone(),
             class: self.class,
@@ -827,6 +835,24 @@ impl RowSource for Instances {
             object: id,
             class: Some(self.class),
         })
+    }
+
+    /// Every column; the retained ones with the full stage.
+    fn sortable(&self, col: usize) -> bool {
+        col < 2 || (col < 4 && self.full)
+    }
+
+    fn sort_order(&self) -> Option<(usize, bool)> {
+        Some(self.sort)
+    }
+
+    fn sort_key(&self, row: u64, col: usize) -> Option<SortKey> {
+        object_key(&self.heap, *self.ids.get(usize::try_from(row).ok()?)?, col)
+    }
+
+    /// The view sorts (it keeps the list while the sorted copy is made).
+    fn owner_sorts(&self) -> bool {
+        true
     }
 }
 

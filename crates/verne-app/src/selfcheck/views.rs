@@ -21,7 +21,7 @@ use crate::inspector::{Fields, RowKind};
 use super::{Phase, SelfCheck, key, round3};
 use super::{TAB_DOMINATORS, TAB_HISTOGRAM, TAB_INSTANCES, TAB_THREADS};
 use crate::adapter::Heap;
-use crate::objects::{InstCol, dominators_of};
+use crate::objects::{dominators_of, object_key};
 use crate::platform::Scripted;
 use crate::ui::main_view::MainView;
 use crate::ui::paged::RowSource as _;
@@ -156,7 +156,6 @@ fn by_count(m: &Entity<MainView>, cx: &mut Context<Shell>) {
         return;
     };
     h.update(cx, |v, cx| {
-        v.table.update(cx, |t, _| t.sort = Some((1, true)));
         v.query.sort = crate::sources::HistCol::Objects;
         v.query.descending = true;
         v.requery(crate::ui::vtable::Anchor::Top, cx);
@@ -187,12 +186,8 @@ fn hist_sorted(t: &HistTable, col: usize, desc: bool) -> (bool, u64) {
     (ok, n)
 }
 
-fn inst_sorted(heap: &Heap, ids: &[u32], col: InstCol, desc: bool) -> bool {
-    let key = |id: u32| match col {
-        InstCol::Object => u64::from(id),
-        InstCol::Shallow => heap.shallow(id),
-        InstCol::Retained => heap.retained(id),
-    };
+fn inst_sorted(heap: &Heap, ids: &[u32], col: usize, desc: bool) -> bool {
+    let key = |id: u32| object_key(heap, id, col);
     ids.windows(2).all(|w| {
         let (a, b) = (key(w[0]), key(w[1]));
         if desc { a >= b } else { a <= b }
@@ -495,7 +490,7 @@ impl SelfCheck {
             }
             _ => {
                 let t = h.read(cx);
-                let Some((c, d)) = t.sort else { return };
+                let Some((c, d)) = t.sort() else { return };
                 let (ok, n) = hist_sorted(t, c, d);
                 let name = format!(
                     "histogram_sort_col{c}_{}",
@@ -586,14 +581,14 @@ impl SelfCheck {
         match self.vs.step {
             0 => {
                 m.update(cx, |v, cx| v.set_tab(TAB_HISTOGRAM, window, cx));
-                if h.read(cx).sort != Some((1, true)) {
+                if h.read(cx).sort() != Some((1, true)) {
                     by_count(m, cx);
                 }
                 self.step_to(1);
             }
             1 => {
                 let t = h.read(cx);
-                if m.read(cx).queries_pending(cx) > 0 || t.sort != Some((1, true)) {
+                if m.read(cx).queries_pending(cx) > 0 || t.sort() != Some((1, true)) {
                     let _ = self.timed_out("list_instances");
                     return;
                 }
@@ -631,7 +626,7 @@ impl SelfCheck {
                 self.check("instances_are_of_the_class", all_of_class, String::new());
                 self.check(
                     "instances_largest_retained_first",
-                    inst_sorted(&heap, &list.ids, InstCol::Retained, true),
+                    inst_sorted(&heap, &list.ids, 2, true),
                     String::new(),
                 );
                 self.check(
@@ -656,10 +651,9 @@ impl SelfCheck {
                     return;
                 };
                 let (col, _) = self.vs.sort;
-                let want = t.read(cx).sort;
+                let want = t.read(cx).sort();
                 let list = t.read(cx).model.source().clone();
-                let c = InstCol::from_index(col);
-                let applied = want.is_some_and(|(_, d)| list.sort == (c, d));
+                let applied = want.is_some_and(|(c, d)| list.sort == (c, d) && c == col);
                 if m.read(cx).instances_pending(cx) || !applied {
                     let _ = self.timed_out("instances_sort");
                     return;
@@ -670,7 +664,7 @@ impl SelfCheck {
                         "instances_sort_col{col}_{}",
                         if d { "descending" } else { "ascending" }
                     ),
-                    inst_sorted(&heap, &list.ids, c, d)
+                    inst_sorted(&heap, &list.ids, col, d)
                         && list.ids.len() as u64 == heap.instances(list.class),
                     format!("{} rows in {:.3} s", list.ids.len(), list.seconds),
                 );
