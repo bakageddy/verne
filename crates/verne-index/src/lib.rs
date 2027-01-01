@@ -9,7 +9,7 @@
 //! The front end ([`build_raw_graph`]) runs: stage 0 [`scan`] (done by the caller), unit
 //! planning ([`plan_units`]), [`pass1`], the [`AddressIndex`], the [`ClassTable`], [`Roots`] and
 //! [`pass2`], which yields the [`RawGraph`]. [`build_index`] runs the front end and the graph
-//! kernels together and returns the [`HeapIndex`] in final ids.
+//! kernels together and returns the [`HeapIndex`] (object ids = raw ids).
 
 mod address;
 mod classes;
@@ -31,7 +31,7 @@ pub use address::{AddressBitmap, AddressIndex, CHUNK_SHIFT, ClassAddressMap};
 pub use classes::{ClassInfo, ClassTable, display_name, primitive_array_name};
 pub use error::IndexError;
 pub use front::{FrontEnd, FrontOptions, StageTimes, build_raw_graph};
-pub use index::{FinalGraph, HeapIndex, IndexOptions, StageTime, UnreachableClass, build_index};
+pub use index::{Graph, HeapIndex, IndexOptions, StageTime, UnreachableClass, build_index};
 pub use pass1::{
     ClassDumpRecord, DEFAULT_FINE_UNIT, HeapLayout, Pass1, Pass1Options, RawRoot, StaticValue,
     SubRecordCounts, pass1,

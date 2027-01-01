@@ -133,31 +133,6 @@ fn run_sequential<W, T>(
     Ok(state)
 }
 
-/// Elements per task in [`fill_with`].
-#[cfg(feature = "parallel")]
-const FILL_CHUNK: usize = 1 << 16;
-
-/// Sets `out[i] = f(i)` for every index, in parallel chunks on the current rayon pool
-/// (sequentially without the `parallel` feature).
-pub(crate) fn fill_with<T: Send>(out: &mut [T], f: impl Fn(usize) -> T + Sync) {
-    #[cfg(feature = "parallel")]
-    {
-        use rayon::prelude::*;
-        out.par_chunks_mut(FILL_CHUNK)
-            .enumerate()
-            .for_each(|(c, chunk)| {
-                let base = c * FILL_CHUNK;
-                for (k, x) in chunk.iter_mut().enumerate() {
-                    *x = f(base + k);
-                }
-            });
-    }
-    #[cfg(not(feature = "parallel"))]
-    for (i, x) in out.iter_mut().enumerate() {
-        *x = f(i);
-    }
-}
-
 /// Runs `f` on a pool of `threads` workers (`0` = rayon's global pool, one per core), so that
 /// the rayon-parallel code inside it uses that many threads. Without the `parallel` feature it
 /// just calls `f`.

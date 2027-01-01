@@ -1602,11 +1602,12 @@ fn index_of(data: &[u8], threads: usize) -> (FrontEnd, HeapIndex) {
     (fe, hi)
 }
 
-/// Checks every column of `hi` against the raw graph of `fe` with the naive dominator
+/// Checks every array of `hi` against the raw graph of `fe` with the naive dominator
 /// definition.
+#[allow(clippy::many_single_char_names)]
 fn check_index(fe: &FrontEnd, hi: &HeapIndex) {
     use verne_graph::reference::idom_naive;
-    use verne_graph::{Csr, NONE, Offsets};
+    use verne_graph::{Csr, NONE, Offsets, VIRTUAL_ROOT};
 
     let g = &fe.graph;
     let offsets = Offsets::<Vec<u32>, Vec<u64>>::from_degrees(g.degree()).unwrap();
@@ -1616,9 +1617,10 @@ fn check_index(fe: &FrontEnd, hi: &HeapIndex) {
     let n = idom.len();
     let nodes = u32::try_from(n).unwrap();
     let reached: Vec<u32> = (0..nodes).filter(|&i| idom[i as usize].is_some()).collect();
-    assert_eq!(hi.objects as usize, reached.len());
-    assert_eq!(hi.raw_objects, g.node_count());
-    assert_eq!(hi.raw_edges, g.edge_count());
+    assert_eq!(hi.objects, nodes);
+    assert_eq!(hi.reachable as usize, reached.len());
+    assert_eq!(hi.outbound.edge_count(), g.edge_count());
+    assert_eq!(&*hi.shallow, g.shallow());
 
     // Naive retained sizes and counts: every node adds itself to all its dominators.
     let mut ret = vec![0u64; n];
@@ -1636,49 +1638,57 @@ fn check_index(fe: &FrontEnd, hi: &HeapIndex) {
         }
     }
 
-    let mut seen = vec![false; hi.objects as usize];
-    for raw in 0..nodes {
-        let f = hi.raw_to_final[raw as usize];
-        let Some(dom) = idom[raw as usize] else {
-            assert_eq!(f, NONE, "raw {raw} is unreachable");
+    for id in 0..nodes {
+        let i = id as usize;
+        assert_eq!(hi.outbound.of(id), g.outbound_slow(id));
+        assert_eq!(hi.class_of(id), g.outbound_slow(id).first().copied());
+        assert_eq!(hi.address_of(id), fe.index.address(id));
+        assert_eq!(hi.shallow_of(id), g.shallow_of(id));
+        let Some(dom) = idom[i] else {
+            assert_eq!(hi.idom[i], NONE, "{id} is unreachable");
+            assert_eq!(hi.dom_pos[i], NONE);
+            assert_eq!(hi.retained_set(id), &[] as &[u32]);
+            assert!(!hi.is_reachable(id));
             continue;
         };
-        assert!(!seen[f as usize]);
-        seen[f as usize] = true;
-        let fi = f as usize;
-        let want_dom = if dom == NONE {
-            NONE
-        } else {
-            hi.raw_to_final[dom as usize]
-        };
-        assert_eq!(hi.dominator[fi], want_dom, "dominator of raw {raw}");
-        assert_eq!(hi.retained[fi], ret[raw as usize], "retained of raw {raw}");
-        assert_eq!(hi.subtree[fi], cnt[raw as usize], "subtree of raw {raw}");
-        assert_eq!(hi.shallow_of(f), g.shallow_of(raw));
-        assert_eq!(hi.address[fi], fe.index.address(raw).unwrap());
-        assert_eq!(hi.class[fi], g.outbound_slow(raw)[0]);
-        // Final outbound list = raw list mapped.
-        let want: Vec<u32> = g
-            .outbound_slow(raw)
+        let want = if dom == NONE { VIRTUAL_ROOT } else { dom };
+        assert_eq!(hi.idom[i], want, "idom of {id}");
+        assert_eq!(hi.retained[i], ret[i], "retained of {id}");
+        assert_eq!(hi.subtree[i], cnt[i], "subtree of {id}");
+        assert_eq!(hi.dom_order[hi.dom_pos[i] as usize], id);
+        // The retained set is exactly the nodes with `id` on their dominator chain.
+        let mut set: Vec<u32> = hi.retained_set(id).to_vec();
+        set.sort_unstable();
+        let want_set: Vec<u32> = reached
             .iter()
-            .map(|&t| hi.raw_to_final[t as usize])
+            .copied()
+            .filter(|&w| {
+                let mut d = w;
+                loop {
+                    if d == id {
+                        return true;
+                    }
+                    match idom[d as usize] {
+                        Some(x) if x != NONE => d = x,
+                        _ => return false,
+                    }
+                }
+            })
             .collect();
-        assert_eq!(hi.outbound.of(f), want.as_slice());
-        // Retained set is the id range.
-        if dom != NONE {
-            let d = want_dom;
-            assert!(d < f && f < d + hi.subtree[d as usize]);
-        }
+        assert_eq!(set, want_set, "retained set of {id}");
+        // Inbound: reachable sources, ascending.
+        let mut want_in: Vec<u32> = reached
+            .iter()
+            .flat_map(|&u| {
+                g.outbound_slow(u)
+                    .iter()
+                    .filter(move |&&t| t == id)
+                    .map(move |_| u)
+            })
+            .collect();
+        want_in.sort_unstable();
+        assert_eq!(hi.inbound.of(id), want_in.as_slice(), "inbound of {id}");
     }
-    // Inbound is the transpose.
-    let mut edges_in = 0u64;
-    for v in 0..hi.objects {
-        for &u in hi.inbound.of(v) {
-            assert!(hi.outbound.of(u).contains(&v));
-            edges_in += 1;
-        }
-    }
-    assert_eq!(edges_in, hi.outbound.edge_count());
 
     // Unreachable summary.
     let unreached: Vec<u32> = (0..nodes).filter(|&i| idom[i as usize].is_none()).collect();
@@ -1691,30 +1701,20 @@ fn check_index(fe: &FrontEnd, hi: &HeapIndex) {
     );
     let reachable: u64 = reached.iter().map(|&i| g.shallow_of(i).unwrap()).sum();
     assert_eq!(hi.reachable_bytes, reachable);
-    let top: u64 = (0..hi.objects)
-        .filter(|&v| hi.dominator[v as usize] == NONE)
+    let top: u64 = (0..nodes)
+        .filter(|&v| hi.idom[v as usize] == VIRTUAL_ROOT)
         .map(|v| hi.retained[v as usize])
         .sum();
     assert_eq!(top, reachable);
-
-    // Roots in final ids.
-    for (a, b) in fe.roots.entries.iter().zip(&hi.roots) {
-        assert_eq!(hi.raw_to_final[a.object as usize], b.object);
-        assert_eq!(a.kind, b.kind);
-    }
-    for (a, b) in fe.roots.thread_locals.iter().zip(&hi.thread_locals) {
-        assert_eq!(hi.raw_to_final[a.thread as usize], b.thread);
-        assert_eq!(hi.raw_to_final[a.object as usize], b.object);
-    }
+    assert_eq!(hi.roots.entries, fe.roots.entries);
 }
 
 fn assert_same_index(a: &HeapIndex, b: &HeapIndex) {
-    assert_eq!(&*a.address, &*b.address);
-    assert_eq!(&*a.class, &*b.class);
-    assert_eq!(&*a.shallow, &*b.shallow);
+    assert_eq!(&*a.idom, &*b.idom);
     assert_eq!(&*a.retained, &*b.retained);
-    assert_eq!(&*a.dominator, &*b.dominator);
     assert_eq!(&*a.subtree, &*b.subtree);
+    assert_eq!(&*a.dom_pos, &*b.dom_pos);
+    assert_eq!(&*a.dom_order, &*b.dom_order);
     assert_eq!(&*a.outbound.targets, &*b.outbound.targets);
     assert_eq!(&*a.inbound.targets, &*b.inbound.targets);
     assert_eq!(a.unreachable, b.unreachable);
@@ -1762,8 +1762,8 @@ fn full_pipeline_adds_the_size_of_huge_objects_to_their_dominators() {
     let (fe, hi) = index_of(&data, 1);
     assert_eq!(fe.graph.shallow_overflow.len(), 1);
     check_index(&fe, &hi);
-    let holder = hi.raw_to_final[id_of(&fe, 0x2_0000) as usize];
-    let big = hi.raw_to_final[id_of(&fe, 0x3_0000) as usize];
+    let holder = id_of(&fe, 0x2_0000);
+    let big = id_of(&fe, 0x3_0000);
     let big_size = hi.shallow_of(big).unwrap();
     assert!(big_size > u64::from(u32::MAX));
     assert_eq!(

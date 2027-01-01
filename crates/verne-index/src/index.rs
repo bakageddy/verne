@@ -1,30 +1,31 @@
 //! The whole indexing pipeline in memory: dump → raw graph ([`build_raw_graph`]) → DFS,
-//! dominators, retained sizes and final ids (`verne-graph`) → per-object columns in final ids.
+//! dominators, retained sizes and the dominator-tree order ([`verne_graph::dominance`]).
 //!
-//! Each array is freed as soon as the next stage has consumed it: the raw out-degrees once the
-//! offsets exist, the raw shallow sizes once they are permuted, the raw graph once the final
-//! outbound graph is written.
+//! Object ids are the raw ids of the front end (class objects first, then instances and arrays
+//! in file order, then the synthetic system class loader) and never change: the raw outbound
+//! graph and shallow sizes are the final ones, and the dominator stage only adds arrays indexed
+//! by the same ids. The dominator-tree order is a side permutation (`dom_pos`, `dom_order`):
+//! the objects retained by `v` are `dom_order[dom_pos[v]..dom_pos[v] + subtree[v]]`.
 //!
-//! Final ids are `verne-graph`'s: dominator-tree preorder over the reachable objects, children
-//! by retained size descending, so the objects retained by `v` are `v..v + subtree[v]`.
-//! Unreachable objects get no final id; they are summarised per class
-//! ([`HeapIndex::unreachable`]).
+//! Every large array exists once. The front end's arrays move into the index; the kernels
+//! borrow them; the only array consumed is the out-degree list, freed once the offsets exist.
 
 use std::collections::BTreeMap;
 use std::time::Instant;
 
-use verne_graph::pipeline::{self, Input, OwnedOffsets, Renumbered};
-use verne_graph::{Csr, GraphError, NONE, Tuning};
+use verne_graph::dominance::{Dominance, DominanceStage, dominance};
+use verne_graph::pipeline::OwnedOffsets;
+use verne_graph::{Csr, GraphError, NONE, Offsets, Tuning, VIRTUAL_ROOT, base_len, build_offsets};
 use verne_store::{Backing, DumpSource, HugePageArray};
 
 use crate::address::AddressIndex;
 use crate::classes::ClassTable;
 use crate::error::IndexError;
 use crate::front::{FrontEnd, FrontOptions, build_raw_graph};
-use crate::par::{fill_with, with_pool};
+use crate::par::with_pool;
 use crate::pass1::{HeapLayout, SubRecordCounts};
-use crate::pass2::{Pass2Stats, RawGraphParts, SHALLOW_OVERFLOW};
-use crate::roots::{GcRootEntry, ThreadLocal};
+use crate::pass2::{ClassHistogram, Pass2Stats, RawGraphParts, SHALLOW_OVERFLOW};
+use crate::roots::Roots;
 use crate::scan::Scan;
 use crate::walk::Unit;
 
@@ -34,7 +35,7 @@ pub struct IndexOptions {
     /// Front-end options. `front.threads` also sizes the kernels' pool (`0` = one per core).
     pub front: FrontOptions,
     /// Backing of the arrays the sequential kernels access at random (see
-    /// `verne_graph::pipeline::run`).
+    /// [`verne_graph::dominance::dominance`]).
     pub backing: Backing,
     pub tuning: Tuning,
 }
@@ -49,15 +50,15 @@ impl Default for IndexOptions {
     }
 }
 
-/// A graph in final ids, in CSR form.
+/// A graph over object ids, in CSR form.
 #[derive(Debug)]
-pub struct FinalGraph {
+pub struct Graph {
     pub offsets: OwnedOffsets,
     /// Concatenated adjacency lists (targets for the outbound graph, sources for the inbound).
     pub targets: HugePageArray<u32>,
 }
 
-impl FinalGraph {
+impl Graph {
     /// The graph as a borrowed CSR.
     pub fn csr(&self) -> Result<Csr<'_>, GraphError> {
         Csr::new(self.offsets.view(), &self.targets)
@@ -68,10 +69,13 @@ impl FinalGraph {
         self.offsets.num_edges()
     }
 
-    /// The adjacency list of final id `v`.
-    pub fn of(&self, v: u32) -> &[u32] {
+    /// The adjacency list of `id`.
+    pub fn of(&self, id: u32) -> &[u32] {
+        if id as usize >= self.offsets.num_nodes() {
+            return &[];
+        }
         self.targets
-            .get(self.offsets.view().urange(v))
+            .get(self.offsets.view().urange(id))
             .unwrap_or_default()
     }
 }
@@ -92,49 +96,52 @@ pub struct StageTime {
     pub seconds: f64,
 }
 
-/// Everything the later stages persist, in final ids (`0..objects`).
+/// Everything the later stages persist. Arrays are indexed by object id (`0..objects`) unless
+/// stated.
 #[derive(Debug)]
 pub struct HeapIndex {
-    /// Reachable objects: the number of final ids.
+    /// Object ids: every object of the dump, reachable or not, plus the synthetic loader.
     pub objects: u32,
-    /// Per final id: the object's address (0 for the synthetic system class loader).
-    pub address: HugePageArray<u64>,
-    /// Per final id: class index ([`ClassTable`]); class objects have `java.lang.Class`.
-    pub class: HugePageArray<u32>,
-    /// Per final id: shallow size in bytes ([`SHALLOW_OVERFLOW`] → `shallow_overflow`).
+    /// Objects reachable from the GC roots.
+    pub reachable: u32,
+    /// Outbound references in field order; the first edge of every object is its class.
+    pub outbound: Graph,
+    /// Shallow size in bytes ([`SHALLOW_OVERFLOW`] → `shallow_overflow`).
     pub shallow: HugePageArray<u32>,
-    /// `(final id, size)` of reachable objects of 4 GiB or more, ascending ids.
+    /// `(id, size)` of objects of 4 GiB or more, ascending ids.
     pub shallow_overflow: Vec<(u32, u64)>,
-    /// Per final id: retained bytes.
+    /// Immediate dominator: an object id, [`VIRTUAL_ROOT`] (dominated only by the virtual
+    /// root) or [`NONE`] (unreachable).
+    pub idom: HugePageArray<u32>,
+    /// Retained bytes (0 when unreachable).
     pub retained: HugePageArray<u64>,
-    /// Per final id: immediate dominator's final id, or [`NONE`] when it is the virtual root.
-    pub dominator: HugePageArray<u32>,
-    /// Per final id: number of objects it retains (itself included).
+    /// Objects retained, itself included (0 when unreachable).
     pub subtree: HugePageArray<u32>,
-    /// Outbound references in final ids, each list in field order (the class first).
-    pub outbound: FinalGraph,
-    /// Inbound references in final ids, each list ascending.
-    pub inbound: FinalGraph,
-    /// Per raw id ([`AddressIndex::raw_id`]): final id, or [`NONE`] when unreachable.
-    pub raw_to_final: HugePageArray<u32>,
+    /// Position in dominator-tree preorder (children by retained size descending, then id
+    /// ascending), [`NONE`] when unreachable.
+    pub dom_pos: HugePageArray<u32>,
+    /// Per position (`reachable` entries): object id.
+    pub dom_order: HugePageArray<u32>,
+    /// Inbound references: each list ascending by source, reachable sources only.
+    pub inbound: Graph,
     /// Unreachable objects per class, most shallow bytes first.
     pub unreachable: Vec<UnreachableClass>,
     pub unreachable_objects: u64,
     pub unreachable_bytes: u64,
     /// Shallow bytes of all reachable objects (= retained size of the virtual root).
     pub reachable_bytes: u64,
-    /// GC roots (`object` is a final id), in file order.
-    pub roots: Vec<GcRootEntry>,
-    /// Thread-scoped roots turned into thread edges (`thread` and `object` are final ids).
-    pub thread_locals: Vec<ThreadLocal>,
-    /// Raw objects and raw edges (before reachability).
-    pub raw_objects: u64,
-    pub raw_edges: u64,
+    /// GC roots and thread-local roots (object ids).
+    pub roots: Roots,
     pub classes: ClassTable,
     pub address_index: AddressIndex,
     pub layout: HeapLayout,
     pub counts: SubRecordCounts,
     pub pass2: Pass2Stats,
+    /// Objects and shallow bytes per class over all objects, unreachable ones included.
+    pub histogram: ClassHistogram,
+    /// `(class index, references)`: unresolved references by holder class (see
+    /// [`crate::RawGraph::unresolved_by_class`]).
+    pub unresolved_by_class: Vec<(u32, u64)>,
     /// The units of the heap bodies and their object counts (to find an object in the file).
     pub units: Vec<Unit>,
     pub unit_objects: Vec<u32>,
@@ -145,23 +152,52 @@ pub struct HeapIndex {
 }
 
 impl HeapIndex {
-    /// Shallow size of final id `v`.
-    pub fn shallow_of(&self, v: u32) -> Option<u64> {
-        let s = *self.shallow.get(v as usize)?;
-        if s != SHALLOW_OVERFLOW {
-            return Some(u64::from(s));
+    /// Shallow size of `id`.
+    pub fn shallow_of(&self, id: u32) -> Option<u64> {
+        shallow_size(&self.shallow, &self.shallow_overflow, id)
+    }
+
+    /// Class index of `id` (its first outbound edge; `java.lang.Class` for class objects).
+    pub fn class_of(&self, id: u32) -> Option<u32> {
+        self.outbound.of(id).first().copied()
+    }
+
+    /// Address of `id` (0 for the synthetic system class loader).
+    pub fn address_of(&self, id: u32) -> Option<u64> {
+        self.address_index.address(id)
+    }
+
+    pub fn is_reachable(&self, id: u32) -> bool {
+        self.dom_pos.get(id as usize).is_some_and(|&p| p != NONE)
+    }
+
+    /// The objects `id` retains (itself first), as ids in dominator-tree preorder.
+    pub fn retained_set(&self, id: u32) -> &[u32] {
+        let (Some(&pos), Some(&n)) = (self.dom_pos.get(id as usize), self.subtree.get(id as usize))
+        else {
+            return &[];
+        };
+        if pos == NONE {
+            return &[];
         }
-        let i = self
-            .shallow_overflow
-            .binary_search_by_key(&v, |e| e.0)
-            .ok()?;
-        self.shallow_overflow.get(i).map(|e| e.1)
+        self.dom_order
+            .get(pos as usize..pos as usize + n as usize)
+            .unwrap_or_default()
     }
 
     /// Total wall time of all stages.
     pub fn total_seconds(&self) -> f64 {
         self.times.iter().map(|t| t.seconds).sum()
     }
+}
+
+fn shallow_size(shallow: &[u32], overflow: &[(u32, u64)], id: u32) -> Option<u64> {
+    let s = *shallow.get(id as usize)?;
+    if s != SHALLOW_OVERFLOW {
+        return Some(u64::from(s));
+    }
+    let i = overflow.binary_search_by_key(&id, |e| e.0).ok()?;
+    overflow.get(i).map(|e| e.1)
 }
 
 /// Records stage times and tells the observer when a stage starts.
@@ -190,10 +226,9 @@ impl Clock<'_> {
 
 /// Runs the whole pipeline on the dump that `scan` describes.
 ///
-/// `observe` is called with each stage's name as it starts (`"front"`, `"prepare"`, the
-/// kernel stages of `verne_graph::pipeline::Stage`, `"columns"`, `"addresses"`) and with
-/// `"done"` at the end; the same names appear in [`HeapIndex::times`], where the front end is
-/// broken down into its own stages.
+/// `observe` is called with each stage's name as it starts (`"front"`, `"offsets"`, the
+/// stages of [`DominanceStage`], `"summary"`) and with `"done"` at the end; the same names
+/// appear in [`HeapIndex::times`], where the front end is broken down into its own stages.
 #[allow(clippy::too_many_lines)] // one straight sequence of stages; splitting it hides the lifetimes
 pub fn build_index<S: DumpSource + ?Sized>(
     src: &S,
@@ -231,127 +266,91 @@ pub fn build_index<S: DumpSource + ?Sized>(
         threads,
         ..
     } = fe;
-    let raw_objects = graph.node_count();
-    let raw_edges = graph.edge_count();
+    let objects = index.len();
 
-    clock.start("prepare");
+    clock.start("offsets");
     let RawGraphParts {
         degree,
         targets,
         shallow,
         shallow_overflow,
-        stats: pass2_stats,
-        ..
+        stats: pass2,
+        unresolved_by_class,
+        histogram,
     } = graph.into_parts();
-    let root_ids: Vec<u32> = roots.entries.iter().map(|r| r.object).collect();
-    let input = Input::from_degrees(&degree, targets, shallow, root_ids, opts.backing)?;
+    let n = degree.len();
+    let mut low = HugePageArray::<u32>::with_backing(n + 1, opts.backing);
+    let mut base = vec![0u64; base_len(n)];
+    with_pool(opts.front.threads, || {
+        build_offsets(n, |i| degree[i], &mut low, &mut base)
+    })??;
     drop(degree);
+    let outbound = Graph {
+        offsets: Offsets::from_parts(low, base)?,
+        targets,
+    };
+    // The kernels take the root list as ids; one u32 per root record (thousands, not millions).
+    let root_ids: Vec<u32> = roots.entries.iter().map(|r| r.object).collect();
 
-    let kernel_threads = opts.front.threads;
-    let mut mid = with_pool(kernel_threads, || {
-        let mut stage_obs = |s: pipeline::Stage| {
-            if s != pipeline::Stage::Done {
-                clock.start(s.name());
-            }
-        };
-        pipeline::columns(input, opts.backing, opts.tuning, &mut stage_obs)
-    })??;
-
-    clock.start("columns");
-    let r = mid.dfs.reached;
-    let raw_shallow = std::mem::replace(
-        &mut mid.shallow,
-        HugePageArray::with_backing(0, Backing::Heap),
-    );
-    let cols = with_pool(kernel_threads, || {
-        final_columns(&mut mid, &raw_shallow, &shallow_overflow)
-    })??;
-    drop(raw_shallow);
-
-    let out = with_pool(kernel_threads, || {
-        let mut stage_obs = |s: pipeline::Stage| {
-            if s != pipeline::Stage::Done {
-                clock.start(s.name());
-            }
-        };
-        mid.finish(&mut stage_obs)
-    })??;
-
-    clock.start("addresses");
-    let pipeline::Output {
-        node_to_final,
-        final_to_node,
-        dominator,
-        retained,
+    let Dominance {
+        dfs,
+        idom,
+        mut retained,
         subtree,
-        out_offsets,
-        out_targets,
+        dom_pos,
+        dom_order,
         in_offsets,
         in_sources,
-        ..
-    } = out;
-    let mut address = HugePageArray::<u64>::with_backing(r as usize, Backing::Heap);
-    with_pool(kernel_threads, || {
-        fill_with(&mut address, |v| {
-            final_to_node
-                .get(v)
-                .and_then(|&raw| index.address(raw))
-                .unwrap_or(0)
-        });
-    })?;
-    drop(final_to_node);
-    let to_final = |raw: u32| node_to_final.get(raw as usize).copied().unwrap_or(NONE);
-    let final_roots = roots
-        .entries
-        .iter()
-        .map(|e| GcRootEntry {
-            object: to_final(e.object),
-            ..*e
-        })
-        .collect();
-    let final_locals = roots
-        .thread_locals
-        .iter()
-        .map(|t| ThreadLocal {
-            thread: to_final(t.thread),
-            object: to_final(t.object),
-            ..*t
-        })
-        .collect();
+    } = with_pool(opts.front.threads, || {
+        let mut stage_obs = |s: DominanceStage| {
+            if s != DominanceStage::Done {
+                clock.start(s.name());
+            }
+        };
+        dominance(
+            outbound.csr()?,
+            &shallow,
+            &root_ids,
+            opts.backing,
+            opts.tuning,
+            &mut stage_obs,
+        )
+    })??;
+    drop(root_ids);
+
+    clock.start("summary");
+    add_huge_objects(&shallow, &shallow_overflow, &idom, &mut retained);
+    let sums = summarise(&outbound, &shallow, &shallow_overflow, &dom_pos);
     clock.stop();
     (clock.observe)("done");
 
     Ok(HeapIndex {
-        objects: r,
-        address,
-        class: cols.class,
-        shallow: cols.shallow,
-        shallow_overflow: cols.shallow_overflow,
+        objects,
+        reachable: dfs.reached,
+        outbound,
+        shallow,
+        shallow_overflow,
+        idom,
         retained,
-        dominator,
         subtree,
-        outbound: FinalGraph {
-            offsets: out_offsets,
-            targets: out_targets,
-        },
-        inbound: FinalGraph {
+        dom_pos,
+        dom_order,
+        inbound: Graph {
             offsets: in_offsets,
             targets: in_sources,
         },
-        raw_to_final: node_to_final,
-        unreachable: cols.unreachable,
-        unreachable_objects: cols.unreachable_objects,
-        unreachable_bytes: cols.unreachable_bytes,
-        reachable_bytes: cols.reachable_bytes,
-        roots: final_roots,
-        thread_locals: final_locals,
-        raw_objects,
-        raw_edges,
+        unreachable: sums.unreachable,
+        unreachable_objects: sums.unreachable_objects,
+        unreachable_bytes: sums.unreachable_bytes,
+        reachable_bytes: sums.reachable_bytes,
+        roots,
         classes,
         address_index: index,
         layout,
         counts,
-        pass2: pass2_stats,
+        pass2,
+        histogram,
+        unresolved_by_class,
         units,
         unit_objects,
         threads,
@@ -359,81 +358,57 @@ pub fn build_index<S: DumpSource + ?Sized>(
     })
 }
 
-/// Columns derived from the raw graph once final ids exist.
-struct Columns {
-    class: HugePageArray<u32>,
-    shallow: HugePageArray<u32>,
-    shallow_overflow: Vec<(u32, u64)>,
+/// The kernels saw objects of 4 GiB or more as [`SHALLOW_OVERFLOW`] bytes; adds the rest of
+/// their size to their own and all their dominators' retained sizes.
+fn add_huge_objects(shallow: &[u32], overflow: &[(u32, u64)], idom: &[u32], retained: &mut [u64]) {
+    for &(id, size) in overflow {
+        if shallow.get(id as usize) != Some(&SHALLOW_OVERFLOW) {
+            continue;
+        }
+        let extra = size - u64::from(SHALLOW_OVERFLOW);
+        let mut v = id;
+        // Unreachable objects have idom NONE and retained 0: leave them alone.
+        if idom.get(v as usize).is_none_or(|&d| d == NONE) {
+            continue;
+        }
+        while let Some(x) = retained.get_mut(v as usize) {
+            *x += extra;
+            match idom.get(v as usize) {
+                Some(&d) if d != VIRTUAL_ROOT && d != NONE => v = d,
+                _ => break,
+            }
+        }
+    }
+}
+
+struct Summary {
     unreachable: Vec<UnreachableClass>,
     unreachable_objects: u64,
     unreachable_bytes: u64,
     reachable_bytes: u64,
 }
 
-/// Class and shallow size per final id, the unreachable histogram, and the retained sizes of
-/// the dominators of objects of 4 GiB or more (the kernels saw their size as `u32::MAX`).
-fn final_columns(
-    mid: &mut Renumbered,
-    raw_shallow: &[u32],
-    raw_overflow: &[(u32, u64)],
-) -> Result<Columns, IndexError> {
-    let r = mid.dfs.reached as usize;
-    let graph = Csr::new(mid.offsets.view(), &mid.targets)?;
-    let first_edge = |node: u32| -> u32 { graph.targets_of(node).first().copied().unwrap_or(NONE) };
-    let f2n = &mid.final_to_node;
-
-    // Every object's first edge is its class (the class object's raw id = class index).
-    let mut class = HugePageArray::<u32>::with_backing(r, Backing::Heap);
-    fill_with(&mut class, |v| f2n.get(v).map_or(NONE, |&n| first_edge(n)));
-    let mut shallow = HugePageArray::<u32>::with_backing(r, Backing::Heap);
-    fill_with(&mut shallow, |v| {
-        f2n.get(v)
-            .and_then(|&n| raw_shallow.get(n as usize))
-            .copied()
-            .unwrap_or(0)
-    });
-
-    let raw_size = |node: u32| -> u64 {
-        let s = raw_shallow.get(node as usize).copied().unwrap_or(0);
-        if s != SHALLOW_OVERFLOW {
-            return u64::from(s);
-        }
-        raw_overflow
-            .binary_search_by_key(&node, |e| e.0)
-            .ok()
-            .and_then(|i| raw_overflow.get(i))
-            .map_or(u64::from(s), |e| e.1)
-    };
-
-    let mut shallow_overflow: Vec<(u32, u64)> = raw_overflow
-        .iter()
-        .filter_map(|&(node, size)| {
-            let f = *mid.node_to_final.get(node as usize)?;
-            (f != NONE).then_some((f, size))
-        })
-        .collect();
-    shallow_overflow.sort_unstable();
-    for &(f, size) in &shallow_overflow {
-        let extra = size - u64::from(SHALLOW_OVERFLOW);
-        let mut v = f;
-        while let Some(x) = mid.retained.get_mut(v as usize) {
-            *x += extra;
-            v = mid.dominator.get(v as usize).copied().unwrap_or(NONE);
-        }
-    }
-
+/// Reachable bytes and the unreachable objects per class (one sequential pass over ids).
+fn summarise(
+    outbound: &Graph,
+    shallow: &[u32],
+    overflow: &[(u32, u64)],
+    dom_pos: &[u32],
+) -> Summary {
     let mut per_class: BTreeMap<u32, (u64, u64)> = BTreeMap::new();
-    let (mut unreachable_objects, mut unreachable_bytes, mut all_bytes) = (0u64, 0u64, 0u64);
-    for (node, &f) in (0u32..).zip(mid.node_to_final.iter()) {
-        let size = raw_size(node);
-        all_bytes += size;
-        if f == NONE {
-            let e = per_class.entry(first_edge(node)).or_default();
-            e.0 += 1;
-            e.1 += size;
-            unreachable_objects += 1;
-            unreachable_bytes += size;
+    let (mut unreachable_objects, mut unreachable_bytes, mut reachable_bytes) = (0u64, 0u64, 0u64);
+    for (id, &pos) in (0u32..).zip(dom_pos) {
+        let size = shallow_size(shallow, overflow, id).unwrap_or(0);
+        if pos != NONE {
+            reachable_bytes += size;
+            continue;
         }
+        let class = outbound.of(id).first().copied().unwrap_or(NONE);
+        let e = per_class.entry(class).or_default();
+        e.0 += 1;
+        e.1 += size;
+        unreachable_objects += 1;
+        unreachable_bytes += size;
     }
     let mut unreachable: Vec<UnreachableClass> = per_class
         .into_iter()
@@ -448,14 +423,10 @@ fn final_columns(
             .cmp(&a.shallow_bytes)
             .then(a.class.cmp(&b.class))
     });
-
-    Ok(Columns {
-        class,
-        shallow,
-        shallow_overflow,
+    Summary {
         unreachable,
         unreachable_objects,
         unreachable_bytes,
-        reachable_bytes: all_bytes - unreachable_bytes,
-    })
+        reachable_bytes,
+    }
 }
