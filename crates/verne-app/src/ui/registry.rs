@@ -23,6 +23,7 @@ pub(crate) enum ViewKind {
     Dominators,
     Threads,
     Instances,
+    TopConsumers,
     GcRoots,
     ClassLoaders,
     DuplicateClasses,
@@ -93,7 +94,7 @@ pub(crate) struct ViewSpec {
     pub open: Open,
 }
 
-pub(crate) static VIEWS: [ViewSpec; 9] = [
+pub(crate) static VIEWS: [ViewSpec; 10] = [
     ViewSpec {
         kind: ViewKind::Overview,
         title: "Overview",
@@ -153,6 +154,16 @@ pub(crate) static VIEWS: [ViewSpec; 9] = [
         takes: Takes::Class,
         panel: true,
         open: crate::ui::views::instances::open,
+    },
+    ViewSpec {
+        kind: ViewKind::TopConsumers,
+        title: "Top consumers",
+        group: Some(Group::Memory),
+        icon: IconName::ChartColumn,
+        needs: Stage::Full,
+        takes: Takes::Nothing,
+        panel: true,
+        open: summaries::open_top_consumers,
     },
     ViewSpec {
         kind: ViewKind::GcRoots,

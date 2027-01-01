@@ -5,11 +5,11 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui_kit::{App, Entity, Window};
-use verne_engine::{class_loaders, duplicate_classes, gc_roots, root_objects};
+use verne_engine::{class_loaders, duplicate_classes, gc_roots, root_objects, top_consumers};
 use verne_index::HeapView as IndexView;
 
 use crate::adapter::Heap;
-use crate::format::group_digits;
+use crate::format::{bytes, group_digits};
 use crate::records::{Kids, Name, ObjCol, Rec, Records, Val};
 use crate::ui::body::{AnyBody, DumpState};
 use crate::ui::registry::Arg;
@@ -19,6 +19,8 @@ use crate::ui::vtable::{ColumnSpec, Target};
 
 /// The most objects a GC root row lists when expanded (the roots of one kind and class).
 pub(crate) const ROOT_OBJECTS_MAX: usize = 100_000;
+/// Top consumers and big drops list what retains more than this percent (MAT's default).
+const THRESHOLD_PERCENT: u32 = 1;
 
 fn class_target(c: u32) -> Target {
     Target {
@@ -270,6 +272,144 @@ fn build_duplicate_classes(heap: &Arc<Heap>, _: Arg) -> Result<Built, String> {
         let obj = vec![ObjCol::Blank; 3];
         Ok(Built {
             records: Records::new(heap.clone(), cols, obj, recs, top, 0),
+            status,
+            default_action: None,
+        })
+    })
+}
+
+// ---- top consumers ----
+
+pub(crate) fn open_top_consumers(
+    s: &Entity<DumpState>,
+    arg: Arg,
+    _: &mut Window,
+    cx: &mut App,
+) -> Rc<dyn AnyBody> {
+    open_with(s, arg, "Finding the top consumers", build_top_consumers, cx)
+}
+
+/// Four groups: the biggest objects, classes, class loaders and the package tree, each by
+/// retained size (what retains more than 1% of the reachable heap).
+#[allow(clippy::too_many_lines)] // four groups, one after the other
+fn build_top_consumers(heap: &Arc<Heap>, _: Arg) -> Result<Built, String> {
+    run(heap, |v| {
+        let t = top_consumers(v, None, THRESHOLD_PERCENT).map_err(|e| e.to_string())?;
+        let mut recs = Vec::new();
+        let mut top = Vec::new();
+        let group = |name: &str, n: usize, kids: Kids| {
+            Rec::new(
+                Name::Text(format!("{name} ({n})").into()),
+                Some(Kind::Group),
+                vec![Val::Blank, Val::Blank, Val::Blank, Val::Blank],
+            )
+            .kids(kids)
+        };
+        // Biggest objects.
+        let ids: Box<[u32]> = t.biggest_objects.iter().map(|o| o.id).collect();
+        top.push(index(&recs));
+        recs.push(group("Biggest objects", ids.len(), Kids::Objects(ids)));
+        // Classes.
+        let mut kids = Vec::new();
+        for c in &t.classes {
+            kids.push(index(&recs));
+            let name = c
+                .key_id
+                .map_or_else(|| Name::Text(c.label.to_owned().into()), Name::Class);
+            recs.push(
+                Rec::new(
+                    name,
+                    Some(Kind::Class),
+                    sizes(c.objects, c.shallow_bytes, Some(c.retained_bytes)),
+                )
+                .target(c.key_id.map(class_target)),
+            );
+        }
+        top.push(index(&recs));
+        recs.push(group(
+            "Biggest classes",
+            kids.len(),
+            Kids::Recs(kids.into()),
+        ));
+        // Class loaders.
+        let mut kids = Vec::new();
+        for l in &t.class_loaders {
+            kids.push(index(&recs));
+            let name = l
+                .key_id
+                .map_or_else(|| Name::Text(l.label.to_owned().into()), Name::Object);
+            recs.push(
+                Rec::new(
+                    name,
+                    Some(Kind::ClassLoader),
+                    sizes(l.objects, l.shallow_bytes, Some(l.retained_bytes)),
+                )
+                .target(l.key_id.map(|id| object_target(v, id))),
+            );
+        }
+        top.push(index(&recs));
+        recs.push(group(
+            "Biggest class loaders",
+            kids.len(),
+            Kids::Recs(kids.into()),
+        ));
+        // Packages: a preorder with parent links.
+        let base = index(&recs);
+        let mut children: Vec<Vec<u32>> = vec![Vec::new(); t.packages.len()];
+        let mut roots = Vec::new();
+        for (i, p) in t.packages.iter().enumerate() {
+            let me = base + u32::try_from(i).unwrap_or(0);
+            match p.parent.and_then(|x| children.get_mut(x)) {
+                Some(c) => c.push(me),
+                None => roots.push(me),
+            }
+        }
+        for (p, kids) in t.packages.iter().zip(children) {
+            let kind = if kids.is_empty() {
+                Kind::Class
+            } else {
+                Kind::Package
+            };
+            recs.push(
+                Rec::new(
+                    Name::Text(p.name.to_owned().into()),
+                    Some(kind),
+                    vec![
+                        Val::Num(p.objects),
+                        Val::Blank,
+                        Val::Num(p.retained_bytes),
+                        Val::Share(p.retained_bytes),
+                    ],
+                )
+                .kids(Kids::Recs(kids.into())),
+            );
+        }
+        top.push(index(&recs));
+        recs.push(group(
+            "Biggest packages",
+            roots.len(),
+            Kids::Recs(roots.into()),
+        ));
+        let status = format!(
+            "What retains more than {THRESHOLD_PERCENT}% of the reachable heap ({}), from the top of the dominator tree",
+            bytes(t.total_retained_bytes)
+        );
+        let cols = vec![
+            ObjCol::Blank,
+            ObjCol::Shallow,
+            ObjCol::Retained,
+            ObjCol::Share,
+        ];
+        Ok(Built {
+            records: Records::new(
+                heap.clone(),
+                sizes_columns("Object, class, loader or package"),
+                cols,
+                recs,
+                top,
+                t.total_retained_bytes,
+            )
+            .fixed_top(),
             status,
             default_action: None,
         })
