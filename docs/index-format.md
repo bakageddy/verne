@@ -11,6 +11,11 @@ named after the dump's fingerprint (32 hex digits; see `verne_store::Fingerprint
 | `last-used` | Touched when the index is opened; `verne cache gc` evicts least recently used first. |
 | `<name>.bin` | One array: raw little-endian elements, nothing else. Its length must be `len * size(type)`; opening checks every file's length and nothing else. |
 
+`meta.json` carries the format version (`verne_store::INDEX_FORMAT_VERSION`, now 2); the
+version is also hashed into the folder name, so a build never opens an index of another version:
+it indexes the dump again into a new folder (the old one is removed by `verne cache gc`, or
+reported as unreadable by `verne cache ls`).
+
 Object ids are the order of objects in the dump (raw ids, `u32`); they never change. The full
 stage only adds arrays, so a graph-stage index becomes a full one without touching its files.
 
@@ -25,6 +30,7 @@ references.
 | `out.base` | u64 | objects / 65536 + 1 | Outbound offsets, the base of each block of 65536 objects. |
 | `out.targets` | u32 | outbound edges | Target object of each reference, object by object in field order. The first edge of an instance or array is its class object. |
 | `shallow` | u32 | objects | Shallow size in bytes; `u32::MAX` means the size is in the overflow table. |
+| `obj.checkpoints` | u64 | instances and arrays / 64, rounded up | File offset of the sub-record of every 64th instance or array (`verne_index::CHECKPOINT`), counted in id order from the first object after the class objects: entry `k` is the object with id `classes + 64 k`. Finding any object walks at most 64 object records from the entry before it. |
 | `addr.keys` | u64 | chunks | Address index: the key (address >> chunk shift) of each chunk that holds an object. |
 | `addr.dir` | u32 | keys span or 0 | Address index: direct table from key to chunk (empty when the keys are too sparse; then keys are binary searched). |
 | `addr.bits` | u64 | chunks x words per chunk | Address index: one bit per possible object start in each chunk. |

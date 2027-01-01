@@ -25,6 +25,7 @@ mod par;
 mod pass1;
 mod pass2;
 mod perm;
+mod records;
 mod roots;
 mod scan;
 mod view;
@@ -55,6 +56,7 @@ pub use pass2::{
     ClassHistogram, DEFAULT_PENDING_LIMIT, Pass2Input, Pass2Options, Pass2Outputs, Pass2Stats,
     RawGraph, RawGraphParts, SHALLOW_OVERFLOW, pass2,
 };
+pub use records::{ObjectRecord, RecordOptions, for_each_record};
 pub use roots::{GcRootEntry, Roots, ThreadLocal};
 pub use scan::{Scan, Segment, StackTraceRef, StackTraces, StringTable, TagStats, scan};
 /// The graph kernels, re-exported for the types in [`HeapIndex`].

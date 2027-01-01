@@ -632,6 +632,7 @@ fn assert_same_graph(a: &FrontEnd<'_>, b: &FrontEnd<'_>) {
     assert_eq!(a.graph.targets(), b.graph.targets());
     assert_eq!(a.graph.shallow(), b.graph.shallow());
     assert_eq!(a.graph.shallow_overflow, b.graph.shallow_overflow);
+    assert_eq!(a.graph.checkpoints(), b.graph.checkpoints());
     assert_eq!(a.roots.entries, b.roots.entries);
     assert_eq!(a.roots.thread_locals, b.roots.thread_locals);
     assert_eq!(a.counts, b.counts);
@@ -1508,9 +1509,16 @@ fn pass1_cuts_fine_units() {
     }
 }
 
-/// Everything a visitor sees, for comparing the walker with the parser.
-#[derive(Debug, Default, PartialEq)]
-struct Log(Vec<String>);
+/// Everything a visitor sees, for comparing the walker with the parser; and the whole records
+/// handed to `object_at`, by offset (compared separately: a window walk may not have them).
+#[derive(Debug, Default)]
+struct Log(Vec<String>, Vec<(u64, Vec<u8>)>);
+
+impl PartialEq for Log {
+    fn eq(&self, o: &Self) -> bool {
+        self.0 == o.0
+    }
+}
 
 impl crate::walk::Visitor for Log {
     fn class_dump(&mut self, cd: &verne_hprof::ClassDump<'_>) -> Result<(), IndexError> {
@@ -1539,6 +1547,12 @@ impl crate::walk::Visitor for Log {
         self.0.push(format!("parr {id:#x} {ty:?} {n}"));
         Ok(())
     }
+    fn object_at(&mut self, offset: u64, record: Option<&[u8]>) {
+        self.0.push(format!("at {offset}"));
+        if let Some(r) = record {
+            self.1.push((offset, r.to_vec()));
+        }
+    }
 }
 
 fn parser_log(data: &[u8]) -> Log {
@@ -1552,7 +1566,20 @@ fn parser_log(data: &[u8]) -> Log {
         let start = usize::try_from(seg.body_offset).unwrap();
         let end = start + usize::try_from(seg.body_len).unwrap();
         for rec in verne_hprof::SubRecords::new(&data[start..end], id_size) {
-            let (_, rec) = rec.unwrap();
+            let (at, rec) = rec.unwrap();
+            if !matches!(
+                rec,
+                SubRecord::ClassDump(_) | SubRecord::GcRoot(_) | SubRecord::HeapDumpInfo { .. }
+            ) {
+                let from = start + usize::try_from(at).unwrap();
+                let verne_hprof::SubRecordLen::Known(len) =
+                    verne_hprof::sub_record_len(&data[from..end], id_size).unwrap()
+                else {
+                    panic!("length of the record at {at}");
+                };
+                let len = usize::try_from(len).unwrap();
+                log.object_at(seg.body_offset + at, Some(&data[from..from + len]));
+            }
             match rec {
                 SubRecord::ClassDump(cd) => log.class_dump(&cd).unwrap(),
                 SubRecord::GcRoot(r) => log.root(&r),
@@ -1618,6 +1645,14 @@ fn walker_matches_parser() {
                         .unwrap();
                 }
                 assert_eq!(got, want, "{how}, window {window}");
+                // Records in hand are the records; with a slice, every one is in hand.
+                for (at, r) in &got.1 {
+                    let k = want.1.binary_search_by_key(at, |w| w.0).unwrap();
+                    assert_eq!(r, &want.1[k].1, "{how}, window {window}, record at {at}");
+                }
+                if how == "slice" {
+                    assert_eq!(got.1.len(), want.1.len());
+                }
             }
         }
     }
@@ -2376,5 +2411,205 @@ fn many_huge_objects_under_a_deep_dominator_chain() {
             below * (huge + hi.shallow_of(h).unwrap()),
             "holder {i}"
         );
+    }
+}
+
+/// Checkpoint location agrees with the walk of the object's unit for every object: object
+/// counts around multiples of [`CHECKPOINT`], several segments (so the walk crosses segment
+/// headers), GC roots between objects, tiny units, 1, 2 and 8 workers, through a slice and
+/// through positional reads.
+#[test]
+fn checkpoints_locate_every_object() {
+    let k = CHECKPOINT;
+    for (segments, per) in [
+        (1, 1),
+        (1, k - 1),
+        (1, k),
+        (1, k + 1),
+        (2, k),
+        (3, 2 * k - 1),
+        (3, 2 * k + 1),
+        (5, k / 2 + 1),
+        (12, 300),
+    ] {
+        let data = multi_segment_dump(false, segments, per);
+        let src = MemorySource::new(data);
+        let s = scan(&src).unwrap();
+        let read = PositionalOnly(&src);
+        for (threads, fine_unit) in [(1, DEFAULT_FINE_UNIT), (2, 200), (8, 64)] {
+            let io = IndexOptions {
+                front: FrontOptions {
+                    threads,
+                    fine_unit,
+                    ..FrontOptions::default()
+                },
+                ..IndexOptions::default()
+            };
+            let hi = build_index(&src, &s, &io, &mut |_| {}).unwrap();
+            let view = hi.view(&s.strings).unwrap();
+            let classes = hi.address_index.class_count();
+            let objects = u64::from(hi.address_index.system_loader() - classes);
+            assert_eq!(objects, segments * per);
+            let what = format!("{segments}x{per}, {threads} workers, units of {fine_unit}");
+            assert_eq!(view.checkpoints.len() as u64, objects.div_ceil(k), "{what}");
+            if fine_unit < DEFAULT_FINE_UNIT && per > 2 {
+                assert!(
+                    view.units.len() > usize::try_from(segments).unwrap(),
+                    "{what}"
+                );
+            }
+            for (j, &at) in view.checkpoints.iter().enumerate() {
+                let raw = classes + u32::try_from(j as u64 * k).unwrap();
+                let walked = view.locate_object_by_unit(&src, raw).unwrap().unwrap();
+                assert_eq!(at, walked.0, "{what}: checkpoint {j}");
+            }
+            let sources: [(&dyn verne_store::DumpSource, &str); 2] =
+                [(&src, "slice"), (&read, "positional")];
+            for (from, how) in sources {
+                let mut locator = ObjectLocator::new();
+                for raw in 0..=hi.objects {
+                    let want = view.locate_object_by_unit(from, raw).unwrap();
+                    assert_eq!(
+                        want.is_some(),
+                        raw >= classes && u64::from(raw - classes.min(raw)) < objects
+                    );
+                    assert_eq!(
+                        view.locate_object(from, raw).unwrap(),
+                        want,
+                        "{what} {how} {raw}"
+                    );
+                    assert_eq!(
+                        locator.locate(&view, from, raw).unwrap(),
+                        want,
+                        "{what} {how} {raw}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// The record pass visits every instance and array exactly once, with its class and its whole
+/// record, for 1, 2 and 8 workers, tiny units, a slice and positional reads with windows
+/// smaller than some records; selecting classes visits only their instances.
+#[test]
+fn record_pass_visits_every_object_once() {
+    use std::sync::Mutex;
+    for data in [
+        multi_segment_dump(false, 12, 300),
+        multi_segment_dump(true, 3, 70),
+        large_objects_dump(false),
+        large_objects_dump(true),
+        graph_dump(IdSize::U4),
+    ] {
+        let src = MemorySource::new(data.clone());
+        let s = scan(&src).unwrap();
+        let read = PositionalOnly(&src);
+        for (threads, fine_unit) in [(1, DEFAULT_FINE_UNIT), (2, 500), (8, 64)] {
+            let io = IndexOptions {
+                front: FrontOptions {
+                    threads,
+                    fine_unit,
+                    ..FrontOptions::default()
+                },
+                ..IndexOptions::default()
+            };
+            let hi = build_index(&src, &s, &io, &mut |_| {}).unwrap();
+            let view = hi.view(&s.strings).unwrap();
+            let classes = view.address_index.class_count();
+            let loader = view.address_index.system_loader();
+            let sources: [(&dyn verne_store::DumpSource, u64); 3] = [
+                (&src, DEFAULT_WINDOW),
+                (&read, DEFAULT_WINDOW),
+                (&read, 700),
+            ];
+            for (from, window) in sources {
+                let opts = RecordOptions { threads, window };
+                let seen = Mutex::new(vec![0u32; hi.objects as usize]);
+                let states = for_each_record(
+                    &view,
+                    from,
+                    None,
+                    None,
+                    &opts,
+                    || 0u64,
+                    |n, r| {
+                        *n += 1;
+                        assert_eq!(Some(r.class), view.class_of(r.id), "class of {}", r.id);
+                        let (at, len) = view.locate_object(&src, r.id).unwrap().unwrap();
+                        assert_eq!(r.offset, at);
+                        let at = usize::try_from(at).unwrap();
+                        assert_eq!(r.bytes, &data[at..at + usize::try_from(len).unwrap()]);
+                        seen.lock().unwrap()[r.id as usize] += 1;
+                        Ok(())
+                    },
+                )
+                .unwrap();
+                assert!(!states.is_empty() && states.len() <= threads.max(1));
+                let seen = seen.into_inner().unwrap();
+                for (id, &n) in (0u32..).zip(&seen) {
+                    let want = u32::from(id >= classes && id < loader);
+                    assert_eq!(n, want, "object {id}, {threads} workers, window {window}");
+                }
+                assert_eq!(states.iter().sum::<u64>(), u64::from(loader - classes));
+
+                // One class: only its instances, as many as the histogram counts.
+                let class = view.class_of(loader - 1).unwrap();
+                let mut flags = vec![false; view.classes.len()];
+                flags[class as usize] = true;
+                let counts = for_each_record(
+                    &view,
+                    from,
+                    Some(&flags),
+                    None,
+                    &opts,
+                    || 0u64,
+                    |n, r| {
+                        assert_eq!(r.class, class);
+                        *n += 1;
+                        Ok(())
+                    },
+                )
+                .unwrap();
+                let class_objects = u64::from(class == view.classes.java_lang_class)
+                    * u64::from(classes)
+                    + u64::from(class == view.classes.java_lang_class_loader);
+                assert_eq!(
+                    counts.iter().sum::<u64>(),
+                    view.histogram.instances(class) - class_objects
+                );
+            }
+        }
+    }
+}
+
+/// An error of the visitor stops the pass and is returned.
+#[test]
+fn record_pass_returns_the_visitors_error() {
+    let src = MemorySource::new(multi_segment_dump(false, 4, 100));
+    let s = scan(&src).unwrap();
+    let hi = build_index(&src, &s, &IndexOptions::default(), &mut |_| {}).unwrap();
+    let view = hi.view(&s.strings).unwrap();
+    for threads in [1, 3] {
+        let err = for_each_record(
+            &view,
+            &src,
+            None,
+            None,
+            &RecordOptions {
+                threads,
+                ..RecordOptions::default()
+            },
+            || (),
+            |(), r| {
+                if r.id % 50 == 7 {
+                    Err(IndexError::Internal("stop"))
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, IndexError::Internal("stop")), "{err}");
     }
 }

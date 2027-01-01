@@ -1,18 +1,18 @@
 //! Reading single objects back from the dump: finding an object's sub-record from its raw id,
 //! reading a field of an instance, and decoding `java.lang.String` values (thread names).
 //!
-//! An object is found through the units: raw ids of non-class objects are in file order, and
-//! pass 1 counted the objects of every unit, so the unit holding raw id `x` is a binary search
-//! away. The unit is then walked one sub-record header at a time (payloads are skipped), so the
-//! cost is one read of at most the unit's length, whatever the objects in it. When the source
-//! has the dump as a slice (mapped), the walk and the field reads use it directly and nothing is
-//! read or copied, except by [`HeapView::read_object`], whose contract is a copy into `buf`.
+//! An object is found from the checkpoint before it (see `locate`): at most
+//! [`crate::CHECKPOINT`] object records' headers are walked, payloads skipped. When the source
+//! has the dump as a slice (mapped, or in memory), the walk and the reads use it directly and
+//! nothing is read or copied ([`HeapView::object_record`] lends the record), except by
+//! [`HeapView::read_object`], whose contract is a copy into `buf`.
 
-use verne_hprof::{BasicType, SubRecord, SubRecordLen, SubRecords, Value, sub_record_len, sub_tag};
+use verne_hprof::{BasicType, SubRecord, SubRecordLen, SubRecords, Value, sub_record_len};
 use verne_store::DumpSource;
 
 use crate::error::IndexError;
 use crate::index::HeapIndex;
+use crate::locate::{Window, is_object};
 use crate::scan::Scan;
 use crate::view::HeapView;
 
@@ -23,63 +23,34 @@ const WALK_WINDOW: u64 = 1 << 20;
 /// Longest string [`HeapView::string_value`] decodes, in characters.
 pub const MAX_STRING_CHARS: usize = 1024;
 
-/// The walk position inside a unit, with a window of bytes read ahead (unused when the source
-/// has a slice).
-struct Window {
-    buf: Vec<u8>,
-    start: u64,
-}
-
-impl Window {
-    /// The bytes at `pos..` that are in the window (refilling it at `pos` when fewer than
-    /// `need` of them are), at most up to `end`.
-    fn at<'s, 'w, S: DumpSource + ?Sized>(
-        &'w mut self,
-        src: &'s S,
-        pos: u64,
-        need: u64,
-        end: u64,
-    ) -> Result<&'s [u8], IndexError>
-    where
-        'w: 's,
-    {
-        if let Some(all) = src.as_slice() {
-            return usize::try_from(pos)
-                .ok()
-                .zip(usize::try_from(end).ok())
-                .and_then(|(p, e)| all.get(p..e))
-                .ok_or(IndexError::DumpChanged);
-        }
-        let have_end = self.start + self.buf.len() as u64;
-        if pos < self.start || pos + need.min(end - pos) > have_end {
-            let len = WALK_WINDOW.max(need).min(end - pos);
-            self.buf.resize(
-                usize::try_from(len).map_err(|_| IndexError::Internal("window"))?,
-                0,
-            );
-            src.read_exact_at(pos, &mut self.buf)?;
-            self.start = pos;
-        }
-        let from = usize::try_from(pos - self.start).map_err(|_| IndexError::Internal("window"))?;
-        Ok(self.buf.get(from..).unwrap_or_default())
-    }
-}
-
-/// Whether a sub-record tag is an instance or array (what pass 1 numbers).
-fn is_object(tag: u8) -> bool {
-    matches!(
-        tag,
-        sub_tag::INSTANCE_DUMP
-            | sub_tag::OBJECT_ARRAY_DUMP
-            | sub_tag::PRIMITIVE_ARRAY_DUMP
-            | sub_tag::PRIMITIVE_ARRAY_NODATA_DUMP
-    )
-}
-
 impl HeapView<'_> {
     /// File offset and length of the sub-record of raw id `raw` (an instance or array; `None`
-    /// for class objects and the synthetic system class loader).
+    /// for class objects and the synthetic system class loader). Walks from the checkpoint
+    /// before the object (see `locate`): at most [`crate::CHECKPOINT`] object records.
     pub fn locate_object<S: DumpSource + ?Sized>(
+        &self,
+        src: &S,
+        raw: u32,
+    ) -> Result<Option<(u64, u64)>, IndexError> {
+        crate::locate::locate(self, src, raw, &mut Window::default())
+    }
+
+    /// [`locate_object`](Self::locate_object) from every `stride`th checkpoint only: the cost
+    /// of checkpoints `stride` times further apart. For measurements.
+    #[doc(hidden)]
+    pub fn locate_object_sparse<S: DumpSource + ?Sized>(
+        &self,
+        src: &S,
+        raw: u32,
+        stride: u64,
+    ) -> Result<Option<(u64, u64)>, IndexError> {
+        crate::locate::locate_sparse(self, src, raw, &mut Window::default(), stride)
+    }
+
+    /// [`locate_object`](Self::locate_object) without the checkpoints: walks the object's
+    /// unit from its start. For tests and tools that check the checkpoints against it.
+    #[doc(hidden)]
+    pub fn locate_object_by_unit<S: DumpSource + ?Sized>(
         &self,
         src: &S,
         raw: u32,
@@ -101,14 +72,11 @@ impl HeapView<'_> {
             return Ok(None);
         };
         let id_size = self.layout.id_size;
-        let mut w = Window {
-            buf: Vec::new(),
-            start: 0,
-        };
+        let mut w = Window::default();
         let mut pos = unit.start;
         let mut need = 64u64;
         while pos < unit.end {
-            let bytes = w.at(src, pos, need, unit.end)?;
+            let bytes = w.at(src, pos, need, unit.end, WALK_WINDOW)?;
             let len = match sub_record_len(bytes, id_size)? {
                 SubRecordLen::Known(n) => n,
                 SubRecordLen::NeedBytes(n) if n > need && pos + n <= unit.end => {
@@ -130,8 +98,9 @@ impl HeapView<'_> {
     }
 
     /// The sub-record of raw id `raw`, if it is an instance or array of at most
-    /// [`MAX_OBJECT_READ`] bytes: borrowed from the source's slice, else read into `buf`.
-    fn object_bytes<'b, S: DumpSource + ?Sized>(
+    /// [`MAX_OBJECT_READ`] bytes: borrowed from the source's slice (nothing copied), else read
+    /// into `buf` (positional sources).
+    pub fn object_record<'b, S: DumpSource + ?Sized>(
         &self,
         src: &'b S,
         raw: u32,
@@ -189,7 +158,7 @@ impl HeapView<'_> {
         let Some(raw) = self.address_index.raw_id(address) else {
             return Ok(None);
         };
-        let Some(bytes) = self.object_bytes(src, raw, buf)? else {
+        let Some(bytes) = self.object_record(src, raw, buf)? else {
             return Ok(None);
         };
         let id_size = self.layout.id_size;
@@ -245,7 +214,7 @@ impl HeapView<'_> {
         let Some(raw) = self.address_index.raw_id(array) else {
             return Ok(None);
         };
-        let Some(bytes) = self.object_bytes(src, raw, buf)? else {
+        let Some(bytes) = self.object_record(src, raw, buf)? else {
             return Ok(None);
         };
         let Some(Ok((_, SubRecord::PrimitiveArray(a)))) =

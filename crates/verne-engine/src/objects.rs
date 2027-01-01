@@ -5,10 +5,12 @@
 //! CLI's and the app's is [`DumpReader`], over the dump file; a test or the browser build can
 //! supply its own) and decodes it with the index's class table ([`Objects`]).
 //!
-//! Nothing is copied: a decoded [`Object`] borrows the buffer the record was read into, its
-//! field names borrow the index's string table, and values are decoded as they are iterated.
-//! The one exception is [`JavaString`], the text of a `java.lang.String`, which is built from two
-//! records (the string and its array) and so has to be its own value.
+//! Nothing is copied: a decoded [`Object`] borrows the record's bytes where the reader has them
+//! (the mapped dump, or a dump in memory: [`ObjectReader::lend_record`]), else the buffer the
+//! record was read into (positional reads, `--no-mmap`); its field names borrow the index's
+//! string table, and values are decoded as they are iterated. The one exception is
+//! [`JavaString`], the text of a `java.lang.String`, which is built from two records (the string
+//! and its array) and so has to be its own value.
 
 use std::cell::{Cell, RefCell};
 use std::fmt;
@@ -17,6 +19,7 @@ use std::ops::Range;
 use verne_hprof::{BasicType, IdSize, IdSlice, ObjectHeaderKind, Value, parse_object_header};
 use verne_index::{
     ClassInfo, ClassTable, HeapView as IndexView, IndexError, MAX_OBJECT_READ, ObjectLocator,
+    ObjectRecord, RecordOptions, for_each_record,
 };
 use verne_store::DumpSource;
 
@@ -49,6 +52,31 @@ pub enum QueryError {
     /// A regular expression that does not compile.
     #[error("not a valid regular expression: {pattern:?} ({reason})")]
     BadPattern { pattern: String, reason: String },
+    /// The reader cannot walk the dump ([`ObjectReader::dump_source`] is `None`).
+    #[error("the object reader has no dump to walk")]
+    NoDump,
+}
+
+/// Where [`ObjectReader::lend_record`] put a record's bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordBytes<'r> {
+    /// Borrowed from where the reader holds the dump (mapped, or in memory): nothing copied.
+    Lent(&'r [u8]),
+    /// Read into the caller's buffer, which holds exactly them.
+    InBuffer,
+}
+
+impl<'r> RecordBytes<'r> {
+    /// The bytes: lent, or those of `buf` (the buffer passed to the call).
+    pub fn bytes<'b>(self, buf: &'b [u8]) -> &'b [u8]
+    where
+        'r: 'b,
+    {
+        match self {
+            Self::Lent(b) => b,
+            Self::InBuffer => buf,
+        }
+    }
 }
 
 /// Where the engine reads object records from.
@@ -63,11 +91,34 @@ pub trait ObjectReader {
         range: Range<u64>,
         buf: &mut Vec<u8>,
     ) -> Result<Option<u64>, QueryError>;
+
+    /// The bytes `range` (clamped to the record) of the sub-record of object `id`, and the
+    /// record's full length, as [`read_record`](Self::read_record) gives them: lent from the
+    /// reader's own copy of the dump when it has one (a mapping, memory), else read into `buf`
+    /// ([`RecordBytes::InBuffer`]). The default reads into `buf`.
+    fn lend_record<'r>(
+        &'r self,
+        id: u32,
+        range: Range<u64>,
+        buf: &mut Vec<u8>,
+    ) -> Result<Option<(RecordBytes<'r>, u64)>, QueryError> {
+        Ok(self
+            .read_record(id, range, buf)?
+            .map(|len| (RecordBytes::InBuffer, len)))
+    }
+
+    /// The dump the records are read from, for passes over all of them
+    /// ([`Objects::for_each_record`]). `None` (the default) when the reader has no dump of its
+    /// own to walk.
+    fn dump_source(&self) -> Option<&dyn DumpSource> {
+        None
+    }
 }
 
-/// An [`ObjectReader`] over the dump itself, through the index's units (an
-/// [`ObjectLocator`], which remembers offsets inside the units it walked). Remembers the last
-/// record it found, so reading a large array in pieces finds it once.
+/// An [`ObjectReader`] over the dump itself: finds records through the index's checkpoints (an
+/// [`ObjectLocator`]) and lends their bytes from the dump when the source is mapped or in
+/// memory ([`DumpSource::as_slice`]), else reads them. Remembers the last record it found, so
+/// reading a large array in pieces finds it once.
 pub struct DumpReader<'v, 'a, S: ?Sized> {
     view: &'v IndexView<'a>,
     src: &'v S,
@@ -93,13 +144,10 @@ impl<'v, 'a, S: DumpSource + ?Sized> DumpReader<'v, 'a, S> {
     }
 }
 
-impl<S: DumpSource + ?Sized> ObjectReader for DumpReader<'_, '_, S> {
-    fn read_record(
-        &self,
-        id: u32,
-        range: Range<u64>,
-        buf: &mut Vec<u8>,
-    ) -> Result<Option<u64>, QueryError> {
+impl<S: DumpSource + ?Sized> DumpReader<'_, '_, S> {
+    /// File offset and length of `id`'s record, and the part `range` of it (clamped), as file
+    /// offsets.
+    fn locate(&self, id: u32, range: &Range<u64>) -> Result<Option<(u64, u64, u64)>, QueryError> {
         let (pos, len) = match self.last.get() {
             Some((i, pos, len)) if i == id => (pos, len),
             _ => {
@@ -113,18 +161,61 @@ impl<S: DumpSource + ?Sized> ObjectReader for DumpReader<'_, '_, S> {
         };
         let start = range.start.min(len);
         let end = range.end.clamp(start, len);
+        Ok(Some((pos + start, pos + end, len)))
+    }
+}
+
+impl<S: DumpSource + ?Sized> ObjectReader for DumpReader<'_, '_, S> {
+    fn read_record(
+        &self,
+        id: u32,
+        range: Range<u64>,
+        buf: &mut Vec<u8>,
+    ) -> Result<Option<u64>, QueryError> {
+        let Some((start, end, len)) = self.locate(id, &range)? else {
+            return Ok(None);
+        };
         let n = usize::try_from(end - start).map_err(|_| IndexError::Internal("read length"))?;
         buf.clear();
         buf.resize(n, 0);
         self.src
-            .read_exact_at(pos + start, buf)
+            .read_exact_at(start, buf)
             .map_err(IndexError::from)?;
         Ok(Some(len))
+    }
+
+    fn lend_record<'r>(
+        &'r self,
+        id: u32,
+        range: Range<u64>,
+        buf: &mut Vec<u8>,
+    ) -> Result<Option<(RecordBytes<'r>, u64)>, QueryError> {
+        let Some(all) = self.src.as_slice() else {
+            return Ok(self
+                .read_record(id, range, buf)?
+                .map(|len| (RecordBytes::InBuffer, len)));
+        };
+        let Some((start, end, len)) = self.locate(id, &range)? else {
+            return Ok(None);
+        };
+        let bytes = usize::try_from(start)
+            .ok()
+            .zip(usize::try_from(end).ok())
+            .and_then(|(s, e)| all.get(s..e))
+            .ok_or(IndexError::DumpChanged)?;
+        Ok(Some((RecordBytes::Lent(bytes), len)))
+    }
+
+    fn dump_source(&self) -> Option<&dyn DumpSource> {
+        Some(&self.src)
     }
 }
 
 /// The longest header of an instance or array sub-record (8-byte ids).
 const MAX_HEADER: u64 = 1 + 8 + 4 + 4 + 8;
+/// Bytes of a record asked for at least, before its kind is known: a whole instance, nearly
+/// always, so a positional read is one call, not two (costs nothing when the bytes are lent).
+const FIRST_READ: u64 = 512;
 
 /// One instance field, decoded.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -244,6 +335,97 @@ pub struct JavaString {
     pub complete: bool,
 }
 
+/// Decodes object records with an index's class table, reading nothing ([`Objects::decoder`]).
+#[derive(Clone, Copy)]
+pub struct Decoder<'v, 'a> {
+    pub view: &'v IndexView<'a>,
+}
+
+impl fmt::Debug for Decoder<'_, '_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Decoder").finish_non_exhaustive()
+    }
+}
+
+impl<'v> Decoder<'v, '_> {
+    /// The fields of an instance of `class` whose field bytes are `data`.
+    pub fn fields<'b>(self, class: u32, data: &'b [u8]) -> Fields<'v, 'b> {
+        Fields {
+            classes: self.view.classes,
+            strings: &self.view.strings,
+            id_size: self.view.layout.id_size,
+            class: Some(class),
+            next: 0,
+            data,
+            guard: self.view.classes.len(),
+        }
+    }
+
+    /// The body of an object of `class` whose record (or its first part) is `record`, with at
+    /// most `elements` array elements.
+    fn body<'b>(
+        self,
+        class: u32,
+        header: &verne_hprof::ObjectHeader,
+        record: &'b [u8],
+        elements: u64,
+    ) -> Body<'v, 'b> {
+        let id_size = self.view.layout.id_size;
+        let start = usize::try_from(header.header_len).unwrap_or(usize::MAX);
+        match header.kind {
+            ObjectHeaderKind::Instance { .. } => {
+                let data = record.get(start..).unwrap_or_default();
+                Body::Instance(self.fields(class, data))
+            }
+            ObjectHeaderKind::ObjectArray { length, .. } => {
+                let size = usize::from(BasicType::Object.size(id_size));
+                let data = record.get(start..).unwrap_or_default();
+                let n = data.len() / size;
+                let n = n.min(usize::try_from(elements).unwrap_or(usize::MAX));
+                Body::ObjectArray {
+                    length: u64::from(length),
+                    elements: IdSlice::new(data.get(..n * size).unwrap_or_default(), id_size),
+                }
+            }
+            ObjectHeaderKind::PrimitiveArray {
+                element_type: element,
+                length,
+            } => {
+                let size = usize::from(element.size(id_size));
+                let data = record.get(start..).unwrap_or_default();
+                let n = (data.len() / size).min(usize::try_from(elements).unwrap_or(usize::MAX));
+                Body::PrimitiveArray {
+                    element,
+                    length: u64::from(length),
+                    data: data.get(..n * size).unwrap_or_default(),
+                }
+            }
+        }
+    }
+
+    /// Decodes object `id` from its whole record `record` (as [`Objects::for_each_record`]
+    /// hands it over), with at most `elements` array elements. Nothing is read or copied.
+    pub fn decode<'b>(
+        self,
+        id: u32,
+        record: &'b [u8],
+        elements: u64,
+    ) -> Result<Object<'v, 'b>, QueryError> {
+        let view = self.view;
+        let class = view.class_of(id).ok_or(QueryError::NoObject(id))?;
+        let header = parse_object_header(record, view.layout.id_size)
+            .ok()
+            .flatten()
+            .ok_or(QueryError::Undecodable(id))?;
+        Ok(Object {
+            id,
+            address: view.address_of(id).unwrap_or(0),
+            class,
+            body: self.body(class, &header, record, elements),
+        })
+    }
+}
+
 /// Decodes objects of one index through an [`ObjectReader`].
 #[derive(Clone, Copy)]
 pub struct Objects<'v, 'a> {
@@ -305,25 +487,27 @@ impl<'v, 'a> Objects<'v, 'a> {
 
     /// The fields of an instance of `class` whose field bytes are `data`.
     pub fn fields<'b>(&self, class: u32, data: &'b [u8]) -> Fields<'v, 'b> {
-        Fields {
-            classes: self.view.classes,
-            strings: &self.view.strings,
-            id_size: self.view.layout.id_size,
-            class: Some(class),
-            next: 0,
-            data,
-            guard: self.view.classes.len(),
-        }
+        self.decoder().fields(class, data)
+    }
+
+    /// The decoding half of these objects, which reads nothing: `Copy` and `Sync`, for the
+    /// workers of [`Objects::for_each_record`].
+    pub fn decoder(&self) -> Decoder<'v, 'a> {
+        Decoder { view: self.view }
     }
 
     /// Reads and decodes object `id`. For arrays, reads at most `elements` elements (the rest
-    /// of the record is not read). `buf` holds the record afterwards.
+    /// of the record is not read). The object borrows the record's bytes from the reader when
+    /// it lends them, else from `buf`, which holds the record afterwards.
     pub fn read<'b>(
         &self,
         id: u32,
         elements: u64,
         buf: &'b mut Vec<u8>,
-    ) -> Result<Object<'v, 'b>, QueryError> {
+    ) -> Result<Object<'v, 'b>, QueryError>
+    where
+        'v: 'b,
+    {
         let view = self.view;
         if id >= view.objects {
             return Err(QueryError::NoObject(id));
@@ -348,59 +532,70 @@ impl<'v, 'a> Objects<'v, 'a> {
             });
         }
         let id_size = view.layout.id_size;
-        let limit = MAX_HEADER.saturating_add(elements.saturating_mul(8));
-        let Some(len) = self
-            .reader
-            .read_record(id, 0..limit.min(MAX_OBJECT_READ), buf)?
-        else {
+        let limit = MAX_HEADER
+            .saturating_add(elements.saturating_mul(8))
+            .clamp(FIRST_READ, MAX_OBJECT_READ);
+        let Some((mut got, len)) = self.reader.lend_record(id, 0..limit, buf)? else {
             return Err(QueryError::Undecodable(id));
         };
-        let header = parse_object_header(buf, id_size)
+        let header = parse_object_header(got.bytes(buf), id_size)
             .ok()
             .flatten()
             .ok_or(QueryError::Undecodable(id))?;
-        let payload_end = header.total_len().min(len);
-        let start = usize::try_from(header.header_len).unwrap_or(usize::MAX);
-        let body = match header.kind {
-            ObjectHeaderKind::Instance { .. } => {
-                // Instance records are small (the fields of one class chain); read all of it.
-                if (buf.len() as u64) < payload_end {
-                    self.reader
-                        .read_record(id, 0..payload_end.min(MAX_OBJECT_READ), buf)?;
-                }
-                let data = buf.get(start..).unwrap_or_default();
-                Body::Instance(self.fields(class, data))
-            }
-            ObjectHeaderKind::ObjectArray { length, .. } => {
-                let size = usize::from(BasicType::Object.size(id_size));
-                let data = buf.get(start..).unwrap_or_default();
-                let n = data.len() / size;
-                let n = n.min(usize::try_from(elements).unwrap_or(usize::MAX));
-                Body::ObjectArray {
-                    length: u64::from(length),
-                    elements: IdSlice::new(data.get(..n * size).unwrap_or_default(), id_size),
-                }
-            }
-            ObjectHeaderKind::PrimitiveArray {
-                element_type: element,
-                length,
-            } => {
-                let size = usize::from(element.size(id_size));
-                let data = buf.get(start..).unwrap_or_default();
-                let n = (data.len() / size).min(usize::try_from(elements).unwrap_or(usize::MAX));
-                Body::PrimitiveArray {
-                    element,
-                    length: u64::from(length),
-                    data: data.get(..n * size).unwrap_or_default(),
-                }
-            }
-        };
+        let payload_end = header.total_len().min(len).min(MAX_OBJECT_READ);
+        if matches!(header.kind, ObjectHeaderKind::Instance { .. })
+            && (got.bytes(buf).len() as u64) < payload_end
+        {
+            // Instance records are small (the fields of one class chain); read all of it.
+            got = self
+                .reader
+                .lend_record(id, 0..payload_end, buf)?
+                .ok_or(QueryError::Undecodable(id))?
+                .0;
+        }
+        let buf: &'b [u8] = buf;
+        let record = got.bytes(buf);
+        let body = self.decoder().body(class, &header, record, elements);
         Ok(Object {
             id,
             address,
             class,
             body,
         })
+    }
+
+    /// Decodes object `id` from its whole record `record` (as [`Objects::for_each_record`]
+    /// hands it over), with at most `elements` array elements. Nothing is read or copied.
+    pub fn decode<'b>(
+        &self,
+        id: u32,
+        record: &'b [u8],
+        elements: u64,
+    ) -> Result<Object<'v, 'b>, QueryError> {
+        self.decoder().decode(id, record, elements)
+    }
+
+    /// Calls `visit(state, record)` for every instance and array of the classes `classes`
+    /// flags (by class index; `None`: all), in parallel over the dump's units with
+    /// `threads` workers (`0`: one per core), each with its own `state` from `init`; returns
+    /// the workers' states for the caller to merge (see [`verne_index::for_each_record`]).
+    /// Records are lent from the dump when it is mapped or in memory. Decode one with
+    /// [`Objects::decode`].
+    pub fn for_each_record<W: Send>(
+        &self,
+        classes: Option<&[bool]>,
+        threads: usize,
+        init: impl Fn() -> W + Sync,
+        visit: impl Fn(&mut W, ObjectRecord<'_>) -> Result<(), IndexError> + Sync,
+    ) -> Result<Vec<W>, QueryError> {
+        let src = self.reader.dump_source().ok_or(QueryError::NoDump)?;
+        let opts = RecordOptions {
+            threads,
+            ..RecordOptions::default()
+        };
+        Ok(for_each_record(
+            self.view, src, classes, None, &opts, init, visit,
+        )?)
     }
 
     /// Calls `f(index, element address)` for every element of object array `id` from index
@@ -415,10 +610,10 @@ impl<'v, 'a> Objects<'v, 'a> {
         let id_size = self.view.layout.id_size;
         let size = u64::from(BasicType::Object.size(id_size));
         let mut buf = Vec::new();
-        let Some(_) = self.reader.read_record(id, 0..MAX_HEADER, &mut buf)? else {
+        let Some((got, _)) = self.reader.lend_record(id, 0..MAX_HEADER, &mut buf)? else {
             return Err(QueryError::Undecodable(id));
         };
-        let header = parse_object_header(&buf, id_size)
+        let header = parse_object_header(got.bytes(&buf), id_size)
             .ok()
             .flatten()
             .ok_or(QueryError::Undecodable(id))?;
@@ -426,12 +621,19 @@ impl<'v, 'a> Objects<'v, 'a> {
             return Err(QueryError::Undecodable(id));
         };
         let length = u64::from(length);
+        // Lent bytes come in one piece; read ones in pieces of at most `PIECE` bytes.
+        let piece_len = match got {
+            RecordBytes::Lent(_) => u64::MAX,
+            RecordBytes::InBuffer => PIECE / size,
+        };
         let mut i = from;
         while i < length {
-            let n = (length - i).min(PIECE / size);
+            let n = (length - i).min(piece_len);
             let at = header.header_len + i * size;
-            self.reader.read_record(id, at..at + n * size, &mut buf)?;
-            let piece = IdSlice::new(&buf, id_size);
+            let Some((got, _)) = self.reader.lend_record(id, at..at + n * size, &mut buf)? else {
+                break;
+            };
+            let piece = IdSlice::new(got.bytes(&buf), id_size);
             if piece.is_empty() {
                 break;
             }

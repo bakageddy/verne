@@ -229,6 +229,7 @@ impl StoredIndex {
             layout: &t.layout,
             units: &t.units,
             unit_objects: &t.unit_objects,
+            checkpoints: self.array(names::OBJ_CHECKPOINTS)?,
             full: self.full()?,
         })
     }

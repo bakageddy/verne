@@ -747,3 +747,64 @@ fn fixture_dominators_match_expected_through_the_stored_index() {
     }
     assert!(fails.is_empty(), "{}", fails.join("\n"));
 }
+
+/// Every object of every fixture is found through its checkpoint where a walk of the heap
+/// segments with the parser finds it, in the in-memory index and in the stored one, mapped and
+/// through positional reads; the unit walk agrees on a sample.
+#[test]
+#[ignore = "needs the generated fixture dumps in target/fixtures"]
+fn fixture_objects_are_located_through_checkpoints() {
+    for v in VARIANTS {
+        let path = fixture_dir().join(format!("graph-{v}.hprof"));
+        let x = Indexed::load(&path, true);
+        let mapped = FileSource::open(&path).unwrap();
+        let positional = FileSource::open_with(&path, verne_store::ReadMode::Positional).unwrap();
+        let mem = x.hi.view(&x.f.scan.strings).unwrap();
+        let disk = x.disk().unwrap();
+        assert_eq!(mem.checkpoints, disk.checkpoints, "{v}");
+        // Every instance and array in file order, as (offset, length).
+        let all = mapped.as_slice().unwrap();
+        let mut records = Vec::new();
+        for seg in &x.f.scan.segments {
+            let start = seg.body_offset as usize;
+            let body = &all[start..start + seg.body_len as usize];
+            for r in SubRecords::new(body, x.f.scan.header.id_size) {
+                let (at, rec) = r.unwrap();
+                if matches!(
+                    rec,
+                    SubRecord::Instance(_)
+                        | SubRecord::ObjectArray(_)
+                        | SubRecord::PrimitiveArray(_)
+                        | SubRecord::PrimitiveArrayNoData { .. }
+                ) {
+                    records.push(seg.body_offset + at);
+                }
+            }
+        }
+        let classes = mem.address_index.class_count();
+        assert_eq!(
+            records.len() as u32,
+            mem.address_index.system_loader() - classes
+        );
+        let mut locator = verne_index::ObjectLocator::new();
+        for raw in 0..=x.hi.objects {
+            let got = mem.locate_object(&mapped, raw).unwrap();
+            let want_at = raw
+                .checked_sub(classes)
+                .and_then(|o| records.get(o as usize));
+            assert_eq!(got.map(|g| g.0), want_at.copied(), "{v}: {raw}");
+            assert_eq!(disk.locate_object(&mapped, raw).unwrap(), got, "{v}: {raw}");
+            let through_reads = locator.locate(&disk, &positional, raw).unwrap();
+            assert_eq!(through_reads, got, "{v}: {raw} positional");
+            if raw % 997 == 0 {
+                let walked = mem.locate_object_by_unit(&mapped, raw).unwrap();
+                assert_eq!(walked, got, "{v}: {raw} unit walk");
+            }
+        }
+        println!(
+            "{v:>10}: {} objects located through checkpoints",
+            records.len()
+        );
+        assert_ne!(records.len(), 0);
+    }
+}

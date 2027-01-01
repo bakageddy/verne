@@ -41,6 +41,7 @@ pub(crate) fn save_graph(
         names::OUT_TARGETS,
     )?;
     out.save(names::SHALLOW, &g.shallow)?;
+    out.save(names::OBJ_CHECKPOINTS, &g.checkpoints)?;
     let a = g.address_index.parts();
     ram(out, names::ADDR_KEYS, a.bitmap.keys)?;
     ram(out, names::ADDR_DIR, a.bitmap.dir_table)?;

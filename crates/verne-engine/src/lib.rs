@@ -119,7 +119,7 @@ pub use loaders::{ClassDefinition, DuplicateClass, LoaderRow, class_loaders, dup
 pub use navigate::{dominator_chain, instances_of, root_kinds, sort_by_retained};
 pub use objects::{
     Body, DumpReader, Field, Fields, JavaString, Object, ObjectReader, Objects, QueryError,
-    primitive_element,
+    RecordBytes, primitive_element,
 };
 pub use paths::{
     AllReferences, Excludes, FrameLookup, GcRootPath, LEAK_EXCLUDES, MatExcludes, MergedPaths,

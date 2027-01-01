@@ -223,6 +223,18 @@ impl DumpSource for MemorySource {
     }
 }
 
+/// How a mapped dump will be read, as a hint to the OS about readahead
+/// ([`FileSource::advise`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccessPattern {
+    /// Front to back (indexing): read far ahead. What a mapping starts with.
+    Sequential,
+    /// Here and there (single objects): read only the pages touched.
+    Random,
+    /// The OS default.
+    Normal,
+}
+
 /// How a [`FileSource`] reads its file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ReadMode {
@@ -305,6 +317,22 @@ impl FileSource {
     /// Whether the file is mapped (asked for with [`ReadMode::Mapped`], and possible here).
     pub fn is_mapped(&self) -> bool {
         self.as_slice().is_some()
+    }
+
+    /// Tells the OS how the mapped file will be read from now on (a mapping starts as
+    /// [`AccessPattern::Sequential`]). Only a hint: `false` when the file is not mapped, the
+    /// platform takes no such hint, or it was refused; reads are correct either way.
+    #[cfg_attr(not(unix), allow(clippy::unused_self))] // no hints to pass there
+    pub fn advise(&self, pattern: AccessPattern) -> bool {
+        #[cfg(unix)]
+        {
+            self.map.as_ref().is_some_and(|m| m.advise(pattern))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = pattern;
+            false
+        }
     }
 
     #[cfg(unix)]

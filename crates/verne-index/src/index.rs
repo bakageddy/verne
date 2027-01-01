@@ -48,6 +48,8 @@ pub mod names {
     pub const OUT_TARGETS: &str = "out.targets";
     /// Graph stage: shallow sizes.
     pub const SHALLOW: &str = "shallow";
+    /// Graph stage: the file offset of every [`crate::CHECKPOINT`]th instance or array.
+    pub const OBJ_CHECKPOINTS: &str = "obj.checkpoints";
     /// Full stage: per-object dominator columns.
     pub const IDOM: &str = "idom";
     pub const RETAINED: &str = "retained";
@@ -182,6 +184,9 @@ pub struct GraphStage<'w> {
     pub shallow: Column<'w, u32>,
     /// `(id, size)` of objects of 4 GiB or more, ascending ids.
     pub shallow_overflow: Vec<(u32, u64)>,
+    /// File offset of the sub-record of instance or array number `k * CHECKPOINT` (class
+    /// objects not counted), for every `k` (see [`crate::RawGraph::checkpoints`]).
+    pub checkpoints: Column<'w, u64>,
     /// GC roots and thread-local roots (object ids).
     pub roots: Roots,
     pub classes: ClassTable,
@@ -305,6 +310,8 @@ pub struct HeapIndex {
     pub reachable_histogram: Vec<[u64; 2]>,
     /// Retained bytes per class (see [`FullStage::class_retained`]).
     pub class_retained: Vec<u64>,
+    /// See [`GraphStage::checkpoints`].
+    pub checkpoints: Column<'static, u64>,
     /// GC roots and thread-local roots (object ids).
     pub roots: Roots,
     pub classes: ClassTable,
@@ -349,6 +356,7 @@ impl HeapIndex {
             reachable_bytes: f.reachable_bytes,
             reachable_histogram: f.reachable_histogram,
             class_retained: f.class_retained,
+            checkpoints: g.checkpoints,
             roots: g.roots,
             classes: g.classes,
             address_index: g.address_index,
@@ -489,6 +497,7 @@ pub fn build_graph_stage<'w, S: DumpSource + ?Sized>(
             out,
             shallow: names::SHALLOW,
             targets: names::OUT_TARGETS,
+            checkpoints: names::OBJ_CHECKPOINTS,
         },
     )?;
     let ft = fe.times;
@@ -521,6 +530,7 @@ pub fn build_graph_stage<'w, S: DumpSource + ?Sized>(
         degree,
         targets,
         shallow,
+        checkpoints,
         shallow_overflow,
         stats: pass2,
         unresolved_by_class,
@@ -544,6 +554,7 @@ pub fn build_graph_stage<'w, S: DumpSource + ?Sized>(
         outbound,
         shallow,
         shallow_overflow,
+        checkpoints,
         roots,
         classes,
         address_index: index,
