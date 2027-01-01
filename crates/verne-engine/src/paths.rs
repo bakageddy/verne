@@ -1,14 +1,21 @@
 //! What keeps an object alive: shortest paths from GC roots through inbound references.
 //!
-//! Eclipse MAT's "Path To GC Roots" leaves out, by default, references that do not keep an
-//! object alive: the `referent` of weak, soft and phantom references, and the queue of objects
-//! awaiting finalization. [`MatExcludes`] is that list (the fields `referent` of
-//! `java.lang.ref.WeakReference`, `SoftReference` and `PhantomReference` and their subclasses,
-//! and `unfinalized` of `java.lang.ref.Finalizer`; MAT's fifth entry,
-//! `java.lang.Runtime:<Unfinalized>`, names a pseudo-field of IBM dumps and never matches an
-//! HPROF dump). A [`PathFilter`] is consulted for each step of the search; the index's inbound
-//! lists do not say which field makes an edge, so the filter decodes the referrer when its
-//! class has excluded fields.
+//! Eclipse MAT leaves out, by default, references that do not keep an object alive. An
+//! exclude list names them as `class:field,field` entries ([`Excludes`]): the class part is a
+//! regular expression matched against the whole class name, and applies to the classes it
+//! matches and their subclasses; the fields are the references left out of the instances of
+//! those classes and, as MAT, of the class objects themselves (their static fields). An entry
+//! without fields leaves out every reference of those objects. MAT has two default lists:
+//!
+//! - [`PATH_EXCLUDES`] ("Path To GC Roots", "Merge Shortest Paths"): the `referent` of weak,
+//!   soft and phantom references, and `Finalizer.unfinalized`.
+//! - [`LEAK_EXCLUDES`] (the leak report): the `referent` of every `java.lang.ref.Reference`
+//!   (so also final references, the finalizer queue's), and `Finalizer.unfinalized`.
+//!
+//! Both also name `java.lang.Runtime:<Unfinalized>`, a pseudo-field of IBM dumps that never
+//! matches an HPROF dump. A [`PathFilter`] is consulted for each step of the search; the
+//! index's inbound lists do not say which field makes an edge, so the filter decodes the
+//! referrer when its class has excluded fields.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -42,56 +49,110 @@ impl PathFilter for AllReferences {
     }
 }
 
-const REFERENT: u8 = 1;
-const UNFINALIZED: u8 = 2;
+/// Eclipse MAT's default exclude list for paths to GC roots.
+pub const PATH_EXCLUDES: &[&str] = &[
+    "java.lang.ref.WeakReference:referent",
+    "java.lang.ref.SoftReference:referent",
+    "java.lang.ref.PhantomReference:referent",
+    "java.lang.ref.Finalizer:unfinalized",
+    "java.lang.Runtime:<Unfinalized>",
+];
 
-/// Eclipse MAT's default excludes for paths to GC roots (see the module documentation).
-pub struct MatExcludes<'v, 'a> {
+/// Eclipse MAT's default exclude list for the leak report's paths.
+pub const LEAK_EXCLUDES: &[&str] = &[
+    "java.lang.ref.Reference:referent",
+    "java.lang.ref.Finalizer:unfinalized",
+    "java.lang.Runtime:<Unfinalized>",
+];
+
+/// MAT's path excludes; [`Excludes::new`] builds them.
+pub type MatExcludes<'v, 'a> = Excludes<'v, 'a>;
+
+/// References left out of paths: an exclude list (see the module documentation).
+pub struct Excludes<'v, 'a> {
     objects: Objects<'v, 'a>,
-    /// Per class: which excluded fields its instances (or, for `UNFINALIZED`, the class object
-    /// itself) have.
-    mask: Vec<u8>,
+    /// Per entry: the fields left out, or `None` for every reference.
+    fields: Vec<Option<Vec<String>>>,
+    /// Per class: a bit for each entry that applies to its instances and its class object
+    /// (at most 64 entries).
+    mask: Vec<u64>,
     /// The first error reading a referrer (the search then treats the edge as allowed).
     error: RefCell<Option<QueryError>>,
 }
 
-impl std::fmt::Debug for MatExcludes<'_, '_> {
+impl std::fmt::Debug for Excludes<'_, '_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("MatExcludes").finish_non_exhaustive()
+        f.debug_struct("Excludes")
+            .field("fields", &self.fields)
+            .finish_non_exhaustive()
     }
 }
 
-impl<'v, 'a> MatExcludes<'v, 'a> {
+impl<'v, 'a> Excludes<'v, 'a> {
+    /// MAT's path excludes, [`PATH_EXCLUDES`].
     pub fn new(objects: Objects<'v, 'a>) -> Self {
+        Self::parse_trusted(objects, PATH_EXCLUDES)
+    }
+
+    /// MAT's leak report excludes, [`LEAK_EXCLUDES`].
+    pub fn leak_suspects(objects: Objects<'v, 'a>) -> Self {
+        Self::parse_trusted(objects, LEAK_EXCLUDES)
+    }
+
+    fn parse_trusted(objects: Objects<'v, 'a>, entries: &[&str]) -> Self {
+        Self::from_entries(objects, entries).unwrap_or_else(|_| no_excludes(objects))
+    }
+
+    /// The excludes of `entries`, each `class` or `class:field,field`; fails on a class
+    /// pattern that does not compile or more than 64 entries.
+    pub fn from_entries(objects: Objects<'v, 'a>, entries: &[&str]) -> Result<Self, QueryError> {
+        if entries.len() > 64 {
+            return Err(QueryError::BadPattern {
+                pattern: entries.join(" "),
+                reason: "at most 64 exclude entries".to_owned(),
+            });
+        }
         let classes = objects.view.classes;
-        let find = |n: &str| classes.by_name(n).collect::<Vec<u32>>();
-        let weak: Vec<u32> = [
-            "java.lang.ref.WeakReference",
-            "java.lang.ref.SoftReference",
-            "java.lang.ref.PhantomReference",
-        ]
-        .iter()
-        .flat_map(|n| find(n))
-        .collect();
-        let finalizer = find("java.lang.ref.Finalizer");
-        // One byte per class (tens of thousands), not per object.
-        let mask = (0..u32::try_from(classes.len()).unwrap_or(u32::MAX))
-            .map(|c| {
-                let mut m = 0u8;
-                if weak.iter().any(|&w| objects.is_subclass(c, w)) {
-                    m |= REFERENT;
+        let n = u32::try_from(classes.len()).unwrap_or(u32::MAX);
+        let mut fields = Vec::with_capacity(entries.len());
+        // One word per class (tens of thousands), not per object.
+        let mut mask = vec![0u64; n as usize];
+        for (e, entry) in entries.iter().enumerate() {
+            let (class, list) = match entry.split_once(':') {
+                Some((c, f)) => (
+                    c,
+                    Some(
+                        f.split(',')
+                            .map(|x| x.trim().to_owned())
+                            .filter(|x| !x.is_empty())
+                            .collect(),
+                    ),
+                ),
+                None => (*entry, None),
+            };
+            let pattern = crate::pattern::Pattern::whole(class.trim())?;
+            let named: Vec<u32> = (0..n)
+                .filter(|&c| {
+                    classes
+                        .get(c)
+                        .is_some_and(|i| pattern.is_match(i.name.as_str()))
+                })
+                .collect();
+            for c in 0..n {
+                if named.iter().any(|&w| objects.is_subclass(c, w))
+                    && let Some(m) = mask.get_mut(c as usize)
+                {
+                    *m |= 1 << e;
                 }
-                if finalizer.iter().any(|&f| objects.is_subclass(c, f)) {
-                    m |= UNFINALIZED;
-                }
-                m
-            })
-            .collect();
-        Self {
+            }
+            fields.push(list);
+        }
+        Ok(Self {
             objects,
+            fields,
             mask,
             error: RefCell::new(None),
-        }
+        })
     }
 
     /// The first error met while reading referrers, if any.
@@ -99,33 +160,57 @@ impl<'v, 'a> MatExcludes<'v, 'a> {
         self.error.borrow_mut().take()
     }
 
-    /// The excluded fields that apply to references of `from`.
-    fn mask_of(&self, from: u32) -> u8 {
+    /// The entries that apply to references of `from`: its class's, or for a class object,
+    /// the class's own (its statics).
+    fn mask_of(&self, from: u32) -> u64 {
         let view = self.objects.view;
-        if from < view.address_index.class_count() {
-            // A class object: its own static fields.
-            return self.mask.get(from as usize).copied().unwrap_or(0) & UNFINALIZED;
-        }
-        view.class_of(from)
+        let class = if from < view.address_index.class_count() {
+            Some(from)
+        } else {
+            view.class_of(from)
+        };
+        class
             .and_then(|c| self.mask.get(c as usize).copied())
             .unwrap_or(0)
     }
-}
 
-fn excluded(mask: u8, via: &Via<'_>) -> bool {
-    match via {
-        Via::Field { name, .. } => {
-            (mask & REFERENT != 0 && name.0 == b"referent")
-                || (mask & UNFINALIZED != 0 && name.0 == b"unfinalized")
+    fn excluded(&self, mask: u64, via: &Via<'_>) -> bool {
+        let name: Option<&[u8]> = match via {
+            Via::Field { name, .. } | Via::Static { name } => Some(name.0),
+            _ => None,
+        };
+        let mut m = mask;
+        while m != 0 {
+            let e = m.trailing_zeros() as usize;
+            m &= m - 1;
+            match self.fields.get(e) {
+                Some(None) => return true,
+                Some(Some(list))
+                    if name.is_some_and(|n| list.iter().any(|f| f.as_bytes() == n)) =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
         }
-        Via::Static { name } => mask & UNFINALIZED != 0 && name.0 == b"unfinalized",
-        _ => false,
+        false
     }
 }
 
-impl PathFilter for MatExcludes<'_, '_> {
+/// No excludes at all (the fallback should the default lists fail to build, which they do
+/// not: their patterns are constant and valid).
+fn no_excludes<'v, 'a>(objects: Objects<'v, 'a>) -> Excludes<'v, 'a> {
+    Excludes {
+        objects,
+        fields: Vec::new(),
+        mask: Vec::new(),
+        error: RefCell::new(None),
+    }
+}
+
+impl PathFilter for Excludes<'_, '_> {
     fn allows_via(&self, from: u32, via: &Via<'_>) -> bool {
-        !excluded(self.mask_of(from), via)
+        !self.excluded(self.mask_of(from), via)
     }
 
     fn allows(&self, from: u32, to: u32) -> bool {
@@ -135,7 +220,7 @@ impl PathFilter for MatExcludes<'_, '_> {
         }
         let mut allowed = false;
         let r = for_each_outgoing(&self.objects, from, |via, t| {
-            if t == to && !excluded(mask, &via) {
+            if t == to && !self.excluded(mask, &via) {
                 allowed = true;
             }
             !allowed
@@ -283,7 +368,7 @@ fn via_to<'v>(
 ) -> Result<Option<Via<'v>>, QueryError> {
     let view = objects.view;
     // An object array: compare the elements with the target's address instead of resolving
-    // each (a large array has millions). Element references are never excluded.
+    // each (a large array has millions).
     if to != view.class_of(from).unwrap_or(u32::MAX)
         && crate::inspect::kind_of(objects, from) == crate::ObjectKind::Array
         && let Some(address) = view.address_of(to)
@@ -297,7 +382,9 @@ fn via_to<'v>(
                 }
                 index.is_none()
             })?;
-            return Ok(index.map(|index| Via::Element { index }));
+            return Ok(index
+                .map(|index| Via::Element { index })
+                .filter(|via| filter.allows_via(from, via)));
         }
     }
     let mut found = None;
@@ -520,4 +607,68 @@ pub fn merged_paths<'v, 's>(
         truncated,
         nodes,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use verne_hprof::GcRootKind;
+
+    use super::{Excludes, PathFilter};
+    use crate::objects::{DumpReader, Objects};
+    use crate::testheap::{C_OBJECT, TestHeap};
+
+    #[test]
+    fn exclude_lists_match_classes_subclasses_fields_and_statics() {
+        let mut h = TestHeap::new();
+        let reference = h.class("java.lang.ref.Reference", C_OBJECT, &["referent"]);
+        let weak = h.class("java.lang.ref.WeakReference", reference, &[]);
+        let fin = h.class("java.lang.ref.FinalReference", reference, &[]);
+        let mine = h.class("com.example.MyWeak", weak, &["extra"]);
+        let holder = h.class("com.example.Holder", C_OBJECT, &["a", "b"]);
+        let cache = h.class("com.example.Cache", C_OBJECT, &[]);
+        let t = h.object(C_OBJECT, &[]);
+        let w = h.object(weak, &[t]);
+        let f = h.object(fin, &[t]);
+        // Own fields first, then the superclass's: `extra`, then `referent`.
+        let m = h.object(mine, &[t, t]);
+        let o = h.object(holder, &[t, 0]);
+        h.static_ref(cache, "cache", t);
+        for r in [w, f, m, o] {
+            h.root(GcRootKind::JniGlobal, r);
+        }
+        let built = h.build();
+        let v = built.view();
+        let reader = DumpReader::new(&v, &built.src);
+        let objects = Objects::new(&v, &reader);
+        let [t, w, f, m, o, cache] = [t, w, f, m, o, cache].map(|a| built.id(a));
+
+        let path = Excludes::new(objects);
+        assert!(!path.allows(w, t));
+        assert!(path.allows(f, t), "final references are followed on paths");
+        assert!(path.allows(m, t), "MyWeak.extra still refers to it");
+        let leak = Excludes::leak_suspects(objects);
+        assert!(!leak.allows(f, t));
+        assert!(!leak.allows(w, t));
+        assert!(leak.allows(o, t));
+
+        let all = Excludes::from_entries(objects, &[r"com\.example\..*"]).unwrap();
+        assert!(
+            !all.allows(m, t),
+            "an entry without fields excludes everything"
+        );
+        assert!(!all.allows(o, t));
+        let some = Excludes::from_entries(
+            objects,
+            &["com.example.Holder:b", "com.example.Cache:cache"],
+        )
+        .unwrap();
+        assert!(some.allows(o, t));
+        assert!(!some.allows(cache, t), "statics of the class object");
+        let a = Excludes::from_entries(objects, &["com.example.Holder:a,b"]).unwrap();
+        assert!(!a.allows(o, t));
+        assert!(path.take_error().is_none());
+        assert!(Excludes::from_entries(objects, &["(:x"]).is_err());
+    }
 }

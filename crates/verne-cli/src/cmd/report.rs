@@ -5,7 +5,7 @@
 use std::path::Path;
 
 use verne_engine::{
-    DumpReader, HeapView, MatExcludes, Objects, Options, Stacks, TextReport, ThreadNames,
+    DumpReader, Excludes, HeapView, Objects, Options, Stacks, TextReport, ThreadNames,
     analyze_with, thread_name, thread_objects,
 };
 
@@ -35,7 +35,7 @@ pub(crate) fn run(ctx: &Context, a: &Args<'_>) -> anyhow::Result<()> {
     let heap = HeapView::from_view(&view)?;
     let stacks = Stacks::from_tables(&view.strings, o.index.tables()?);
     let names = ThreadNames::resolve(&thread_objects(&heap), |t| thread_name(&objects, t))?;
-    let filter = MatExcludes::new(objects);
+    let filter = Excludes::leak_suspects(objects);
     let report = analyze_with(
         &heap,
         Some(stacks),

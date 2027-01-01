@@ -654,6 +654,22 @@ fn queries_answer_about_objects() {
     let p = e.checked(&["path", d, &weak_only, "--include-weak"]);
     assert_eq!(p["status"], "found");
     assert_eq!(p["excludes_weak_references"], false);
+    // More excludes: the holder's references, then everything of its class.
+    let name = format!("0x{WEAK:x}");
+    assert_eq!(e.checked(&["path", d, &name])["status"], "found");
+    let p = e.checked(&[
+        "path",
+        d,
+        &name,
+        "--exclude",
+        "com.example.Holder:label,weak",
+    ]);
+    assert_eq!(p["status"], "not_found");
+    let p = e.checked(&["path", d, &name, "--exclude", r"com\.example\.Holder"]);
+    assert_eq!(p["status"], "not_found");
+    let p = e.checked(&["path", d, &name, "--exclude", "com.example.Holder:count"]);
+    assert_eq!(p["status"], "found");
+    assert_eq!(e.code(&["path", d, &name, "--exclude", "(:x"]), Some(2));
 
     // A frame's local: the thread, its name and frame.
     let p = e.checked(&["path", d, &format!("0x{LOCAL:x}")]);

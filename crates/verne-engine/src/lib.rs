@@ -10,7 +10,7 @@
 //! - [`inspect`]: one object in full (fields, array elements, statics, dominator).
 //! - [`outgoing`] and [`incoming`]: references with the field or index that holds each.
 //! - [`path_to_root`] and [`merged_paths`]: what keeps an object alive, leaving out weak,
-//!   soft and phantom referents as Eclipse MAT does ([`MatExcludes`]).
+//!   soft and phantom referents as Eclipse MAT does ([`Excludes`], with MAT's two default lists).
 //! - [`dominators`]: the dominator tree, optionally grouped by class, loader or package.
 //! - [`instances`]: the objects of a class, largest retained first.
 //! - [`threads`] and [`thread`]: the report's thread section on its own.
@@ -109,8 +109,9 @@ pub use objects::{
     primitive_element,
 };
 pub use paths::{
-    AllReferences, FrameLookup, GcRootPath, MatExcludes, MergedPaths, PathFilter, PathNode,
-    PathOptions, PathStep, PathThread, merged_paths, path_to_root,
+    AllReferences, Excludes, FrameLookup, GcRootPath, LEAK_EXCLUDES, MatExcludes, MergedPaths,
+    PATH_EXCLUDES, PathFilter, PathNode, PathOptions, PathStep, PathThread, merged_paths,
+    path_to_root,
 };
 pub use pattern::{JDK_CLASSES, Pattern};
 pub use refs::{RefPage, Reference, Via, for_each_outgoing, incoming, outgoing};

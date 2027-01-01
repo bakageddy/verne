@@ -195,9 +195,15 @@ enum Command {
         /// The merged tree of shortest paths from every GC root that reaches the object.
         #[arg(long)]
         all: bool,
-        /// Also follow the referents of weak, soft and phantom references.
+        /// Also follow the referents of weak, soft and phantom references and the finalizer
+        /// queue (MAT's default excludes).
         #[arg(long)]
         include_weak: bool,
+        /// Leave out more references, as `class:field,field` (the class a regular expression
+        /// matched against the whole name, with subclasses; no fields: every reference of its
+        /// objects). Repeatable.
+        #[arg(long, value_name = "CLASS[:FIELD,...]")]
+        exclude: Vec<String>,
         /// With --all: paths (GC roots) collected at most.
         #[arg(long, default_value_t = 100)]
         limit: usize,
@@ -638,6 +644,7 @@ fn main() -> ExitCode {
             object,
             all,
             include_weak,
+            exclude,
             limit,
             query,
         } => query.context().and_then(|ctx| {
@@ -648,6 +655,7 @@ fn main() -> ExitCode {
                     object: &object,
                     all,
                     include_weak,
+                    exclude: &exclude,
                     limit,
                     full: query.full,
                     threads: query.threads,
