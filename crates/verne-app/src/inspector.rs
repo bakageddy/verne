@@ -7,6 +7,7 @@
 //! Strings show at most [`STRING_CHARS`] characters. Values are only ever drawn: nothing here
 //! logs or prints them.
 
+use std::cmp::Ordering;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -17,7 +18,11 @@ use verne_hprof::Value;
 use crate::adapter::Heap;
 use crate::objects::brief_label;
 use crate::ui::paged::RowSource;
-use crate::ui::vtable::{ColumnSpec, Row, Target};
+use crate::ui::vtable::{ColumnSpec, Row, SortKey, Target};
+
+/// Objects with at most this many rows (fields, statics, elements) sort: the sort reads every
+/// element once and holds 4 bytes a row. Longer arrays keep their order.
+pub(crate) const SORT_MAX: u64 = 1_000_000;
 
 /// Characters of a string value shown.
 pub(crate) const STRING_CHARS: usize = 200;
@@ -37,6 +42,74 @@ pub(crate) struct HeadRow {
     pub kind: RowKind,
     pub cells: Row,
     pub target: Option<u32>,
+    /// What the value column sorts by.
+    pub value: RawValue,
+}
+
+/// A value as it sorts: nothing, a number, or an object (by class rank and address).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum ValueKey {
+    Missing,
+    Num(i128),
+    Name(u32, u64),
+}
+
+impl ValueKey {
+    fn sort_key(self) -> SortKey {
+        match self {
+            Self::Missing => SortKey::Missing,
+            Self::Num(n) => SortKey::Num(n),
+            Self::Name(r, a) => SortKey::Name(r, a),
+        }
+    }
+}
+
+/// A value kept to sort by: no figure (a fact), a primitive, null, an object, an address not
+/// in the dump.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum RawValue {
+    None,
+    Primitive(Value),
+    Null,
+    Object(u32),
+    Unresolved(u64),
+}
+
+impl RawValue {
+    fn of(v: &ValueView<'_>) -> Self {
+        match v {
+            ValueView::Primitive(p) => Self::Primitive(*p),
+            ValueView::Null => Self::Null,
+            ValueView::Object(b) => Self::Object(b.id),
+            ValueView::Unresolved(a) => Self::Unresolved(*a),
+        }
+    }
+
+    fn key(self, heap: &Heap, v: &verne_index::HeapView<'_>) -> ValueKey {
+        let float = |f: f64| match SortKey::float(f) {
+            SortKey::Num(n) => ValueKey::Num(n),
+            _ => ValueKey::Missing,
+        };
+        match self {
+            Self::None | Self::Null => ValueKey::Missing,
+            Self::Primitive(p) => match p {
+                Value::Object(a) => ValueKey::Name(u32::MAX, a),
+                Value::Boolean(b) => ValueKey::Num(i128::from(b)),
+                Value::Char(c) => ValueKey::Num(i128::from(c)),
+                Value::Float(f) => float(f64::from(f)),
+                Value::Double(d) => float(d),
+                Value::Byte(b) => ValueKey::Num(i128::from(b)),
+                Value::Short(x) => ValueKey::Num(i128::from(x)),
+                Value::Int(i) => ValueKey::Num(i128::from(i)),
+                Value::Long(l) => ValueKey::Num(i128::from(l)),
+            },
+            Self::Object(id) => {
+                let (r, a) = Heap::name_key(v, heap.class_ranks(), id);
+                ValueKey::Name(r, a)
+            }
+            Self::Unresolved(a) => ValueKey::Name(u32::MAX, a),
+        }
+    }
 }
 
 /// One object's fields and elements. Holds one formatted row per fact, field and static (a
@@ -44,11 +117,16 @@ pub(crate) struct HeadRow {
 pub(crate) struct Fields {
     heap: Arc<Heap>,
     pub object: u32,
-    pub head: Vec<HeadRow>,
+    pub head: Arc<Vec<HeadRow>>,
     /// Elements of the array (0 for other objects).
     pub length: u64,
     pub element_type: &'static str,
     pub error: Option<String>,
+    /// `(column, descending)` of [`Self::order`]; `None`: the inspector's order.
+    sort: Option<(usize, bool)>,
+    /// Sorted: the rows after the facts, by their row number in the inspector's order (the
+    /// facts stay on top, in their order).
+    order: Option<Vec<u32>>,
 }
 
 pub(crate) fn primitive_text(v: Value) -> String {
@@ -90,10 +168,12 @@ impl Fields {
         let mut me = Self {
             heap: heap.clone(),
             object: id,
-            head: Vec::new(),
+            head: Arc::default(),
             length: 0,
             element_type: "",
             error: None,
+            sort: None,
+            order: None,
         };
         let opts = InspectOptions {
             elements: 0,
@@ -107,6 +187,7 @@ impl Fields {
                     kind: RowKind::Fact,
                     cells: row([k.to_owned(), String::new(), v, String::new()]),
                     target,
+                    value: RawValue::None,
                 });
             };
             fact("object", brief_label(&i.object), None);
@@ -156,6 +237,7 @@ impl Fields {
                             s.declared_in.to_owned(),
                         ]),
                         target: t,
+                        value: RawValue::of(&s.value),
                     });
                 }
                 for d in &c.instance_fields {
@@ -168,6 +250,7 @@ impl Fields {
                             c.name.to_owned(),
                         ]),
                         target: None,
+                        value: RawValue::None,
                     });
                 }
             }
@@ -182,6 +265,7 @@ impl Fields {
                         f.declared_in.to_owned(),
                     ]),
                     target: t,
+                    value: RawValue::of(&f.value),
                 });
             }
             let array = i.array.as_ref().map(|a| (a.length, a.element_type));
@@ -189,7 +273,7 @@ impl Fields {
         });
         match result {
             Ok(Ok((rows, array))) => {
-                me.head = rows;
+                me.head = Arc::new(rows);
                 if let Some((length, ty)) = array {
                     me.length = length;
                     me.element_type = ty;
@@ -208,24 +292,28 @@ impl Fields {
     fn head_len(&self) -> u64 {
         self.head.len() as u64
     }
-}
 
-impl RowSource for Fields {
-    fn columns(&self) -> Vec<ColumnSpec> {
-        vec![
-            ColumnSpec::mono("Name", 200.),
-            ColumnSpec::mono("Type", 140.),
-            ColumnSpec::text("Value", 360.).flexible(),
-            ColumnSpec::text("Declared in", 260.),
-        ]
+    /// The facts on top (never sorted).
+    fn facts(&self) -> u64 {
+        self.head
+            .iter()
+            .take_while(|r| r.kind == RowKind::Fact)
+            .count() as u64
     }
 
-    fn row_count(&self) -> u64 {
-        self.head_len() + self.length
+    /// The row in the inspector's order that row `row` shows.
+    fn orig(&self, row: u64) -> Option<u64> {
+        match &self.order {
+            None => Some(row),
+            Some(_) if row < self.facts() => Some(row),
+            Some(o) => o
+                .get(usize::try_from(row - self.facts()).ok()?)
+                .map(|&r| u64::from(r)),
+        }
     }
 
-    /// Head rows from memory; element rows from one [`array_page`] read.
-    fn fetch(&self, rows: Range<u64>) -> Vec<Row> {
+    /// Rows `rows` in the inspector's order.
+    fn fetch_orig(&self, rows: Range<u64>) -> Vec<Row> {
         let mut out: Vec<Row> = rows
             .clone()
             .take_while(|&r| r < self.head_len())
@@ -268,17 +356,170 @@ impl RowSource for Fields {
         out
     }
 
+    /// The value keys of the array's elements `from..from + count` (one read).
+    fn element_keys(&self, from: u64, count: u64) -> Vec<ValueKey> {
+        let Ok(v) = self.heap.session.index() else {
+            return Vec::new();
+        };
+        let limit = usize::try_from(count).unwrap_or(usize::MAX);
+        self.heap
+            .with(|q| {
+                array_page(&q.objects, self.object, from, limit, 0)
+                    .ok()
+                    .flatten()
+                    .map(|a| {
+                        a.elements
+                            .iter()
+                            .map(|e| RawValue::of(&e.value).key(&self.heap, &v))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Row `r` (in the inspector's order) in text column `col` (name, type, declared in).
+    fn text_of(&self, r: u64, col: usize) -> Option<&str> {
+        match self.head.get(usize::try_from(r).ok()?) {
+            Some(h) => h.cells.get(col).map(AsRef::as_ref),
+            None if col == 1 => Some(self.element_type),
+            None => Some(""),
+        }
+    }
+}
+
+impl RowSource for Fields {
+    fn columns(&self) -> Vec<ColumnSpec> {
+        vec![
+            ColumnSpec::mono("Name", 200.),
+            ColumnSpec::mono("Type", 140.),
+            ColumnSpec::text("Value", 360.).flexible(),
+            ColumnSpec::text("Declared in", 260.),
+        ]
+    }
+
+    fn row_count(&self) -> u64 {
+        self.head_len() + self.length
+    }
+
+    /// Head rows from memory; element rows from one [`array_page`] read (one per row when
+    /// sorted).
+    fn fetch(&self, rows: Range<u64>) -> Vec<Row> {
+        if self.order.is_none() {
+            return self.fetch_orig(rows);
+        }
+        rows.filter_map(|r| self.orig(r))
+            .filter_map(|o| self.fetch_orig(o..o + 1).pop())
+            .collect()
+    }
+
+    /// The row's number in the inspector's order.
     fn row_key(&self, row: u64) -> Option<u32> {
-        u32::try_from(row).ok()
+        u32::try_from(self.orig(row)?).ok()
     }
 
     fn row_of_key(&self, key: u32) -> Option<u64> {
-        (u64::from(key) < self.row_count()).then_some(u64::from(key))
+        let k = u64::from(key);
+        if k >= self.row_count() {
+            return None;
+        }
+        match &self.order {
+            Some(o) if k >= self.facts() => o
+                .iter()
+                .position(|&r| r == key)
+                .map(|p| p as u64 + self.facts()),
+            _ => Some(k),
+        }
+    }
+
+    /// Every column, for objects of at most [`SORT_MAX`] rows.
+    fn sortable(&self, col: usize) -> bool {
+        col < 4 && self.row_count() <= SORT_MAX
+    }
+
+    fn sort_order(&self) -> Option<(usize, bool)> {
+        self.sort
+    }
+
+    /// Facts have no key: they stay on top.
+    fn sort_key(&self, row: u64, col: usize) -> Option<SortKey> {
+        if row < self.facts() {
+            return None;
+        }
+        let r = self.orig(row)?;
+        let head = self.head.get(usize::try_from(r).ok()?);
+        Some(match (col, head) {
+            (0, None) => SortKey::Num(i128::from(r - self.head_len())),
+            (2, Some(h)) => {
+                let v = self.heap.session.index().ok()?;
+                h.value.key(&self.heap, &v).sort_key()
+            }
+            (2, None) => self
+                .element_keys(r - self.head_len(), 1)
+                .first()?
+                .sort_key(),
+            _ => SortKey::Text(self.text_of(r, col)?.to_owned()),
+        })
+    }
+
+    /// The rows after the facts, sorted (ties by the inspector's order); elements by index
+    /// in the name column, by value (one read of the array) in the value column.
+    fn sorted_by(&self, col: usize, descending: bool) -> Option<Self> {
+        let (facts, head) = (self.facts(), self.head_len());
+        let n = u32::try_from(self.row_count()).ok()?;
+        let mut order: Vec<u32> = (u32::try_from(facts).ok()?..n).collect();
+        let elem = |r: u32| u64::from(r).checked_sub(head);
+        let cmp: Box<dyn Fn(u32, u32) -> Ordering> = match col {
+            0 => Box::new(|a, b| match (elem(a), elem(b)) {
+                (Some(x), Some(y)) => x.cmp(&y),
+                // Elements (numbers) before fields (names), as the keys order.
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (None, None) => self.text_of(a.into(), 0).cmp(&self.text_of(b.into(), 0)),
+            }),
+            2 => {
+                let v = self.heap.session.index().ok()?;
+                let head_keys: Vec<ValueKey> = self
+                    .head
+                    .iter()
+                    .map(|h| h.value.key(&self.heap, &v))
+                    .collect();
+                let elements = if self.length > 0 {
+                    self.element_keys(0, self.length)
+                } else {
+                    Vec::new()
+                };
+                let key = move |r: u32| match elem(r) {
+                    Some(e) => elements
+                        .get(usize::try_from(e).unwrap_or(usize::MAX))
+                        .copied(),
+                    None => head_keys.get(r as usize).copied(),
+                };
+                Box::new(move |a, b| key(a).cmp(&key(b)))
+            }
+            c => Box::new(move |a, b| self.text_of(a.into(), c).cmp(&self.text_of(b.into(), c))),
+        };
+        order.sort_by(|&a, &b| {
+            let o = cmp(a, b);
+            (if descending { o.reverse() } else { o }).then(a.cmp(&b))
+        });
+        drop(cmp);
+        Some(Self {
+            heap: self.heap.clone(),
+            object: self.object,
+            head: self.head.clone(),
+            length: self.length,
+            element_type: self.element_type,
+            error: self.error.clone(),
+            sort: Some((col, descending)),
+            order: Some(order),
+        })
     }
 
     /// A row whose value is a reference stands for the object referred to; element rows read
     /// the element's id from the index's outbound list (the elements, after the class).
     fn target(&self, row: u64) -> Option<Target> {
+        let row = self.orig(row)?;
         let id = if row < self.head_len() {
             self.head.get(usize::try_from(row).ok()?)?.target?
         } else {
