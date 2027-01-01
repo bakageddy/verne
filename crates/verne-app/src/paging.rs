@@ -1,6 +1,6 @@
 //! Page bookkeeping for a table whose rows are fetched in the background: which pages to ask
 //! for, which requests to cancel, and which arrivals are stale. No GPUI here; the widget glue in
-//! the paged table model starts the fetches this module asks for.
+//! [`crate::ui::paged`] starts the fetches this module asks for.
 //!
 //! A page is `page_rows` consecutive rows. The cache keeps the pages around the viewport and
 //! drops the rest, so its size is bounded by the viewport, not by the row count.
