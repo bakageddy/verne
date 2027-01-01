@@ -3,19 +3,34 @@
 //! files and no blocking threads there; the dump arrives as bytes), and the self-check can
 //! stand in for the dialog and the clipboard without touching the user's desktop.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui_kit::{App, ClipboardItem, Global, PathPromptOptions, Task};
+use verne_store::{DumpSource, FileSource};
 
-/// Set by the self-check: copies land here instead of on the system clipboard, and the file
-/// dialog answers `dialog_answer` instead of opening.
+use crate::open::Gate;
+
+/// Set by the self-check and the screenshot tour: copies land here instead of on the system
+/// clipboard, the file dialog answers `dialog_answer` instead of opening, and quitting with a
+/// status is recorded instead of done. The rest are hooks into opening a dump.
 #[derive(Debug, Default, Clone)]
 pub(crate) struct Scripted {
     pub copied: Rc<RefCell<Vec<String>>>,
     pub dialogs_opened: Rc<RefCell<Vec<PathPromptOptions>>>,
     pub dialog_answer: Option<PathBuf>,
+    /// The status the app asked to quit with.
+    pub exit_asked: Rc<Cell<Option<i32>>>,
+    /// Holds the full stage back until released.
+    pub gate: Option<Arc<Gate>>,
+    /// Holds the graph stage's build back, once its first step started, until released.
+    pub hold_graph: Option<Arc<Gate>>,
+    /// The index root to use instead of the configured one.
+    pub index_root: Option<PathBuf>,
+    /// Make the next dump opened look changed while it is indexed.
+    pub fake_change: Rc<Cell<bool>>,
 }
 
 impl Global for Scripted {}
@@ -27,7 +42,15 @@ pub(crate) fn copy_text(cx: &mut App, text: String) {
         None => cx.write_to_clipboard(ClipboardItem::new_string(text)),
     }
 }
-use verne_store::{DumpSource, FileSource};
+/// Quits the app with exit status `code` (under [`Scripted`], records it instead).
+pub(crate) fn quit_with(cx: &mut App, code: i32) {
+    if let Some(s) = cx.try_global::<Scripted>() {
+        s.exit_asked.set(Some(code));
+        return;
+    }
+    crate::selfcheck::EXIT_CODE.store(code, std::sync::atomic::Ordering::Release);
+    cx.quit();
+}
 
 /// Runs `f` off the UI thread on GPUI's background executor.
 pub(crate) fn background<T: Send + 'static>(

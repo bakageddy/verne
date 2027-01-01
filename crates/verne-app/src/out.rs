@@ -8,6 +8,10 @@ pub(crate) fn err(line: &str) {
 
 /// The self-check's result on stdout.
 pub(crate) fn json(value: &serde_json::Value) {
+    // A process that restarted itself leaves the result to the restarted one.
+    if crate::gpu::RESTARTING.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
     match serde_json::to_string_pretty(value) {
         Ok(s) => println!("{s}"),
         Err(e) => eprintln!("verne-app: cannot print the result: {e}"),

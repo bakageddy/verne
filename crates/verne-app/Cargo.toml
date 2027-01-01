@@ -16,6 +16,7 @@ verne-store.workspace = true
 # The parallel pipeline: without it the indexer runs on one thread.
 verne-index = { workspace = true, features = ["parallel"] }
 verne-engine.workspace = true
+verne-hprof.workspace = true
 anyhow.workspace = true
 gpui-kit.workspace = true
 rayon.workspace = true

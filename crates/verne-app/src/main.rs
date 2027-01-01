@@ -7,8 +7,14 @@
 //! verne-app --selfcheck <dump>   scripted run of the tables, one JSON object on stdout
 //! verne-app --selfcheck-views <dump>
 //!                                scripted run of the object views (instances, object panel,
-//!                                path, dominator navigation, history, threads)
+//!                                path, dominator navigation, history, threads, fields)
+//! verne-app --selfcheck-errors <fixture>
+//!                                scripted run of the error screens (locked index, truncated
+//!                                dump, dump changed while indexed; needs VERNE_INDEX_DIR)
 //! ```
+//!
+//! The hidden flag `--in-memory` indexes in memory with no index folder (the browser build's
+//! way), for checking that path.
 //!
 //! Layout: [`scroll`], [`paging`] and [`lazy_tree`] are the widgets' logic without GPUI (tested
 //! without a window); [`ui::vtable`] is the row-index table widget, [`ui::paged`] and
@@ -25,9 +31,11 @@
 mod adapter;
 mod format;
 mod gpu;
+mod inspector;
 mod lazy_tree;
 mod metrics;
 mod objects;
+mod open;
 mod out;
 mod paging;
 mod platform;
@@ -51,17 +59,22 @@ const USAGE: &str =
 struct Args {
     dump: Option<PathBuf>,
     selfcheck: Option<selfcheck::Mode>,
+    /// Hidden: index in memory, both stages at once, with no index folder (the browser's way).
+    in_memory: bool,
 }
 
 fn parse_args() -> Result<Args, String> {
     let mut args = Args {
         dump: None,
         selfcheck: None,
+        in_memory: false,
     };
     for a in std::env::args_os().skip(1) {
         match a.to_str() {
+            Some("--in-memory") => args.in_memory = true,
             Some("--selfcheck") => args.selfcheck = Some(selfcheck::Mode::Tables),
             Some("--selfcheck-views") => args.selfcheck = Some(selfcheck::Mode::Views),
+            Some("--selfcheck-errors") => args.selfcheck = Some(selfcheck::Mode::Errors),
             Some("-h" | "--help") => return Err(USAGE.into()),
             Some(s) if s.starts_with('-') => return Err(format!("unknown option {s}\n{USAGE}")),
             _ if args.dump.is_none() => args.dump = Some(PathBuf::from(a)),
@@ -90,6 +103,7 @@ fn main() {
     let mode = args.selfcheck;
     let selfcheck = mode.is_some();
     let dump = args.dump;
+    let in_memory = args.in_memory;
 
     let app = gpui_kit::application();
     metrics::mark("platform_created");
@@ -121,11 +135,12 @@ fn main() {
         let check = mode.map(|m| SelfCheck::new(m, started, before_main));
         // The self-check opens the dump through the start screen's button and the file dialog
         // seam, and its copies never reach the user's clipboard: both go through `Scripted`.
+        open::IN_MEMORY.store(in_memory, Ordering::Relaxed);
         let dump = if selfcheck {
-            cx.set_global(platform::Scripted {
-                dialog_answer: dump,
-                ..platform::Scripted::default()
-            });
+            cx.set_global(selfcheck::scripted(
+                dump,
+                mode.unwrap_or(selfcheck::Mode::Tables),
+            ));
             None
         } else {
             dump
@@ -147,7 +162,7 @@ fn main() {
                 // No automated run outlives the hard limit on someone's desktop.
                 cx.background_executor()
                     .timer(
-                        selfcheck::HARD_LIMIT
+                        selfcheck::hard_limit()
                             .saturating_sub(gpu::time_before_retry())
                             .saturating_sub(started.elapsed()),
                     )

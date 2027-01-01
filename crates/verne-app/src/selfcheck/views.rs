@@ -16,6 +16,8 @@ use gpui_kit::{
 use serde_json::json;
 use verne_index::verne_graph::{NONE, VIRTUAL_ROOT};
 
+use crate::inspector::{Fields, RowKind};
+
 use super::{Phase, SelfCheck, key, round3};
 use crate::adapter::Heap;
 use crate::objects::{InstCol, dominators_of};
@@ -51,6 +53,11 @@ pub(super) struct State {
     object: Option<u32>,
     dark_before: Option<bool>,
     button_seen: Option<Bounds<Pixels>>,
+    /// The fixture's instance and its expected `declared_in|name|type` fields.
+    leaf: Option<u32>,
+    expected: Vec<String>,
+    /// Objects of the shortest path without weak references.
+    path_len: usize,
 }
 
 fn scripted(cx: &App) -> Option<Scripted> {
@@ -93,7 +100,7 @@ fn mouse_up(window: &mut Window, cx: &mut App, at: Point<Pixels>, button: MouseB
     );
 }
 
-fn click(window: &mut Window, cx: &mut App, b: Bounds<Pixels>) {
+pub(super) fn click(window: &mut Window, cx: &mut App, b: Bounds<Pixels>) {
     let at = b.center();
     mouse_down(window, cx, at, MouseButton::Left);
     mouse_up(window, cx, at, MouseButton::Left);
@@ -101,20 +108,45 @@ fn click(window: &mut Window, cx: &mut App, b: Bounds<Pixels>) {
 
 /// Whether `a`'s outbound references include `b`.
 fn refers_to(heap: &Heap, a: u32, b: u32) -> bool {
-    heap.heap_view().is_some_and(|v| {
-        (a as usize) < v.outbound.num_nodes() && v.outbound.targets_of(a).contains(&b)
+    heap.session
+        .index()
+        .is_ok_and(|v| v.outbound_of(a).contains(&b))
+}
+
+/// References of `id` (outbound), or its distinct referrers (inbound).
+fn degree(heap: &Heap, id: u32, inbound: bool) -> u64 {
+    heap.session.index().map_or(0, |v| {
+        if inbound {
+            let mut r: Vec<u32> = v
+                .full
+                .as_ref()
+                .map_or_else(Vec::new, |f| f.inbound_of(id).to_vec());
+            r.sort_unstable();
+            r.dedup();
+            r.len() as u64
+        } else {
+            v.outbound_of(id).len() as u64
+        }
     })
 }
 
-fn degree(heap: &Heap, id: u32, inbound: bool) -> u64 {
-    heap.heap_view().map_or(0, |v| {
-        let csr = if inbound { v.inbound } else { v.outbound };
-        if (id as usize) < csr.num_nodes() {
-            csr.targets_of(id).len() as u64
-        } else {
-            0
-        }
-    })
+/// The immediate dominator of `id` (`NONE` when unreachable or without the full stage).
+fn idom(heap: &Heap, id: u32) -> u32 {
+    heap.session
+        .index()
+        .ok()
+        .and_then(|v| {
+            v.full
+                .as_ref()
+                .and_then(|f| f.idom.get(id as usize).copied())
+        })
+        .unwrap_or(NONE)
+}
+
+fn is_root(heap: &Heap, id: u32) -> bool {
+    heap.session
+        .index()
+        .is_ok_and(|v| v.roots.entries.iter().any(|x| x.object == id))
 }
 
 /// Sorts the histogram by object count, largest first (the class the views run lists).
@@ -141,7 +173,7 @@ fn hist_sorted(t: &HistTable, col: usize, desc: bool) -> (bool, u64) {
         };
         match col {
             0 => match (src.name(r - 1), src.name(r)) {
-                (Some(x), Some(y)) => ordered(x.cmp(y)),
+                (Some(x), Some(y)) => ordered(x.cmp(&y)),
                 _ => false,
             },
             1 => ordered(a.0.cmp(&b.0)),
@@ -562,8 +594,9 @@ impl SelfCheck {
                 let class = list.class;
                 let want = heap.instances(class);
                 let all_of_class = heap
-                    .heap_view()
-                    .is_some_and(|v| list.ids.iter().all(|&id| v.class_of(id) == Some(class)));
+                    .session
+                    .index()
+                    .is_ok_and(|v| list.ids.iter().all(|&id| v.class_of(id) == Some(class)));
                 let mut unique = list.ids.clone();
                 unique.sort_unstable();
                 unique.dedup();
@@ -691,16 +724,32 @@ impl SelfCheck {
                     ok &= row.depth == 0
                         && row.node.from == obj
                         && u64::from(row.node.slot) == r
-                        && heap.heap_view().is_some_and(|v| {
-                            v.outbound
-                                .targets_of(obj)
+                        && heap.session.index().is_ok_and(|v| {
+                            v.outbound_of(obj)
                                 .get(usize::try_from(r).unwrap_or(usize::MAX))
                                 == Some(&row.node.id)
                         });
                 }
-                let class = heap.heap_view().and_then(|v| v.class_of(obj));
+                let class = heap.class_of(obj);
                 let first = o.model.row(0).map(|r| r.node.id);
                 let label = o.cell_text(0, 1).map(|s| s.to_string());
+                // Every row on screen says how the reference is held (field, index, ...).
+                let shown = o.visible_rows();
+                let labelled = shown
+                    .clone()
+                    .filter(|&r| r < n)
+                    .all(|r| o.cell_text(r, 1).is_some_and(|c| !c.is_empty()));
+                let labels: Vec<String> = shown
+                    .clone()
+                    .take(3)
+                    .filter_map(|r| o.cell_text(r, 1).map(|c| c.to_string()))
+                    .collect();
+                self.check(
+                    "outgoing_rows_name_the_field_or_index",
+                    labelled,
+                    format!("{} rows on screen", shown.end - shown.start),
+                );
+                let _ = labels;
                 self.check(
                     "outgoing_references_match_the_index",
                     ok,
@@ -708,7 +757,7 @@ impl SelfCheck {
                 );
                 self.check(
                     "outgoing_first_reference_is_the_class",
-                    first.is_some() && first == class && label.as_deref() == Some("class"),
+                    first.is_some() && first == class && label.as_deref() == Some("<class>"),
                     format!("label {label:?}"),
                 );
                 // Incoming: every referrer refers to the object.
@@ -726,11 +775,27 @@ impl SelfCheck {
                     ok,
                     format!("{n} referrers"),
                 );
-                let stored = o.model.stored().1 + i.model.stored().1;
+                // Incoming rows: each says through which of the referrer's fields.
+                // (Formatted here from the source: the tab is not on screen.)
+                let src = i.model.source().clone();
+                let root = crate::ui::tree_table::TreeSource::root(&*src);
+                let rows: Vec<_> = (0..n.min(50))
+                    .filter_map(|r| i.model.row(r).map(|row| (row.node, root)))
+                    .collect();
+                let inc_labelled = crate::ui::tree_table::TreeSource::cells_batch(&*src, &rows)
+                    .iter()
+                    .all(|c| c.get(1).is_some_and(|x| !x.is_empty()));
                 self.check(
-                    "reference_lists_read_in_place",
-                    stored == 0,
-                    format!("{stored} entries stored"),
+                    "incoming_rows_name_the_field_or_index",
+                    inc_labelled,
+                    String::new(),
+                );
+                let stored = o.model.stored().1 + i.model.stored().1;
+                let bound = 2 * crate::sources::WINDOW;
+                self.check(
+                    "reference_lists_hold_a_window_not_the_list",
+                    stored <= bound,
+                    format!("{stored} entries stored (at most {bound})"),
                 );
                 // Expand the class row: its own references appear under it.
                 out.update(cx, |t, cx| t.toggle(0, cx));
@@ -761,43 +826,100 @@ impl SelfCheck {
                 key(window, cx, "alt-p");
                 self.step_to(2);
             }
-            _ => {
+            2 | 4 => {
+                let want_weak = self.vs.step == 4;
                 let p = panel.read(cx);
-                let Some(path) = p.path.as_ref().map(|t| t.read(cx).model.source().clone()) else {
+                let Some(t) = p.path.clone().filter(|t| {
+                    t.read(cx).model.source().include_weak == want_weak
+                        && !t.read(cx).model.revealing()
+                }) else {
+                    let state = format!(
+                        "tab {:?}, pending {:?}, table {}, revealing {:?}, weak {}",
+                        p.tab,
+                        p.path_pending,
+                        p.path.is_some(),
+                        p.path.as_ref().map(|t| t.read(cx).model.revealing()),
+                        p.include_weak
+                    );
                     if self.timed_out("path_to_gc_root_found") {
+                        self.check("path_state_at_timeout", false, state);
                         self.vs.step = 0;
-                        self.next(Phase::Reveal);
+                        self.next(Phase::Fields);
                     }
                     return;
                 };
-                self.field(
-                    "path_search_ms",
-                    json!(round3(self.phase_start.elapsed().as_secs_f64() * 1e3)),
-                );
-                let ids = &path.ids;
-                let reachable = heap.heap_view().is_some_and(|v| v.idom_of(obj) != NONE);
+                let path = t.read(cx).model.source().clone();
+                let ids = &path.shortest;
+                let reachable = idom(&heap, obj) != NONE;
+                let first = path.first_path_objects();
                 let ok = match path.status {
                     verne_engine::PathStatus::Found => {
-                        let root = ids.first().is_some_and(|&r| {
-                            heap.heap_view()
-                                .is_some_and(|v| v.roots.iter().any(|x| x.object == r))
-                        });
-                        root && ids.last() == Some(&obj)
+                        ids.first().is_some_and(|&r| is_root(&heap, r))
+                            && ids.last() == Some(&obj)
                             && ids.windows(2).all(|w| refers_to(&heap, w[0], w[1]))
-                            && !path.root_kinds.is_empty()
+                            && first.first() == Some(&obj)
+                            && first.last().is_some_and(|&r| is_root(&heap, r))
+                            && first.windows(2).all(|w| refers_to(&heap, w[1], w[0]))
                     }
-                    verne_engine::PathStatus::NotFound => !reachable,
+                    verne_engine::PathStatus::NotFound => !reachable || !want_weak,
                     verne_engine::PathStatus::SearchLimit => true,
                 };
-                self.field("path_length", json!(ids.len()));
+                // The first path is expanded and its root row selected.
+                let sel = t.read(cx).selected;
+                let levels = first.len().min(crate::objects::REVEAL_LEVELS) as u64;
+                let shown = sel.is_some_and(|r| r + 1 == levels);
+                let suffix = if want_weak {
+                    "with_weak"
+                } else {
+                    "without_weak"
+                };
+                self.field(&format!("path_length_{suffix}"), json!(ids.len()));
+                self.field(&format!("paths_found_{suffix}"), json!(path.paths));
                 self.check(
-                    "path_starts_at_a_root_and_each_step_is_a_reference",
+                    &format!("path_{suffix}_starts_at_a_root_and_each_step_is_a_reference"),
                     ok,
-                    format!("{:?}, {} objects", path.status, ids.len()),
+                    format!(
+                        "{:?}, {} objects, {} paths",
+                        path.status,
+                        ids.len(),
+                        path.paths
+                    ),
                 );
-                self.vs.step = 0;
-                self.next(Phase::Reveal);
+                self.check(
+                    &format!("path_{suffix}_first_path_expanded"),
+                    shown || path.status != verne_engine::PathStatus::Found,
+                    format!("selected row {sel:?}, path of {}", first.len()),
+                );
+                if want_weak {
+                    let without = self.vs.path_len;
+                    self.check(
+                        "path_with_weak_is_no_longer",
+                        path.status != verne_engine::PathStatus::Found
+                            || ids.len() <= without
+                            || without == 0,
+                        format!("{} vs {without} objects", ids.len()),
+                    );
+                    self.vs.step = 0;
+                    self.next(Phase::Fields);
+                } else {
+                    self.vs.path_len = ids.len();
+                    // The toggle, clicked.
+                    let Some(b) = p.weak_toggle.get() else {
+                        self.check("path_weak_toggle_shown", false, String::new());
+                        self.vs.step = 0;
+                        self.next(Phase::Fields);
+                        return;
+                    };
+                    click(window, cx, b);
+                    self.step_to(3);
+                }
             }
+            3 => {
+                let on = panel.read(cx).include_weak;
+                self.check("path_weak_toggle_switches", on, String::new());
+                self.step_to(4);
+            }
+            _ => {}
         }
     }
 
@@ -825,9 +947,12 @@ impl SelfCheck {
                 self.step_to(1);
             }
             1 => {
-                let d = Self::dom(m, cx);
+                let Some(d) = Self::dom(m, cx) else {
+                    let _ = self.timed_out("show_in_dominator_tree");
+                    return;
+                };
                 let t = d.read(cx);
-                let reachable = heap.heap_view().is_some_and(|v| v.idom_of(obj) != NONE);
+                let reachable = idom(&heap, obj) != NONE;
                 if !reachable {
                     self.check(
                         "show_in_dominator_tree",
@@ -843,10 +968,10 @@ impl SelfCheck {
                 };
                 let chain = dominators_of(&heap, obj).unwrap_or_default();
                 let chain_ok = chain.last() == Some(&obj)
-                    && heap.heap_view().is_some_and(|v| {
-                        chain.first().is_some_and(|&f| v.idom_of(f) == VIRTUAL_ROOT)
-                            && chain.windows(2).all(|w| v.idom_of(w[1]) == w[0])
-                    });
+                    && chain
+                        .first()
+                        .is_some_and(|&f| idom(&heap, f) == VIRTUAL_ROOT)
+                    && chain.windows(2).all(|w| idom(&heap, w[1]) == w[0]);
                 let row = done.row;
                 let on_row = row.and_then(|r| t.model.row(r)).map(|r| (r.node, r.depth));
                 let visible = row.is_some_and(|r| t.visible_rows().contains(&r));
@@ -912,19 +1037,21 @@ impl SelfCheck {
         let heap = m.read(cx).heap.clone();
         match self.vs.step {
             0 => {
-                if m.read(cx).threads.is_none() {
+                if !matches!(m.read(cx).threads, Some(Ok(_))) {
                     if self.timed_out("threads_tab") {
                         self.next(Phase::Leaks);
                     }
                     return;
                 }
                 // From the tab on screen (the dominator tree), by key.
-                Self::dom(m, cx).read(cx).focus.clone().focus(window, cx);
+                if let Some(d) = Self::dom(m, cx) {
+                    d.read(cx).focus.clone().focus(window, cx);
+                }
                 key(window, cx, "ctrl-5");
                 self.step_to(1);
             }
             1 => {
-                let Some(t) = m.read(cx).threads.clone() else {
+                let Some(Ok(t)) = m.read(cx).threads.clone() else {
                     return;
                 };
                 if !t.read(cx).model.loaded() {
@@ -938,7 +1065,6 @@ impl SelfCheck {
                     .windows(2)
                     .all(|w| heap.retained(w[0].id) >= heap.retained(w[1].id));
                 let objects = heap.counts().objects;
-                let v = heap.heap_view();
                 let (mut held, mut ok) = (0u64, true);
                 for r in rows {
                     for f in &r.frames {
@@ -946,7 +1072,7 @@ impl SelfCheck {
                             held += 1;
                             ok &= u64::from(o.id) < objects;
                             if o.retained_by_thread {
-                                ok &= v.as_ref().is_some_and(|v| v.idom_of(o.id) == r.id);
+                                ok &= idom(&heap, o.id) == r.id;
                             }
                         }
                     }
@@ -981,7 +1107,7 @@ impl SelfCheck {
                 self.step_to(2);
             }
             _ => {
-                let Some(t) = m.read(cx).threads.clone() else {
+                let Some(Ok(t)) = m.read(cx).threads.clone() else {
                     return;
                 };
                 let tb = t.read(cx);
@@ -1002,6 +1128,123 @@ impl SelfCheck {
                 self.vs = State::default();
                 self.next(Phase::Leaks);
             }
+        }
+    }
+
+    /// The Fields tab (Alt+F) for the selected instance; then, on a fixture with its
+    /// `.expected.json`, the instance the fixture names, whose fields are compared (declared
+    /// class, name, type; never values) with what the fixture says.
+    #[allow(clippy::too_many_lines)] // one scripted step per arm
+    pub(super) fn fields_tab(
+        &mut self,
+        m: &Entity<MainView>,
+        window: &mut Window,
+        cx: &mut Context<Shell>,
+    ) {
+        let heap = m.read(cx).heap.clone();
+        let panel = m.read(cx).panel.clone();
+        let shown = |want: u32, cx: &App| {
+            panel.read(cx).fields.as_ref().and_then(|t| {
+                let src = t.read(cx).model.source().clone();
+                (src.object == want).then_some(src)
+            })
+        };
+        match self.vs.step {
+            0 => {
+                if self.vs.object.is_none() {
+                    self.next(Phase::Reveal);
+                    return;
+                }
+                key(window, cx, "alt-f");
+                self.step_to(1);
+            }
+            1 => {
+                let obj = self.vs.object.unwrap_or(NONE);
+                let Some(f) = shown(obj, cx) else {
+                    if self.timed_out("fields_tab_shows_the_object") {
+                        self.vs.step = 0;
+                        self.next(Phase::Reveal);
+                    }
+                    return;
+                };
+                let facts = f.count(RowKind::Fact);
+                self.check(
+                    "fields_tab_shows_the_object",
+                    f.error.is_none()
+                        && facts > 0
+                        && panel.read(cx).tab == crate::ui::object_panel::PanelTab::Fields,
+                    format!(
+                        "{facts} facts, {} fields, {} elements",
+                        f.count(RowKind::Field),
+                        f.length
+                    ),
+                );
+                // The fixture's instance, if this dump is a fixture.
+                let Some((leaf, expected)) = fixture_instance(&heap, cx) else {
+                    self.field("fields_compared_with_fixture", json!(false));
+                    self.vs.step = 0;
+                    self.next(Phase::Reveal);
+                    return;
+                };
+                self.vs.expected = expected;
+                self.vs.leaf = Some(leaf);
+                // Straight into the panel: the history stays as the navigation left it.
+                panel.update(cx, |p, cx| p.show(leaf, cx));
+                self.step_to(2);
+            }
+            2 => {
+                let leaf = self.vs.leaf.unwrap_or(NONE);
+                let Some(f) = shown(leaf, cx) else {
+                    if self.timed_out("fields_match_the_fixture") {
+                        self.vs.step = 0;
+                        self.next(Phase::Reveal);
+                    }
+                    return;
+                };
+                let got: Vec<String> = f
+                    .head
+                    .iter()
+                    .filter(|r| r.kind == RowKind::Field)
+                    .map(|r| {
+                        let c =
+                            |i: usize| r.cells.get(i).map_or_else(String::new, ToString::to_string);
+                        format!("{}|{}|{}", c(3), c(0), c(1))
+                    })
+                    .collect();
+                let want = self.vs.expected.clone();
+                let (mut g, mut w) = (got.clone(), want.clone());
+                g.sort();
+                w.sort();
+                let matched = g.iter().zip(&w).filter(|(g, w)| g == w).count();
+                let first_diff = g
+                    .iter()
+                    .zip(&w)
+                    .find(|(g, w)| g != w)
+                    .map_or_else(String::new, |(g, w)| format!("; shown {g}, expected {w}"));
+                self.field("fields_compared_with_fixture", json!(true));
+                self.check(
+                    "fields_match_the_fixture",
+                    got.len() == want.len() && matched == want.len(),
+                    format!(
+                        "{} fields shown, {} expected, {matched} match{first_diff}",
+                        got.len(),
+                        want.len()
+                    ),
+                );
+                // A reference-valued row navigates: its target is an object of the dump.
+                let refs = f.head.iter().filter(|r| r.target.is_some()).count();
+                self.check(
+                    "fields_references_navigate",
+                    refs > 0,
+                    format!("{refs} rows"),
+                );
+                self.vs.step = 0;
+                if let Some(o) = self.vs.object {
+                    panel.update(cx, |p, cx| p.show(o, cx));
+                }
+                self.next(Phase::Reveal);
+            }
+            _ => {}
         }
     }
 
@@ -1027,6 +1270,44 @@ impl SelfCheck {
             t.update(cx, |t, _| t.probe = Some(p));
         }
     }
+}
+
+/// The instance a fixture's `.expected.json` describes field by field (selected by a static
+/// of a class), with the expected `declared_in|name|type` of each field. `None` for a dump
+/// with no such file next to it.
+fn fixture_instance(heap: &std::sync::Arc<Heap>, cx: &App) -> Option<(u32, Vec<String>)> {
+    let dump = cx.try_global::<Scripted>()?.dialog_answer.clone()?;
+    let name = dump
+        .file_name()?
+        .to_str()?
+        .strip_suffix(".hprof")?
+        .to_owned();
+    let text =
+        std::fs::read_to_string(dump.with_file_name(format!("{name}.expected.json"))).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let inst = v.get("instances")?.as_array()?.first()?;
+    let sel = inst.get("select")?.get("static")?.as_str()?;
+    let (class, field) = sel.rsplit_once('.')?;
+    let want: Vec<String> = inst
+        .get("fields")?
+        .as_array()?
+        .iter()
+        .filter_map(|f| {
+            Some(format!(
+                "{}|{}|{}",
+                f.get("declared_in")?.as_str()?,
+                f.get("name")?.as_str()?,
+                f.get("type")?.as_str()?
+            ))
+        })
+        .collect();
+    let class_id = heap.session.index().ok()?.classes.by_name(class).next()?;
+    let statics = Fields::build(heap.clone(), class_id);
+    let row = statics
+        .head
+        .iter()
+        .find(|r| r.kind == RowKind::Static && r.cells.first().is_some_and(|c| c == field))?;
+    Some((row.target?, want))
 }
 
 fn set_probe(

@@ -1,40 +1,77 @@
-//! Data sources for the views of single objects: the reference trees, the path to GC roots,
-//! the instances of a class, the threads, and the leak report's lines. Each reads the index
-//! through [`verne_engine::HeapView`] (via [`Heap::heap_view`]) and formats only the rows asked
-//! for; what each one holds is said on its type.
+//! Data sources for the views of single objects: the reference trees, the paths from GC roots,
+//! the instances of a class, the threads, and the leak report's lines. Each asks the engine
+//! (through [`Heap::with`]) and formats only the rows asked for; what each one holds is said on
+//! its type. Rows that read the dump (field names, string text) are formatted on the background
+//! executor.
 
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use gpui_kit::SharedString;
 use verne_engine::{
-    InstanceOrder, KeptAlive, Options, PathStatus, Report, ThreadNames, dominator_chain,
-    instances_of, kept_alive_by, root_kinds, sort_instances,
+    AllReferences, InstanceOrder, MatExcludes, MergedPaths, ObjectBrief, Options, PathFilter,
+    PathOptions, PathStatus, Query, RefCursor, Referrers, brief, dominator_chain, instances_of,
+    merged_paths, path_to_root, root_kinds, sort_instances, thread_frame, threads, vias_to,
 };
 use verne_index::verne_graph::NONE;
 
 use crate::adapter::Heap;
 use crate::format::{group_digits, percent};
+use crate::lazy_tree::ChildList;
+use crate::sources::Window;
 use crate::ui::paged::RowSource;
 use crate::ui::tree_table::TreeSource;
 use crate::ui::vtable::{ColumnSpec, Row, TableModel, Target, VTable};
 
-/// `class <name> @ 0x...` or `<class> @ 0x...`: how every view names an object.
-pub(crate) fn object_name(heap: &Heap, id: u32) -> String {
-    let (prefix, class) = heap.object_label(id);
-    format!("{prefix}{class} @ {:#x}", heap.address(id))
+/// Characters of a string shown in a row that names an object.
+pub(crate) const ROW_STRING_CHARS: usize = 80;
+
+/// `class <name> @ 0x...` or `<class> @ 0x... "text"`: how every view names an object.
+pub(crate) fn brief_label(b: &ObjectBrief<'_>) -> String {
+    let mut s = match b.describes {
+        Some(d) => format!("class {d} @ {:#x}", b.address),
+        None => format!("{} @ {:#x}", b.class, b.address),
+    };
+    if let Some(t) = &b.string {
+        s.push_str(" \"");
+        s.push_str(&t.text);
+        if !t.complete {
+            s.push('\u{2026}');
+        }
+        s.push('"');
+    }
+    s
+}
+
+/// The label of object `id` ([`brief_label`]); strings show up to `string_chars` characters
+/// (reads the dump; 0 reads nothing).
+pub(crate) fn object_label(q: &Query<'_, '_>, id: u32, string_chars: usize) -> String {
+    brief(&q.objects, id, string_chars).map_or_else(|_| format!("object {id}"), |b| brief_label(&b))
 }
 
 /// The object `id` as a row target.
-pub(crate) fn target_of(heap: &Heap, id: u32) -> Target {
+pub(crate) fn target_in(q: &Query<'_, '_>, id: u32) -> Target {
     Target {
         object: id,
-        class: heap.heap_view().and_then(|v| v.class_of(id)),
+        class: q.index.class_of(id),
     }
 }
 
+/// The GC root kinds of `id`, joined (empty when it is not a root).
+pub(crate) fn root_kinds_of(heap: &Heap, id: u32) -> String {
+    heap.session.index().map_or_else(
+        |_| String::new(),
+        |v| root_kinds(&v.roots.entries, id).join(", "),
+    )
+}
+
+/// The dominators from the top of the tree down to `id` (needs the full stage).
+pub(crate) fn dominators_of(heap: &Heap, id: u32) -> Option<Vec<u32>> {
+    heap.with(|q| dominator_chain(q.heap.as_ref()?, id)).ok()?
+}
+
 /// The size columns every object list shares.
-fn size_columns() -> [ColumnSpec; 3] {
+pub(crate) fn size_columns() -> [ColumnSpec; 3] {
     [
         ColumnSpec::number("Shallow bytes", 130.),
         ColumnSpec::number("Retained bytes", 150.),
@@ -42,13 +79,28 @@ fn size_columns() -> [ColumnSpec; 3] {
     ]
 }
 
-fn size_cells(heap: &Heap, id: u32) -> [SharedString; 3] {
-    let retained = heap.retained(id);
-    [
-        group_digits(heap.shallow(id)).into(),
-        group_digits(retained).into(),
-        percent(retained, heap.reachable_bytes()).into(),
-    ]
+/// Shallow, retained (`...` without the full stage) and its share of `base` bytes.
+pub(crate) fn size_cells(q: &Query<'_, '_>, id: u32, base: u64) -> [SharedString; 3] {
+    let shallow = q.index.shallow_of(id).unwrap_or(0);
+    match q.index.full.as_ref() {
+        Some(f) => {
+            let retained = f.retained.get(id as usize).copied().unwrap_or(0);
+            [
+                group_digits(shallow).into(),
+                group_digits(retained).into(),
+                percent(retained, base).into(),
+            ]
+        }
+        None => [
+            group_digits(shallow).into(),
+            "\u{2026}".into(),
+            SharedString::default(),
+        ],
+    }
+}
+
+fn empty_row(n: usize) -> Row {
+    vec![SharedString::default(); n].into_boxed_slice()
 }
 
 // ---- references ----
@@ -58,12 +110,13 @@ fn size_cells(heap: &Heap, id: u32) -> [SharedString; 3] {
 pub(crate) enum Dir {
     /// The objects an object refers to (its first reference is its class).
     Outgoing,
-    /// The objects that refer to it (reachable referrers only).
+    /// The objects that refer to it (reachable referrers only; needs the full stage).
     Incoming,
 }
 
 /// A row of a reference tree: object `id`, reached as reference number `slot` of `from`
-/// (`from` is [`NONE`] for the tree's root).
+/// (outgoing), or as referrer number `slot` of `from` (incoming). `from` is [`NONE`] for the
+/// tree's root.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct RefNode {
     pub id: u32,
@@ -71,36 +124,51 @@ pub(crate) struct RefNode {
     pub slot: u32,
 }
 
-/// The references of one object, read in place from the index by position: nothing is copied,
-/// so an array with millions of elements costs what the rows on screen cost.
-pub(crate) struct RefList {
+/// The references of one object by number: outgoing ones read in place from the index's
+/// outbound list; incoming ones are the distinct referrers, found by number through
+/// [`Referrers`]. Holds a window of [`crate::sources::WINDOW`] ids, so an array with millions
+/// of elements costs what the rows on screen cost.
+pub(crate) struct RefKids {
     heap: Arc<Heap>,
     of: u32,
     dir: Dir,
-    len: u32,
+    len: u64,
+    referrers: Option<Referrers>,
+    window: Mutex<Window>,
 }
 
-fn refs_of(heap: &Heap, id: u32, dir: Dir) -> &[u32] {
-    let Some(v) = heap.heap_view() else {
-        return &[];
-    };
-    let csr = match dir {
-        Dir::Outgoing => v.outbound,
-        Dir::Incoming => v.inbound,
-    };
-    if id as usize >= csr.num_nodes() {
-        return &[];
+impl RefKids {
+    fn fill(&self, start: u64, count: u64) -> Vec<u32> {
+        let Ok(v) = self.heap.session.index() else {
+            return Vec::new();
+        };
+        match (self.dir, &self.referrers, v.full.as_ref()) {
+            (Dir::Outgoing, _, _) => {
+                let out = v.outbound_of(self.of);
+                let s = usize::try_from(start).unwrap_or(usize::MAX).min(out.len());
+                let e = usize::try_from(start + count)
+                    .unwrap_or(usize::MAX)
+                    .min(out.len());
+                out.get(s..e).unwrap_or_default().to_vec()
+            }
+            (Dir::Incoming, Some(r), Some(f)) => {
+                let sources = f.inbound_of(self.of);
+                (start..start + count)
+                    .filter_map(|i| r.get(sources, i))
+                    .collect()
+            }
+            _ => Vec::new(),
+        }
     }
-    csr.targets_of(id)
 }
 
-impl crate::lazy_tree::ChildList<RefNode> for RefList {
+impl ChildList<RefNode> for RefKids {
     fn count(&self) -> u64 {
-        u64::from(self.len)
+        self.len
     }
 
     fn at(&self, i: u32) -> Option<RefNode> {
-        let id = *refs_of(&self.heap, self.of, self.dir).get(i as usize)?;
+        let id = Window::get(&self.window, u64::from(i), self.len, |s, n| self.fill(s, n))?;
         Some(RefNode {
             id,
             from: self.of,
@@ -109,37 +177,152 @@ impl crate::lazy_tree::ChildList<RefNode> for RefList {
     }
 
     fn stored(&self) -> u64 {
-        0
+        Window::len(&self.window)
     }
 }
 
+/// Cursors kept per reference tree (the arrays whose rows were formatted last).
+const CURSORS: usize = 8;
+
 /// The outgoing or incoming references of `subject`, as a tree: expanding a row follows that
-/// object's own references in the same direction.
+/// object's own references in the same direction. Each row says how the reference is held
+/// (the field, array index, static or thread root; for a referrer, each of its references to
+/// the object). Keeps a [`RefCursor`] per array recently shown ([`CURSORS`] of them), so
+/// paging deep into one costs what the page costs.
 pub(crate) struct RefTree {
     pub heap: Arc<Heap>,
     pub subject: u32,
     pub dir: Dir,
+    base: u64,
+    cursors: Mutex<Vec<RefCursor>>,
 }
 
 impl RefTree {
-    fn degree(&self, id: u32) -> u32 {
-        u32::try_from(refs_of(&self.heap, id, self.dir).len()).unwrap_or(u32::MAX)
+    pub(crate) fn new(heap: Arc<Heap>, subject: u32, dir: Dir) -> Self {
+        let base = heap.reachable_bytes();
+        Self {
+            heap,
+            subject,
+            dir,
+            base,
+            cursors: Mutex::default(),
+        }
+    }
+
+    /// References (outgoing) or referrer entries (incoming) of `id` in the index.
+    fn degree(&self, id: u32) -> u64 {
+        let Ok(v) = self.heap.session.index() else {
+            return 0;
+        };
+        match self.dir {
+            Dir::Outgoing => v.outbound_of(id).len() as u64,
+            Dir::Incoming => v.full.as_ref().map_or(0, |f| f.inbound_of(id).len() as u64),
+        }
+    }
+
+    /// How each of `slots` (outgoing references of `from`, by number) is held: one walk of the
+    /// cursor over the range they span.
+    fn outgoing_vias(&self, q: &Query<'_, '_>, from: u32, slots: &[u32]) -> Vec<String> {
+        let blank = || vec![String::new(); slots.len()];
+        let (Some(&lo), Some(&hi)) = (slots.iter().min(), slots.iter().max()) else {
+            return Vec::new();
+        };
+        let Ok(mut cursors) = self.cursors.lock() else {
+            return blank();
+        };
+        let i = if let Some(i) = cursors.iter().position(|c| c.object() == from) {
+            i
+        } else {
+            if cursors.len() >= CURSORS {
+                cursors.remove(0);
+            }
+            cursors.push(RefCursor::new(q.index, from));
+            cursors.len() - 1
+        };
+        let Some(cursor) = cursors.get_mut(i) else {
+            return blank();
+        };
+        let span = usize::try_from(hi - lo).unwrap_or(0) + 1;
+        let mut got: Vec<Option<String>> = vec![None; span];
+        let _ = cursor.visit(&q.objects, u64::from(lo), |k, via, _| {
+            if let Some(slot) = usize::try_from(k - u64::from(lo))
+                .ok()
+                .and_then(|j| got.get_mut(j))
+            {
+                *slot = Some(via.to_string());
+            }
+            k < u64::from(hi)
+        });
+        slots
+            .iter()
+            .map(|&s| {
+                got.get((s - lo) as usize)
+                    .and_then(Clone::clone)
+                    .unwrap_or_default()
+            })
+            .collect()
+    }
+
+    fn how_held(&self, q: &Query<'_, '_>, rows: &[(RefNode, RefNode)]) -> Vec<String> {
+        let mut how: Vec<String> = vec![String::new(); rows.len()];
+        match self.dir {
+            Dir::Outgoing => {
+                let mut parents: Vec<u32> = rows
+                    .iter()
+                    .map(|r| r.0.from)
+                    .filter(|&f| f != NONE)
+                    .collect();
+                parents.sort_unstable();
+                parents.dedup();
+                for from in parents {
+                    let idx: Vec<usize> = (0..rows.len())
+                        .filter(|&i| rows.get(i).is_some_and(|r| r.0.from == from))
+                        .collect();
+                    let slots: Vec<u32> = idx
+                        .iter()
+                        .filter_map(|&i| rows.get(i).map(|r| r.0.slot))
+                        .collect();
+                    for (i, v) in idx.into_iter().zip(self.outgoing_vias(q, from, &slots)) {
+                        if let Some(h) = how.get_mut(i) {
+                            *h = v;
+                        }
+                    }
+                }
+            }
+            Dir::Incoming => {
+                for (h, (n, _)) in how.iter_mut().zip(rows) {
+                    if n.from == NONE {
+                        continue;
+                    }
+                    *h = vias_to(&q.objects, n.id, n.from).map_or_else(
+                        |_| String::new(),
+                        |v| {
+                            v.iter()
+                                .map(ToString::to_string)
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        },
+                    );
+                }
+            }
+        }
+        how
     }
 }
 
 impl TreeSource for RefTree {
     type Node = RefNode;
-    type Kids = RefList;
+    type Kids = RefKids;
 
     fn columns(&self) -> Vec<ColumnSpec> {
         let [s, r, p] = size_columns();
-        let first = match self.dir {
-            Dir::Outgoing => "Refers to",
-            Dir::Incoming => "Referred to by",
+        let (first, how) = match self.dir {
+            Dir::Outgoing => ("Refers to", "Held in"),
+            Dir::Incoming => ("Referred to by", "Through"),
         };
         vec![
             ColumnSpec::text(first, 520.),
-            ColumnSpec::mono("Reference", 110.),
+            ColumnSpec::mono(how, 170.),
             s,
             r,
             p,
@@ -158,185 +341,326 @@ impl TreeSource for RefTree {
         self.degree(node.id) > 0
     }
 
-    fn cost(&self, _node: RefNode) -> u64 {
-        1
+    /// Outgoing: a window is read when asked for. Incoming: one pass over the referrer entries.
+    fn cost(&self, node: RefNode) -> u64 {
+        match self.dir {
+            Dir::Outgoing => 1,
+            Dir::Incoming => self.degree(node.id),
+        }
     }
 
-    fn children(&self, node: RefNode) -> RefList {
-        RefList {
+    fn children(&self, node: RefNode) -> RefKids {
+        let (len, referrers) = match self.dir {
+            Dir::Outgoing => (self.degree(node.id), None),
+            Dir::Incoming => {
+                let r = self
+                    .heap
+                    .session
+                    .index()
+                    .ok()
+                    .and_then(|v| v.full.map(|f| Referrers::new(f.inbound_of(node.id))));
+                (r.as_ref().map_or(0, Referrers::len), r)
+            }
+        };
+        RefKids {
             heap: self.heap.clone(),
             of: node.id,
             dir: self.dir,
-            len: self.degree(node.id),
+            len,
+            referrers,
+            window: Mutex::default(),
         }
     }
 
-    fn cells(&self, node: RefNode, _parent: RefNode) -> Row {
-        let h = &self.heap;
-        let edge = match (self.dir, node.slot) {
-            (Dir::Outgoing, 0) => "class".to_owned(),
-            (Dir::Outgoing, s) => format!("ref {s}"),
-            (Dir::Incoming, s) => format!("referrer {}", s + 1),
-        };
-        let [a, b, c] = size_cells(h, node.id);
-        let cells: [SharedString; 5] = [object_name(h, node.id).into(), edge.into(), a, b, c];
-        Row::from(cells)
+    fn slow_cells(&self) -> bool {
+        true
+    }
+
+    fn cells(&self, node: RefNode, parent: RefNode) -> Row {
+        self.cells_batch(&[(node, parent)])
+            .pop()
+            .unwrap_or_else(|| empty_row(5))
+    }
+
+    fn cells_batch(&self, rows: &[(RefNode, RefNode)]) -> Vec<Row> {
+        self.heap
+            .with(|q| {
+                let how = self.how_held(q, rows);
+                rows.iter()
+                    .zip(how)
+                    .map(|((n, _), h)| {
+                        let [a, b, c] = size_cells(q, n.id, self.base);
+                        let cells: [SharedString; 5] = [
+                            object_label(q, n.id, ROW_STRING_CHARS).into(),
+                            h.into(),
+                            a,
+                            b,
+                            c,
+                        ];
+                        Row::from(cells)
+                    })
+                    .collect()
+            })
+            .unwrap_or_else(|_| rows.iter().map(|_| empty_row(5)).collect())
     }
 
     fn target(&self, node: RefNode) -> Option<Target> {
-        Some(target_of(&self.heap, node.id))
+        self.heap.with(|q| target_in(q, node.id)).ok()
     }
 }
 
-// ---- path to GC roots ----
+// ---- paths from GC roots ----
 
-/// What the path search asks for. Room for what the engine will add: several merged paths,
-/// and leaving out weak and soft references.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct PathQuery {
-    pub object: u32,
-    /// Objects the search may visit.
-    pub limit: usize,
+/// A node of the merged paths, formatted.
+#[derive(Debug)]
+pub(crate) struct PathRow {
+    pub id: u32,
+    pub parent: Option<u32>,
+    pub cells: Row,
 }
 
-impl PathQuery {
-    pub(crate) fn new(object: u32) -> Self {
+/// The merged shortest paths from GC roots to one object, as a tree from the object down to
+/// the roots. Built in the background; holds one formatted row per node, at most
+/// [`PathOptions::max_paths`] paths' worth.
+pub(crate) struct PathTree {
+    pub object: u32,
+    pub include_weak: bool,
+    pub status: PathStatus,
+    pub paths: u64,
+    pub truncated: bool,
+    pub rows: Vec<PathRow>,
+    /// Per node, its children (referrers one step closer to the roots).
+    kids: Vec<Vec<u32>>,
+    /// The objects of the shortest path (root first), from [`path_to_root`].
+    pub shortest: Vec<u32>,
+    /// How the thread at the start of the shortest path holds the next object.
+    pub held: Option<String>,
+    /// The error met, if the search could not finish.
+    pub error: Option<String>,
+}
+
+/// Levels of the first path expanded when the paths arrive (a path can be thousands of
+/// objects long; each level expanded is a row the tree walks).
+pub(crate) const REVEAL_LEVELS: usize = 200;
+
+/// The virtual root of a [`PathTree`].
+pub(crate) const PATH_ROOT: u32 = u32::MAX;
+
+fn path_rows(q: &Query<'_, '_>, m: &MergedPaths<'_, '_>, base: u64) -> Vec<PathRow> {
+    m.nodes
+        .iter()
+        .map(|n| {
+            let id = n.object.id;
+            let via = n.via.as_ref().map_or_else(String::new, ToString::to_string);
+            let mut root = n.root_kinds.join(", ");
+            if let Some(t) = &n.thread {
+                let name = t
+                    .name
+                    .as_deref()
+                    .map_or_else(String::new, |x| format!(" \"{x}\""));
+                let frame = t
+                    .frame
+                    .as_ref()
+                    .map_or_else(String::new, |f| format!(", {f}"));
+                root = format!("{root}: thread{name}{frame}");
+            }
+            let [shallow, retained, share] = size_cells(q, id, base);
+            let cells: [SharedString; 6] = [
+                brief_label(&n.object).into(),
+                via.into(),
+                root.into(),
+                shallow,
+                retained,
+                share,
+            ];
+            PathRow {
+                id,
+                parent: n.parent.and_then(|p| u32::try_from(p).ok()),
+                cells: Row::from(cells),
+            }
+        })
+        .collect()
+}
+
+impl PathTree {
+    fn empty(object: u32, include_weak: bool) -> Self {
         Self {
             object,
-            limit: Options::default().path_search_limit,
+            include_weak,
+            status: PathStatus::NotFound,
+            paths: 0,
+            truncated: false,
+            rows: Vec::new(),
+            kids: Vec::new(),
+            shortest: Vec::new(),
+            held: None,
+            error: None,
         }
     }
-}
 
-/// A shortest path from a GC root to an object: the ids (root first), the root's kinds and,
-/// when a thread holds the path, the frame. Holds one id per object on the path.
-pub(crate) struct GcPath {
-    heap: Arc<Heap>,
-    pub query: PathQuery,
-    pub status: PathStatus,
-    pub ids: Vec<u32>,
-    /// The GC root kinds of the first object.
-    pub root_kinds: String,
-    /// How the thread at the start holds the second object (`thread "name", frame ...`).
-    pub held: Option<String>,
-}
-
-impl GcPath {
-    /// Runs the search (on the background executor: it may visit `query.limit` objects).
-    pub(crate) fn find(heap: Arc<Heap>, names: &ThreadNames, query: PathQuery) -> Self {
-        let (status, ids, root_kinds, held) = match heap.heap_view() {
-            Some(v) => {
-                let opts = Options {
-                    path_search_limit: query.limit,
-                    ..Options::default()
-                };
-                let k: KeptAlive<'_> =
-                    kept_alive_by(&v, Some(heap.stacks()), names, query.object, &opts);
-                let ids: Vec<u32> = k.path.iter().map(|o| o.id).collect();
-                let held = k.thread.map(|t| {
-                    let name = t.name.map_or_else(String::new, |n| format!(" \"{n}\""));
-                    let frame = t
-                        .frame
-                        .map_or_else(String::new, |f| format!(", frame {}", f.frame_display()));
-                    let kind = t.root_kind.map_or_else(String::new, |k| format!(" ({k})"));
-                    format!("held by thread{name}{frame}{kind}")
-                });
-                (k.status, ids, k.root_kinds.join(", "), held)
+    /// Searches (on the background executor: it may visit [`PathOptions::search_limit`]
+    /// objects). Leaves out weak, soft and phantom referents as Eclipse MAT does unless
+    /// `include_weak`.
+    pub(crate) fn find(heap: &Heap, object: u32, include_weak: bool) -> Self {
+        let base = heap.reachable_bytes();
+        let mut t = Self::empty(object, include_weak);
+        let r = heap.with(|q| -> Result<(), verne_engine::QueryError> {
+            let heap_view = q.heap()?;
+            let stacks = q.stacks;
+            let frames = |th: u32, d: u32| thread_frame(heap_view, stacks, th, d);
+            let mat = MatExcludes::new(q.objects);
+            let filter: &dyn PathFilter = if include_weak { &AllReferences } else { &mat };
+            let opts = PathOptions::default();
+            let m = merged_paths(&q.objects, filter, !include_weak, &frames, object, &opts)?;
+            let p = path_to_root(&q.objects, filter, !include_weak, &frames, object, &opts)?;
+            if let Some(e) = mat.take_error() {
+                return Err(e);
             }
-            None => (PathStatus::NotFound, Vec::new(), String::new(), None),
-        };
-        Self {
-            heap,
-            query,
-            status,
-            ids,
-            root_kinds,
-            held,
+            t.status = m.status;
+            t.paths = m.paths;
+            t.truncated = m.truncated;
+            t.rows = path_rows(q, &m, base);
+            t.shortest = p.steps.iter().map(|s| s.object.id).collect();
+            t.held = p.thread.map(|th| {
+                let name = th.name.map_or_else(String::new, |n| format!(" \"{n}\""));
+                let frame = th
+                    .frame
+                    .map_or_else(String::new, |f| format!(", frame {f}"));
+                let kind = th.root_kind.map_or_else(String::new, |k| format!(" ({k})"));
+                format!("held by thread{name}{frame}{kind}")
+            });
+            Ok(())
+        });
+        match r {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) | Err(e) => t.error = Some(e.to_string()),
         }
+        t.kids = vec![Vec::new(); t.rows.len()];
+        for (i, r) in (0u32..).zip(&t.rows) {
+            if let Some(p) = r.parent
+                && let Some(k) = t.kids.get_mut(p as usize)
+            {
+                k.push(i);
+            }
+        }
+        t
+    }
+
+    /// The nodes from the object down to its nearest GC root (the first child each time).
+    pub(crate) fn first_path(&self) -> Vec<u32> {
+        let mut chain = Vec::new();
+        if self.rows.is_empty() {
+            return chain;
+        }
+        let mut n = 0u32;
+        loop {
+            chain.push(n);
+            match self.kids.get(n as usize).and_then(|k| k.first()) {
+                Some(&c) => n = c,
+                None => return chain,
+            }
+        }
+    }
+
+    /// The objects of the rows of [`first_path`](Self::first_path), the object first.
+    pub(crate) fn first_path_objects(&self) -> Vec<u32> {
+        self.first_path()
+            .iter()
+            .filter_map(|&n| self.rows.get(n as usize).map(|r| r.id))
+            .collect()
     }
 
     pub(crate) fn status_text(&self) -> String {
+        let weak = if self.include_weak {
+            "every reference followed"
+        } else {
+            "weak, soft and phantom referents left out"
+        };
+        if let Some(e) = &self.error {
+            return format!("The search failed: {e}");
+        }
         match self.status {
             PathStatus::Found => format!(
-                "Shortest path from a GC root: {} objects, root first",
-                self.ids.len()
+                "{} path{} from GC roots{}; the shortest has {} objects{}; {weak}",
+                self.paths,
+                if self.paths == 1 { "" } else { "s" },
+                if self.truncated {
+                    " (more exist; the first ones are shown)"
+                } else {
+                    ""
+                },
+                self.shortest.len(),
+                self.held
+                    .as_deref()
+                    .map_or_else(String::new, |h| format!(", {h}")),
             ),
             PathStatus::SearchLimit => format!(
-                "No path found within {} objects visited",
-                group_digits(self.query.limit as u64)
+                "No path found within {} objects visited; {weak}",
+                group_digits(PathOptions::default().search_limit as u64)
             ),
-            PathStatus::NotFound => "No path from a GC root (unreachable object)".into(),
+            PathStatus::NotFound if self.include_weak => {
+                "No path from a GC root (unreachable object)".into()
+            }
+            PathStatus::NotFound => format!(
+                "No path from a GC root through strong references; {weak} (the object may be \
+                 held only weakly)"
+            ),
         }
     }
 }
 
-/// [`verne_engine::Frame`] as the text report writes it.
-trait FrameDisplay {
-    fn frame_display(&self) -> String;
-}
+impl TreeSource for PathTree {
+    type Node = u32;
+    type Kids = Vec<u32>;
 
-impl FrameDisplay for verne_engine::Frame<'_> {
-    fn frame_display(&self) -> String {
-        self.to_string()
-    }
-}
-
-impl RowSource for GcPath {
     fn columns(&self) -> Vec<ColumnSpec> {
         let [s, r, p] = size_columns();
         vec![
-            ColumnSpec::text("Object", 520.),
-            ColumnSpec::text("GC root", 300.),
+            ColumnSpec::text("Object, then what refers to it", 480.),
+            ColumnSpec::mono("Through", 150.),
+            ColumnSpec::text("GC root", 280.),
             s,
             r,
             p,
         ]
     }
 
-    fn row_count(&self) -> u64 {
-        self.ids.len() as u64
+    fn root(&self) -> u32 {
+        PATH_ROOT
     }
 
-    fn fetch(&self, rows: Range<u64>) -> Vec<Row> {
-        rows.filter_map(|r| {
-            let i = usize::try_from(r).ok()?;
-            let id = *self.ids.get(i)?;
-            let how: SharedString = match i {
-                0 => self.root_kinds.clone().into(),
-                1 => self.held.clone().unwrap_or_default().into(),
-                _ => SharedString::default(),
-            };
-            let name = format!("{}{}", "  ".repeat(i.min(40)), object_name(&self.heap, id));
-            let [a, b, c] = size_cells(&self.heap, id);
-            let cells: [SharedString; 5] = [name.into(), how, a, b, c];
-            Some(Row::from(cells))
+    fn expandable(&self, node: u32) -> bool {
+        match node {
+            PATH_ROOT => !self.rows.is_empty(),
+            n => self.kids.get(n as usize).is_some_and(|k| !k.is_empty()),
+        }
+    }
+
+    fn cost(&self, _node: u32) -> u64 {
+        1
+    }
+
+    fn children(&self, node: u32) -> Vec<u32> {
+        match node {
+            PATH_ROOT if self.rows.is_empty() => Vec::new(),
+            PATH_ROOT => vec![0],
+            n => self.kids.get(n as usize).cloned().unwrap_or_default(),
+        }
+    }
+
+    fn cells(&self, node: u32, _parent: u32) -> Row {
+        self.rows
+            .get(node as usize)
+            .map_or_else(|| empty_row(6), |r| r.cells.clone())
+    }
+
+    fn target(&self, node: u32) -> Option<Target> {
+        let r = self.rows.get(node as usize)?;
+        Some(Target {
+            object: r.id,
+            class: None,
         })
-        .collect()
     }
-
-    fn row_key(&self, row: u64) -> Option<u32> {
-        u32::try_from(row).ok()
-    }
-
-    fn row_of_key(&self, key: u32) -> Option<u64> {
-        (u64::from(key) < self.row_count()).then_some(u64::from(key))
-    }
-
-    fn target(&self, row: u64) -> Option<Target> {
-        let id = *self.ids.get(usize::try_from(row).ok()?)?;
-        Some(target_of(&self.heap, id))
-    }
-}
-
-/// The GC root kinds of `id`, joined (empty when it is not a root).
-pub(crate) fn root_kinds_of(heap: &Heap, id: u32) -> String {
-    heap.heap_view()
-        .map_or_else(String::new, |v| root_kinds(v.roots, id).join(", "))
-}
-
-/// The dominators from the top of the tree down to `id` (see [`dominator_chain`]).
-pub(crate) fn dominators_of(heap: &Heap, id: u32) -> Option<Vec<u32>> {
-    dominator_chain(&heap.heap_view()?, id)
 }
 
 // ---- instances ----
@@ -357,65 +681,101 @@ impl InstCol {
             _ => Self::Retained,
         }
     }
+
+    pub(crate) fn index(self) -> usize {
+        match self {
+            Self::Object => 0,
+            Self::Shallow => 1,
+            Self::Retained => 2,
+        }
+    }
+
+    fn order(self) -> InstanceOrder {
+        match self {
+            Self::Object => InstanceOrder::Id,
+            Self::Shallow => InstanceOrder::Shallow,
+            Self::Retained => InstanceOrder::Retained,
+        }
+    }
 }
 
 /// The objects of one class in display order: one `u32` per instance, the one allocation the
-/// view needs (its sort order). Built on the background executor.
+/// view needs (its sort order). With the full stage, reachable objects, largest retained first
+/// (as `verne instances`); with the graph stage, every object, largest shallow first. Built on
+/// the background executor.
 pub(crate) struct Instances {
     heap: Arc<Heap>,
     pub class: u32,
     pub ids: Vec<u32>,
     pub sort: (InstCol, bool),
+    /// Whether the list has the full stage's view (reachable objects, retained sizes).
+    pub full: bool,
     /// Seconds the scan and the sort took.
     pub seconds: f64,
+    base: u64,
 }
 
 impl Instances {
-    /// Scans the heap for `class`'s objects, largest retained size first.
+    /// Scans the heap for `class`'s objects.
     pub(crate) fn build(heap: Arc<Heap>, class: u32) -> Self {
-        let t = std::time::Instant::now();
-        let ids = match heap.index_view() {
-            Some(v) => {
-                let mut ids = instances_of(&v, class, false);
-                sort_instances(&v, &mut ids, InstanceOrder::Retained, true);
-                ids
-            }
-            None => Vec::new(),
+        let full = heap.has_full();
+        let sort = if full {
+            (InstCol::Retained, true)
+        } else {
+            (InstCol::Shallow, true)
         };
+        Self::build_sorted(heap, class, sort)
+    }
+
+    /// Scans the heap for `class`'s objects in the order `sort`.
+    pub(crate) fn build_sorted(heap: Arc<Heap>, class: u32, sort: (InstCol, bool)) -> Self {
+        let t = std::time::Instant::now();
+        let full = heap.has_full();
+        let sort = if full || sort.0 != InstCol::Retained {
+            sort
+        } else {
+            (InstCol::Shallow, true)
+        };
+        let ids = heap.session.index().map_or_else(
+            |_| Vec::new(),
+            |v| {
+                let mut ids = instances_of(&v, class, full);
+                sort_instances(&v, &mut ids, sort.0.order(), sort.1);
+                ids
+            },
+        );
+        let base = heap.reachable_bytes();
         Self {
             heap,
             class,
             ids,
-            sort: (InstCol::Retained, true),
+            sort,
+            full,
             seconds: t.elapsed().as_secs_f64(),
+            base,
         }
     }
 
     /// The same instances in another order: a copy of the ids, sorted (the current list stays
     /// on screen, and its pages in flight, until the new one replaces it). No rescan.
     pub(crate) fn sorted(&self, col: InstCol, descending: bool) -> Self {
-        let h = &self.heap;
         let t = std::time::Instant::now();
         let mut ids = self.ids.clone();
-        match col {
-            // Ids are in file order.
-            InstCol::Object => ids.sort_unstable(),
-            InstCol::Shallow => ids.sort_by_key(|&id| (h.shallow(id), id)),
-            InstCol::Retained => ids.sort_by_key(|&id| (h.retained(id), id)),
-        }
-        if descending {
-            ids.reverse();
+        if let Ok(v) = self.heap.session.index() {
+            sort_instances(&v, &mut ids, col.order(), descending);
         }
         Self {
             heap: self.heap.clone(),
             class: self.class,
             ids,
             sort: (col, descending),
+            full: self.full,
             seconds: t.elapsed().as_secs_f64(),
+            base: self.base,
         }
     }
 
-    pub(crate) fn class_name(&self) -> &str {
+    pub(crate) fn class_name(&self) -> String {
         self.heap.class_name(self.class)
     }
 }
@@ -431,13 +791,18 @@ impl RowSource for Instances {
     }
 
     fn fetch(&self, rows: Range<u64>) -> Vec<Row> {
-        rows.filter_map(|r| self.ids.get(usize::try_from(r).ok()?).copied())
-            .map(|id| {
-                let [a, b, c] = size_cells(&self.heap, id);
-                let cells: [SharedString; 4] = [object_name(&self.heap, id).into(), a, b, c];
-                Row::from(cells)
+        self.heap
+            .with(|q| {
+                rows.filter_map(|r| self.ids.get(usize::try_from(r).ok()?).copied())
+                    .map(|id| {
+                        let [a, b, c] = size_cells(q, id, self.base);
+                        let cells: [SharedString; 4] =
+                            [object_label(q, id, ROW_STRING_CHARS).into(), a, b, c];
+                        Row::from(cells)
+                    })
+                    .collect()
             })
-            .collect()
+            .unwrap_or_default()
     }
 
     fn row_key(&self, row: u64) -> Option<u32> {
@@ -480,50 +845,63 @@ pub(crate) struct FrameRow {
 pub(crate) struct ThreadRow {
     pub id: u32,
     pub name: SharedString,
+    pub class: SharedString,
     pub frames: Vec<FrameRow>,
 }
 
-/// The report's `threads` section, taken out of the report (which borrows the index): ids,
-/// and one string per thread name and per frame. Largest retained size first.
+/// Every thread with its frames and what each holds, from the engine's thread query, taken out
+/// of it (it borrows the index): ids, and one string per thread name, class and frame. Largest
+/// retained size first. A thread count, not an object count (plus the objects frames hold).
 #[derive(Debug, Default)]
 pub(crate) struct Threads {
     pub rows: Vec<ThreadRow>,
 }
 
 impl Threads {
-    /// Takes the threads out of `report` (built with every thread detailed).
-    pub(crate) fn from_report(report: &Report<'_>) -> Self {
-        let rows = report
-            .threads
-            .iter()
-            .map(|t| {
-                let held = |l: &verne_engine::Local<'_>| Held {
-                    id: l.object.id,
-                    root_kind: l.root_kind,
-                    retained_by_thread: l.dominated_by_thread,
-                };
-                let mut frames: Vec<FrameRow> = t
-                    .frames
-                    .iter()
-                    .map(|f| FrameRow {
-                        label: f.frame.to_string().into(),
-                        held: f.objects.iter().map(held).collect(),
-                    })
-                    .collect();
-                if !t.other_locals.is_empty() {
-                    frames.push(FrameRow {
-                        label: "(held outside the Java frames: JNI, native stack, monitors)".into(),
-                        held: t.other_locals.iter().map(held).collect(),
-                    });
-                }
-                ThreadRow {
-                    id: t.object.id,
-                    name: t.name.unwrap_or("(unnamed)").to_owned().into(),
-                    frames,
-                }
-            })
-            .collect();
-        Self { rows }
+    /// Asks the engine for every thread, each with its frames (needs the full stage).
+    pub(crate) fn build(heap: &Heap) -> Result<Self, String> {
+        let names = heap.session.thread_names().map_err(|e| e.to_string())?;
+        let r = heap.with(|q| -> Result<Self, String> {
+            let h = q.heap().map_err(|e| e.to_string())?;
+            let all = Options {
+                thread_details: usize::MAX,
+                ..Options::default()
+            };
+            let list = threads(h, Some(q.stacks), names, &all);
+            let rows = list
+                .iter()
+                .map(|t| {
+                    let held = |l: &verne_engine::Local<'_>| Held {
+                        id: l.object.id,
+                        root_kind: l.root_kind,
+                        retained_by_thread: l.dominated_by_thread,
+                    };
+                    let mut frames: Vec<FrameRow> = t
+                        .frames
+                        .iter()
+                        .map(|f| FrameRow {
+                            label: f.frame.to_string().into(),
+                            held: f.objects.iter().map(held).collect(),
+                        })
+                        .collect();
+                    if !t.other_locals.is_empty() {
+                        frames.push(FrameRow {
+                            label: "(held outside the Java frames: JNI, native stack, monitors)"
+                                .into(),
+                            held: t.other_locals.iter().map(held).collect(),
+                        });
+                    }
+                    ThreadRow {
+                        id: t.object.id,
+                        name: t.name.unwrap_or("(unnamed)").to_owned().into(),
+                        class: t.object.class.to_owned().into(),
+                        frames,
+                    }
+                })
+                .collect();
+            Ok(Self { rows })
+        });
+        r.map_err(|e| e.to_string())?
     }
 }
 
@@ -539,9 +917,19 @@ pub(crate) enum ThreadNode {
 pub(crate) struct ThreadTree {
     pub heap: Arc<Heap>,
     pub threads: Arc<Threads>,
+    base: u64,
 }
 
 impl ThreadTree {
+    pub(crate) fn new(heap: Arc<Heap>, threads: Arc<Threads>) -> Self {
+        let base = heap.reachable_bytes();
+        Self {
+            heap,
+            threads,
+            base,
+        }
+    }
+
     fn thread(&self, t: u32) -> Option<&ThreadRow> {
         self.threads.rows.get(t as usize)
     }
@@ -552,6 +940,56 @@ impl ThreadTree {
 
     fn held(&self, t: u32, f: u32, k: u32) -> Option<Held> {
         self.frame(t, f)?.held.get(k as usize).copied()
+    }
+
+    fn row(&self, q: &Query<'_, '_>, node: ThreadNode) -> Row {
+        let empty = SharedString::default;
+        let cells: [SharedString; 5] = match node {
+            ThreadNode::Root => [empty(), empty(), empty(), empty(), empty()],
+            ThreadNode::Thread(t) => {
+                let Some(row) = self.thread(t) else {
+                    return empty_row(5);
+                };
+                let [shallow, retained, share] = size_cells(q, row.id, self.base);
+                [
+                    row.name.clone(),
+                    row.class.clone(),
+                    shallow,
+                    retained,
+                    share,
+                ]
+            }
+            ThreadNode::Frame(t, f) => {
+                let Some(fr) = self.frame(t, f) else {
+                    return empty_row(5);
+                };
+                let holds = match fr.held.len() {
+                    0 => String::new(),
+                    1 => "holds 1 object".to_owned(),
+                    n => format!("holds {n} objects"),
+                };
+                [fr.label.clone(), holds.into(), empty(), empty(), empty()]
+            }
+            ThreadNode::Held(t, f, k) => {
+                let Some(held) = self.held(t, f, k) else {
+                    return empty_row(5);
+                };
+                let [shallow, retained, share] = size_cells(q, held.id, self.base);
+                let how = if held.retained_by_thread {
+                    format!("{} (retained by the thread)", held.root_kind)
+                } else {
+                    held.root_kind.to_owned()
+                };
+                [
+                    object_label(q, held.id, 0).into(),
+                    how.into(),
+                    shallow,
+                    retained,
+                    share,
+                ]
+            }
+        };
+        Row::from(cells)
     }
 }
 
@@ -606,50 +1044,16 @@ impl TreeSource for ThreadTree {
         }
     }
 
-    fn cells(&self, node: ThreadNode, _parent: ThreadNode) -> Row {
-        let heap = &self.heap;
-        let empty = SharedString::default;
-        let cells: [SharedString; 5] = match node {
-            ThreadNode::Root => [empty(), empty(), empty(), empty(), empty()],
-            ThreadNode::Thread(t) => {
-                let Some(row) = self.thread(t) else {
-                    return Row::from([empty(), empty(), empty(), empty(), empty()]);
-                };
-                let [shallow, retained, share] = size_cells(heap, row.id);
-                let class = heap.object_label(row.id).1.to_owned();
-                [row.name.clone(), class.into(), shallow, retained, share]
-            }
-            ThreadNode::Frame(t, f) => {
-                let Some(fr) = self.frame(t, f) else {
-                    return Row::from([empty(), empty(), empty(), empty(), empty()]);
-                };
-                let holds = match fr.held.len() {
-                    0 => String::new(),
-                    1 => "holds 1 object".to_owned(),
-                    n => format!("holds {n} objects"),
-                };
-                [fr.label.clone(), holds.into(), empty(), empty(), empty()]
-            }
-            ThreadNode::Held(t, f, k) => {
-                let Some(held) = self.held(t, f, k) else {
-                    return Row::from([empty(), empty(), empty(), empty(), empty()]);
-                };
-                let [shallow, retained, share] = size_cells(heap, held.id);
-                let how = if held.retained_by_thread {
-                    format!("{} (retained by the thread)", held.root_kind)
-                } else {
-                    held.root_kind.to_owned()
-                };
-                [
-                    object_name(heap, held.id).into(),
-                    how.into(),
-                    shallow,
-                    retained,
-                    share,
-                ]
-            }
-        };
-        Row::from(cells)
+    fn cells(&self, node: ThreadNode, parent: ThreadNode) -> Row {
+        self.cells_batch(&[(node, parent)])
+            .pop()
+            .unwrap_or_else(|| empty_row(5))
+    }
+
+    fn cells_batch(&self, rows: &[(ThreadNode, ThreadNode)]) -> Vec<Row> {
+        self.heap
+            .with(|q| rows.iter().map(|&(n, _)| self.row(q, n)).collect())
+            .unwrap_or_default()
     }
 
     fn target(&self, node: ThreadNode) -> Option<Target> {
@@ -658,7 +1062,7 @@ impl TreeSource for ThreadTree {
             ThreadNode::Held(t, f, k) => self.held(t, f, k)?.id,
             ThreadNode::Root | ThreadNode::Frame(..) => return None,
         };
-        Some(target_of(&self.heap, id))
+        self.heap.with(|q| target_in(q, id)).ok()
     }
 }
 
@@ -685,4 +1089,25 @@ impl TableModel for Lines {
     }
 
     fn rows_needed(&mut self, _rows: Range<u64>, _cx: &mut gpui_kit::Context<VTable<Self>>) {}
+}
+
+/// Builds the leak report's text (seconds of work on a large dump: run it in the background).
+/// Paths to GC roots leave out weak, soft and phantom referents as `verne report` does.
+pub(crate) fn leak_report(heap: &Heap) -> Result<Vec<SharedString>, String> {
+    let names = heap.session.thread_names().map_err(|e| e.to_string())?;
+    let r = heap.with(|q| -> Result<Vec<SharedString>, String> {
+        let h = q.heap().map_err(|e| e.to_string())?;
+        let filter = MatExcludes::new(q.objects);
+        let report =
+            verne_engine::analyze_with(h, Some(q.stacks), names, &filter, &Options::default());
+        if let Some(e) = filter.take_error() {
+            return Err(e.to_string());
+        }
+        let text = verne_engine::TextReport::new(&report).to_string();
+        Ok(text
+            .lines()
+            .map(|l| SharedString::from(l.to_owned()))
+            .collect())
+    });
+    r.map_err(|e| e.to_string())?
 }
