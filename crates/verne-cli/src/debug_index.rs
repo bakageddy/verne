@@ -8,16 +8,20 @@ use anyhow::Context;
 use serde_json::json;
 use verne_index::verne_graph::VIRTUAL_ROOT;
 use verne_index::{FrontOptions, HeapIndex, IndexOptions, build_index, scan};
-use verne_store::{DumpSource, FileSource};
+use verne_store::{DumpSource, FileSource, ReadMode};
 
 use crate::{output, rss};
+
+/// A stage's name, and the RSS and `[RssAnon, RssFile]` when it started.
+type StageRss = (&'static str, Option<u64>, Option<[u64; 2]>);
 
 /// Rows in the unreachable-by-class table.
 const TOP: usize = 20;
 
-pub(crate) fn run(dump: &Path, threads: usize) -> anyhow::Result<()> {
+pub(crate) fn run(dump: &Path, threads: usize, mode: ReadMode) -> anyhow::Result<()> {
     let load_before = rss::load_average();
-    let src = FileSource::open(dump)?;
+    let src = FileSource::open_with(dump, mode)?;
+    let sampler = rss::Sampler::start();
     let t0 = Instant::now();
     let s = scan(&src).with_context(|| format!("scanning {}", dump.display()))?;
     let scan_s = t0.elapsed().as_secs_f64();
@@ -29,13 +33,14 @@ pub(crate) fn run(dump: &Path, threads: usize) -> anyhow::Result<()> {
         ..IndexOptions::default()
     };
     // RSS at the start of each stage: where the memory goes.
-    let mut rss_at: Vec<(&'static str, Option<u64>)> = Vec::new();
+    let mut rss_at: Vec<StageRss> = Vec::new();
     let hi = build_index(&src, &s, &opts, &mut |stage| {
-        rss_at.push((stage, rss::current_rss_bytes()));
+        rss_at.push((stage, rss::current_rss_bytes(), rss::rss_kinds()));
     })
     .with_context(|| format!("indexing {}", dump.display()))?;
     let index_s = hi.total_seconds();
     let peak_rss = rss::peak_rss_bytes();
+    let peaks = sampler.stop();
     let faults = rss::page_faults();
     let load_after = rss::load_average();
 
@@ -51,7 +56,7 @@ pub(crate) fn run(dump: &Path, threads: usize) -> anyhow::Result<()> {
         .map(|t| t.seconds)
         .sum();
     let value = json!({
-        "dump": { "path": dump.display().to_string(), "size_bytes": src.len() },
+        "dump": { "path": dump.display().to_string(), "size_bytes": src.len(), "mapped": src.is_mapped() },
         "threads": hi.threads,
         "load_average_before": load_before,
         "load_average_after": load_after,
@@ -63,8 +68,18 @@ pub(crate) fn run(dump: &Path, threads: usize) -> anyhow::Result<()> {
         },
         "memory": {
             "peak_rss_bytes": peak_rss,
+            "peak_anon_bytes": peaks.map(|p| p[0]),
+            "peak_file_bytes": peaks.map(|p| p[1]),
+            "peak_sample_interval_ms": rss::SAMPLE_INTERVAL.as_millis(),
+            "note": "anon: heap and arrays in RAM (what indexing costs); file: mapped files, \
+                     mostly the dump's page cache (reclaimable); peak RSS counts both",
             "rss_at_stage_start": rss_at.iter()
-                .map(|(s, b)| json!({ "stage": s, "rss_bytes": b })).collect::<Vec<_>>(),
+                .map(|(s, b, k)| json!({
+                    "stage": s,
+                    "rss_bytes": b,
+                    "anon_bytes": k.map(|k| k[0]),
+                    "file_bytes": k.map(|k| k[1]),
+                })).collect::<Vec<_>>(),
             "minor_page_faults": faults.map(|f| f[0]),
             "major_page_faults": faults.map(|f| f[1]),
         },

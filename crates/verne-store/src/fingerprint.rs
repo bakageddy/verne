@@ -48,11 +48,29 @@ impl Fingerprint {
     ) -> Result<Self, StoreError> {
         let len = source.len();
         let mut hasher = xxhash_rust::xxh3::Xxh3::new();
-        // Reads go through a buffer because `DumpSource` copies into the caller's memory;
-        // 256 KiB keeps it to 8 reads while staying small.
-        let mut buf = vec![0u8; 256 << 10];
         let head = 0..len.min(EDGE_BYTES);
         let tail = len.saturating_sub(EDGE_BYTES)..len;
+        if let Some(bytes) = source.as_slice() {
+            // Mapped or in memory: hash the bytes where they are.
+            for range in [head, tail] {
+                let r = usize::try_from(range.start).unwrap_or(usize::MAX)
+                    ..usize::try_from(range.end).unwrap_or(usize::MAX);
+                hasher.update(bytes.get(r).ok_or(StoreError::OutOfRange {
+                    offset: range.start,
+                    len: range.end - range.start,
+                    source_len: len,
+                })?);
+            }
+            return Ok(Self {
+                len,
+                modified_ns: unix_nanos(modified),
+                edges_hash: hasher.digest(),
+                format_version: INDEX_FORMAT_VERSION,
+            });
+        }
+        // Positional reads go through a buffer because `DumpSource` copies into the caller's
+        // memory; 256 KiB keeps it to 8 reads while staying small.
+        let mut buf = vec![0u8; 256 << 10];
         for range in [head, tail] {
             let mut at = range.start;
             while at < range.end {
@@ -128,6 +146,31 @@ mod tests {
     fn fp(data: &[u8], secs: u64) -> Fingerprint {
         let t = UNIX_EPOCH + Duration::from_secs(secs);
         Fingerprint::compute(&MemorySource::new(data.to_vec()), t).unwrap()
+    }
+
+    /// A source with positional reads only.
+    struct Positional(MemorySource);
+
+    impl DumpSource for Positional {
+        fn len(&self) -> u64 {
+            self.0.len()
+        }
+        fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), StoreError> {
+            self.0.read_exact_at(offset, buf)
+        }
+    }
+
+    #[test]
+    fn slices_and_positional_reads_give_one_fingerprint() {
+        for n in [0usize, 10, 1 << 20, (1 << 20) + 1, 3 << 20] {
+            let data: Vec<u8> = (0..n).map(|i| u8::try_from(i % 249).unwrap()).collect();
+            let mem = MemorySource::new(data);
+            assert!(mem.as_slice().is_some());
+            let t = UNIX_EPOCH + Duration::from_secs(5);
+            let a = Fingerprint::compute(&mem, t).unwrap();
+            let b = Fingerprint::compute(&Positional(mem.clone()), t).unwrap();
+            assert_eq!(a, b, "{n} bytes");
+        }
     }
 
     #[test]

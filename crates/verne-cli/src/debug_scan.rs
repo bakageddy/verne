@@ -7,12 +7,12 @@ use anyhow::Context;
 use serde_json::{Value as Json, json};
 use verne_hprof::{BasicType, GcRootKind, tag};
 use verne_index::{Pass1, Pass1Options, Scan, UnitOptions, pass1, plan_units, scan};
-use verne_store::{DumpSource, FileSource};
+use verne_store::{DumpSource, FileSource, ReadMode};
 
 use crate::{output, rss};
 
-pub(crate) fn run(dump: &Path, threads: usize) -> anyhow::Result<()> {
-    let src = FileSource::open(dump)?;
+pub(crate) fn run(dump: &Path, threads: usize, mode: ReadMode) -> anyhow::Result<()> {
+    let src = FileSource::open_with(dump, mode)?;
     let t0 = Instant::now();
     let s = scan(&src).with_context(|| format!("scanning {}", dump.display()))?;
     let scan_s = t0.elapsed().as_secs_f64();
@@ -33,7 +33,7 @@ pub(crate) fn run(dump: &Path, threads: usize) -> anyhow::Result<()> {
 
     let size = src.len();
     let value = json!({
-        "dump": { "path": dump.display().to_string(), "size_bytes": size },
+        "dump": { "path": dump.display().to_string(), "size_bytes": size, "mapped": src.is_mapped() },
         "header": {
             "version": s.header.version.as_str(),
             "id_size": s.header.id_size.bytes(),

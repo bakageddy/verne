@@ -14,8 +14,8 @@ use crate::output::{self, Format};
 /// Bytes read to find the header (format string of at most 32 bytes, then 12 more).
 const HEADER_READ: u64 = 64;
 
-pub(crate) fn run(ctx: &Context, path: &Path) -> anyhow::Result<()> {
-    let dump = Dump::open(ctx, path)?;
+pub(crate) fn run(ctx: &Context, path: &Path, no_mmap: bool) -> anyhow::Result<()> {
+    let dump = Dump::open(ctx, path, no_mmap)?;
     let mut head = vec![0u8; usize::try_from(HEADER_READ.min(dump.src.len())).unwrap_or(0)];
     dump.src.read_exact_at(0, &mut head)?;
     let (header, _) = verne_hprof::parse_header(&head)?;

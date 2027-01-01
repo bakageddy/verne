@@ -68,7 +68,7 @@ use crate::address::AddressIndex;
 use crate::classes::ClassTable;
 use crate::error::IndexError;
 use crate::par::run_units_keep;
-use crate::pass1::HeapLayout;
+use crate::pass1::{HeapLayout, IdMap};
 use crate::roots::Roots;
 use crate::walk::{Unit, Visitor, Walker};
 
@@ -375,13 +375,13 @@ struct ClassHot {
     field_bytes: u32,
 }
 
-/// Adds `n` to `class`'s entry (a short list: only classes holding unresolved references).
-fn add_count(list: &mut Vec<(u32, u64)>, class: u32, n: u64) {
-    if let Some(e) = list.iter_mut().find(|e| e.0 == class) {
-        e.1 += n;
-    } else {
-        list.push((class, n));
-    }
+/// Unresolved references by class index. A map, not a list: a dump can have any number of
+/// classes holding unresolved references, and a list searched per run was quadratic in them.
+type ByClass = IdMap<u64>;
+
+/// Adds `n` to `class`'s count.
+fn add_count(counts: &mut ByClass, class: u32, n: u64) {
+    *counts.entry(u64::from(class)).or_insert(0) += n;
 }
 
 struct Ctx<'a> {
@@ -560,7 +560,7 @@ struct P2<'c, 'w, 'o> {
     /// Class of the last object whose run [`P2::flush`] finished: the owner of a
     /// [`RUN_CONTINUE`] run.
     flushed_class: u32,
-    unresolved_by_class: Vec<(u32, u64)>,
+    unresolved_by_class: ByClass,
     stats: Pass2Stats,
 }
 
@@ -734,7 +734,7 @@ impl P2<'_, '_, '_> {
         resolved: &[u32],
         addrs: &[u64],
         stats: &mut Pass2Stats,
-        by_class: &mut Vec<(u32, u64)>,
+        by_class: &mut ByClass,
     ) {
         let (lo, hi) = ctx.heap_range;
         let mut n = 0u64;
@@ -1000,31 +1000,16 @@ pub fn pass2<'o, S: DumpSource + ?Sized>(
     let classes = input.classes;
     let index = input.index;
     let l = input.layout;
+    // The layouts are read where the class table keeps them; only the few per-class numbers
+    // the hot loop needs are gathered into one array (16 bytes per class).
     let hot = classes
         .classes
         .iter()
-        .enumerate()
-        .map(|(i, c)| {
-            let offs = classes.ref_offsets(u32::try_from(i).unwrap_or(u32::MAX));
-            (c, offs.len())
-        })
-        .scan(0u32, |start, (c, n)| {
-            let h = ClassHot {
-                ref_start: *start,
-                ref_len: u32::try_from(n).unwrap_or(0),
-                size: c.instance_shallow,
-                field_bytes: c.field_bytes,
-            };
-            *start += h.ref_len;
-            Some(h)
-        })
-        .collect();
-    let ref_arena: Vec<u32> = (0..classes.len())
-        .flat_map(|i| {
-            classes
-                .ref_offsets(u32::try_from(i).unwrap_or(u32::MAX))
-                .iter()
-                .copied()
+        .map(|c| ClassHot {
+            ref_start: c.ref_start,
+            ref_len: c.ref_len,
+            size: c.instance_shallow,
+            field_bytes: c.field_bytes,
         })
         .collect();
     let mut prim_class = [u32::MAX; 9];
@@ -1039,7 +1024,7 @@ pub fn pass2<'o, S: DumpSource + ?Sized>(
     let ctx = Ctx {
         index,
         hot,
-        ref_offsets: &ref_arena,
+        ref_offsets: &classes.ref_offsets,
         prim_class,
         id_size: l.id_size,
         pointer: u64::from(l.pointer_size),
@@ -1113,7 +1098,7 @@ pub fn pass2<'o, S: DumpSource + ?Sized>(
         limit: usize::try_from(opts.pending_limit).unwrap_or(usize::MAX),
     };
     let overflow = Mutex::new(Vec::new());
-    let unresolved_by_class = Mutex::new(Vec::new());
+    let unresolved_by_class = Mutex::new(ByClass::default());
     let unit_stats = Mutex::new(Pass2Stats::default());
     let pass2_unit =
         |walker: &mut Walker, scratch: &mut Scratch, hist: &mut Vec<[u64; 2]>, i: usize| {
@@ -1140,7 +1125,7 @@ pub fn pass2<'o, S: DumpSource + ?Sized>(
                 last_class_id: 0,
                 last_class: u32::MAX,
                 flushed_class: u32::MAX,
-                unresolved_by_class: Vec::new(),
+                unresolved_by_class: ByClass::default(),
                 stats: Pass2Stats::default(),
             };
             v.set_next_thread();
@@ -1189,7 +1174,7 @@ pub fn pass2<'o, S: DumpSource + ?Sized>(
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
                 for (c, n) in ub {
-                    add_count(&mut all, c, n);
+                    *all.entry(c).or_insert(0) += n;
                 }
             }
             Ok(())
@@ -1250,9 +1235,12 @@ pub fn pass2<'o, S: DumpSource + ?Sized>(
         .into_inner()
         .unwrap_or_else(PoisonError::into_inner);
     shallow_overflow.sort_unstable();
-    let mut unresolved_by_class = unresolved_by_class
+    let mut unresolved_by_class: Vec<(u32, u64)> = unresolved_by_class
         .into_inner()
-        .unwrap_or_else(PoisonError::into_inner);
+        .unwrap_or_else(PoisonError::into_inner)
+        .into_iter()
+        .map(|(c, n)| (u32::try_from(c).unwrap_or(u32::MAX), n))
+        .collect();
     unresolved_by_class.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
     Ok(RawGraph {
         degree,

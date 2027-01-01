@@ -542,6 +542,87 @@ fn threads(id: IdSize) -> Vec<u8> {
     b.finish()
 }
 
+/// Instances one per 1 MiB address range: 9 MB of address index from an 11 KB file. A mutant
+/// with one odd address (a one-byte granule) would need 74 MB, past the 64 MiB cap.
+fn scattered(id: IdSize) -> Vec<u8> {
+    const MIB: u64 = 1 << 20;
+    let mut b = HprofBuilder::new(id);
+    names(&mut b);
+    b.begin_segment();
+    plain_class(&mut b, C_OBJECT, 0);
+    plain_class(&mut b, C_FOO, C_OBJECT);
+    for i in 1..=450u64 {
+        b.instance(i * MIB, 0, C_FOO, &[]);
+    }
+    b.simple_root(GcRootKind::JniGlobal, MIB);
+    b.end_segment();
+    b.finish()
+}
+
+/// A 300-class chain under a class with 2,000 reference fields: every class repeats its
+/// chain's layout, 600,000 offsets in all.
+fn wide_hierarchy() -> Vec<u8> {
+    let id = IdSize::U4;
+    let mut b = HprofBuilder::new(id);
+    b.begin_segment();
+    plain_class(&mut b, C_OBJECT, 0);
+    let root = 0x5_0000;
+    let fields = vec![(S_FIELD, BasicType::Object); 2_000];
+    b.class_dump(&ClassDumpSpec {
+        class_id: root,
+        super_class_id: C_OBJECT,
+        instance_size: 8_000,
+        instance_fields: &fields,
+        ..ClassDumpSpec::default()
+    });
+    let mut sup = root;
+    for k in 1..=300u64 {
+        let c = root + k * 0x40;
+        b.class_dump(&ClassDumpSpec {
+            class_id: c,
+            super_class_id: sup,
+            instance_size: 8_000 + u32::try_from(k).unwrap_or(0) * 4,
+            instance_fields: &[(S_FIELD, BasicType::Object)],
+            ..ClassDumpSpec::default()
+        });
+        sup = c;
+    }
+    let values: Vec<Value> = (0..2_300).map(|_| Value::Object(0x20_0000)).collect();
+    b.instance(0x20_0000, 0, sup, &values);
+    b.simple_root(GcRootKind::JniGlobal, 0x20_0000);
+    b.end_segment();
+    b.finish()
+}
+
+/// A chain of 500 arrays, each holding the next and an Android no-data array of 4 GiB: every
+/// huge object adds to the retained size of the whole chain above it.
+fn huge_chain() -> Vec<u8> {
+    const LONGS: u64 = 0x1_01f0;
+    let mut b = HprofBuilder::new(IdSize::U4);
+    names(&mut b);
+    b.utf8(0x120, "[J");
+    b.load_class(&LoadClass {
+        class_serial: 0x120,
+        class_id: LONGS,
+        stack_trace_serial: 0,
+        name_id: 0x120,
+    });
+    b.begin_segment();
+    plain_class(&mut b, C_OBJECT, 0);
+    plain_class(&mut b, C_OBJ_ARR, C_OBJECT);
+    plain_class(&mut b, LONGS, C_OBJECT);
+    let holder = |i: u64| 0x10_0000 + i * 0x20;
+    let big = |i: u64| 0x80_0000 + i * 0x20;
+    for i in 0..500 {
+        let next = if i + 1 < 500 { holder(i + 1) } else { 0 };
+        b.object_array(holder(i), 0, C_OBJ_ARR, &[next, big(i)]);
+        b.primitive_array_nodata(big(i), 0, BasicType::Long, 1 << 29);
+    }
+    b.simple_root(GcRootKind::JniGlobal, holder(0));
+    b.end_segment();
+    b.finish()
+}
+
 /// Edge cases of the empty heap.
 fn empty() -> Vec<Vec<u8>> {
     let header_only = HprofBuilder::new(IdSize::U8).finish();
@@ -568,6 +649,9 @@ pub fn all() -> Vec<(String, Vec<u8>)> {
         out.push((format!("hierarchy-{suffix}"), hierarchy(id)));
         out.push((format!("threads-{suffix}"), threads(id)));
     }
+    out.push(("scattered-id8".to_owned(), scattered(IdSize::U8)));
+    out.push(("wide-hierarchy-id4".to_owned(), wide_hierarchy()));
+    out.push(("huge-chain-id4".to_owned(), huge_chain()));
     out.push(("compressed-id8".to_owned(), compressed()));
     out.push(("android-id4".to_owned(), android()));
     for (i, d) in empty().into_iter().enumerate() {

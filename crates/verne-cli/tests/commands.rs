@@ -253,6 +253,76 @@ fn cache_and_config_commands() {
     assert!(PathBuf::from(r["index_dir"].as_str().unwrap()).starts_with(&other));
 }
 
+/// Every file of an index folder but `meta.json` (timings) and `lock` (the writer's process),
+/// by name.
+fn index_files(dir: &Path) -> Vec<(String, Vec<u8>)> {
+    let mut v: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| {
+            p.file_name()
+                .is_some_and(|n| n != "meta.json" && n != "lock")
+        })
+        .map(|p| {
+            let name = p.file_name().unwrap().to_string_lossy().into_owned();
+            (name, std::fs::read(&p).unwrap())
+        })
+        .collect();
+    v.sort();
+    v
+}
+
+#[test]
+fn no_mmap_and_the_config_setting_read_positionally_with_the_same_result() {
+    let e = Env::new();
+    let d = e.dump_arg();
+    let mapped = e.json(&["index", d, "--full"]);
+    let a = index_files(Path::new(mapped["index_dir"].as_str().unwrap()));
+    let read = e.json(&["index", d, "--full", "--force", "--no-mmap"]);
+    assert_eq!(read["built"], serde_json::json!(["graph", "full"]));
+    let b = index_files(Path::new(read["index_dir"].as_str().unwrap()));
+    let names = |v: &[(String, Vec<u8>)]| v.iter().map(|f| f.0.clone()).collect::<Vec<_>>();
+    assert_eq!(names(&a), names(&b));
+    for ((name, x), (_, y)) in a.iter().zip(&b) {
+        assert!(
+            x == y,
+            "{name} differs between a mapped and a positional build"
+        );
+    }
+    for args in [
+        &["info", d, "--no-mmap"][..],
+        &["histogram", d, "--no-mmap", "--limit", "2"],
+        &["report", d, "--no-mmap"],
+        &["instances", d, "java.lang.Object", "--no-mmap"],
+        &["threads", d, "--no-mmap"],
+    ] {
+        e.json(args);
+    }
+    let c = e.json(&["config", "show"]);
+    assert_eq!(c["mmap"], true);
+    assert_eq!(c["mmap_from"], "default");
+    let cfg = e.tmp.path().join("positional.toml");
+    std::fs::write(&cfg, "mmap = false\n").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_verne"))
+        .args(["config", "show", "--format", "json"])
+        .env("VERNE_INDEX_DIR", e.root())
+        .env("VERNE_CONFIG", &cfg)
+        .output()
+        .unwrap();
+    let c: Json = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(c["mmap"], false);
+    assert_eq!(c["mmap_from"], "config file");
+    let g: Json = serde_json::from_slice(
+        &Command::new(env!("CARGO_BIN_EXE_verne"))
+            .args(["debug", "graph", d, "--no-mmap"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(g["dump"]["mapped"], false);
+}
+
 #[test]
 fn failures_have_their_exit_codes() {
     let e = Env::new();

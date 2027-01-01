@@ -1,8 +1,9 @@
 //! Stage 0: read the header and walk the top-level records.
 //!
-//! Metadata records (strings, classes, frames, traces, threads) are read in large sequential
-//! chunks. Heap dump bodies are only located, never read: after a skip the next record header is
-//! fetched with a small read.
+//! When the source has the dump as a slice (mapped, or in memory), records are parsed where
+//! they are. Otherwise metadata records (strings, classes, frames, traces, threads) are read in
+//! large sequential chunks. Either way heap dump bodies are only located, never read: after a
+//! skip the next record header is fetched with a small read (or, from a slice, touched).
 
 use verne_hprof::{
     EndThread, Header, LoadClass, RECORD_HEADER_LEN, StackFrame, StartThread, UnloadClass,
@@ -318,9 +319,11 @@ pub struct Scan {
     pub read_calls: u64,
 }
 
-/// Sliding read window over the source.
+/// Sliding read window over the source, or the source's own bytes.
 struct Window<'s, S: ?Sized> {
     src: &'s S,
+    /// The whole dump, when the source has it as a slice: no reads, no buffer.
+    all: Option<&'s [u8]>,
     file_len: u64,
     buf: Vec<u8>,
     /// File offset of `buf[0]`.
@@ -333,6 +336,7 @@ impl<'s, S: DumpSource + ?Sized> Window<'s, S> {
     fn new(src: &'s S) -> Self {
         Self {
             src,
+            all: src.as_slice(),
             file_len: src.len(),
             buf: Vec::new(),
             start: 0,
@@ -349,6 +353,17 @@ impl<'s, S: DumpSource + ?Sized> Window<'s, S> {
     /// The bytes `offset..offset + n`. The caller has checked they lie inside the file.
     fn get(&mut self, offset: u64, n: u64) -> Result<&[u8], IndexError> {
         let want_end = offset.saturating_add(n);
+        if let Some(all) = self.all {
+            return usize::try_from(offset)
+                .ok()
+                .zip(usize::try_from(want_end).ok())
+                .and_then(|(lo, hi)| all.get(lo..hi))
+                .ok_or(IndexError::Store(verne_store::StoreError::OutOfRange {
+                    offset,
+                    len: n,
+                    source_len: self.file_len,
+                }));
+        }
         if offset < self.start || want_end > self.end() {
             // Sequential continuation reads a big chunk; a jump (over a heap dump body) probes.
             let sequential = offset >= self.start && offset <= self.end();

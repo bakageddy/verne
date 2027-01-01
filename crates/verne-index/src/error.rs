@@ -22,6 +22,24 @@ pub enum IndexError {
     ClassIdIsNotAClass { address: u64 },
     #[error("class hierarchy of class 0x{address:x} has a cycle")]
     ClassCycle { address: u64 },
+    /// The address index would take more than `max(file length, 64 MiB)` (see the `address`
+    /// module): the objects are scattered over too many 1 MiB address ranges for the file's
+    /// size. No real dump comes close.
+    #[error(
+        "the dump's objects lie in {chunks} or more separate 1 MiB address ranges, whose address \
+         index would take {bytes} bytes, more than the limit of {cap} bytes (the file's size, at \
+         least 64 MiB); the dump is damaged or made to exhaust memory"
+    )]
+    AddressIndexTooLarge { chunks: u64, bytes: u64, cap: u64 },
+    /// The reference-field layouts of all classes, each with its whole superclass chain, would
+    /// take more than `max(file length, 64 MiB)` (see `ClassTable`): a very deep hierarchy under
+    /// classes with many reference fields. No real dump comes close.
+    #[error(
+        "the class hierarchy's reference-field layouts would take {bytes} bytes ({offsets} \
+         offsets: every class repeats its superclasses' fields), more than the limit of {cap} \
+         bytes (the file's size, at least 64 MiB); the dump is damaged or made to exhaust memory"
+    )]
+    ClassLayoutTooLarge { offsets: u64, bytes: u64, cap: u64 },
     /// More objects (or classes) than 32-bit object ids can number.
     #[error("too many objects for 32-bit object ids")]
     TooManyObjects,

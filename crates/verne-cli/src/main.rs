@@ -56,6 +56,15 @@ impl CommonArgs {
     }
 }
 
+/// How a command that reads a dump reads it.
+#[derive(Debug, Args)]
+struct ReadArgs {
+    /// Read the dump with positional reads instead of mapping it (for dumps on network file
+    /// systems; `mmap = false` in the config file does the same).
+    #[arg(long)]
+    no_mmap: bool,
+}
+
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Build a dump's index: the graph stage, or with --full also dominators and retained
@@ -77,6 +86,8 @@ enum Command {
         #[arg(long, value_enum, default_value_t = Placement::Auto, hide = true)]
         placement: Placement,
         #[command(flatten)]
+        read: ReadArgs,
+        #[command(flatten)]
         common: CommonArgs,
     },
     /// Show a dump's header and counts and the state of its index (none, graph, full).
@@ -85,6 +96,8 @@ enum Command {
     Info {
         /// Path to the `.hprof` file (read only).
         dump: PathBuf,
+        #[command(flatten)]
+        read: ReadArgs,
         #[command(flatten)]
         common: CommonArgs,
     },
@@ -105,6 +118,8 @@ enum Command {
         #[arg(long)]
         threads: Option<usize>,
         #[command(flatten)]
+        read: ReadArgs,
+        #[command(flatten)]
         common: CommonArgs,
     },
     /// The leak report: suspects, where their memory accumulates, what keeps them alive,
@@ -124,6 +139,8 @@ enum Command {
         /// Worker threads, if the index has to be built.
         #[arg(long)]
         threads: Option<usize>,
+        #[command(flatten)]
+        read: ReadArgs,
         #[command(flatten)]
         common: CommonArgs,
     },
@@ -272,7 +289,15 @@ struct QueryArgs {
     #[arg(long)]
     threads: Option<usize>,
     #[command(flatten)]
+    read: ReadArgs,
+    #[command(flatten)]
     common: CommonArgs,
+}
+
+impl QueryArgs {
+    fn context(&self) -> anyhow::Result<Context> {
+        self.read.context(&self.common)
+    }
 }
 
 /// Paging of long lists.
@@ -334,6 +359,24 @@ enum ConfigCommand {
     },
 }
 
+impl ReadArgs {
+    /// The context of a command that opens its dump through `Opened::open`, with this flag.
+    fn context(&self, common: &CommonArgs) -> anyhow::Result<Context> {
+        let mut ctx = common.context()?;
+        ctx.no_mmap = self.no_mmap;
+        Ok(ctx)
+    }
+
+    /// The read mode of a debug command (which reads no config file).
+    fn mode(&self) -> verne_store::ReadMode {
+        if self.no_mmap {
+            verne_store::ReadMode::Positional
+        } else {
+            verne_store::ReadMode::Mapped
+        }
+    }
+}
+
 /// `--placement` of `verne index`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 enum Placement {
@@ -355,6 +398,8 @@ enum DebugCommand {
         /// Worker threads for pass 1 (0 = one per physical core).
         #[arg(long, default_value_t = 0)]
         threads: usize,
+        #[command(flatten)]
+        read: ReadArgs,
     },
     /// Run the index front end (scan, pass 1, pass 2) and print counts and timings as JSON.
     Graph {
@@ -373,6 +418,8 @@ enum DebugCommand {
         /// Bytes of finished edges held for a slower earlier unit before workers pause.
         #[arg(long, default_value_t = verne_index::DEFAULT_PENDING_LIMIT)]
         pending_limit: u64,
+        #[command(flatten)]
+        read: ReadArgs,
     },
     /// Run the whole in-memory index pipeline (front end, dominators, retained sizes) and
     /// print timings, memory, counts and the largest retained objects and threads as JSON.
@@ -382,6 +429,8 @@ enum DebugCommand {
         /// Worker threads (0 = one per physical core).
         #[arg(long, default_value_t = 0)]
         threads: usize,
+        #[command(flatten)]
+        read: ReadArgs,
     },
 }
 
@@ -395,6 +444,36 @@ fn parse_percent(s: &str) -> Result<f64, String> {
     }
 }
 
+fn run_debug(command: DebugCommand) -> anyhow::Result<()> {
+    match command {
+        DebugCommand::Scan {
+            dump,
+            threads,
+            read,
+        } => debug_scan::run(&dump, threads, read.mode()),
+        DebugCommand::Graph {
+            dump,
+            threads,
+            out,
+            window,
+            pending_limit,
+            read,
+        } => debug_graph::run(&debug_graph::Args {
+            dump: &dump,
+            threads,
+            out: out.as_deref(),
+            window,
+            pending_limit,
+            mode: read.mode(),
+        }),
+        DebugCommand::Index {
+            dump,
+            threads,
+            read,
+        } => debug_index::run(&dump, threads, read.mode()),
+    }
+}
+
 #[allow(clippy::too_many_lines)] // one arm per command
 fn main() -> ExitCode {
     let cli = Cli::parse();
@@ -405,6 +484,7 @@ fn main() -> ExitCode {
             force,
             threads,
             placement,
+            read,
             common,
         } => common.context().and_then(|ctx| {
             cmd::index::run(
@@ -414,6 +494,7 @@ fn main() -> ExitCode {
                     full,
                     force,
                     threads,
+                    no_mmap: read.no_mmap,
                     placement: match placement {
                         Placement::Auto => verne_index::disk::PlacementPolicy::Auto,
                         Placement::Ram => verne_index::disk::PlacementPolicy::Ram,
@@ -422,14 +503,15 @@ fn main() -> ExitCode {
                 },
             )
         }),
-        Command::Info { dump, common } => {
-            common.context().and_then(|ctx| cmd::info::run(&ctx, &dump))
-        }
+        Command::Info { dump, read, common } => common
+            .context()
+            .and_then(|ctx| cmd::info::run(&ctx, &dump, read.no_mmap)),
         Command::Histogram {
             dump,
             limit,
             sort,
             threads,
+            read,
             common,
         } => common.context().and_then(|ctx| {
             cmd::histogram::run(
@@ -439,6 +521,7 @@ fn main() -> ExitCode {
                     limit,
                     sort,
                     threads,
+                    no_mmap: read.no_mmap,
                 },
             )
         }),
@@ -447,8 +530,9 @@ fn main() -> ExitCode {
             threshold,
             detailed_threads,
             threads,
+            read,
             common,
-        } => common.context().and_then(|ctx| {
+        } => read.context(&common).and_then(|ctx| {
             cmd::report::run(
                 &ctx,
                 &cmd::report::Args {
@@ -465,7 +549,7 @@ fn main() -> ExitCode {
             elements,
             chars,
             query,
-        } => query.common.context().and_then(|ctx| {
+        } => query.context().and_then(|ctx| {
             cmd::inspect::run(
                 &ctx,
                 &cmd::inspect::Args {
@@ -486,7 +570,7 @@ fn main() -> ExitCode {
             page,
             chars,
             query,
-        } => query.common.context().and_then(|ctx| {
+        } => query.context().and_then(|ctx| {
             cmd::refs::run(
                 &ctx,
                 &cmd::refs::Args {
@@ -508,7 +592,7 @@ fn main() -> ExitCode {
             include_weak,
             limit,
             query,
-        } => query.common.context().and_then(|ctx| {
+        } => query.context().and_then(|ctx| {
             cmd::path::run(
                 &ctx,
                 &cmd::path::Args {
@@ -529,7 +613,7 @@ fn main() -> ExitCode {
             limit,
             group_by,
             query,
-        } => query.common.context().and_then(|ctx| {
+        } => query.context().and_then(|ctx| {
             cmd::dominators::run(
                 &ctx,
                 &cmd::dominators::Args {
@@ -550,7 +634,7 @@ fn main() -> ExitCode {
             page,
             chars,
             query,
-        } => query.common.context().and_then(|ctx| {
+        } => query.context().and_then(|ctx| {
             cmd::instances::run(
                 &ctx,
                 &cmd::instances::Args {
@@ -569,7 +653,7 @@ fn main() -> ExitCode {
             dump,
             thread,
             query,
-        } => query.common.context().and_then(|ctx| {
+        } => query.context().and_then(|ctx| {
             cmd::threads::run(
                 &ctx,
                 &cmd::threads::Args {
@@ -599,21 +683,7 @@ fn main() -> ExitCode {
         Command::Config(ConfigCommand::Show { common }) => {
             common.context().and_then(|ctx| cmd::config::show(&ctx))
         }
-        Command::Debug(DebugCommand::Scan { dump, threads }) => debug_scan::run(&dump, threads),
-        Command::Debug(DebugCommand::Graph {
-            dump,
-            threads,
-            out,
-            window,
-            pending_limit,
-        }) => debug_graph::run(&debug_graph::Args {
-            dump: &dump,
-            threads,
-            out: out.as_deref(),
-            window,
-            pending_limit,
-        }),
-        Command::Debug(DebugCommand::Index { dump, threads }) => debug_index::run(&dump, threads),
+        Command::Debug(d) => run_debug(d),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

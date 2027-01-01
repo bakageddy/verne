@@ -18,6 +18,7 @@ pub mod disk;
 mod error;
 mod front;
 mod index;
+mod limits;
 mod locate;
 mod object;
 mod par;
@@ -43,6 +44,7 @@ pub use index::{
     FullStage, Graph, GraphInput, GraphStage, HeapIndex, IndexOptions, StageTime, UnreachableClass,
     build_full_stage, build_graph_stage, build_index, names,
 };
+pub use limits::{MIN_SIZE_CAP, size_cap};
 pub use locate::{CHECKPOINT, ObjectLocator};
 pub use object::{MAX_OBJECT_READ, MAX_STRING_CHARS};
 pub use pass1::{

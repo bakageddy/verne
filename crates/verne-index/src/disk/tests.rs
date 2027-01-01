@@ -19,6 +19,8 @@ use crate::*;
 /// after some number of reads.
 struct FakeFile {
     data: MemorySource,
+    /// Whether the bytes are offered as a slice (as a mapped file's are).
+    slice: bool,
     reads: AtomicU64,
     /// After this many reads, `stat_now` reports another modification time.
     change_after: u64,
@@ -30,6 +32,7 @@ impl FakeFile {
     fn new(data: Vec<u8>) -> Self {
         Self {
             data: MemorySource::new(data),
+            slice: false,
             reads: AtomicU64::new(0),
             change_after: u64::MAX,
             fp: std::sync::OnceLock::new(),
@@ -51,6 +54,13 @@ impl DumpSource for FakeFile {
     fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), StoreError> {
         self.reads.fetch_add(1, Ordering::Relaxed);
         self.data.read_exact_at(offset, buf)
+    }
+    fn as_slice(&self) -> Option<&[u8]> {
+        if self.slice {
+            self.data.as_slice()
+        } else {
+            None
+        }
     }
     fn stat_now(&self) -> Result<Option<SourceStat>, StoreError> {
         let changed = self.reads.load(Ordering::Relaxed) >= self.change_after;
@@ -237,6 +247,8 @@ fn stored_index_matches_the_in_memory_one() {
                 assert_eq!(t.counts, hi.counts);
                 let mut want_pass2 = hi.pass2;
                 want_pass2.max_pending_bytes = 0;
+                want_pass2.bytes_read = 0;
+                want_pass2.read_calls = 0;
                 assert_eq!(t.pass2, want_pass2);
                 assert_eq!(t.unresolved_by_class, hi.unresolved_by_class);
                 assert_eq!(idx.meta().graph.objects, u64::from(hi.objects));
@@ -266,6 +278,50 @@ fn objects_are_read_back_through_a_stored_index() {
     assert_eq!(name(0x6_0100).as_deref(), Some("வேர்-根"));
     assert_eq!(name(0x6_0200).as_deref(), Some("jdk8"));
     assert_eq!(name(0x6_0300), None);
+}
+
+/// Every file of an index folder but `meta.json` (which holds timings), by name.
+fn index_files(dir: &Path) -> BTreeMap<String, Vec<u8>> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| {
+            p.file_name()
+                .is_some_and(|n| n != verne_store::index::META_FILE)
+        })
+        .map(|p| {
+            let name = p.file_name().unwrap().to_string_lossy().into_owned();
+            (name, std::fs::read(&p).unwrap())
+        })
+        .collect()
+}
+
+#[test]
+fn slices_and_positional_reads_give_identical_index_files() {
+    for (what, data) in dumps() {
+        let read = FakeFile::new(data.clone());
+        let mut mapped = FakeFile::new(data);
+        mapped.slice = true;
+        for threads in [1, 3] {
+            let o = opts(threads, PlacementPolicy::Auto);
+            let (tmp_a, tmp_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            let (dir_a, dir_b) = (folder(&tmp_a, &read), folder(&tmp_b, &mapped));
+            ensure(&read, &dir_a, Stage::Full, false, &o).unwrap();
+            let before = mapped.reads.load(Ordering::Relaxed);
+            ensure(&mapped, &dir_b, Stage::Full, false, &o).unwrap();
+            // Nothing of the dump was copied out of the slice.
+            assert_eq!(mapped.reads.load(Ordering::Relaxed), before, "{what}");
+            let (a, b) = (index_files(&dir_a), index_files(&dir_b));
+            assert!(a.len() > 10, "{what}: {} files", a.len());
+            assert_eq!(a.keys().collect::<Vec<_>>(), b.keys().collect::<Vec<_>>());
+            for (name, bytes) in &a {
+                assert!(
+                    b[name] == *bytes,
+                    "{what}, {threads} threads: {name} differs"
+                );
+            }
+        }
+    }
 }
 
 #[test]

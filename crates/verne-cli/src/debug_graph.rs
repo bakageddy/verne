@@ -10,7 +10,7 @@ use anyhow::Context;
 use serde_json::{Map, Value as Json, json};
 use verne_hprof::GcRootKind;
 use verne_index::{FrontEnd, FrontOptions, build_raw_graph, scan};
-use verne_store::{DumpSource, FileSource};
+use verne_store::{DumpSource, FileSource, ReadMode};
 
 use crate::debug_scan::mb_per_s;
 use crate::{output, rss};
@@ -21,11 +21,13 @@ pub(crate) struct Args<'a> {
     pub(crate) pending_limit: u64,
     pub(crate) out: Option<&'a Path>,
     pub(crate) window: u64,
+    pub(crate) mode: ReadMode,
 }
 
 pub(crate) fn run(a: &Args<'_>) -> anyhow::Result<()> {
     let load_before = rss::load_average();
-    let src = FileSource::open(a.dump)?;
+    let src = FileSource::open_with(a.dump, a.mode)?;
+    let sampler = rss::Sampler::start();
     let t0 = Instant::now();
     let s = scan(&src).with_context(|| format!("scanning {}", a.dump.display()))?;
     let scan_s = t0.elapsed().as_secs_f64();
@@ -40,6 +42,8 @@ pub(crate) fn run(a: &Args<'_>) -> anyhow::Result<()> {
     let front_s = fe.times.total();
     let total_s = scan_s + front_s;
     let peak_rss = rss::peak_rss_bytes();
+    let end_kinds = rss::rss_kinds();
+    let peaks = sampler.stop();
     let load_after = rss::load_average();
 
     let written = match a.out {
@@ -58,9 +62,11 @@ pub(crate) fn run(a: &Args<'_>) -> anyhow::Result<()> {
         + array_bytes(g.targets().len())
         + array_bytes(g.shallow().len());
     let size = src.len();
+    let cap = verne_index::size_cap(size);
+    let layout_offsets = layout_offsets(&fe.classes);
     let t = &fe.times;
     let value = json!({
-        "dump": { "path": a.dump.display().to_string(), "size_bytes": size },
+        "dump": { "path": a.dump.display().to_string(), "size_bytes": size, "mapped": src.is_mapped() },
         "threads": fe.threads,
         "units": fe.units.len(),
         "load_average_before": load_before,
@@ -81,6 +87,12 @@ pub(crate) fn run(a: &Args<'_>) -> anyhow::Result<()> {
         "address_index": {
             "chunks_1mib": fe.index.bitmap().chunks(),
             "heap_bytes": fe.index.heap_bytes(),
+            "cap_bytes": cap,
+        },
+        "class_layouts": {
+            "offsets": layout_offsets,
+            "bytes": layout_offsets * 4,
+            "cap_bytes": cap,
         },
         "timing": {
             "scan_s": scan_s,
@@ -102,6 +114,11 @@ pub(crate) fn run(a: &Args<'_>) -> anyhow::Result<()> {
         },
         "memory": {
             "peak_rss_bytes": peak_rss,
+            "peak_anon_bytes": peaks.map(|p| p[0]),
+            "peak_file_bytes": peaks.map(|p| p[1]),
+            "end_anon_bytes": end_kinds.map(|k| k[0]),
+            "end_file_bytes": end_kinds.map(|k| k[1]),
+            "peak_sample_interval_ms": rss::SAMPLE_INTERVAL.as_millis(),
             "output_array_bytes": output_bytes,
             "peak_rss_minus_output": peak_rss.map(|p| p.saturating_sub(output_bytes)),
             "scan_string_bytes": s.strings.heap_bytes(),
@@ -315,4 +332,11 @@ fn write_graph(dir: &Path, fe: &FrontEnd<'_>) -> anyhow::Result<Json> {
     serde_json::to_writer_pretty(BufWriter::new(f), &meta)?;
     put("meta.json", std::fs::metadata(&meta_path)?.len());
     Ok(Json::Object(files))
+}
+
+/// Reference-field offsets in the class table's layouts, all classes together.
+fn layout_offsets(classes: &verne_index::ClassTable) -> u64 {
+    (0..u32::try_from(classes.len()).unwrap_or(u32::MAX))
+        .map(|c| classes.ref_offsets(c).len() as u64)
+        .sum()
 }

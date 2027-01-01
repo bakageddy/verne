@@ -1,5 +1,17 @@
-//! Dump sources: positional, thread-safe reads of the dump's bytes. The dump is never mapped
-//! (approved decision): a truncated or shrinking file must give an error, not a SIGBUS.
+//! Dump sources: thread-safe access to the dump's bytes.
+//!
+//! Two ways in, and every source offers the first:
+//!
+//! - Positional reads ([`DumpSource::read_exact_at`]) copy bytes into the caller's buffer.
+//!   The wasm build, a file read with [`ReadMode::Positional`] (`--no-mmap`, for network file
+//!   systems), and sources that do not hold the dump in memory use only these.
+//! - The whole dump as one borrowed slice ([`DumpSource::as_slice`]), when the source holds it
+//!   in memory ([`MemorySource`]) or mapped ([`FileSource`] with [`ReadMode::Mapped`], the
+//!   default on native builds). The indexer then parses straight out of it, copying nothing.
+//!
+//! Both give byte-identical indexes (see the tests of `verne-index`). A mapped dump that is
+//! truncated while it is read stops the process with a message and exit code 3 (see
+//! `dump_map` and `sigbus`).
 
 use std::fs::File;
 use std::io;
@@ -60,6 +72,13 @@ pub trait DumpSource: Send + Sync {
     /// [`StoreError::OutOfRange`] and leaves `buf` unspecified.
     fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), StoreError>;
 
+    /// All [`len`](Self::len) bytes as one borrowed slice, if the source has them in memory
+    /// or mapped; `None` means positional reads only. Code that can parse a slice should use
+    /// it: nothing is copied.
+    fn as_slice(&self) -> Option<&[u8]> {
+        None
+    }
+
     /// The source's length and modification time as they are now (for a file: of the path, so
     /// a file replaced under the same name counts as changed). `None` when the source cannot
     /// change (memory) or the platform cannot tell. A file that is gone is an error.
@@ -98,6 +117,9 @@ impl<T: DumpSource + ?Sized> DumpSource for &T {
     fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), StoreError> {
         (**self).read_exact_at(offset, buf)
     }
+    fn as_slice(&self) -> Option<&[u8]> {
+        (**self).as_slice()
+    }
     fn stat_now(&self) -> Result<Option<SourceStat>, StoreError> {
         (**self).stat_now()
     }
@@ -112,6 +134,9 @@ impl<T: DumpSource + ?Sized> DumpSource for Arc<T> {
     }
     fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), StoreError> {
         (**self).read_exact_at(offset, buf)
+    }
+    fn as_slice(&self) -> Option<&[u8]> {
+        (**self).as_slice()
     }
     fn stat_now(&self) -> Result<Option<SourceStat>, StoreError> {
         (**self).stat_now()
@@ -128,6 +153,9 @@ impl<T: DumpSource + ?Sized> DumpSource for Box<T> {
     fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), StoreError> {
         (**self).read_exact_at(offset, buf)
     }
+    fn as_slice(&self) -> Option<&[u8]> {
+        (**self).as_slice()
+    }
     fn stat_now(&self) -> Result<Option<SourceStat>, StoreError> {
         (**self).stat_now()
     }
@@ -136,7 +164,27 @@ impl<T: DumpSource + ?Sized> DumpSource for Box<T> {
     }
 }
 
-/// A dump held in memory (tests, wasm).
+/// Another source with its slice hidden: positional reads only, whatever `S` offers. For
+/// tests and tools that exercise the read-window paths (or compare them with the slice paths).
+#[derive(Debug, Clone, Default)]
+pub struct PositionalOnly<S>(pub S);
+
+impl<S: DumpSource> DumpSource for PositionalOnly<S> {
+    fn len(&self) -> u64 {
+        self.0.len()
+    }
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), StoreError> {
+        self.0.read_exact_at(offset, buf)
+    }
+    fn stat_now(&self) -> Result<Option<SourceStat>, StoreError> {
+        self.0.stat_now()
+    }
+    fn stat_at_open(&self) -> Option<SourceStat> {
+        self.0.stat_at_open()
+    }
+}
+
+/// A dump held in memory (tests, wasm). Offers its bytes as a slice.
 #[derive(Debug, Clone, Default)]
 pub struct MemorySource {
     data: Arc<[u8]>,
@@ -157,6 +205,10 @@ impl DumpSource for MemorySource {
         len_u64(self.data.len())
     }
 
+    fn as_slice(&self) -> Option<&[u8]> {
+        Some(&self.data)
+    }
+
     fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), StoreError> {
         let out_of_range = || StoreError::OutOfRange {
             offset,
@@ -171,25 +223,47 @@ impl DumpSource for MemorySource {
     }
 }
 
-/// A dump file read with positional I/O.
+/// How a [`FileSource`] reads its file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReadMode {
+    /// Map the file read-only and hand out its bytes as a slice (native builds; falls back to
+    /// positional reads where mapping is not possible, see [`FileSource::is_mapped`]).
+    #[default]
+    Mapped,
+    /// Positional reads only (`--no-mmap`, `mmap = false`: for network file systems, where a
+    /// mapping's page faults can be slow or a vanished server can stall the process).
+    Positional,
+}
+
+/// A dump file, mapped (the default off wasm) or read with positional I/O.
 ///
-/// Unix uses `pread` (`FileExt::read_exact_at`), Windows `seek_read` (which moves the file
-/// cursor, but every call passes its own offset, so concurrent calls stay correct); other
-/// targets fall back to a mutex around seek + read.
+/// Positional reads: Unix uses `pread` (`FileExt::read_exact_at`), Windows `seek_read` (which
+/// moves the file cursor, but every call passes its own offset, so concurrent calls stay
+/// correct); other targets fall back to a mutex around seek + read. They are used for
+/// [`read_exact_at`](DumpSource::read_exact_at) even when the file is also mapped, so that a
+/// caller that copies gets an error, not a fault, from a truncated file.
 #[derive(Debug)]
 pub struct FileSource {
     #[cfg(any(unix, windows))]
     file: File,
     #[cfg(not(any(unix, windows)))]
     file: std::sync::Mutex<File>,
+    #[cfg(not(target_family = "wasm"))]
+    map: Option<crate::dump_map::DumpMap>,
     len: u64,
     modified: Option<SystemTime>,
     path: PathBuf,
 }
 
 impl FileSource {
-    /// Opens `path` read-only. The length and modification time are taken once, at open.
+    /// Opens `path` read-only and maps it where the platform allows ([`ReadMode::Mapped`]).
+    /// The length and modification time are taken once, at open.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        Self::open_with(path, ReadMode::Mapped)
+    }
+
+    /// Opens `path` read-only, reading it as `mode` says. The wasm build never maps.
+    pub fn open_with(path: impl AsRef<Path>, mode: ReadMode) -> Result<Self, StoreError> {
         let path = path.as_ref().to_path_buf();
         let open_err = |source| StoreError::Open {
             path: path.clone(),
@@ -199,11 +273,20 @@ impl FileSource {
         let meta = file.metadata().map_err(open_err)?;
         let len = meta.len();
         let modified = meta.modified().ok();
+        #[cfg(not(target_family = "wasm"))]
+        let map = match mode {
+            ReadMode::Mapped => crate::dump_map::DumpMap::new(&file, len),
+            ReadMode::Positional => None,
+        };
+        #[cfg(target_family = "wasm")]
+        let _ = mode;
         Ok(Self {
             #[cfg(any(unix, windows))]
             file,
             #[cfg(not(any(unix, windows)))]
             file: std::sync::Mutex::new(file),
+            #[cfg(not(target_family = "wasm"))]
+            map,
             len,
             modified,
             path,
@@ -217,6 +300,11 @@ impl FileSource {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Whether the file is mapped (asked for with [`ReadMode::Mapped`], and possible here).
+    pub fn is_mapped(&self) -> bool {
+        self.as_slice().is_some()
     }
 
     #[cfg(unix)]
@@ -260,6 +348,11 @@ impl DumpSource for FileSource {
         self.len
     }
 
+    #[cfg(not(target_family = "wasm"))]
+    fn as_slice(&self) -> Option<&[u8]> {
+        self.map.as_ref().map(crate::dump_map::DumpMap::bytes)
+    }
+
     fn stat_now(&self) -> Result<Option<SourceStat>, StoreError> {
         let meta = std::fs::metadata(&self.path).map_err(|source| StoreError::Open {
             path: self.path.clone(),
@@ -297,6 +390,12 @@ mod tests {
     fn memory_source_reads_and_rejects_out_of_range() {
         let s = MemorySource::new(vec![1u8, 2, 3, 4, 5]);
         assert_eq!(s.len(), 5);
+        assert_eq!(s.as_slice(), Some(&[1u8, 2, 3, 4, 5][..]));
+        let p = PositionalOnly(s.clone());
+        assert!(p.as_slice().is_none());
+        let mut b = [0u8; 2];
+        p.read_exact_at(1, &mut b).unwrap();
+        assert_eq!(b, [2, 3]);
         let mut b = [0u8; 2];
         s.read_exact_at(3, &mut b).unwrap();
         assert_eq!(b, [4, 5]);
@@ -323,7 +422,18 @@ mod tests {
             .write_all(&data)
             .unwrap();
 
-        let src = Arc::new(FileSource::open(&path).unwrap());
+        // Mapped where the platform allows (Linux, macOS, Windows); never when positional.
+        let mapped = FileSource::open(&path).unwrap();
+        assert_eq!(mapped.is_mapped(), crate::dump_map::SUPPORTED);
+        if let Some(b) = mapped.as_slice() {
+            assert_eq!(b, data);
+        }
+        let mut buf = [0u8; 5];
+        mapped.read_exact_at(99_000, &mut buf).unwrap();
+        assert_eq!(buf, data[99_000..99_005]);
+        drop(mapped);
+        let src = Arc::new(FileSource::open_with(&path, ReadMode::Positional).unwrap());
+        assert!(!src.is_mapped());
         assert_eq!(src.len(), 100_000);
         assert_eq!(src.path(), path);
         std::thread::scope(|scope| {

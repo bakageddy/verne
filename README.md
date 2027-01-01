@@ -70,6 +70,12 @@ path|show` the settings. Results are a table on a terminal and JSON otherwise (`
 else `index_dir` in the config file, else the OS cache directory, never next to the dump. Every
 command's JSON is documented in `docs/cli-json.md`.
 
+Dumps are memory-mapped and parsed where they lie (the wasm build reads them positionally).
+For a dump on a network file system, `--no-mmap` on any command that reads a dump (`index`,
+`info`, `histogram`, the `debug` commands), or `mmap = false` in the config file, reads it with
+positional reads instead. verne takes no lock on the dump: if another program truncates it while
+verne reads it, verne says so and exits with code 3 (as when it changes in any other way).
+
 ```
 ./target/release/verne debug index /path/to/dump.hprof
 ```

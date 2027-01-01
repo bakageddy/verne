@@ -64,6 +64,10 @@ pub(crate) struct Args {
     /// Worker threads (default: the config file, else one per physical core).
     #[arg(long)]
     threads: Option<usize>,
+    /// Read the dump with positional reads instead of mapping it (for dumps on network file
+    /// systems; `mmap = false` in the config file does the same).
+    #[arg(long)]
+    no_mmap: bool,
     #[arg(
         long,
         value_name = "DIR",
@@ -159,12 +163,12 @@ fn run(a: &Args, format: Format) -> anyhow::Result<()> {
         index_dir: a.index_dir.as_deref(),
         format: None,
     })?;
-    let dump = Dump::open(&ctx, &a.dump)?;
+    let dump = Dump::open(&ctx, &a.dump, a.no_mmap)?;
     let want = if a.full { Stage::Full } else { Stage::Graph };
     let report = dump.ensure(want, false, ctx.threads(a.threads), PlacementPolicy::Auto)?;
     let index = Arc::new(StoredIndex::open(&report.dir)?);
-    let src = verne_store::FileSource::open(&dump.path)
-        .with_context(|| format!("opening {}", dump.path.display()))?;
+    // The session reads object contents through the source the index was checked against.
+    let Dump { path, src, .. } = dump;
     let sql = open(&ctx, index, Arc::new(src), a.threads)?;
     let limit = (a.limit > 0).then_some(a.limit);
     let q = Query {
@@ -178,7 +182,7 @@ fn run(a: &Args, format: Format) -> anyhow::Result<()> {
         Format::Csv => SqlFormat::Csv,
     };
     let mut writer = Writer::new(fmt, output::stdout())
-        .with_field("dump", json!(dump.path.display().to_string()))
+        .with_field("dump", json!(path.display().to_string()))
         .with_field("stage", json!(sql.stage().name()));
     let outcome = sql.run(&sql_text, &q, &mut writer)?;
     writer.finish(&outcome, limit)?;
