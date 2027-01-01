@@ -1,4 +1,5 @@
-//! `mat-check <dump.hprof>`: compares verne's index of a dump with Eclipse MAT's index files
+//! `mat-check <dump.hprof> [--index-dir DIR]`: compares verne's index of a dump with Eclipse
+//! MAT's index files
 //! next to it (`<dump>.idx.index`, `.o2c.index`, `.a2s.index`, `.domIn.index`, `.o2ret.index`),
 //! matching objects by address.
 //!
@@ -6,6 +7,9 @@
 //! class, and the shallow size where MAT stores one (arrays). It prints counts, and for each
 //! column the first few mismatching addresses with both values. It never prints field or
 //! string values.
+//!
+//! With `--index-dir`, verne's side is the on-disk index in that root (built with the full
+//! stage if missing, then opened and read from its mappings); without, the in-memory index.
 
 mod mat_index;
 
@@ -15,8 +19,10 @@ use std::time::Instant;
 
 use rayon::prelude::*;
 use verne_index::verne_graph::VIRTUAL_ROOT;
-use verne_index::{HeapIndex, IndexOptions, build_index, scan};
-use verne_store::FileSource;
+use verne_index::disk::{BuildOptions, StoredIndex, ensure_index};
+use verne_index::{FullView, HeapView, IndexOptions, build_index, scan};
+use verne_store::index::{IndexRoot, Stage};
+use verne_store::{FileSource, Fingerprint};
 
 /// Mismatches shown per column.
 const SAMPLES: usize = 5;
@@ -66,7 +72,7 @@ impl Column {
 
 /// Compares `f(verne id, MAT id)` over every matched reachable object. `f` returns `None` when
 /// the object is not compared, `Some(None)` when it matches, `Some(Some((verne, mat)))` when not.
-fn compare<F>(name: &'static str, hi: &HeapIndex, pairs: &[(u32, u32)], f: F) -> Column
+fn compare<F>(name: &'static str, hi: &HeapView<'_>, pairs: &[(u32, u32)], f: F) -> Column
 where
     F: Fn(u32, usize) -> Option<Option<(String, String)>> + Sync,
 {
@@ -119,17 +125,39 @@ where
     }
 }
 
-fn run(dump: &Path) -> Res<bool> {
+fn run(dump: &Path, index_dir: Option<&Path>) -> Res<bool> {
     let t = Instant::now();
     let src = FileSource::open(dump)?;
-    let s = scan(&src)?;
-    let hi = build_index(&src, &s, &IndexOptions::default(), &mut |_| {})?;
+    let (in_memory, stored);
+    let hi = if let Some(root) = index_dir {
+        let fp = Fingerprint::of_file(&src)?;
+        let dir = IndexRoot::new(root).folder(&fp);
+        let r = ensure_index(
+            &src,
+            dump,
+            &fp,
+            &dir,
+            Stage::Full,
+            false,
+            &BuildOptions::default(),
+            &mut |_| {},
+        )?;
+        println!("verne: on-disk index {}", r.dir.display());
+        stored = StoredIndex::open(&r.dir)?;
+        stored.view()?
+    } else {
+        let s = scan(&src)?;
+        let hi = build_index(&src, &s, &IndexOptions::default(), &mut |_| {})?;
+        in_memory = (s, hi);
+        in_memory.1.view(&in_memory.0.strings)?
+    };
+    let full: &FullView<'_> = hi.full.as_ref().ok_or("the index has no full stage")?;
     println!(
         "verne: {} objects, {} reachable ({} bytes), {} unreachable  ({:.1} s)",
         hi.objects,
-        hi.reachable,
-        hi.reachable_bytes,
-        hi.unreachable_objects,
+        full.reachable,
+        full.reachable_bytes,
+        full.unreachable_objects,
         t.elapsed().as_secs_f64()
     );
 
@@ -143,7 +171,7 @@ fn run(dump: &Path) -> Res<bool> {
     let pairs: Vec<(u32, u32)> = (0..hi.objects)
         .into_par_iter()
         .filter_map(|v| {
-            if !hi.is_reachable(v) {
+            if !full.is_reachable(v) {
                 return None;
             }
             let m = find(hi.address_of(v)?)?;
@@ -158,16 +186,16 @@ fn run(dump: &Path) -> Res<bool> {
     // MAT objects verne has but finds unreachable.
     let mat_unreachable_for_verne = (0..hi.objects)
         .into_par_iter()
-        .filter(|&v| !hi.is_reachable(v) && hi.address_of(v).and_then(find).is_some())
+        .filter(|&v| !full.is_reachable(v) && hi.address_of(v).and_then(find).is_some())
         .count();
     drop(mat_seen);
     println!(
         "objects: MAT {}, verne reachable {}, matched by address {}, verne reachable not in \
          MAT {}, MAT not matched {} (of which verne-unreachable {})",
         mat_addr.len(),
-        hi.reachable,
+        full.reachable,
         pairs.len(),
-        u64::from(hi.reachable) - pairs.len() as u64,
+        u64::from(full.reachable) - pairs.len() as u64,
         mat_unmatched,
         mat_unreachable_for_verne
     );
@@ -196,7 +224,7 @@ fn run(dump: &Path) -> Res<bool> {
         "  domIn: {roots} dominated by the virtual root, {none} without dominator, {bad} out of range"
     );
     columns.push(compare("idom", &hi, &pairs, |v, m| {
-        let ours = match hi.idom[v as usize] {
+        let ours = match full.idom[v as usize] {
             VIRTUAL_ROOT => None,
             d => hi.address_of(d),
         };
@@ -210,7 +238,7 @@ fn run(dump: &Path) -> Res<bool> {
 
     let ret = load(dump, "o2ret", 64)?;
     columns.push(compare("retained", &hi, &pairs, |v, m| {
-        let (ours, theirs) = (hi.retained[v as usize], ret[m] as u64);
+        let (ours, theirs) = (full.retained[v as usize], ret[m] as u64);
         Some((ours != theirs).then(|| (ours.to_string(), theirs.to_string())))
     }));
     drop(ret);
@@ -241,7 +269,7 @@ fn run(dump: &Path) -> Res<bool> {
         c.print();
     }
     let clean = columns.iter().all(|c| c.mismatches == 0)
-        && pairs.len() == hi.reachable as usize
+        && pairs.len() == full.reachable as usize
         && pairs.len() == mat_addr.len();
     println!(
         "{}  ({:.1} s)",
@@ -252,11 +280,16 @@ fn run(dump: &Path) -> Res<bool> {
 }
 
 fn main() -> ExitCode {
-    let Some(dump) = std::env::args_os().nth(1).map(PathBuf::from) else {
-        eprintln!("usage: mat-check <dump.hprof>");
-        return ExitCode::from(2);
+    let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+    let (dump, index_dir) = match args.as_slice() {
+        [d] => (d, None),
+        [d, flag, dir] if flag.as_os_str() == "--index-dir" => (d, Some(dir.as_path())),
+        _ => {
+            eprintln!("usage: mat-check <dump.hprof> [--index-dir DIR]");
+            return ExitCode::from(2);
+        }
     };
-    match run(&dump) {
+    match run(dump, index_dir) {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::from(1),
         Err(e) => {
