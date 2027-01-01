@@ -16,7 +16,8 @@
 //!   loader when the loader address is 0 or not an object, `beforePass2`), then each non-null
 //!   static reference, in declaration order. Constant pool entries are not edges.
 //! - Thread objects: then the distinct objects of their thread-scoped roots ([`crate::Roots`]).
-//! - References to addresses that are not objects are dropped and counted.
+//! - References to addresses that are not objects are dropped and counted (see "Unresolved
+//!   references" below).
 //! - Unlike MAT's index, duplicate targets within one list are kept and lists are in field
 //!   order, not address order. Reachability and dominators do not depend on either.
 //!
@@ -32,6 +33,30 @@
 //!
 //! with `pointer` the identifier size, `ref` 4 when compressed references were detected, else
 //! the identifier size, and `alignment` MAT's GCD-derived object alignment.
+//!
+//! # Unresolved references
+//!
+//! A non-null reference whose address is not an object of the file has no class, size or
+//! fields to put in the graph, so it is dropped, as MAT does (`IndexWriter.IntArray1NWriter.log`
+//! skips addresses whose `reverse` lookup fails) and as the fixture checker does.
+//! [`Pass2Stats`] splits the count by holder (instance field or array element) and by where the
+//! address lies (inside or outside the range of object addresses), and
+//! [`RawGraph::unresolved_by_class`] names the holding classes; `verne debug graph` prints both.
+//!
+//! The known case is the JVM's CDS archived heap (JDK 21, measured on the fixture dumps). With
+//! G1, Serial, Parallel or Epsilon the JVM maps or loads the archived Java objects of the
+//! default CDS archive into the heap. The archive's root array, a `java.lang.Object[]` held by
+//! a JNI global root, refers to every archived root object; entries are cleared as the JVM
+//! takes them over (class loading, module graph; `-Xlog:cds+heap=debug` logs each "Clearing
+//! root"). The heap dumper leaves out the archived objects nobody has taken over yet but writes
+//! the root array as it is, so its remaining entries point into the archive region, right after
+//! objects that are in the file (that the left-out objects are the ones not taken over is
+//! inferred from the log, not read in the dumper's source). On the fixtures that is 670
+//! references from that one array, all inside the heap range (G1 with and without compressed
+//! oops, Serial, Parallel, Epsilon). ZGC and Shenandoah cannot use the archived heap, and
+//! `-XX:ObjectAlignmentInBytes=16` does not match the default archive, so those dumps have
+//! none; `-Xshare:off` removes them under G1 too. Dropping these edges loses nothing the file
+//! describes: the targets are not in it.
 
 use std::collections::BTreeMap;
 use std::sync::{Condvar, Mutex, PoisonError};
@@ -68,7 +93,18 @@ pub struct Pass2Stats {
     /// Null object array elements.
     pub null_elements: u64,
     /// Non-null instance fields and array elements that are not objects of the dump (dropped).
+    /// The sum of `unresolved_fields` and `unresolved_elements`, and of
+    /// `unresolved_inside_heap` and `unresolved_outside_heap`.
     pub unresolved_refs: u64,
+    /// Unresolved references held by instance fields.
+    pub unresolved_fields: u64,
+    /// Unresolved references held by object array elements.
+    pub unresolved_elements: u64,
+    /// Unresolved references to an address between the lowest and the highest object address
+    /// of the dump: most likely objects the JVM left out of the file (see the module doc).
+    pub unresolved_inside_heap: u64,
+    /// Unresolved references below the lowest or above the highest object address.
+    pub unresolved_outside_heap: u64,
     /// Non-null static references of classes that are not objects (dropped).
     pub unresolved_statics: u64,
     /// Class loader addresses that are not objects (edge to the synthetic loader instead).
@@ -91,6 +127,10 @@ impl Pass2Stats {
         self.null_fields += o.null_fields;
         self.null_elements += o.null_elements;
         self.unresolved_refs += o.unresolved_refs;
+        self.unresolved_fields += o.unresolved_fields;
+        self.unresolved_elements += o.unresolved_elements;
+        self.unresolved_inside_heap += o.unresolved_inside_heap;
+        self.unresolved_outside_heap += o.unresolved_outside_heap;
         self.short_instances += o.short_instances;
         self.long_instances += o.long_instances;
         self.thread_local_edges += o.thread_local_edges;
@@ -113,6 +153,9 @@ pub struct RawGraph {
     /// `(raw id, size)` of objects of 4 GiB or more, ascending ids.
     pub shallow_overflow: Vec<(u32, u64)>,
     pub stats: Pass2Stats,
+    /// `(class index, references)`: unresolved references by the class of the object holding
+    /// them, most references first (ties by class index).
+    pub unresolved_by_class: Vec<(u32, u64)>,
 }
 
 impl RawGraph {
@@ -190,6 +233,15 @@ struct ClassHot {
     field_bytes: u32,
 }
 
+/// Adds `n` to `class`'s entry (a short list: only classes holding unresolved references).
+fn add_count(list: &mut Vec<(u32, u64)>, class: u32, n: u64) {
+    if let Some(e) = list.iter_mut().find(|e| e.0 == class) {
+        e.1 += n;
+    } else {
+        list.push((class, n));
+    }
+}
+
 struct Ctx<'a> {
     index: &'a AddressIndex,
     hot: Vec<ClassHot>,
@@ -200,6 +252,9 @@ struct Ctx<'a> {
     refs: u64,
     align: u64,
     roots: &'a Roots,
+    classes: &'a ClassTable,
+    /// Lowest and highest object address (`(1, 0)` when there are none).
+    heap_range: (u64, u64),
 }
 
 const fn align_up(n: u64, to: u64) -> u64 {
@@ -358,6 +413,10 @@ struct P2<'c, 'w> {
     next_thread: u32,
     last_class_id: u64,
     last_class: u32,
+    /// Class of the last object whose run [`P2::flush`] finished: the owner of a
+    /// [`RUN_CONTINUE`] run.
+    flushed_class: u32,
+    unresolved_by_class: Vec<(u32, u64)>,
     stats: Pass2Stats,
 }
 
@@ -483,6 +542,9 @@ impl P2<'_, '_> {
                 s.out.push(run.kind);
                 d += 1;
             }
+            if run.kind & RUN_LOCALS == 0 && run.kind != RUN_CONTINUE {
+                self.flushed_class = run.kind;
+            }
             let rs = s.resolved.get(run.start as usize..end).unwrap_or_default();
             let kept = if missing == 0 {
                 s.out.extend_from_slice(rs);
@@ -490,7 +552,19 @@ impl P2<'_, '_> {
             } else {
                 let before = s.out.len();
                 s.out.extend(rs.iter().copied().filter(|&r| r != u32::MAX));
-                s.out.len() - before
+                let kept = s.out.len() - before;
+                if kept < rs.len() {
+                    let addrs = s.addrs.get(run.start as usize..end).unwrap_or_default();
+                    Self::count_unresolved(
+                        self.ctx,
+                        self.flushed_class,
+                        rs,
+                        addrs,
+                        &mut self.stats,
+                        &mut self.unresolved_by_class,
+                    );
+                }
+                kept
             };
             d += u32::try_from(kept).unwrap_or(u32::MAX);
             if let Some(x) = self.degree.get_mut(run.local as usize) {
@@ -502,6 +576,37 @@ impl P2<'_, '_> {
         if s.out.len() >= PARTIAL_FLUSH {
             self.sink.try_partial(self.unit, &mut s.out);
         }
+    }
+
+    /// Breaks down the unresolved references of one run (slow path: only runs that have some).
+    #[cold]
+    fn count_unresolved(
+        ctx: &Ctx<'_>,
+        class: u32,
+        resolved: &[u32],
+        addrs: &[u64],
+        stats: &mut Pass2Stats,
+        by_class: &mut Vec<(u32, u64)>,
+    ) {
+        let (lo, hi) = ctx.heap_range;
+        let mut n = 0u64;
+        for (&r, &a) in resolved.iter().zip(addrs) {
+            if r != u32::MAX {
+                continue;
+            }
+            n += 1;
+            if (lo..=hi).contains(&a) {
+                stats.unresolved_inside_heap += 1;
+            } else {
+                stats.unresolved_outside_heap += 1;
+            }
+        }
+        if ctx.classes.get(class).is_some_and(|c| c.is_array) {
+            stats.unresolved_elements += n;
+        } else {
+            stats.unresolved_fields += n;
+        }
+        add_count(by_class, class, n);
     }
 
     fn finish(&mut self) -> Result<(), IndexError> {
@@ -774,6 +879,8 @@ pub fn pass2<S: DumpSource + ?Sized>(
         refs: u64::from(l.ref_size),
         align: u64::from(l.object_alignment),
         roots: input.roots,
+        classes,
+        heap_range: index.address_range().unwrap_or((1, 0)),
     };
 
     let n = usize::try_from(index.len()).map_err(|_| IndexError::TooManyObjects)?;
@@ -839,6 +946,7 @@ pub fn pass2<S: DumpSource + ?Sized>(
         limit: usize::try_from(opts.pending_limit).unwrap_or(usize::MAX),
     };
     let overflow = Mutex::new(Vec::new());
+    let unresolved_by_class = Mutex::new(Vec::new());
     let unit_stats = Mutex::new(Pass2Stats::default());
     let pass2_unit = |walker: &mut Walker, scratch: &mut Scratch, i: usize| {
         let unit = input.units.get(i).ok_or(IndexError::Internal("unit"))?;
@@ -862,6 +970,8 @@ pub fn pass2<S: DumpSource + ?Sized>(
             next_thread: u32::MAX,
             last_class_id: 0,
             last_class: u32::MAX,
+            flushed_class: u32::MAX,
+            unresolved_by_class: Vec::new(),
             stats: Pass2Stats::default(),
         };
         v.set_next_thread();
@@ -873,8 +983,9 @@ pub fn pass2<S: DumpSource + ?Sized>(
         let out = std::mem::take(&mut v.s.out);
         let st = v.stats;
         let of = std::mem::take(&mut v.overflow);
+        let ub = std::mem::take(&mut v.unresolved_by_class);
         v.s.out = sink.finish(i, out);
-        Ok((st, of))
+        Ok((st, of, ub))
     };
     let threads = run_units(
         opts.threads,
@@ -887,7 +998,7 @@ pub fn pass2<S: DumpSource + ?Sized>(
             }
             r
         },
-        |_, (st, of)| {
+        |_, (st, of, ub)| {
             unit_stats
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -897,6 +1008,14 @@ pub fn pass2<S: DumpSource + ?Sized>(
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .extend(of);
+            }
+            if !ub.is_empty() {
+                let mut all = unresolved_by_class
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                for (c, n) in ub {
+                    add_count(&mut all, c, n);
+                }
             }
             Ok(())
         },
@@ -931,6 +1050,10 @@ pub fn pass2<S: DumpSource + ?Sized>(
         .into_inner()
         .unwrap_or_else(PoisonError::into_inner);
     shallow_overflow.sort_unstable();
+    let mut unresolved_by_class = unresolved_by_class
+        .into_inner()
+        .unwrap_or_else(PoisonError::into_inner);
+    unresolved_by_class.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
     Ok(RawGraph {
         degree,
         targets,
@@ -938,5 +1061,6 @@ pub fn pass2<S: DumpSource + ?Sized>(
         shallow,
         shallow_overflow,
         stats,
+        unresolved_by_class,
     })
 }

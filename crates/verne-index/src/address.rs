@@ -554,6 +554,26 @@ impl AddressIndex {
         self.bitmap.select(rank)
     }
 
+    /// Lowest and highest object address in the dump (class objects included, the synthetic
+    /// loader excluded); `None` when there are no objects.
+    pub fn address_range(&self) -> Option<(u64, u64)> {
+        let (mut lo, mut hi) = (u64::MAX, 0u64);
+        let mut any = false;
+        for a in self.class_addresses.iter().copied().chain(
+            self.bitmap.select(0).into_iter().chain(
+                self.bitmap
+                    .len
+                    .checked_sub(1)
+                    .and_then(|r| self.bitmap.select(r)),
+            ),
+        ) {
+            lo = lo.min(a);
+            hi = hi.max(a);
+            any = true;
+        }
+        any.then_some((lo, hi))
+    }
+
     /// Every address in raw-id order.
     pub fn addresses(&self) -> Box<dyn Iterator<Item = u64> + '_> {
         let classes = self.class_addresses.iter().copied();
