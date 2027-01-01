@@ -2143,9 +2143,10 @@ fn many_placeholder_classes_are_linear() {
     let fe = build(b.finish(), &opts(1));
     assert_eq!(u64::from(fe.classes.placeholders), n + 2);
     assert!(fe.classes.classes.iter().all(|c| c.super_address == 0));
-    // Well under a second; the quadratic lookup took over 100 s.
+    // Well under a second on a quiet machine; the quadratic lookup took over 100 s there. The
+    // bound leaves room for a loaded one (10.9 s was seen at a load average of 40).
     assert!(
-        t.elapsed().as_secs() < 10,
+        t.elapsed().as_secs() < 60,
         "{n} placeholders in {:?}",
         t.elapsed()
     );
