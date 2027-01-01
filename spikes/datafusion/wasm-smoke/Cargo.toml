@@ -1,0 +1,27 @@
+# Separate workspace so the wasm build has its own target dir and lock.
+[workspace]
+
+[package]
+name = "wasm-smoke"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+df-spike = { path = "..", default-features = false }
+futures = "0.3"
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+getrandom = "0.3"
+# Experiment: route chrono's clock through JS (wasm-bindgen) on wasm32-unknown-unknown.
+chrono = { version = "0.4", default-features = false, features = ["clock", "wasmbind"] }

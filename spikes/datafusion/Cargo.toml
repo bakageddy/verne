@@ -1,0 +1,43 @@
+[workspace]
+
+[package]
+name = "df-spike"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[features]
+default = ["native"]
+# Native: mmap column source, multi-threaded tokio runtime, SqlService.
+native = ["dep:memmap2", "dep:pollster", "tokio/rt-multi-thread"]
+# Turn on DataFusion's full default feature set (for the size comparison).
+df-default = ["datafusion/default"]
+
+[dependencies]
+datafusion = { version = "56.1", default-features = false, features = ["sql"] }
+async-trait = "0.1"
+futures = "0.3"
+tokio = { version = "1", default-features = false, features = ["rt", "sync", "macros"] }
+memmap2 = { version = "0.9", optional = true }
+pollster = { version = "0.4", optional = true }
+
+[dev-dependencies]
+
+[profile.release]
+debug = false
+lto = "thin"
+codegen-units = 16
+
+[profile.wasm]
+inherits = "release"
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+
+[[bin]]
+name = "bench"
+required-features = ["native"]
+
+[[bin]]
+name = "gen"

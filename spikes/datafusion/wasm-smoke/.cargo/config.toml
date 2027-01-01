@@ -1,0 +1,7 @@
+# getrandom 0.3 (via rand, used by datafusion-datasource and for session ids)
+# has no default backend on wasm32-unknown-unknown. `wasm_js` works in browsers
+# but needs the wasm-bindgen CLI (not installed here) to produce runnable JS
+# glue, so the smoke test uses getrandom's `custom` backend instead; see
+# `__getrandom_v03_custom` in src/lib.rs. Switch to "wasm_js" for the browser.
+[target.wasm32-unknown-unknown]
+rustflags = ['--cfg', 'getrandom_backend="custom"']
