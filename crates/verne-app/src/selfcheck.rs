@@ -210,6 +210,9 @@ struct Vis {
 /// Checks the rows laid out last frame against the scroll position they were built for and the
 /// body's laid-out height: the rows must be contiguous, one row height apart, at the right
 /// sub-row offset, and exactly fill the body.
+/// What [`verify`] says of a table with no rows.
+const EMPTY: &str = "empty table";
+
 fn verify(p: &LayoutProbe) -> Result<Vis, String> {
     let body = p.body.ok_or("no body bounds")?;
     let mut s = Scroll::new(ROW_H, f64::from(body.size.height));
@@ -253,6 +256,10 @@ fn verify(p: &LayoutProbe) -> Result<Vis, String> {
         }
     }
     let (Some(first), Some(last)) = (p.rows.first(), p.rows.last()) else {
+        // An empty table (still loading, or filtered to nothing) has no row layout to check.
+        if p.row_count == 0 {
+            return Err(EMPTY.into());
+        }
         return Err("no rows".into());
     };
     let last_y = f64::from(last.1.origin.y - body.origin.y);
@@ -670,7 +677,7 @@ impl SelfCheck {
             _ => return None,
         };
         // A table whose probe was never painted (created, not drawn yet) has no layout to check.
-        if matches!(&res, Err(e) if e.as_str() == "no body bounds") {
+        if matches!(&res, Err(e) if e.as_str() == "no body bounds" || e.as_str() == EMPTY) {
             return None;
         }
         self.frames_checked += 1;
@@ -777,6 +784,9 @@ impl SelfCheck {
             let p = self.probe_hist.borrow();
             p.placeholders == 0 && !p.rows.is_empty()
         };
+        if filled {
+            self.note_histogram_drawn();
+        }
         if !(filled && m.read(cx).queries_pending == 0 && n >= 5) {
             if self.timed_out("graph_stage_histogram_filled") {
                 Self::release_gate(cx);
@@ -964,12 +974,27 @@ impl SelfCheck {
         self.next(Phase::Done);
     }
 
+    /// The first frame the histogram was seen drawn with its rows, in ms since the process
+    /// started (an upper bound: seen at the start of the next frame; 10 ms resolution).
+    fn note_histogram_drawn(&mut self) {
+        if !self
+            .fields
+            .contains_key("histogram_drawn_ms_since_process_start")
+        {
+            let ms = metrics::ms_since_process_start();
+            self.field("histogram_drawn_ms_since_process_start", json!(ms));
+        }
+    }
+
     fn settle(&mut self, m: &Entity<MainView>, n: u64, cx: &mut Context<Shell>) {
         let mv = m.read(cx);
         let filled = {
             let p = self.probe_hist.borrow();
             p.placeholders == 0 && !p.rows.is_empty()
         };
+        if filled {
+            self.note_histogram_drawn();
+        }
         let retained = mv.histogram_has_retained(cx) && mv.queries_pending == 0;
         if !(filled && retained && n >= 10) {
             if self.timed_out("histogram_filled_with_retained_sizes") {
