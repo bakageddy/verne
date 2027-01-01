@@ -90,6 +90,8 @@ impl SelfCheck {
                     .collect::<Vec<_>>()
             );
             self.field("registry_first_rows_ms", ms);
+            // The last view's table would keep its dump's session alive past the reopen.
+            self.rs.table = None;
             self.rs_step(0);
             self.next(Phase::HistGroups);
             return;
