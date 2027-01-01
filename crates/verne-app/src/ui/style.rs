@@ -2,7 +2,7 @@
 //! it draws.
 
 use gpui_kit::component::ActiveTheme as _;
-use gpui_kit::{App, Font, FontWeight, SharedString, font};
+use gpui_kit::{App, Font, FontWeight, Hsla, SharedString, TextRun, WindowTextSystem, font, px};
 
 /// Sans families tried, in order, for the interface text when the theme asks for GPUI's
 /// virtual `.SystemUIFont` (which on Linux means a font GPUI expects the app to embed).
@@ -29,18 +29,26 @@ pub(crate) fn pick_ui_font(cx: &mut App) {
     }
 }
 
-/// Matches the font variants the app draws besides the first frame's (sans at normal weight)
-/// on a helper thread while the index is being built. cosmic-text matches each new variant
-/// (family, weight) against every installed face, opening the variable ones; with thousands
-/// of fonts installed that is 50 to 110 ms per variant, which would otherwise land on the
-/// frame that first shows it (the main window's first frame, a first bold heading).
+/// Every character outside ASCII the app draws. A character the interface font lacks (the
+/// tree's triangles, in some fonts) sends cosmic-text to a generic fallback family, which it
+/// matches against every installed face like any new variant.
+const SAMPLE: &str =
+    "Aa0 %,.()[]@x \u{2026}\u{2190}\u{2192}\u{201c}\u{201d}\u{25B2}\u{25BC}\u{25B8}\u{25BE}";
+
+/// Lays out [`SAMPLE`] in the font variants the app draws besides the first frame's, on a
+/// helper thread while the index is being built. cosmic-text matches each new variant (family,
+/// weight) and each fallback against every installed face, opening the variable ones; with
+/// thousands of fonts installed that is 50 to 110 ms each (more under load), which would
+/// otherwise land on the frame that first shows it (the main window's first frame, a first
+/// bold heading). Frames drawn meanwhile wait for the text system's lock; the indexing screen
+/// is the only one they can be.
 pub(crate) fn warm_fonts(cx: &App) {
     warm(cx, false);
 }
 
-/// Matches the interface font (sans, normal weight) on a helper thread while the window and
-/// the GPU are set up, so the first frame finds it matched (about 70 ms here, in parallel with
-/// the 70 to 170 ms the window takes).
+/// Lays out [`SAMPLE`] in the interface font and the monospace one at normal weight (the
+/// indexing screen's) on a helper thread while the window and the GPU are set up, so the first
+/// frame finds them matched.
 pub(crate) fn warm_first_font(cx: &App) {
     warm(cx, true);
 }
@@ -57,23 +65,32 @@ fn warm(cx: &App, first: bool) {
                 ..font(family.clone())
             };
             let fonts: Vec<Font> = if first {
-                vec![variant(&sans, FontWeight::NORMAL)]
+                vec![
+                    variant(&sans, FontWeight::NORMAL),
+                    variant(&mono, FontWeight::NORMAL),
+                ]
             } else {
                 vec![
-                    variant(&mono, FontWeight::NORMAL),
                     variant(&sans, FontWeight::MEDIUM),
                     variant(&sans, FontWeight::SEMIBOLD),
                     variant(&sans, FontWeight::BOLD),
                 ]
             };
-            // One at a time: each holds the text system's lock while it matches, and frames
-            // that lay out new text wait for it.
-            for f in &fonts {
-                text.prewarm_fonts(std::slice::from_ref(f));
-                std::thread::sleep(std::time::Duration::from_millis(20));
+            // A window's text system of its own: it shares the fonts and their caches.
+            let layout = WindowTextSystem::new(text);
+            for f in fonts {
+                let run = TextRun {
+                    len: SAMPLE.len(),
+                    font: f,
+                    color: Hsla::default(),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                let _ = layout.layout_line(SAMPLE, px(14.), &[run], None);
             }
             crate::metrics::mark(if first {
-                "first_font_warmed"
+                "first_fonts_warmed"
             } else {
                 "fonts_warmed"
             });
