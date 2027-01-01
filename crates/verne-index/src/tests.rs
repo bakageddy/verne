@@ -2488,3 +2488,128 @@ fn checkpoints_locate_every_object() {
         }
     }
 }
+
+/// The record pass visits every instance and array exactly once, with its class and its whole
+/// record, for 1, 2 and 8 workers, tiny units, a slice and positional reads with windows
+/// smaller than some records; selecting classes visits only their instances.
+#[test]
+fn record_pass_visits_every_object_once() {
+    use std::sync::Mutex;
+    for data in [
+        multi_segment_dump(false, 12, 300),
+        multi_segment_dump(true, 3, 70),
+        large_objects_dump(false),
+        large_objects_dump(true),
+        graph_dump(IdSize::U4),
+    ] {
+        let src = MemorySource::new(data.clone());
+        let s = scan(&src).unwrap();
+        let read = PositionalOnly(&src);
+        for (threads, fine_unit) in [(1, DEFAULT_FINE_UNIT), (2, 500), (8, 64)] {
+            let io = IndexOptions {
+                front: FrontOptions {
+                    threads,
+                    fine_unit,
+                    ..FrontOptions::default()
+                },
+                ..IndexOptions::default()
+            };
+            let hi = build_index(&src, &s, &io, &mut |_| {}).unwrap();
+            let view = hi.view(&s.strings).unwrap();
+            let classes = view.address_index.class_count();
+            let loader = view.address_index.system_loader();
+            let sources: [(&dyn verne_store::DumpSource, u64); 3] = [
+                (&src, DEFAULT_WINDOW),
+                (&read, DEFAULT_WINDOW),
+                (&read, 700),
+            ];
+            for (from, window) in sources {
+                let opts = RecordOptions { threads, window };
+                let seen = Mutex::new(vec![0u32; hi.objects as usize]);
+                let states = for_each_record(
+                    &view,
+                    from,
+                    None,
+                    None,
+                    &opts,
+                    || 0u64,
+                    |n, r| {
+                        *n += 1;
+                        assert_eq!(Some(r.class), view.class_of(r.id), "class of {}", r.id);
+                        let (at, len) = view.locate_object(&src, r.id).unwrap().unwrap();
+                        assert_eq!(r.offset, at);
+                        let at = usize::try_from(at).unwrap();
+                        assert_eq!(r.bytes, &data[at..at + usize::try_from(len).unwrap()]);
+                        seen.lock().unwrap()[r.id as usize] += 1;
+                        Ok(())
+                    },
+                )
+                .unwrap();
+                assert!(!states.is_empty() && states.len() <= threads.max(1));
+                let seen = seen.into_inner().unwrap();
+                for (id, &n) in (0u32..).zip(&seen) {
+                    let want = u32::from(id >= classes && id < loader);
+                    assert_eq!(n, want, "object {id}, {threads} workers, window {window}");
+                }
+                assert_eq!(states.iter().sum::<u64>(), u64::from(loader - classes));
+
+                // One class: only its instances, as many as the histogram counts.
+                let class = view.class_of(loader - 1).unwrap();
+                let mut flags = vec![false; view.classes.len()];
+                flags[class as usize] = true;
+                let counts = for_each_record(
+                    &view,
+                    from,
+                    Some(&flags),
+                    None,
+                    &opts,
+                    || 0u64,
+                    |n, r| {
+                        assert_eq!(r.class, class);
+                        *n += 1;
+                        Ok(())
+                    },
+                )
+                .unwrap();
+                let class_objects = u64::from(class == view.classes.java_lang_class)
+                    * u64::from(classes)
+                    + u64::from(class == view.classes.java_lang_class_loader);
+                assert_eq!(
+                    counts.iter().sum::<u64>(),
+                    view.histogram.instances(class) - class_objects
+                );
+            }
+        }
+    }
+}
+
+/// An error of the visitor stops the pass and is returned.
+#[test]
+fn record_pass_returns_the_visitors_error() {
+    let src = MemorySource::new(multi_segment_dump(false, 4, 100));
+    let s = scan(&src).unwrap();
+    let hi = build_index(&src, &s, &IndexOptions::default(), &mut |_| {}).unwrap();
+    let view = hi.view(&s.strings).unwrap();
+    for threads in [1, 3] {
+        let err = for_each_record(
+            &view,
+            &src,
+            None,
+            None,
+            &RecordOptions {
+                threads,
+                ..RecordOptions::default()
+            },
+            || (),
+            |(), r| {
+                if r.id % 50 == 7 {
+                    Err(IndexError::Internal("stop"))
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, IndexError::Internal("stop")), "{err}");
+    }
+}
