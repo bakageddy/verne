@@ -40,7 +40,7 @@ impl Pattern {
     /// must be the whole text: such a pattern can be searched for without the regular
     /// expression.
     pub fn literal(&self) -> Option<(&str, bool)> {
-        let special = |c: char| "\\.+*?()|[]{}^$#&-~".contains(c);
+        let special = |c: char| "\\.+*?()|[]{}^$".contains(c);
         (!self.source.chars().any(special)).then_some((self.source.as_str(), self.whole))
     }
 
