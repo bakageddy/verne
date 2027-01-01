@@ -20,11 +20,13 @@ Early, and moving. What exists today:
   in memory.
 - Developer commands that run the pipeline and print timings and counts as JSON.
 - A leak report (suspects, accumulation points, paths to GC roots, threads), as text or JSON.
+- A first desktop app (GPUI): open a dump, watch it index, browse the class histogram, the
+  dominator tree and the leak report.
 - Results identical to Eclipse MAT 1.17 on a 46-million-object dump: the same immediate
   dominator, retained size and class for every reachable object.
 
-Not built yet: the on-disk index (every run starts from zero), the stable command set, SQL, the
-desktop app and the browser build.
+Not built yet: the on-disk index (every run starts from zero), the stable command set, SQL and
+the browser build.
 
 ## Speed
 
@@ -68,6 +70,11 @@ is stored on disk.
 Two smaller developer commands exist: `verne debug graph` stops after the reference graph, and
 `verne debug scan` stops after the first pass over the file.
 
+The desktop app is `verne-app`: `just app` opens the start screen (with a file dialog),
+`just app /path/to/dump.hprof` opens a dump directly. It needs the GUI libraries of the
+platform and a GPU that GPUI can use (Vulkan on Linux). If no frame appears within 8 seconds it
+says why and, when `VK_ICD_FILENAMES` is set, restarts once without it.
+
 Heap dumps contain whatever was in the process's memory, including secrets. verne only reads
 them, and `.gitignore` excludes dump and index files.
 
@@ -81,6 +88,7 @@ them, and `.gitignore` excludes dump and index files.
 | `crates/verne-index` | The indexing pipeline: scan, address index, class table, reference graph, and the full in-memory index. |
 | `crates/verne-engine` | Analyses over borrowed views of an index: the leak report. |
 | `crates/verne-cli` | The `verne` binary. |
+| `crates/verne-app` | The `verne-app` desktop app (GPUI): row-index table and lazy tree-table widgets, histogram, dominator tree, leak report. Not built by `just ci`. |
 | `fixtures/` | Java programs that produce small heap dumps with known contents, under nine JVM configurations. |
 | `tools/mat-check` | Compares verne's results with Eclipse MAT's own index files for the same dump. |
 | `spikes/` | Throwaway experiments behind design decisions (GPUI table, DataFusion). Results are in `docs/spikes.md`. |
@@ -93,6 +101,8 @@ just fixtures    # generate the fixture dumps (needs JDK 21)
 cargo test -p verne-index --release --test fixtures -- --ignored
 cargo test -p verne-engine --release --test fixtures -- --ignored
 just mat-check /path/to/dump.hprof   # needs MAT's index files next to the dump
+just app-check   # clippy and tests of the desktop app (needs the GUI libraries)
+just app-selfcheck /path/to/dump.hprof   # scripted app run with layout and data checks, JSON out
 ```
 
 CI runs `just ci` on Ubuntu, Fedora, Windows and macOS.

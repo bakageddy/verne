@@ -1,0 +1,134 @@
+//! The verne desktop app: open a heap dump, watch it index, browse its class histogram and its
+//! dominator tree.
+//!
+//! ```text
+//! verne-app                      start screen (file dialog)
+//! verne-app <dump.hprof>         open a dump directly
+//! verne-app --selfcheck <dump>   scripted run with checks, one JSON object on stdout
+//! ```
+//!
+//! Layout: [`scroll`], [`paging`] and [`lazy_tree`] are the widgets' logic without GPUI (tested
+//! without a window); [`ui::vtable`] is the row-index table widget, [`ui::paged`] and
+//! [`ui::tree_table`] its two models; [`adapter`] is the only module that reads the index;
+//! [`sources`] turns it into rows; [`platform`] holds the file and thread seams.
+
+// GPUI's builder methods and listeners take ownership and closures everywhere; these pedantic
+// lints flag its idioms rather than mistakes.
+#![allow(clippy::needless_pass_by_value)]
+// GPUI's `Context<'a, T>` is written `Context<T>` throughout GPUI and its docs; spelling out
+// `Context<'_, T>` in every listener adds noise, not information.
+#![allow(elided_lifetimes_in_paths)]
+
+mod adapter;
+mod format;
+mod gpu;
+mod lazy_tree;
+mod metrics;
+mod out;
+mod paging;
+mod platform;
+mod scroll;
+mod selfcheck;
+mod sources;
+mod ui;
+
+use std::path::PathBuf;
+use std::sync::atomic::Ordering;
+use std::time::Instant;
+
+use gpui_kit::{AppContext as _, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};
+
+use selfcheck::SelfCheck;
+use ui::shell::Shell;
+
+const USAGE: &str = "usage: verne-app [<dump.hprof>] | --selfcheck <dump.hprof>";
+
+struct Args {
+    dump: Option<PathBuf>,
+    selfcheck: bool,
+}
+
+fn parse_args() -> Result<Args, String> {
+    let mut args = Args {
+        dump: None,
+        selfcheck: false,
+    };
+    for a in std::env::args_os().skip(1) {
+        match a.to_str() {
+            Some("--selfcheck") => args.selfcheck = true,
+            Some("-h" | "--help") => return Err(USAGE.into()),
+            Some(s) if s.starts_with('-') => return Err(format!("unknown option {s}\n{USAGE}")),
+            _ if args.dump.is_none() => args.dump = Some(PathBuf::from(a)),
+            _ => return Err(USAGE.into()),
+        }
+    }
+    if args.selfcheck && args.dump.is_none() {
+        return Err(format!("--selfcheck needs a dump\n{USAGE}"));
+    }
+    Ok(args)
+}
+
+fn main() {
+    let started = Instant::now();
+    let args = match parse_args() {
+        Ok(a) => a,
+        Err(e) => {
+            out::err(&e);
+            std::process::exit(2);
+        }
+    };
+    gpu::watch(started);
+    let selfcheck = args.selfcheck;
+    let dump = args.dump;
+
+    gpui_kit::application()
+        .with_assets(gpui_kit::assets::Assets)
+        .run(move |cx| {
+            gpui_kit::init(cx);
+            ui::vtable::bind_keys(cx);
+            let bounds = Bounds::centered(None, size(px(1280.), px(820.)), cx);
+            let opts = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("verne".into()),
+                    ..Default::default()
+                }),
+                app_id: Some(verne_store::config::APP_ID.into()),
+                ..Default::default()
+            };
+            let check = selfcheck.then(|| SelfCheck::new(started));
+            let task = gpui_kit::open_window(opts, cx, move |window, cx| {
+                cx.new(|cx| {
+                    let mut shell = Shell::new(started, check);
+                    if let Some(path) = dump {
+                        shell.open(path, window, cx);
+                    }
+                    shell
+                })
+            });
+            cx.spawn(async move |cx| {
+                let (window, shell) = task.await?;
+                if selfcheck {
+                    // No automated run outlives the hard limit on someone's desktop.
+                    cx.background_executor()
+                        .timer(
+                            selfcheck::HARD_LIMIT
+                                .saturating_sub(gpu::time_before_retry())
+                                .saturating_sub(started.elapsed()),
+                        )
+                        .await;
+                    let _ = cx.update_window(window, |_, _, cx| {
+                        shell.update(cx, |s, cx| {
+                            if let Some(mut sc) = s.selfcheck.take() {
+                                sc.finish(s, "timeout", cx);
+                            }
+                        });
+                    });
+                    selfcheck::exit_soon();
+                }
+                anyhow::Ok(())
+            })
+            .detach();
+        });
+    std::process::exit(selfcheck::EXIT_CODE.load(Ordering::Acquire));
+}

@@ -1,0 +1,25 @@
+[package]
+name = "verne-app"
+description = "The verne desktop app (GPUI): open a heap dump, browse its histogram and dominator tree."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "verne-app"
+path = "src/main.rs"
+
+[dependencies]
+verne-store.workspace = true
+# The parallel pipeline: without it the indexer runs on one thread.
+verne-index = { workspace = true, features = ["parallel"] }
+verne-engine.workspace = true
+anyhow.workspace = true
+gpui-kit.workspace = true
+rayon.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

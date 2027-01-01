@@ -1,6 +1,16 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
+# What a plain `cargo build` or `cargo test` covers: everything except the desktop app, which
+# needs GUI libraries. Build the app with `-p verne-app` (see `just app`). Add new crates here.
+default-members = [
+    "crates/verne-hprof",
+    "crates/verne-store",
+    "crates/verne-graph",
+    "crates/verne-index",
+    "crates/verne-engine",
+    "crates/verne-cli",
+]
 # Spikes, fuzz targets and tools are separate workspaces so their dependencies never leak into
 # the product.
 exclude = ["spikes", "fuzz", "tools"]
@@ -24,6 +34,8 @@ verne-graph = { path = "crates/verne-graph", default-features = false }
 anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive"] }
 directories = "6.0.0"
+# The desktop app only (`crates/verne-app`); it pins and re-exports GPUI.
+gpui-kit = "1.2.0"
 libc = "0.2.192"
 memmap2 = "0.9.12"
 rayon = "1.12.0"
