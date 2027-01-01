@@ -128,6 +128,7 @@ public final class Main {
         nulls.add(null);
         nulls.add(s("e", 4));
         add("ArrayList with nulls", nulls);
+        add("LinkedList with nulls", new LinkedList<>(nulls));
         add("Vector 5", fill(new Vector<>(), 5));
         add("Stack 3", fill(new Stack<>(), 3));
         add("LinkedList empty", new LinkedList<>());
