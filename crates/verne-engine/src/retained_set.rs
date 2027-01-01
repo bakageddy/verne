@@ -123,11 +123,33 @@ fn retained_positions(
             }
         }
     };
-    each_bit(&dominated, |p| {
-        if let Some(&u) = t.dom_order.get(p as usize) {
-            reach(u, &mut candidate, &mut stack);
-        }
+    // The references out of the dominated objects, split across the workers: each task lists
+    // the referents outside the dominated part found from its positions (most references of
+    // a dominated object stay inside). Then in task order, as one walk would find them.
+    let leaving = crate::par::map_tasks(words.div_ceil(SWEEP_WORDS), |task| {
+        let lo = task * SWEEP_WORDS;
+        let part = dominated.get(lo..(lo + SWEEP_WORDS).min(words));
+        let base = u32::try_from(lo * 64).unwrap_or(u32::MAX);
+        let mut out = Vec::new();
+        each_bit(part.unwrap_or_default(), |k| {
+            if let Some(&u) = t.dom_order.get(base.saturating_add(k) as usize) {
+                for &w in t.outbound.targets_of(u) {
+                    let q = t.pos(w);
+                    if q != NONE && !get_bit(&dominated, q) {
+                        out.push(w);
+                    }
+                }
+            }
+        });
+        out
     });
+    for w in leaving.into_iter().flatten() {
+        let q = t.pos(w);
+        if !get_bit(&candidate, q) {
+            set_bit(&mut candidate, q);
+            stack.push(w);
+        }
+    }
     while let Some(u) = stack.pop() {
         reach(u, &mut candidate, &mut stack);
     }
@@ -165,6 +187,9 @@ fn retained_positions(
     }
     (dominated, None)
 }
+
+/// Words of the dominated positions per task of the sweep of their references.
+const SWEEP_WORDS: usize = if cfg!(test) { 1 } else { 1 << 12 };
 
 /// Words of the id bitmap per task of [`ids_of_positions`].
 const ID_WORDS_PER_TASK: usize = if cfg!(test) { 1 } else { 1 << 12 };
