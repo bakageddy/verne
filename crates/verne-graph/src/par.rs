@@ -176,7 +176,9 @@ pub fn worker_threads(requested: usize) -> usize {
 
 /// Runs `f` on a new pool of [`worker_threads`]`(threads)` threads, so every kernel `f` calls
 /// uses that many (the kernels otherwise use the current rayon pool, whose default size is the
-/// logical CPU count). Without the `parallel` feature `f` runs on the calling thread.
+/// logical CPU count). Without the `parallel` feature `f` runs on the calling thread (and
+/// cannot fail; the `Result` is the parallel build's).
+#[cfg_attr(not(feature = "parallel"), allow(clippy::unnecessary_wraps))]
 pub fn with_threads<R, F>(threads: usize, f: F) -> Result<R, crate::GraphError>
 where
     R: Send,
