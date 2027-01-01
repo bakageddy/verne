@@ -163,6 +163,7 @@ fn dropped_json(fe: &FrontEnd) -> Json {
         "null_instance_fields": st.null_fields,
         "null_array_elements": st.null_elements,
         "unresolved_references": st.unresolved_refs,
+        "unresolved_references_breakdown": unresolved_json(fe),
         "unresolved_static_references": st.unresolved_statics,
         "unresolved_class_loaders": st.unresolved_loaders,
         "roots_without_object": fe.roots.missing_objects,
@@ -171,6 +172,29 @@ fn dropped_json(fe: &FrontEnd) -> Json {
         "short_instances": st.short_instances,
         "long_instances": st.long_instances,
         "duplicate_class_dumps": fe.classes.duplicate_class_dumps,
+    })
+}
+
+/// Where the dropped references are: holder kind, address range, holding classes (top 10).
+fn unresolved_json(fe: &FrontEnd) -> Json {
+    let st = &fe.graph.stats;
+    let by_class: Vec<Json> = fe
+        .graph
+        .unresolved_by_class
+        .iter()
+        .take(10)
+        .map(|&(c, n)| {
+            let name = fe.classes.get(c).map_or("?", |k| k.name.as_str());
+            json!({ "class": name, "references": n })
+        })
+        .collect();
+    json!({
+        "instance_fields": st.unresolved_fields,
+        "array_elements": st.unresolved_elements,
+        "inside_heap_range": st.unresolved_inside_heap,
+        "outside_heap_range": st.unresolved_outside_heap,
+        "holder_classes": fe.graph.unresolved_by_class.len(),
+        "top_holder_classes": by_class,
     })
 }
 
