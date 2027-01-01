@@ -148,13 +148,16 @@ fn main() {
         } else {
             dump
         };
+        // A dump named on the command line starts opening now: an existing index is read
+        // while the window is created and draws its first frame.
+        let pending = dump.map(|path| Shell::begin(Shell::request(path, cx), cx));
         metrics::mark("window_requested");
         let task = gpui_kit::open_window(opts, cx, move |window, cx| {
             metrics::mark("window_created");
             cx.new(|cx| {
                 let mut shell = Shell::new(started, check);
-                if let Some(path) = dump {
-                    shell.open(path, window, cx);
+                if let Some(p) = pending {
+                    shell.adopt(p, window, cx);
                 }
                 shell
             })

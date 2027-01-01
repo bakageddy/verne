@@ -96,6 +96,13 @@ pub(crate) struct Shell {
     pub recent_rows: RecentRows,
 }
 
+/// An open under way: started before the window (see [`Shell::begin`]).
+pub(crate) struct Pending {
+    req: Request,
+    progress: SharedProgress,
+    work: gpui_kit::Task<anyhow::Result<Heap>>,
+}
+
 impl Shell {
     pub(crate) fn new(started: Instant, selfcheck: Option<SelfCheck>) -> Self {
         Self {
@@ -116,7 +123,7 @@ impl Shell {
     }
 
     /// The request for `path`, with the self-check's hooks when it runs.
-    fn request(path: PathBuf, cx: &App) -> Request {
+    pub(crate) fn request(path: PathBuf, cx: &App) -> Request {
         let mut req = Request::new(path);
         if let Some(s) = cx.try_global::<platform::Scripted>() {
             req.gate.clone_from(&s.gate);
@@ -134,15 +141,36 @@ impl Shell {
     }
 
     fn start(&mut self, req: Request, window: &mut Window, cx: &mut Context<Self>) {
+        let pending = Self::begin(req, cx);
+        self.adopt(pending, window, cx);
+    }
+
+    /// Starts opening `req` off the UI thread. `main` calls it before the window exists, so
+    /// that reading an existing index overlaps creating the window and its first frame.
+    pub(crate) fn begin(req: Request, cx: &App) -> Pending {
+        let progress: SharedProgress = Arc::new(Mutex::new(Progress::default()));
+        let p = progress.clone();
+        let r = req.clone();
+        let work = platform::background(cx, move || open::open_graph(&r, &p));
+        Pending {
+            req,
+            progress,
+            work,
+        }
+    }
+
+    /// Shows the indexing screen for an open [`Shell::begin`] started, then the dump.
+    pub(crate) fn adopt(&mut self, pending: Pending, window: &mut Window, cx: &mut Context<Self>) {
+        let Pending {
+            req,
+            progress,
+            work,
+        } = pending;
         self.generation += 1;
         let generation = self.generation;
         self.index_ready = None;
         self.full_ready = None;
         self.showed_indexing = false;
-        let progress: SharedProgress = Arc::new(Mutex::new(Progress::default()));
-        let p = progress.clone();
-        let r = req.clone();
-        let work = platform::background(cx, move || open::open_graph(&r, &p));
         self.screen = Screen::Indexing(Indexing {
             path: req.path.clone(),
             started: req.asked,
@@ -454,6 +482,10 @@ impl Render for Shell {
             sc.on_frame(self, window, cx);
             self.selfcheck = Some(sc);
             window.request_animation_frame();
+        }
+        if matches!(self.screen, Screen::Ready(_)) {
+            // The overview, the first view, draws from counts the open already read.
+            crate::metrics::report_startup_once("overview_frame_started");
         }
         let theme = cx.theme().clone();
         let content = match &self.screen {
