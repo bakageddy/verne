@@ -67,21 +67,14 @@ impl DumpMap {
     }
 
     /// Tells the OS how the mapping will be read from now on. Only a hint: `false` if it was
-    /// refused or this platform takes none (reads stay correct either way).
+    /// refused (reads stay correct either way). Unix only: other platforms take no such hint.
+    #[cfg(unix)]
     pub(crate) fn advise(&self, pattern: crate::AccessPattern) -> bool {
-        #[cfg(unix)]
-        {
-            let advice = match pattern {
-                crate::AccessPattern::Sequential => memmap2::Advice::Sequential,
-                crate::AccessPattern::Random => memmap2::Advice::Random,
-                crate::AccessPattern::Normal => memmap2::Advice::Normal,
-            };
-            self.map.advise(advice).is_ok()
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = pattern;
-            false
-        }
+        let advice = match pattern {
+            crate::AccessPattern::Sequential => memmap2::Advice::Sequential,
+            crate::AccessPattern::Random => memmap2::Advice::Random,
+            crate::AccessPattern::Normal => memmap2::Advice::Normal,
+        };
+        self.map.advise(advice).is_ok()
     }
 }

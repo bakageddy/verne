@@ -322,12 +322,13 @@ impl FileSource {
     /// Tells the OS how the mapped file will be read from now on (a mapping starts as
     /// [`AccessPattern::Sequential`]). Only a hint: `false` when the file is not mapped, the
     /// platform takes no such hint, or it was refused; reads are correct either way.
+    #[cfg_attr(not(unix), allow(clippy::unused_self))] // no hints to pass there
     pub fn advise(&self, pattern: AccessPattern) -> bool {
-        #[cfg(not(target_family = "wasm"))]
+        #[cfg(unix)]
         {
             self.map.as_ref().is_some_and(|m| m.advise(pattern))
         }
-        #[cfg(target_family = "wasm")]
+        #[cfg(not(unix))]
         {
             let _ = pattern;
             false
