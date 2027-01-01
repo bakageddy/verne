@@ -201,6 +201,10 @@ classes) and open as tabs; the collections and arrays views switch between MAT's
 (by size, fill ratio, map collisions; by size, fill ratio, constant values); a row's menu (right click, the Menu key or Shift+F10) opens more for its class
 or object: its instances, retained set, immediate dominators, its place in the dominator tree,
 its paths from the GC roots. The object panel under a view offers the same actions as buttons.
+The SQL view (sidebar group Query) runs a query with the engine of `verne sql` (Ctrl+Enter),
+streams its rows into a table that sorts by its headers, keeps at most 100,000 rows (10,000 by
+default), and opens a row with an `id` column in the object panel; Cancel stops the query, and
+a side list of the tables, functions and example queries inserts them into the editor.
 The start screen lists the dumps opened before (from the index folder) and takes a dropped
 `.hprof` file. The object panel shows a collection's members in a Contents tab. The
 menu's "Compare with another dump" opens a baseline (an earlier dump) with its own progress in
