@@ -6,7 +6,9 @@ use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
 use gpui_kit::SharedString;
-use verne_engine::{DomChildren, HistogramOptions, HistogramScope, HistogramSort, Query};
+use verne_engine::{
+    DomChildren, HistogramGrouping, HistogramOptions, HistogramScope, HistogramSort, Pattern, Query,
+};
 use verne_index::HeapView as IndexView;
 
 use crate::adapter::{DOM_ROOT, DomNode, Heap};
@@ -43,13 +45,26 @@ impl HistCol {
     }
 }
 
-/// A sort and a filter of the histogram.
+/// Which objects a histogram counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HistScope {
+    /// Every object with the graph stage, the reachable ones with the full stage.
+    Heap,
+    /// The objects no GC root keeps alive (needs the full stage).
+    Unreachable,
+}
+
+/// A sort, a grouping and a filter of the histogram.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct HistQuery {
     pub sort: HistCol,
     pub descending: bool,
-    /// Case-insensitive substring of the class name; empty keeps every class.
+    /// Case-insensitive substring of the row's name, or a regular expression found in it;
+    /// empty keeps every row.
     pub filter: String,
+    pub regex: bool,
+    pub grouping: HistogramGrouping,
+    pub scope: HistScope,
 }
 
 impl Default for HistQuery {
@@ -58,17 +73,42 @@ impl Default for HistQuery {
             sort: HistCol::Shallow,
             descending: true,
             filter: String::new(),
+            regex: false,
+            grouping: HistogramGrouping::Class,
+            scope: HistScope::Heap,
         }
     }
 }
 
-/// One query's result: the classes in display order. Holds one `u32` per class shown (the
-/// only allocation of the view; a class count, not an object count).
+/// A row that is not a class of the heap's histogram: a group (superclass, loader, package)
+/// or a class counted over another scope. Its figures are kept (they are not in the index).
+#[derive(Debug, Clone)]
+pub(crate) struct GroupRow {
+    /// The class, or the loader object; `None` for a package.
+    pub key: Option<u32>,
+    pub label: SharedString,
+    pub objects: u64,
+    pub shallow: u64,
+    pub retained: Option<u64>,
+}
+
+/// The rows of one query, in display order.
+enum Rows {
+    /// The heap's classes: one `u32` per class shown, their figures read from the index.
+    Classes(Vec<u32>),
+    /// Groups, or classes of another scope: one [`GroupRow`] each (bounded by the classes).
+    Groups(Vec<GroupRow>),
+}
+
+/// One query's result. Bounded by the class count, not the object count.
 pub(crate) struct Histogram {
     heap: Arc<Heap>,
-    order: Vec<u32>,
-    /// Bytes the share column divides by: reachable bytes with the full stage, all otherwise.
+    rows: Rows,
+    grouping: HistogramGrouping,
+    /// Bytes the share column divides by: the scope's shallow bytes.
     total: u64,
+    /// Why there are no rows, when the query could not run (a bad regular expression).
+    pub error: Option<String>,
 }
 
 fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
@@ -103,120 +143,262 @@ fn class_name<'v>(v: &IndexView<'v>, class: u32) -> &'v str {
 
 impl Histogram {
     /// Runs `q` (on the background executor: it sorts up to a class count of entries).
-    /// The rows through [`verne_engine::histogram`] (by class, over the heap: every object with
-    /// the graph stage, the reachable ones with the full stage), then the name filter and the
-    /// orders the engine does not give (by name, smallest first). One u32 per class listed.
+    /// The rows through [`verne_engine::histogram`] (over the heap: every object with the graph
+    /// stage, the reachable ones with the full stage; or the unreachable ones), then the
+    /// substring filter and the orders the engine does not give (by name, smallest first).
     pub(crate) fn build(heap: Arc<Heap>, q: &HistQuery) -> Self {
+        match Self::rows(&heap, q) {
+            Ok((rows, total)) => Self {
+                heap,
+                rows,
+                grouping: q.grouping,
+                total,
+                error: None,
+            },
+            Err(e) => Self {
+                heap,
+                rows: Rows::Groups(Vec::new()),
+                grouping: q.grouping,
+                total: 0,
+                error: Some(e),
+            },
+        }
+    }
+
+    fn rows(heap: &Heap, q: &HistQuery) -> Result<(Rows, u64), String> {
         let sort = match q.sort {
             HistCol::Objects => HistogramSort::Count,
             HistCol::Retained => HistogramSort::Retained,
             HistCol::Name | HistCol::Shallow | HistCol::Share => HistogramSort::Shallow,
         };
+        let pattern = if q.regex && !q.filter.is_empty() {
+            Some(Pattern::find(&q.filter).map_err(|e| e.to_string())?)
+        } else {
+            None
+        };
         let opts = HistogramOptions {
+            grouping: q.grouping,
             sort,
+            filter: pattern.as_ref(),
             retained: true,
             min_objects: 1,
             ..HistogramOptions::default()
         };
-        let (order, total) = heap.session.index().map_or_else(
-            |_| (Vec::new(), 0),
-            |v| {
-                let Ok(h) = verne_engine::histogram(&v, HistogramScope::Heap, &opts) else {
-                    return (Vec::new(), 0);
-                };
-                let mut order: Vec<u32> = h
-                    .rows
-                    .iter()
-                    .filter(|r| contains_ignore_ascii_case(r.label, &q.filter))
-                    .filter_map(|r| r.key_id)
-                    .collect();
-                if q.sort == HistCol::Name {
-                    order.sort_by(|&a, &b| class_name(&v, a).cmp(class_name(&v, b)));
-                    if q.descending {
-                        order.reverse();
-                    }
-                } else if !q.descending {
+        let scope = match q.scope {
+            HistScope::Heap => HistogramScope::Heap,
+            HistScope::Unreachable => HistogramScope::Unreachable,
+        };
+        let v = heap.session.index().map_err(|e| e.to_string())?;
+        let h = verne_engine::histogram(&v, scope, &opts).map_err(|e| e.to_string())?;
+        let keep = |label: &str| q.regex || contains_ignore_ascii_case(label, &q.filter);
+        let by_index = q.grouping == HistogramGrouping::Class && q.scope == HistScope::Heap;
+        let rows = if by_index {
+            let mut order: Vec<u32> = h
+                .rows
+                .iter()
+                .filter(|r| keep(r.label))
+                .filter_map(|r| r.key_id)
+                .collect();
+            if q.sort == HistCol::Name {
+                order.sort_by(|&a, &b| class_name(&v, a).cmp(class_name(&v, b)));
+                if q.descending {
                     order.reverse();
                 }
-                (order, h.shallow_bytes)
-            },
-        );
-        Self { heap, order, total }
+            } else if !q.descending {
+                order.reverse();
+            }
+            Rows::Classes(order)
+        } else {
+            let mut rows: Vec<GroupRow> = h
+                .rows
+                .iter()
+                .filter(|r| keep(r.label))
+                .map(|r| GroupRow {
+                    key: r.key_id,
+                    label: if r.label.is_empty() {
+                        // Primitive arrays and classes of the unnamed package.
+                        "(no package)".into()
+                    } else {
+                        r.label.to_owned().into()
+                    },
+                    objects: r.objects,
+                    shallow: r.shallow_bytes,
+                    retained: r.retained_bytes,
+                })
+                .collect();
+            if q.sort == HistCol::Name {
+                rows.sort_by(|a, b| a.label.cmp(&b.label));
+                if q.descending {
+                    rows.reverse();
+                }
+            } else if !q.descending {
+                rows.reverse();
+            }
+            Rows::Groups(rows)
+        };
+        Ok((rows, h.shallow_bytes))
     }
 
+    /// The class (or group key) of a row.
     pub(crate) fn class_at(&self, row: u64) -> Option<u32> {
-        self.order.get(usize::try_from(row).ok()?).copied()
+        let i = usize::try_from(row).ok()?;
+        match &self.rows {
+            Rows::Classes(o) => o.get(i).copied(),
+            Rows::Groups(g) => g.get(i)?.key,
+        }
     }
 
     /// `(objects, shallow, retained)` of a row, for the self-check.
     pub(crate) fn values(&self, row: u64) -> Option<(u64, u64, Option<u64>)> {
-        let c = self.class_at(row)?;
-        let v = self.heap.session.index().ok()?;
-        Some(class_values(&v, c))
+        let i = usize::try_from(row).ok()?;
+        match &self.rows {
+            Rows::Classes(o) => {
+                let v = self.heap.session.index().ok()?;
+                Some(class_values(&v, *o.get(i)?))
+            }
+            Rows::Groups(g) => g.get(i).map(|r| (r.objects, r.shallow, r.retained)),
+        }
     }
 
-    /// The class name of a row, for the self-check.
+    /// The name of a row, for the self-check.
     pub(crate) fn name(&self, row: u64) -> Option<String> {
-        let c = self.class_at(row)?;
-        let v = self.heap.session.index().ok()?;
-        Some(class_name(&v, c).to_owned())
+        let i = usize::try_from(row).ok()?;
+        match &self.rows {
+            Rows::Classes(o) => {
+                let v = self.heap.session.index().ok()?;
+                Some(class_name(&v, *o.get(i)?).to_owned())
+            }
+            Rows::Groups(g) => g.get(i).map(|r| r.label.to_string()),
+        }
     }
 
     pub(crate) fn has_retained(&self) -> bool {
         self.heap.has_full()
     }
+
+    fn kind(&self) -> Kind {
+        match self.grouping {
+            HistogramGrouping::Class | HistogramGrouping::Superclass => Kind::Class,
+            HistogramGrouping::ClassLoader => Kind::ClassLoader,
+            HistogramGrouping::Package => Kind::Package,
+        }
+    }
+
+    fn len(&self) -> usize {
+        match &self.rows {
+            Rows::Classes(o) => o.len(),
+            Rows::Groups(g) => g.len(),
+        }
+    }
 }
 
 impl RowSource for Histogram {
     fn columns(&self) -> Vec<ColumnSpec> {
+        let first = match self.grouping {
+            HistogramGrouping::Class => "Class name",
+            HistogramGrouping::Superclass => "Class and its subclasses",
+            HistogramGrouping::ClassLoader => "Class loader",
+            HistogramGrouping::Package => "Package",
+        };
         vec![
-            ColumnSpec::name("Class name", 320.),
+            ColumnSpec::name(first, 320.),
             ColumnSpec::number("Objects", 120.),
             ColumnSpec::number("Shallow bytes", 150.),
             ColumnSpec::number("Retained bytes (min)", 190.),
-            ColumnSpec::share("% of heap", 150.),
+            ColumnSpec::share("% of shallow", 150.),
         ]
     }
 
     fn row_count(&self) -> u64 {
-        self.order.len() as u64
+        self.len() as u64
     }
 
     fn fetch(&self, rows: Range<u64>) -> Vec<Row> {
         let Ok(v) = self.heap.session.index() else {
             return Vec::new();
         };
-        rows.filter_map(|r| self.class_at(r))
-            .map(|c| {
-                let (objects, shallow, retained) = class_values(&v, c);
-                let retained = retained.map_or_else(|| "\u{2026}".to_owned(), group_digits);
-                let cells: [SharedString; 5] = [
-                    SharedString::from(class_name(&v, c).to_owned()),
-                    group_digits(objects).into(),
-                    group_digits(shallow).into(),
-                    retained.into(),
-                    percent(shallow, self.total).into(),
-                ];
-                Row::from(cells).with_kind(Some(Kind::Class))
-            })
-            .collect()
+        let full = v.full.is_some();
+        let kind = Some(self.kind());
+        let row = |name: SharedString, objects: u64, shallow: u64, retained: Option<u64>| {
+            let retained = match retained {
+                Some(r) => group_digits(r),
+                // Not computed for this grouping, or not there yet.
+                None if full => String::new(),
+                None => "\u{2026}".to_owned(),
+            };
+            let cells: [SharedString; 5] = [
+                name,
+                group_digits(objects).into(),
+                group_digits(shallow).into(),
+                retained.into(),
+                percent(shallow, self.total).into(),
+            ];
+            Row::from(cells).with_kind(kind)
+        };
+        let range = usize::try_from(rows.start).unwrap_or(usize::MAX)
+            ..usize::try_from(rows.end).unwrap_or(usize::MAX);
+        match &self.rows {
+            Rows::Classes(o) => o
+                .get(range.start.min(o.len())..range.end.min(o.len()))
+                .unwrap_or_default()
+                .iter()
+                .map(|&c| {
+                    let (objects, shallow, retained) = class_values(&v, c);
+                    row(
+                        class_name(&v, c).to_owned().into(),
+                        objects,
+                        shallow,
+                        retained,
+                    )
+                })
+                .collect(),
+            Rows::Groups(g) => g
+                .get(range.start.min(g.len())..range.end.min(g.len()))
+                .unwrap_or_default()
+                .iter()
+                .map(|r| row(r.label.clone(), r.objects, r.shallow, r.retained))
+                .collect(),
+        }
     }
 
     fn row_key(&self, row: u64) -> Option<u32> {
-        self.class_at(row)
+        match &self.rows {
+            Rows::Classes(_) => self.class_at(row),
+            // A package has no id: its position stands for it.
+            Rows::Groups(g) => {
+                let i = usize::try_from(row).ok()?;
+                g.get(i)?
+                    .key
+                    .or(u32::try_from(i).ok().map(|i| u32::MAX - i))
+            }
+        }
     }
 
     fn row_of_key(&self, key: u32) -> Option<u64> {
-        self.order.iter().position(|&c| c == key).map(|p| p as u64)
+        match &self.rows {
+            Rows::Classes(o) => o.iter().position(|&c| c == key).map(|p| p as u64),
+            Rows::Groups(g) => g
+                .iter()
+                .enumerate()
+                .position(|(i, r)| {
+                    r.key.or(u32::try_from(i).ok().map(|i| u32::MAX - i)) == Some(key)
+                })
+                .map(|p| p as u64),
+        }
     }
 
-    /// A class row stands for its class object (class index = id of the class object).
+    /// A class row stands for its class object (class index = id of the class object); a
+    /// loader row for the loader; a package row for nothing.
     fn target(&self, row: u64) -> Option<Target> {
-        let c = self.class_at(row)?;
-        Some(Target {
-            object: c,
-            class: Some(c),
-        })
+        let key = self.class_at(row)?;
+        match self.grouping {
+            HistogramGrouping::ClassLoader => self.heap.with(|q| target_in(q, key)).ok(),
+            HistogramGrouping::Package => None,
+            _ => Some(Target {
+                object: key,
+                class: Some(key),
+            }),
+        }
     }
 }
 

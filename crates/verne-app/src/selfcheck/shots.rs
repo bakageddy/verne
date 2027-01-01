@@ -37,13 +37,14 @@ pub(super) fn listen() {
 }
 
 /// The fixed stops, in order; the registry's other views follow "leak-report".
-const STOPS: [&str; 18] = [
+const STOPS: [&str; 19] = [
     "start",
     "indexing",
     "graph-stage-histogram",
     "graph-stage-dominator-tree-waiting",
     "overview",
     "histogram",
+    "histogram-by-package",
     "dominator-tree",
     "instances",
     "panel-outgoing",
@@ -172,7 +173,7 @@ impl SelfCheck {
                     self.tour.sub = 2;
                     self.tour.since = self.n;
                 } else if self.timed_out(&format!("shot_{name}_ready")) {
-                    self.leave(name, cx);
+                    self.leave(name, main.as_ref(), cx);
                 }
             }
             2 | 4 if frames < SETTLE_FRAMES => {}
@@ -214,7 +215,7 @@ impl SelfCheck {
                     ThemeMode::Dark
                 };
                 Theme::change(mode, Some(window), cx);
-                self.leave(name, cx);
+                self.leave(name, main.as_ref(), cx);
             }
         }
         self.phase_start = if self.tour.sub == 0 {
@@ -224,9 +225,21 @@ impl SelfCheck {
         };
     }
 
-    fn leave(&mut self, name: &str, cx: &mut Context<Shell>) {
+    fn leave(
+        &mut self,
+        name: &str,
+        main: Option<&gpui_kit::Entity<MainView>>,
+        cx: &mut Context<Shell>,
+    ) {
         let (hold, gate) = gates(cx);
         match name {
+            "histogram-by-package" => {
+                if let Some(h) = main.and_then(|m| m.read(cx).histogram()) {
+                    h.update(cx, |v, cx| {
+                        v.set_grouping(verne_engine::HistogramGrouping::Class, cx);
+                    });
+                }
+            }
             "indexing" => {
                 if let Some(g) = hold {
                     g.release();
@@ -283,6 +296,13 @@ impl SelfCheck {
                 tab(main, TAB_DOMINATORS, window, cx);
             }
             "overview" => tab(main, TAB_OVERVIEW, window, cx),
+            "histogram-by-package" => {
+                if let Some(h) = main.and_then(|m| m.read(cx).histogram()) {
+                    h.update(cx, |v, cx| {
+                        v.set_grouping(verne_engine::HistogramGrouping::Package, cx);
+                    });
+                }
+            }
             "dominator-tree" => {
                 tab(main, TAB_DOMINATORS, window, cx);
                 if let Some(d) = main.and_then(|m| m.read(cx).dom_table(cx)) {
@@ -384,7 +404,7 @@ impl SelfCheck {
             "graph-stage-histogram" | "graph-stage-dominator-tree-waiting" => {
                 mv.is_some_and(|m| m.queries_pending(cx) == 0)
             }
-            "overview" | "histogram" | "wide-histogram" => full,
+            "overview" | "histogram" | "histogram-by-package" | "wide-histogram" => full,
             "dominator-tree" | "wide-dominator-tree" => {
                 full && mv
                     .and_then(|m| m.dom_table(cx))

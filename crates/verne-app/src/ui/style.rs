@@ -879,7 +879,8 @@ gpui_kit::assets::icon_assets!(
         Boxes,
         Layers,
         ListTree,
-        Package
+        Package,
+        Ghost
     ]
 );
 

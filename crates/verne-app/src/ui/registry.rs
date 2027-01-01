@@ -21,6 +21,7 @@ pub(crate) enum ViewKind {
     LeakReport,
     Histogram,
     Dominators,
+    Unreachable,
     Threads,
     Instances,
     TopConsumers,
@@ -101,7 +102,7 @@ pub(crate) struct ViewSpec {
     pub open: Open,
 }
 
-pub(crate) static VIEWS: [ViewSpec; 13] = [
+pub(crate) static VIEWS: [ViewSpec; 14] = [
     ViewSpec {
         kind: ViewKind::Overview,
         title: "Overview",
@@ -181,6 +182,16 @@ pub(crate) static VIEWS: [ViewSpec; 13] = [
         takes: Takes::Nothing,
         panel: true,
         open: summaries::open_big_drops,
+    },
+    ViewSpec {
+        kind: ViewKind::Unreachable,
+        title: "Unreachable objects",
+        group: Some(Group::Memory),
+        icon: IconName::Ghost,
+        needs: Stage::Full,
+        takes: Takes::Nothing,
+        panel: true,
+        open: crate::ui::views::histogram::open_unreachable,
     },
     ViewSpec {
         kind: ViewKind::GcRoots,

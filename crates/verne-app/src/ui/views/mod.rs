@@ -13,10 +13,14 @@ pub(crate) mod threads;
 use std::time::Instant;
 
 use gpui_kit::component::h_flex;
-use gpui_kit::{App, Div, SharedString, Styled as _, px};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{
+    App, Div, ElementId, InteractiveElement as _, ParentElement as _, SharedString, Stateful,
+    Styled as _, div, px,
+};
 
 use crate::format::seconds;
-use crate::ui::style::{StateTone, TOOLBAR_H, centred_state, pal, sp};
+use crate::ui::style::{RADIUS, StateTone, TEXT_SM, TOOLBAR_H, centred_state, pal, sp};
 
 /// A view's toolbar: its filter and options, over its table.
 pub(crate) fn toolbar(cx: &App) -> Div {
@@ -30,6 +34,36 @@ pub(crate) fn toolbar(cx: &App) -> Div {
         .bg(p.canvas)
         .border_b_1()
         .border_color(p.border)
+}
+
+/// A toggle in a toolbar: a grouping, an option.
+pub(crate) fn chip(
+    id: impl Into<ElementId>,
+    label: &'static str,
+    on: bool,
+    cx: &App,
+) -> Stateful<Div> {
+    let p = pal(cx);
+    div()
+        .id(id)
+        .h(px(24.))
+        .px(px(sp::M))
+        .flex()
+        .items_center()
+        .rounded(px(RADIUS))
+        .border_1()
+        .text_size(px(TEXT_SM))
+        .cursor_pointer()
+        .map(|d| {
+            if on {
+                d.bg(p.selected).border_color(p.accent).text_color(p.text)
+            } else {
+                d.border_color(p.border)
+                    .text_color(p.text_muted)
+                    .hover(|s| s.bg(p.hover).text_color(p.text))
+            }
+        })
+        .child(label)
 }
 
 /// Work a view runs in the background, and what it said when it ended.

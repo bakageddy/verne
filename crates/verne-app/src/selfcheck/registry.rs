@@ -91,7 +91,7 @@ impl SelfCheck {
             );
             self.field("registry_first_rows_ms", ms);
             self.rs_step(0);
-            self.next(Phase::RowActions);
+            self.next(Phase::HistGroups);
             return;
         };
         let kind = spec.kind;
@@ -390,6 +390,105 @@ impl SelfCheck {
                 m.update(cx, |v, cx| v.search(String::new(), cx));
                 self.rs = State::default();
                 self.next(Phase::Leaks);
+            }
+        }
+    }
+
+    /// The histogram grouped each way (sorted by shallow bytes, largest first, laid out), then
+    /// filtered by a regular expression (every row matches it) and by a bad one (no rows, the
+    /// footer says why).
+    pub(super) fn hist_groups(
+        &mut self,
+        m: &Entity<MainView>,
+        window: &mut Window,
+        cx: &mut Context<Shell>,
+    ) {
+        use crate::ui::vtable::Anchor;
+        use verne_engine::HistogramGrouping as G;
+        const GROUPS: [G; 4] = [G::Superclass, G::ClassLoader, G::Package, G::Class];
+        const REGEX: &str = r"^java\.util\..*Map";
+        let Some(hv) = m.read(cx).histogram() else {
+            self.check("histogram_groupings", false, "no histogram".into());
+            self.next(Phase::RowActions);
+            return;
+        };
+        let pending = hv.read(cx).queries_pending > 0;
+        let step = self.rs.step as usize;
+        if step == 0 {
+            m.update(cx, |v, cx| v.set_tab(ViewKind::Histogram, window, cx));
+            // Largest shallow size first (the registry run sorted it by another column).
+            hv.update(cx, |v, cx| {
+                v.table.update(cx, |t, _| t.sort = Some((2, true)));
+                v.query.sort = crate::sources::HistCol::Shallow;
+                v.query.descending = true;
+            });
+        }
+        if step > 0 && (pending || self.rs_frames() < 3) {
+            let _ = self.timed_out("histogram_groupings");
+            return;
+        }
+        let t = hv.read(cx).table.clone();
+        if step > 0 && step <= GROUPS.len() {
+            let g = GROUPS[step - 1];
+            let src = t.read(cx).model.source().clone();
+            let n = t.read(cx).count();
+            let sorted = (1..n.min(500))
+                .all(|r| src.values(r - 1).map(|v| v.1) >= src.values(r).map(|v| v.1));
+            let res = verify(&self.probe_hist.borrow());
+            self.check(
+                &format!("histogram_grouped_by_{g:?}").to_lowercase(),
+                n > 0 && sorted && (res.is_ok() || n == 0),
+                format!("{n} rows, {:?}", res.err()),
+            );
+        }
+        match step {
+            s if s < GROUPS.len() => {
+                let g = GROUPS[s];
+                hv.update(cx, |v, cx| v.set_grouping(g, cx));
+                self.rs_step(self.rs.step + 1);
+            }
+            s if s == GROUPS.len() => {
+                hv.update(cx, |v, cx| {
+                    REGEX.clone_into(&mut v.query.filter);
+                    v.query.regex = true;
+                    v.requery(Anchor::Top, cx);
+                });
+                self.rs_step(self.rs.step + 1);
+            }
+            s if s == GROUPS.len() + 1 => {
+                let src = t.read(cx).model.source().clone();
+                let n = t.read(cx).count();
+                let re = verne_engine::Pattern::find(REGEX).ok();
+                let all = (0..n).all(|r| {
+                    src.name(r)
+                        .is_some_and(|s| re.as_ref().is_some_and(|p| p.is_match(&s)))
+                });
+                self.check(
+                    "histogram_regex_filter_keeps_matching_rows",
+                    n > 0 && all,
+                    format!("{n} rows"),
+                );
+                hv.update(cx, |v, cx| {
+                    "([".clone_into(&mut v.query.filter);
+                    v.requery(Anchor::Top, cx);
+                });
+                self.rs_step(self.rs.step + 1);
+            }
+            _ => {
+                let n = t.read(cx).count();
+                let note = t.read(cx).status.clone();
+                self.check(
+                    "histogram_bad_regex_says_why",
+                    n == 0 && note.starts_with("No rows"),
+                    format!("{n} rows"),
+                );
+                hv.update(cx, |v, cx| {
+                    v.query.filter.clear();
+                    v.query.regex = false;
+                    v.requery(Anchor::Top, cx);
+                });
+                self.rs = State::default();
+                self.next(Phase::RowActions);
             }
         }
     }

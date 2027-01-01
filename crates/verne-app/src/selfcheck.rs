@@ -172,6 +172,8 @@ enum Phase {
     Threads,
     /// Every view of the registry, opened, scrolled, sorted.
     Registry,
+    /// The histogram's groupings and regular expression filter.
+    HistGroups,
     /// Row actions, history, tabs and the go-to box.
     RowActions,
     Leaks,
@@ -656,6 +658,7 @@ impl SelfCheck {
             (Phase::Reveal, Some(m)) => self.reveal(&m, window, cx),
             (Phase::Threads, Some(m)) => self.threads(&m, window, cx),
             (Phase::Registry, Some(m)) => self.registry(&m, window, cx),
+            (Phase::HistGroups, Some(m)) => self.hist_groups(&m, window, cx),
             (Phase::RowActions, Some(m)) => self.row_actions(&m, window, cx),
             (Phase::Leaks, Some(m)) => self.leaks(&m, n, window, cx),
             (Phase::Done, _) => {}
