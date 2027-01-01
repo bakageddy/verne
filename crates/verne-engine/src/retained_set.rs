@@ -87,6 +87,7 @@ fn retained_positions(t: Tree<'_>, members: &[u64], is_root: impl Fn(u32) -> boo
     // 1. The members' subtrees.
     let mut dominated = vec![0u64; words];
     let mut cover = 0u32;
+    let mut subtrees = 0u64;
     each_bit(members, |p| {
         if p < cover {
             return;
@@ -96,7 +97,14 @@ fn retained_positions(t: Tree<'_>, members: &[u64], is_root: impl Fn(u32) -> boo
         };
         cover = t.end(v, p);
         set_range(&mut dominated, p, cover);
+        subtrees += 1;
     });
+    // One subtree holds every member (a single object, or an object and things it dominates):
+    // it is the whole answer. A path from a root to anything outside it avoids its top (which
+    // does not dominate that object), so it never enters the subtree and meets no member.
+    if subtrees <= 1 {
+        return dominated;
+    }
     // 2. What they reach outside.
     let mut candidate = vec![0u64; words];
     let mut stack: Vec<u32> = Vec::new();
