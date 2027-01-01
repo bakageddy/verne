@@ -101,6 +101,70 @@ fn children_of<'a>(view: &HeapView<'a>, id: Option<u32>) -> crate::Children<'a> 
     }
 }
 
+/// Children between two remembered positions of [`DomChildren`].
+pub const CHILD_CHECKPOINT: u64 = 64;
+
+/// The children of one dominator-tree node by number, largest retained size first, for a view
+/// that shows any part of a long list. Built with one walk over the children (which skips each
+/// child's subtree), remembering the position of every [`CHILD_CHECKPOINT`]th one, so any child
+/// is found by skipping at most that many subtrees. Memory: 4 bytes per [`CHILD_CHECKPOINT`]
+/// children. Holds no borrow: each call takes the view.
+#[derive(Debug, Clone)]
+pub struct DomChildren {
+    count: u64,
+    /// Positions in the dominator order of children `0, STEP, 2 STEP, ...`.
+    marks: Vec<u32>,
+}
+
+impl DomChildren {
+    /// The children of `node`, or of the virtual root (the top of the tree) for `None`.
+    pub fn new(view: &HeapView<'_>, node: Option<u32>) -> Self {
+        let (start, end) = match node {
+            None => (0usize, view.dom_order.len()),
+            Some(id) => match view.dom_pos.get(id as usize) {
+                Some(&p) if p != NONE => {
+                    let p = p as usize;
+                    (p + 1, p + view.subtree_of(id).max(1) as usize)
+                }
+                _ => (0, 0),
+            },
+        };
+        let (mut count, mut marks, mut p) = (0u64, Vec::new(), start);
+        while p < end.min(view.dom_order.len()) {
+            if count % CHILD_CHECKPOINT == 0 {
+                marks.push(u32::try_from(p).unwrap_or(u32::MAX));
+            }
+            count += 1;
+            let child = view.dom_order.get(p).copied().unwrap_or(NONE);
+            p += view.subtree_of(child).max(1) as usize;
+        }
+        Self { count, marks }
+    }
+
+    pub fn len(&self) -> u64 {
+        self.count
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    /// Child number `i`.
+    pub fn get(&self, view: &HeapView<'_>, i: u64) -> Option<u32> {
+        if i >= self.count {
+            return None;
+        }
+        let mut p = *self
+            .marks
+            .get(usize::try_from(i / CHILD_CHECKPOINT).ok()?)? as usize;
+        for _ in 0..i % CHILD_CHECKPOINT {
+            let child = *view.dom_order.get(p)?;
+            p += view.subtree_of(child).max(1) as usize;
+        }
+        view.dom_order.get(p).copied()
+    }
+}
+
 /// The dominators of `id` from the top of the dominator tree down to `id` itself: the first
 /// is dominated only by the virtual root, each next one is dominated by the previous, the last
 /// is `id`. `None` when `id` is unreachable (or not an object). Holds one id per level.

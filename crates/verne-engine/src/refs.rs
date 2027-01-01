@@ -6,6 +6,8 @@ use serde::ser::SerializeStruct;
 use serde::{Serialize, Serializer};
 use verne_hprof::{BasicType, Value};
 
+use verne_index::HeapView as IndexView;
+
 use crate::inspect::{ObjectBrief, brief};
 use crate::objects::{Body, Objects, QueryError};
 use crate::report::Text;
@@ -209,6 +211,98 @@ pub struct RefPage<'v> {
     pub references: Vec<Reference<'v>>,
 }
 
+/// References between two remembered positions of a [`RefCursor`].
+pub const REF_CHECKPOINT: u64 = 4096;
+
+/// Pages through the outgoing references of one object in the index's order. For an object
+/// array it remembers, while it reads, the element index of every [`REF_CHECKPOINT`]th
+/// reference (null elements have no reference, so the two differ), so that reading a page costs
+/// what the page costs once the cursor has been past it: scrolling an array of ten million
+/// elements reads each part of it once. Other objects have a few references each and are read
+/// from the start. Memory: 16 bytes per [`REF_CHECKPOINT`] references passed.
+#[derive(Debug, Clone)]
+pub struct RefCursor {
+    id: u32,
+    total: u64,
+    /// Whether `id` is an object array, once read.
+    array: Option<bool>,
+    /// `(reference number, element index)` of references `1, 1 + STEP, 1 + 2 STEP, ...`.
+    marks: Vec<(u64, u64)>,
+}
+
+impl RefCursor {
+    /// A cursor over the references of `id` (as many as the index stores).
+    pub fn new(view: &IndexView<'_>, id: u32) -> Self {
+        Self {
+            id,
+            total: view.outbound_of(id).len() as u64,
+            array: None,
+            marks: Vec::new(),
+        }
+    }
+
+    pub fn object(&self) -> u32 {
+        self.id
+    }
+
+    /// References in the index.
+    pub fn total(&self) -> u64 {
+        self.total
+    }
+
+    /// Calls `f(number, via, target)` for each reference from number `from` on, until `f`
+    /// returns `false`.
+    pub fn visit<'v>(
+        &mut self,
+        objects: &Objects<'v, '_>,
+        from: u64,
+        mut f: impl FnMut(u64, Via<'v>, u32) -> bool,
+    ) -> Result<(), QueryError> {
+        let id = self.id;
+        let array = if let Some(a) = self.array {
+            a
+        } else {
+            let mut buf = Vec::new();
+            let a = matches!(
+                objects.read(id, 0, &mut buf)?.body,
+                Body::ObjectArray { .. }
+            );
+            self.array = Some(a);
+            a
+        };
+        if !array {
+            let mut n = 0u64;
+            return for_each_outgoing(objects, id, |via, t| {
+                let go = n < from || f(n, via, t);
+                n += 1;
+                go
+            });
+        }
+        let class = objects.view.class_of(id).ok_or(QueryError::NoObject(id))?;
+        if from == 0 && !f(0, Via::Class, class) {
+            return Ok(());
+        }
+        let want = from.max(1);
+        let k = self
+            .marks
+            .partition_point(|m| m.0 <= want)
+            .saturating_sub(1);
+        let (mut n, start) = self.marks.get(k).copied().unwrap_or((1, 0));
+        let marks = &mut self.marks;
+        objects.for_each_element(id, start, |i, a| {
+            let Some(t) = objects.id_at(a) else {
+                return true;
+            };
+            if (n - 1) % REF_CHECKPOINT == 0 && (n - 1) / REF_CHECKPOINT == marks.len() as u64 {
+                marks.push((n, i));
+            }
+            let go = n < want || f(n, Via::Element { index: i }, t);
+            n += 1;
+            go
+        })
+    }
+}
+
 /// Outgoing references of `id`, `offset..offset + limit` of them, in the index's order.
 pub fn outgoing<'v>(
     objects: &Objects<'v, '_>,
@@ -217,17 +311,24 @@ pub fn outgoing<'v>(
     limit: usize,
     string_chars: usize,
 ) -> Result<RefPage<'v>, QueryError> {
-    let view = objects.view;
+    let mut cursor = RefCursor::new(objects.view, id);
+    outgoing_page(objects, &mut cursor, offset, limit, string_chars)
+}
+
+/// [`outgoing`] through a cursor kept between pages.
+pub fn outgoing_page<'v>(
+    objects: &Objects<'v, '_>,
+    cursor: &mut RefCursor,
+    offset: u64,
+    limit: usize,
+    string_chars: usize,
+) -> Result<RefPage<'v>, QueryError> {
+    let id = cursor.object();
     let object = brief(objects, id, string_chars)?;
-    let total = view.outbound.targets_of(id).len() as u64;
     let mut picked: Vec<(Via<'v>, u32)> = Vec::with_capacity(limit.min(1024));
-    let mut i = 0u64;
     if limit > 0 {
-        for_each_outgoing(objects, id, |via, t| {
-            if i >= offset {
-                picked.push((via, t));
-            }
-            i += 1;
+        cursor.visit(objects, offset, |_, via, t| {
+            picked.push((via, t));
             picked.len() < limit
         })?;
     }
@@ -241,10 +342,108 @@ pub fn outgoing<'v>(
     Ok(RefPage {
         object,
         direction: "outgoing",
-        total,
+        total: cursor.total(),
         offset,
         references,
     })
+}
+
+/// Distinct referrers between two remembered positions of [`Referrers`].
+pub const REFERRER_CHECKPOINT: u64 = 64;
+
+/// The distinct referrers of one object, by number, over its inbound list (ascending, with one
+/// entry per reference, so a referrer with several references to it appears several times).
+/// Remembers where every [`REFERRER_CHECKPOINT`]th distinct referrer starts, so the referrer
+/// with any number is found by reading at most that many of them. Memory: 4 bytes per
+/// [`REFERRER_CHECKPOINT`] distinct referrers. Holds no borrow: each call takes the list.
+#[derive(Debug, Clone)]
+pub struct Referrers {
+    distinct: u64,
+    marks: Vec<u32>,
+}
+
+impl Referrers {
+    /// One pass over `sources` (the inbound list of the object).
+    pub fn new(sources: &[u32]) -> Self {
+        let (mut distinct, mut marks) = (0u64, Vec::new());
+        let mut prev = None;
+        for (p, &s) in (0u32..).zip(sources) {
+            if prev == Some(s) {
+                continue;
+            }
+            prev = Some(s);
+            if distinct % REFERRER_CHECKPOINT == 0 {
+                marks.push(p);
+            }
+            distinct += 1;
+        }
+        Self { distinct, marks }
+    }
+
+    /// Distinct referrers.
+    pub fn len(&self) -> u64 {
+        self.distinct
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.distinct == 0
+    }
+
+    /// Referrer number `i` (ascending ids), from the same `sources`.
+    pub fn get(&self, sources: &[u32], i: u64) -> Option<u32> {
+        let k = usize::try_from(i / REFERRER_CHECKPOINT).ok()?;
+        let mut p = *self.marks.get(k)? as usize;
+        let mut left = i % REFERRER_CHECKPOINT;
+        let mut cur = *sources.get(p)?;
+        while left > 0 {
+            p += 1;
+            let s = *sources.get(p)?;
+            if s != cur {
+                cur = s;
+                left -= 1;
+            }
+        }
+        Some(cur)
+    }
+}
+
+/// How `referrer` refers to `target`: every reference of it that does. For an object array, the
+/// elements are compared with the target's address (a large array has millions; resolving each
+/// would cost more).
+pub fn vias_to<'v>(
+    objects: &Objects<'v, '_>,
+    referrer: u32,
+    target: u32,
+) -> Result<Vec<Via<'v>>, QueryError> {
+    let view = objects.view;
+    let mut vias = Vec::new();
+    if view.class_of(referrer) == Some(target) {
+        vias.push(Via::Class);
+    }
+    if crate::inspect::kind_of(objects, referrer) == crate::ObjectKind::Array
+        && let Some(address) = view.address_of(target)
+    {
+        let mut buf = Vec::new();
+        if let Body::ObjectArray { .. } = objects.read(referrer, 0, &mut buf)?.body {
+            objects.for_each_element(referrer, 0, |i, a| {
+                if a == address {
+                    vias.push(Via::Element { index: i });
+                }
+                true
+            })?;
+            return Ok(vias);
+        }
+    }
+    let mut first = true;
+    for_each_outgoing(objects, referrer, |via, t| {
+        // The class reference was handled above.
+        if t == target && !(first && via == Via::Class) {
+            vias.push(via);
+        }
+        first = false;
+        true
+    })?;
+    Ok(vias)
 }
 
 /// Incoming references of `id` (needs the full stage: the inbound graph, whose referrers are
@@ -263,46 +462,26 @@ pub fn incoming<'v>(
     if id >= view.objects {
         return Err(QueryError::NoObject(id));
     }
-    let sources = full.inbound.targets_of(id);
-    // The list is ascending; a referrer holding several references appears once per edge.
-    let distinct = sources
-        .iter()
-        .zip(sources.iter().skip(1))
-        .fold(u64::from(!sources.is_empty()), |n, (a, b)| {
-            n + u64::from(a != b)
-        });
+    let sources = full.inbound_of(id);
+    let referrers = Referrers::new(sources);
     let mut references = Vec::new();
-    let mut seen = 0u64;
-    let mut taken = 0usize;
-    let mut prev = None;
-    for &s in sources {
-        if prev == Some(s) {
-            continue;
-        }
-        prev = Some(s);
-        seen += 1;
-        if seen <= offset {
-            continue;
-        }
-        if taken >= limit {
+    let end = offset.saturating_add(limit as u64).min(referrers.len());
+    for i in offset..end {
+        let Some(s) = referrers.get(sources, i) else {
             break;
-        }
-        taken += 1;
+        };
         let who = brief(objects, s, string_chars)?;
-        for_each_outgoing(objects, s, |via, t| {
-            if t == id {
-                references.push(Reference {
-                    via,
-                    object: who.clone(),
-                });
-            }
-            true
-        })?;
+        for via in vias_to(objects, s, id)? {
+            references.push(Reference {
+                via,
+                object: who.clone(),
+            });
+        }
     }
     Ok(RefPage {
         object,
         direction: "incoming",
-        total: distinct,
+        total: referrers.len(),
         offset,
         references,
     })

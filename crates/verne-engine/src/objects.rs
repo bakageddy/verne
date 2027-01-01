@@ -335,6 +335,17 @@ pub fn primitive_element(element: BasicType, data: &[u8], i: usize) -> Option<Va
         .map(|(v, _)| v)
 }
 
+/// Some elements of an array, as [`Objects::array_range`] reads them.
+#[derive(Debug, Clone, Copy)]
+pub struct ArrayRange<'b> {
+    /// `Object` for an object array.
+    pub element: BasicType,
+    /// The array's length.
+    pub length: u64,
+    /// The elements read, as in the dump (big-endian; ids of the dump's size).
+    pub data: &'b [u8],
+}
+
 /// The text of a `java.lang.String`, the one value decoding has to build.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct JavaString {
@@ -610,13 +621,17 @@ impl<'v, 'a> Objects<'v, 'a> {
     }
 
     /// Calls `f(index, element address)` for every element of object array `id` from index
-    /// `from` on, reading the record in pieces, until `f` returns `false`.
+    /// `from` on, until `f` returns `false`. A record lent from a mapped dump is walked in
+    /// place; one read into a buffer is read in pieces, the first small and each next twice as
+    /// large (up to 1 MiB), so a caller that stops after a few elements reads about as many as
+    /// it looked at.
     pub fn for_each_element(
         &self,
         id: u32,
         from: u64,
         mut f: impl FnMut(u64, u64) -> bool,
     ) -> Result<(), QueryError> {
+        const FIRST: u64 = 4 << 10;
         const PIECE: u64 = 1 << 20;
         let id_size = self.view.layout.id_size;
         let size = u64::from(BasicType::Object.size(id_size));
@@ -632,14 +647,17 @@ impl<'v, 'a> Objects<'v, 'a> {
             return Err(QueryError::Undecodable(id));
         };
         let length = u64::from(length);
-        // Lent bytes come in one piece; read ones in pieces of at most `PIECE` bytes.
-        let piece_len = match got {
-            RecordBytes::Lent(_) => u64::MAX,
-            RecordBytes::InBuffer => PIECE / size,
-        };
+        // Lent bytes come in one piece; read ones in pieces growing from `FIRST` to `PIECE`.
+        let lent = matches!(got, RecordBytes::Lent(_));
         let mut i = from;
+        let mut piece_bytes = FIRST;
         while i < length {
-            let n = (length - i).min(piece_len);
+            let n = if lent {
+                length - i
+            } else {
+                (length - i).min(piece_bytes / size).max(1)
+            };
+            piece_bytes = (piece_bytes * 2).min(PIECE);
             let at = header.header_len + i * size;
             let Some((got, _)) = self.reader.lend_record(id, at..at + n * size, &mut buf)? else {
                 break;
@@ -656,6 +674,56 @@ impl<'v, 'a> Objects<'v, 'a> {
             }
         }
         Ok(())
+    }
+
+    /// Elements `from..from + count` of array `id` (clamped to its length), read on their own
+    /// (lent from a mapped dump, else read into `buf`):
+    /// the element type (`Object` for an object array), the array's length, and the elements'
+    /// bytes as in the dump (big-endian; ids of the dump's size for an object array). `None`
+    /// when `id` is not an array with a record.
+    pub fn array_range<'b>(
+        &self,
+        id: u32,
+        from: u64,
+        count: u64,
+        buf: &'b mut Vec<u8>,
+    ) -> Result<Option<ArrayRange<'b>>, QueryError>
+    where
+        'v: 'b,
+    {
+        let id_size = self.view.layout.id_size;
+        if id >= self.view.objects {
+            return Err(QueryError::NoObject(id));
+        }
+        let Some((got, _)) = self.reader.lend_record(id, 0..MAX_HEADER, buf)? else {
+            return Ok(None);
+        };
+        let header = parse_object_header(got.bytes(buf), id_size)
+            .ok()
+            .flatten()
+            .ok_or(QueryError::Undecodable(id))?;
+        let (ty, length) = match header.kind {
+            ObjectHeaderKind::ObjectArray { length, .. } => (BasicType::Object, length),
+            ObjectHeaderKind::PrimitiveArray {
+                element_type,
+                length,
+            } => (element_type, length),
+            ObjectHeaderKind::Instance { .. } => return Ok(None),
+        };
+        let length = u64::from(length);
+        let size = u64::from(ty.size(id_size));
+        let start = from.min(length);
+        let end = start.saturating_add(count).min(length);
+        let bytes = (end - start).saturating_mul(size).min(MAX_OBJECT_READ);
+        let at = header.header_len + start * size;
+        let Some((got, _)) = self.reader.lend_record(id, at..at + bytes, buf)? else {
+            return Ok(None);
+        };
+        Ok(Some(ArrayRange {
+            element: ty,
+            length,
+            data: got.bytes(buf),
+        }))
     }
 
     /// The text of the `java.lang.String` `id` (JDK 8 `char[]`, or JDK 9+ `byte[]` with its

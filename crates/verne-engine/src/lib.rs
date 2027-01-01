@@ -105,7 +105,10 @@ pub use analyze::{
     thread_objects, threads, threshold_bytes,
 };
 pub use big_drops::{BigDrop, BigDrops, big_drops};
-pub use domtree::{DomGroup, DomOptions, DomRow, DomTree, Grouping, dominator_chain, dominators};
+pub use domtree::{
+    CHILD_CHECKPOINT, DomChildren, DomGroup, DomOptions, DomRow, DomTree, Grouping,
+    dominator_chain, dominators,
+};
 pub use gc_roots::{GcRoots, RootClassRow, RootKindRow, gc_roots, root_objects};
 pub use histogram::{
     Histogram, HistogramGrouping, HistogramOptions, HistogramRow, HistogramScope, HistogramSort,
@@ -114,8 +117,8 @@ pub use histogram::{
 pub use immediate::{DominatorClassRow, ImmediateDominators, immediate_dominators};
 pub use inspect::{
     ArrayContents, CharText, ClassDetails, Dominator, Element, FieldDecl, FieldValue,
-    InspectOptions, Inspection, ObjectBrief, ValueView, brief, inspect, kind_of, root_kinds,
-    static_value, thread_name,
+    InspectOptions, Inspection, ObjectBrief, ValueView, array_page, brief, inspect, kind_of,
+    root_kinds, static_value, thread_name,
 };
 pub use instances::{
     ClassCount, InstanceOptions, InstanceOrder, InstancePage, classes_named, instances,
@@ -123,8 +126,8 @@ pub use instances::{
 };
 pub use loaders::{ClassDefinition, DuplicateClass, LoaderRow, class_loaders, duplicate_classes};
 pub use objects::{
-    Body, DumpReader, Field, Fields, JavaString, Object, ObjectReader, Objects, QueryError,
-    RecordBytes, primitive_element,
+    ArrayRange, Body, DumpReader, Field, Fields, JavaString, Object, ObjectReader, Objects,
+    QueryError, RecordBytes, primitive_element,
 };
 pub use paths::{
     AllReferences, Excludes, FrameLookup, GcRootPath, LEAK_EXCLUDES, MatExcludes, MergedPaths,
@@ -132,7 +135,10 @@ pub use paths::{
     path_to_root,
 };
 pub use pattern::{JDK_CLASSES, Pattern};
-pub use refs::{RefPage, Reference, Via, for_each_outgoing, incoming, outgoing};
+pub use refs::{
+    REF_CHECKPOINT, REFERRER_CHECKPOINT, RefCursor, RefPage, Reference, Referrers, Via,
+    for_each_outgoing, incoming, outgoing, outgoing_page, vias_to,
+};
 pub use report::{
     Accumulation, ChainLink, ClassRetained, ClassShare, FORMAT, Frame, FrameLocals, Group, JvmName,
     KeptAlive, LinkedRun, Local, ObjectKind, ObjectRef, Options, PathStatus, Report, Rest,
