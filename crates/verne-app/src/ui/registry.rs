@@ -8,10 +8,11 @@
 
 use std::rc::Rc;
 
-use gpui_kit::component::IconName;
+use gpui_kit::assets::IconName;
 use gpui_kit::{App, Entity, Window};
 
 use crate::ui::body::{AnyBody, DumpState};
+use crate::ui::views::summaries;
 
 /// Every view the app has.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -22,6 +23,7 @@ pub(crate) enum ViewKind {
     Dominators,
     Threads,
     Instances,
+    GcRoots,
 }
 
 /// The sidebar's groups, in order.
@@ -30,16 +32,18 @@ pub(crate) enum Group {
     Summary,
     Memory,
     Threads,
+    Classes,
 }
 
 impl Group {
-    pub(crate) const ALL: [Self; 3] = [Self::Summary, Self::Memory, Self::Threads];
+    pub(crate) const ALL: [Self; 4] = [Self::Summary, Self::Memory, Self::Threads, Self::Classes];
 
     pub(crate) fn title(self) -> &'static str {
         match self {
             Self::Summary => "Summary",
             Self::Memory => "Memory",
             Self::Threads => "Threads",
+            Self::Classes => "Roots and classes",
         }
     }
 }
@@ -77,6 +81,8 @@ pub(crate) struct ViewSpec {
     pub title: &'static str,
     /// Where the sidebar lists it; `None` for views opened from a row's actions.
     pub group: Option<Group>,
+    /// From the full icon catalog (the ones not in the kit's default bundle are listed in
+    /// [`crate::ui::style::AppAssets`]).
     pub icon: IconName,
     pub needs: Stage,
     pub takes: Takes,
@@ -85,7 +91,7 @@ pub(crate) struct ViewSpec {
     pub open: Open,
 }
 
-pub(crate) static VIEWS: [ViewSpec; 6] = [
+pub(crate) static VIEWS: [ViewSpec; 7] = [
     ViewSpec {
         kind: ViewKind::Overview,
         title: "Overview",
@@ -145,6 +151,16 @@ pub(crate) static VIEWS: [ViewSpec; 6] = [
         takes: Takes::Class,
         panel: true,
         open: crate::ui::views::instances::open,
+    },
+    ViewSpec {
+        kind: ViewKind::GcRoots,
+        title: "GC roots",
+        group: Some(Group::Classes),
+        icon: IconName::Anchor,
+        needs: Stage::Graph,
+        takes: Takes::Nothing,
+        panel: true,
+        open: summaries::open_gc_roots,
     },
 ];
 

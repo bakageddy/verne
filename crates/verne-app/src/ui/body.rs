@@ -145,6 +145,9 @@ pub(crate) trait AnyTable {
     fn menu_labels(&self, row: u64, cx: &App) -> Vec<SharedString>;
     fn set_probe(&self, probe: Option<Rc<RefCell<LayoutProbe>>>, cx: &mut App);
     fn probe(&self, cx: &App) -> Option<Rc<RefCell<LayoutProbe>>>;
+    /// Expands the first expandable row of the first screen (the shots tour, the
+    /// self-check); `true` once it is expanded and the first rows are formatted.
+    fn expand_first(&self, cx: &mut App) -> bool;
 }
 
 impl<M: TableModel> AnyTable for Entity<VTable<M>> {
@@ -209,6 +212,26 @@ impl<M: TableModel> AnyTable for Entity<VTable<M>> {
 
     fn probe(&self, cx: &App) -> Option<Rc<RefCell<LayoutProbe>>> {
         self.read(cx).probe.clone()
+    }
+
+    fn expand_first(&self, cx: &mut App) -> bool {
+        let t = self.read(cx);
+        let n = t.count().min(20);
+        let first = (0..n).find_map(|r| {
+            t.model
+                .tree_info(r)
+                .filter(|i| i.expandable)
+                .map(|i| (r, i))
+        });
+        let formatted = (0..n.min(8)).all(|r| t.model.cells(r).is_some());
+        match first {
+            Some((r, i)) if !i.expanded => {
+                self.update(cx, |t, cx| t.toggle(r, cx));
+                false
+            }
+            Some((_, i)) if i.loading => false,
+            _ => formatted,
+        }
     }
 }
 

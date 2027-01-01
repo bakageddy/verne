@@ -172,7 +172,10 @@ pub(crate) const LIGHT: Spec = Spec {
 
 /// One theme's colours, ready to draw with.
 #[derive(Debug, Clone, Copy)]
-#[allow(dead_code, reason = "TEMP: the leak report and grouping views use the rest")]
+#[allow(
+    dead_code,
+    reason = "TEMP: the leak report and grouping views use the rest"
+)]
 pub(crate) struct Palette {
     pub dark: bool,
     pub canvas: Hsla,
@@ -865,5 +868,37 @@ mod tests {
         assert!(s.starts_with("/home/"));
         assert!(s.ends_with("heap.hprof"));
         assert_eq!(middle_ellipsis("short", 30), "short");
+    }
+}
+
+gpui_kit::assets::icon_assets!(
+    ExtraIcons,
+    [
+        ChartColumn,
+        TrendingDown,
+        Anchor,
+        Boxes,
+        Layers,
+        ListTree,
+        Package
+    ]
+);
+
+/// The kit's icons and the few more the sidebar uses, all compiled in (nothing is fetched).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct AppAssets;
+
+impl gpui_kit::AssetSource for AppAssets {
+    fn load(&self, path: &str) -> gpui_kit::Result<Option<std::borrow::Cow<'static, [u8]>>> {
+        match gpui_kit::assets::Assets.load(path) {
+            Ok(Some(b)) => Ok(Some(b)),
+            _ => ExtraIcons.load(path),
+        }
+    }
+
+    fn list(&self, path: &str) -> gpui_kit::Result<Vec<SharedString>> {
+        let mut l = gpui_kit::assets::Assets.list(path).unwrap_or_default();
+        l.extend(ExtraIcons.list(path)?);
+        Ok(l)
     }
 }

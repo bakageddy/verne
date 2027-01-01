@@ -39,6 +39,7 @@ mod open;
 mod out;
 mod paging;
 mod platform;
+mod records;
 mod scroll;
 mod selfcheck;
 mod sources;
@@ -109,7 +110,7 @@ fn main() {
 
     let app = gpui_kit::application();
     metrics::mark("platform_created");
-    app.with_assets(gpui_kit::assets::Assets).run(move |cx| {
+    app.with_assets(ui::style::AppAssets).run(move |cx| {
         metrics::mark("event_loop_started");
         gpui_kit::init(cx);
         metrics::mark("kit_initialized");

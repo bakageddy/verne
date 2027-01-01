@@ -1,0 +1,150 @@
+//! The views over one engine summary each: their build functions (run on the background
+//! executor) and their `open` functions for the registry.
+
+use std::rc::Rc;
+use std::sync::Arc;
+
+use gpui_kit::{App, Entity, Window};
+use verne_engine::{gc_roots, root_objects};
+use verne_index::HeapView as IndexView;
+
+use crate::adapter::Heap;
+use crate::format::group_digits;
+use crate::records::{Kids, Name, ObjCol, Rec, Records, Val};
+use crate::ui::body::{AnyBody, DumpState};
+use crate::ui::registry::Arg;
+use crate::ui::style::Kind;
+use crate::ui::views::summary::{Built, open_with};
+use crate::ui::vtable::{ColumnSpec, Target};
+
+/// The most objects a GC root row lists when expanded (the roots of one kind and class).
+pub(crate) const ROOT_OBJECTS_MAX: usize = 100_000;
+
+fn class_target(c: u32) -> Target {
+    Target {
+        object: c,
+        class: Some(c),
+    }
+}
+
+fn index(recs: &[Rec]) -> u32 {
+    u32::try_from(recs.len()).unwrap_or(u32::MAX)
+}
+
+fn sizes_columns(first: &'static str) -> Vec<ColumnSpec> {
+    vec![
+        ColumnSpec::name(first, 380.),
+        ColumnSpec::number("Objects", 110.),
+        ColumnSpec::number("Shallow bytes", 140.),
+        ColumnSpec::number("Retained bytes", 150.),
+        ColumnSpec::share("% of reachable", 150.),
+    ]
+}
+
+fn sizes(objects: u64, shallow: u64, retained: Option<u64>) -> Vec<Val> {
+    vec![
+        Val::Num(objects),
+        Val::Num(shallow),
+        Val::Maybe(retained),
+        retained.map_or(Val::Blank, Val::Share),
+    ]
+}
+
+fn run<T>(
+    heap: &Arc<Heap>,
+    f: impl FnOnce(&IndexView<'_>) -> Result<T, String>,
+) -> Result<T, String> {
+    let v = heap.session.index().map_err(|e| e.to_string())?;
+    f(&v)
+}
+
+// ---- GC roots ----
+
+pub(crate) fn open_gc_roots(
+    s: &Entity<DumpState>,
+    arg: Arg,
+    _: &mut Window,
+    cx: &mut App,
+) -> Rc<dyn AnyBody> {
+    open_with(s, arg, "Reading the GC roots", build_gc_roots, cx)
+}
+
+/// Kind, then class, then the objects (read when a class row is expanded).
+fn build_gc_roots(heap: &Arc<Heap>, _: Arg) -> Result<Built, String> {
+    let total = heap.reachable_bytes();
+    run(heap, |v| {
+        let r = gc_roots(v);
+        let mut recs = Vec::new();
+        let mut top = Vec::new();
+        for k in &r.kinds {
+            let kind_rec = index(&recs) + u32::try_from(k.classes.len()).unwrap_or(0);
+            let mut kids = Vec::with_capacity(k.classes.len());
+            for c in &k.classes {
+                kids.push(index(&recs));
+                let (kind, class) = (k.kind, c.class_id);
+                let read: crate::records::ReadObjects = Arc::new(move |h: &Heap| {
+                    h.session.index().map_or_else(
+                        |_| Vec::new(),
+                        |v| {
+                            root_objects(&v, kind).map_or_else(
+                                |_| Vec::new(),
+                                |set| {
+                                    set.iter()
+                                        .filter(|&id| v.class_of(id) == Some(class))
+                                        .take(ROOT_OBJECTS_MAX)
+                                        .collect()
+                                },
+                            )
+                        },
+                    )
+                });
+                recs.push(
+                    Rec::new(
+                        Name::Class(c.class_id),
+                        Some(Kind::Class),
+                        sizes(c.objects, c.shallow_bytes, c.retained_bytes),
+                    )
+                    .target(Some(class_target(c.class_id)))
+                    .kids(Kids::Read {
+                        count: c.objects,
+                        read,
+                    }),
+                );
+            }
+            debug_assert_eq!(kind_rec, index(&recs));
+            top.push(index(&recs));
+            recs.push(
+                Rec::new(
+                    Name::Text(k.kind.into()),
+                    Some(Kind::GcRoot),
+                    sizes(k.objects, k.shallow_bytes, k.retained_bytes),
+                )
+                .kids(Kids::Recs(kids.into())),
+            );
+        }
+        let status = format!(
+            "{} root records hold {} distinct objects in {} kinds",
+            group_digits(r.records),
+            group_digits(r.objects),
+            r.kinds.len()
+        );
+        let cols = vec![
+            ObjCol::Blank,
+            ObjCol::Shallow,
+            ObjCol::Retained,
+            ObjCol::Share,
+        ];
+        Ok(Built {
+            records: Records::new(
+                heap.clone(),
+                sizes_columns("GC root kind, class, object"),
+                cols,
+                recs,
+                top,
+                total,
+            ),
+            status,
+            default_action: None,
+        })
+    })
+}

@@ -15,6 +15,7 @@ use super::{TAB_DOMINATORS, TAB_HISTOGRAM, TAB_LEAKS, TAB_OVERVIEW, TAB_THREADS}
 use crate::out;
 use crate::platform::Scripted;
 use crate::ui::main_view::MainView;
+use crate::ui::registry::{Arg, Takes, VIEWS, ViewKind, spec};
 
 use crate::ui::object_panel::PanelTab;
 use crate::ui::shell::{Screen, Shell};
@@ -35,8 +36,8 @@ pub(super) fn listen() {
         });
 }
 
-/// The stops, in order.
-const STOPS: [&str; 16] = [
+/// The fixed stops, in order; the registry's other views follow "leak-report".
+const STOPS: [&str; 18] = [
     "start",
     "indexing",
     "graph-stage-histogram",
@@ -52,8 +53,57 @@ const STOPS: [&str; 16] = [
     "panel-fields",
     "threads",
     "leak-report",
+    "wide-histogram",
+    "wide-dominator-tree",
     "error-unreadable",
 ];
+
+/// The wide window size of the "wide-" stops (the usual one is 1280 x 820).
+const WIDE: (f32, f32) = (1560., 960.);
+
+/// The views the fixed stops show; every other view of the registry gets a stop of its own.
+const SHOWN: [ViewKind; 6] = [
+    ViewKind::Overview,
+    ViewKind::Histogram,
+    ViewKind::Dominators,
+    ViewKind::Instances,
+    ViewKind::Threads,
+    ViewKind::LeakReport,
+];
+
+/// A stop of the tour: a fixed one, or a registry view opened (for the histogram's largest
+/// class when it takes an argument) with its first row expanded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stop {
+    Fixed(&'static str),
+    View(ViewKind),
+}
+
+/// Every stop, in order.
+fn stops() -> Vec<Stop> {
+    let mut v = Vec::with_capacity(STOPS.len() + VIEWS.len());
+    for s in STOPS {
+        v.push(Stop::Fixed(s));
+        if s == "leak-report" {
+            v.extend(
+                VIEWS
+                    .iter()
+                    .filter(|x| !SHOWN.contains(&x.kind))
+                    .map(|x| Stop::View(x.kind)),
+            );
+        }
+    }
+    v
+}
+
+impl Stop {
+    fn name(self) -> String {
+        match self {
+            Self::Fixed(s) => s.to_owned(),
+            Self::View(k) => spec(k).title.to_ascii_lowercase().replace(' ', "-"),
+        }
+    }
+}
 
 /// Frames a stop is drawn before it is captured (rows formatted in the background land).
 const SETTLE_FRAMES: u64 = 6;
@@ -89,23 +139,32 @@ impl SelfCheck {
     /// One frame of the tour.
     #[allow(clippy::too_many_lines)] // one arm per stop
     pub(super) fn tour(&mut self, shell: &mut Shell, window: &mut Window, cx: &mut Context<Shell>) {
-        let Some(&name) = STOPS.get(self.tour.stop) else {
+        let all = stops();
+        let Some(&stop) = all.get(self.tour.stop) else {
             self.check(
                 "shots_taken",
-                self.tour.printed == 2 * STOPS.len(),
+                self.tour.printed == 2 * all.len(),
                 format!("{}", self.tour.printed),
             );
             self.next(Phase::Done);
             return;
         };
+        let name = stop.name();
+        let name = name.as_str();
         let main = main_view(shell);
         if !self.tour.entered {
             self.tour.entered = true;
             self.tour.since = self.n;
-            Self::enter(name, shell, main.as_ref(), window, cx);
+            match stop {
+                Stop::Fixed(n) => Self::enter(n, shell, main.as_ref(), window, cx),
+                Stop::View(k) => Self::enter_view(k, main.as_ref(), window, cx),
+            }
             return;
         }
-        let ready = Self::ready(name, shell, main.as_ref(), cx);
+        let ready = match stop {
+            Stop::Fixed(n) => Self::ready(n, shell, main.as_ref(), cx),
+            Stop::View(k) => Self::view_ready(k, main.as_ref(), cx),
+        };
         let frames = self.n.saturating_sub(self.tour.since);
         match self.tour.sub {
             0 => {
@@ -220,7 +279,9 @@ impl SelfCheck {
                 }
             }
             "graph-stage-histogram" | "histogram" => tab(main, TAB_HISTOGRAM, window, cx),
-            "graph-stage-dominator-tree-waiting" => tab(main, TAB_DOMINATORS, window, cx),
+            "graph-stage-dominator-tree-waiting" | "wide-dominator-tree" => {
+                tab(main, TAB_DOMINATORS, window, cx);
+            }
             "overview" => tab(main, TAB_OVERVIEW, window, cx),
             "dominator-tree" => {
                 tab(main, TAB_DOMINATORS, window, cx);
@@ -254,7 +315,12 @@ impl SelfCheck {
             "panel-fields" => panel(main, PanelTab::Fields, cx),
             "threads" => tab(main, TAB_THREADS, window, cx),
             "leak-report" => tab(main, TAB_LEAKS, window, cx),
+            "wide-histogram" => {
+                window.resize(gpui_kit::size(gpui_kit::px(WIDE.0), gpui_kit::px(WIDE.1)));
+                tab(main, TAB_HISTOGRAM, window, cx);
+            }
             "error-unreadable" => {
+                window.resize(gpui_kit::size(gpui_kit::px(1280.), gpui_kit::px(820.)));
                 let copy = super::scratch_dir("shots-copy").map(|d| d.join("header-only.hprof"));
                 if let (Some(d), Some(c)) = (dump, copy) {
                     let ok = std::fs::read(&d)
@@ -267,6 +333,41 @@ impl SelfCheck {
             }
             _ => {}
         }
+    }
+
+    fn enter_view(
+        kind: ViewKind,
+        main: Option<&gpui_kit::Entity<MainView>>,
+        window: &mut Window,
+        cx: &mut Context<Shell>,
+    ) {
+        let Some(m) = main else { return };
+        let arg = if spec(kind).takes == Takes::Nothing {
+            Arg::None
+        } else {
+            m.read(cx)
+                .hist_table(cx)
+                .and_then(|h| h.read(cx).model.source().class_at(0))
+                .map_or(Arg::None, Arg::Class)
+        };
+        m.update(cx, |v, cx| v.open_view(kind, arg, window, cx));
+    }
+
+    /// The view is there with its first rows; the first expandable row is expanded once.
+    fn view_ready(
+        kind: ViewKind,
+        main: Option<&gpui_kit::Entity<MainView>>,
+        cx: &mut Context<Shell>,
+    ) -> bool {
+        let Some(m) = main else { return false };
+        let mv = m.read(cx);
+        if mv.active_kind() != Some(kind) || mv.active_waiting(cx) {
+            return false;
+        }
+        let Some(t) = mv.active_table(cx) else {
+            return true;
+        };
+        t.expand_first(cx)
     }
 
     fn ready(
@@ -283,8 +384,8 @@ impl SelfCheck {
             "graph-stage-histogram" | "graph-stage-dominator-tree-waiting" => {
                 mv.is_some_and(|m| m.queries_pending(cx) == 0)
             }
-            "overview" | "histogram" => full,
-            "dominator-tree" => {
+            "overview" | "histogram" | "wide-histogram" => full,
+            "dominator-tree" | "wide-dominator-tree" => {
                 full && mv
                     .and_then(|m| m.dom_table(cx))
                     .is_some_and(|d| d.read(cx).model.pending == 0)

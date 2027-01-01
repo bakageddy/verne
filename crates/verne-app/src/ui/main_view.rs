@@ -202,6 +202,8 @@ pub(crate) struct MainView {
     menu: Option<(Entity<PopupMenu>, Point<Pixels>, Subscription)>,
     /// The theme picked in the menu; `None` follows the system.
     pub theme_choice: Option<ThemeMode>,
+    /// The tab strip's scroll (the active tab is scrolled into view).
+    tab_scroll: gpui_kit::ScrollHandle,
     _subs: Vec<Subscription>,
 }
 
@@ -273,6 +275,7 @@ impl MainView {
             theme_button: Rc::default(),
             menu: None,
             theme_choice: None,
+            tab_scroll: gpui_kit::ScrollHandle::new(),
             _subs: subs,
         };
         this.open_view(ViewKind::Overview, Arg::None, window, cx);
@@ -488,6 +491,7 @@ impl MainView {
         };
         self.note = SharedString::default();
         self.active = Some(i);
+        self.tab_scroll.scroll_to_item(i);
         if let Some(s) = registry::sidebar().position(|s| s.kind == kind) {
             self.sidebar_sel = s;
         }
@@ -1337,11 +1341,11 @@ impl MainView {
                     d.hover(|s| s.bg(p.hover).text_color(p.text))
                 })
                 .when(kb, |d| d.border_1().border_color(p.accent))
-                .child(
-                    Icon::new(s.icon.clone())
-                        .size(px(16.))
-                        .text_color(if is_active { p.accent } else { p.text_muted }),
-                )
+                .child(Icon::from(s.icon).size(px(16.)).text_color(if is_active {
+                    p.accent
+                } else {
+                    p.text_muted
+                }))
                 .when(open, |d| {
                     d.child(div().flex_1().whitespace_nowrap().child(title))
                         .when(waits, |d| {
@@ -1380,6 +1384,8 @@ impl MainView {
             h_flex()
                 .id(("tab", t.id))
                 .h_full()
+                .flex_shrink(1.)
+                .min_w(px(120.))
                 .max_w(px(260.))
                 .px(px(sp::M))
                 .gap(px(sp::S + 2.))
@@ -1405,10 +1411,10 @@ impl MainView {
                     )
                 })
                 .child(
-                    Icon::new(if busy {
-                        IconName::LoaderCircle
+                    Icon::from(if busy {
+                        IconName::LoaderCircle.into()
                     } else {
-                        spec.icon.clone()
+                        spec.icon
                     })
                     .size(px(14.))
                     .text_color(if busy || active {
@@ -1419,6 +1425,7 @@ impl MainView {
                 )
                 .child(
                     div()
+                        .flex_1()
                         .min_w_0()
                         .overflow_hidden()
                         .text_ellipsis()
@@ -1458,6 +1465,7 @@ impl MainView {
             .flex_shrink_0()
             .w_full()
             .overflow_x_scroll()
+            .track_scroll(&self.tab_scroll)
             .bg(p.surface)
             .border_b_1()
             .border_color(p.border)
