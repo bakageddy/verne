@@ -336,6 +336,7 @@ struct P1Visitor {
     inst_order: Vec<u64>,
     prev_array_class: Option<u64>,
     arrays: IdSet,
+    array_order: Vec<u64>,
 }
 
 impl P1Visitor {
@@ -349,6 +350,7 @@ impl P1Visitor {
             inst_order: Vec::new(),
             prev_array_class: None,
             arrays: IdSet::default(),
+            array_order: Vec::new(),
         }
     }
 
@@ -363,6 +365,7 @@ impl P1Visitor {
         self.inst.clear();
         self.inst_order.clear();
         self.arrays.clear();
+        self.array_order.clear();
     }
 
     #[inline]
@@ -402,9 +405,9 @@ impl P1Visitor {
 
     fn finish(&mut self) -> UnitResult {
         self.r.instance_classes = std::mem::take(&mut self.inst_order);
-        let mut arrays: Vec<u64> = self.arrays.iter().copied().collect();
-        arrays.sort_unstable();
-        self.r.array_classes = arrays;
+        // First-seen order, as documented: sorting here would make the merged order, and so
+        // the placeholder classes' indices and names, depend on where the units are cut.
+        self.r.array_classes = std::mem::take(&mut self.array_order);
         self.r.duplicates = self.frag.duplicates;
         self.frag.duplicates = 0;
         std::mem::take(&mut self.r)
@@ -502,7 +505,9 @@ impl Visitor for P1Visitor {
             self.r.compressed.object_array(array_id, length);
         }
         if self.prev_array_class != Some(class_id) {
-            self.arrays.insert(class_id);
+            if self.arrays.insert(class_id) {
+                self.array_order.push(class_id);
+            }
             self.prev_array_class = Some(class_id);
         }
         Ok(())

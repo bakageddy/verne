@@ -1979,3 +1979,40 @@ fn instance_class_id_of_all_ones_is_recorded() {
     let class = fe.index.class_index(u64::MAX).unwrap();
     assert_eq!(edges(&fe, id_of(&fe, 0x4_0000)), [class]);
 }
+
+#[test]
+fn array_placeholders_do_not_depend_on_unit_cuts() {
+    // Found by fuzzing: pass 1 sorted each unit's object array class ids before merging the
+    // units in order, so the order of the `unknown-class-N[]` placeholders (their class
+    // indices and names) depended on where the units were cut.
+    let mut b = HprofBuilder::new(IdSize::U4);
+    b.begin_segment();
+    plain_class(&mut b, C_OBJECT, 0);
+    b.object_array(0x4_0000, 0, 0x9_0000, &[]);
+    b.object_array(0x4_0040, 0, 0x8_0000, &[]);
+    b.object_array(0x4_0080, 0, 0x9_0000, &[0x4_0000]);
+    b.simple_root(GcRootKind::JniGlobal, 0x4_0080);
+    let data = b.finish();
+    let mut seen = Vec::new();
+    for (split_above, unit_target) in [(DEFAULT_SPLIT_ABOVE, DEFAULT_UNIT_TARGET), (16, 1)] {
+        let fe = build(
+            data.clone(),
+            &FrontOptions {
+                threads: 1,
+                split_above,
+                unit_target,
+                ..FrontOptions::default()
+            },
+        );
+        let order: Vec<u64> = fe
+            .classes
+            .classes
+            .iter()
+            .filter(|c| c.is_array && c.placeholder)
+            .map(|c| c.address)
+            .collect();
+        assert_eq!(order, [0x9_0000, 0x8_0000], "units of {unit_target}");
+        seen.push(fe);
+    }
+    assert_same_graph(&seen[0], &seen[1]);
+}
