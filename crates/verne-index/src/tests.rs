@@ -547,7 +547,7 @@ fn graph_dump(id: IdSize) -> Vec<u8> {
     b.finish()
 }
 
-fn build(data: Vec<u8>, opts: &FrontOptions) -> FrontEnd {
+fn build(data: Vec<u8>, opts: &FrontOptions) -> FrontEnd<'static> {
     let src = MemorySource::new(data);
     let s = scan(&src).unwrap();
     build_raw_graph(&src, &s, opts).unwrap()
@@ -560,25 +560,25 @@ fn opts(threads: usize) -> FrontOptions {
     }
 }
 
-fn id_of(fe: &FrontEnd, addr: u64) -> u32 {
+fn id_of(fe: &FrontEnd<'_>, addr: u64) -> u32 {
     fe.index
         .raw_id(addr)
         .unwrap_or_else(|| panic!("no object at {addr:#x}"))
 }
 
-fn class_named(fe: &FrontEnd, name: &str) -> u32 {
+fn class_named(fe: &FrontEnd<'_>, name: &str) -> u32 {
     let found: Vec<u32> = fe.classes.by_name(name).collect();
     assert_eq!(found.len(), 1, "{name}: {found:?}");
     found[0]
 }
 
-fn edges(fe: &FrontEnd, id: u32) -> Vec<u32> {
+fn edges(fe: &FrontEnd<'_>, id: u32) -> Vec<u32> {
     fe.graph.outbound_slow(id).to_vec()
 }
 
 /// The histogram agrees with the graph: every object counted once under its first edge (its
 /// class), with its shallow size.
-fn check_histogram(fe: &FrontEnd) {
+fn check_histogram(fe: &FrontEnd<'_>) {
     let g = &fe.graph;
     let n = fe.classes.len();
     let (mut count, mut bytes) = (vec![0u64; n], vec![0u64; n]);
@@ -599,7 +599,7 @@ fn check_histogram(fe: &FrontEnd) {
     assert_eq!(g.histogram.total_instances(), g.node_count());
 }
 
-fn assert_same_graph(a: &FrontEnd, b: &FrontEnd) {
+fn assert_same_graph(a: &FrontEnd<'_>, b: &FrontEnd<'_>) {
     check_histogram(a);
     check_histogram(b);
     assert_eq!(a.graph.histogram, b.graph.histogram);
@@ -1596,7 +1596,7 @@ fn walker_matches_parser() {
 // ---------------------------------------------------------------------------------------------
 // The full pipeline.
 
-fn index_of(data: &[u8], threads: usize) -> (FrontEnd, HeapIndex) {
+fn index_of(data: &[u8], threads: usize) -> (FrontEnd<'static>, HeapIndex) {
     let src = MemorySource::new(data.to_vec());
     let s = scan(&src).unwrap();
     let fe = build_raw_graph(&src, &s, &opts(threads)).unwrap();
@@ -1613,8 +1613,8 @@ fn index_of(data: &[u8], threads: usize) -> (FrontEnd, HeapIndex) {
 
 /// Checks every array of `hi` against the raw graph of `fe` with the naive dominator
 /// definition.
-#[allow(clippy::many_single_char_names)]
-fn check_index(fe: &FrontEnd, hi: &HeapIndex) {
+#[allow(clippy::many_single_char_names, clippy::too_many_lines)]
+fn check_index(fe: &FrontEnd<'_>, hi: &HeapIndex) {
     use verne_graph::reference::idom_naive;
     use verne_graph::{Csr, NONE, Offsets, VIRTUAL_ROOT};
 
@@ -1716,6 +1716,28 @@ fn check_index(fe: &FrontEnd, hi: &HeapIndex) {
         .sum();
     assert_eq!(top, reachable);
     assert_eq!(hi.roots.entries, fe.roots.entries);
+
+    // Per-class summaries: reachable histogram, and retained size of the instances that no
+    // instance of the same class dominates.
+    let classes = hi.classes.len();
+    let mut want_hist = vec![[0u64; 2]; classes];
+    let mut want_ret = vec![0u64; classes];
+    for &w in &reached {
+        let c = g.outbound_slow(w)[0];
+        want_hist[c as usize][0] += 1;
+        want_hist[c as usize][1] += g.shallow_of(w).unwrap();
+        let mut d = idom[w as usize].unwrap();
+        let mut covered = false;
+        while d != NONE {
+            covered |= g.outbound_slow(d)[0] == c;
+            d = idom[d as usize].unwrap();
+        }
+        if !covered {
+            want_ret[c as usize] += ret[w as usize];
+        }
+    }
+    assert_eq!(hi.reachable_histogram, want_hist);
+    assert_eq!(hi.class_retained, want_ret);
 }
 
 fn assert_same_index(a: &HeapIndex, b: &HeapIndex) {

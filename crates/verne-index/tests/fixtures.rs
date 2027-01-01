@@ -50,7 +50,7 @@ fn fixture_dir() -> PathBuf {
 
 /// What the test needs beyond the graph, from a walk of the dump with the parser.
 struct Fixture {
-    fe: FrontEnd,
+    fe: FrontEnd<'static>,
     scan: Scan,
     offsets: Vec<u64>,
     /// Class index of every non-class object, from its first edge.

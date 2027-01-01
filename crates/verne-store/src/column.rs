@@ -123,6 +123,16 @@ impl Default for Outputs<'_> {
     }
 }
 
+impl Outputs<'static> {
+    /// Every array in RAM, nothing written anywhere (as a constant).
+    pub const RAM: Self = Self {
+        #[cfg(not(target_family = "wasm"))]
+        writer: None,
+        policy: None,
+        _w: PhantomData,
+    };
+}
+
 impl<'w> Outputs<'w> {
     /// Every array in RAM, nothing written anywhere.
     pub fn ram() -> Self {

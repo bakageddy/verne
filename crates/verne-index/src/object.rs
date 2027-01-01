@@ -12,12 +12,13 @@ use verne_store::DumpSource;
 use crate::error::IndexError;
 use crate::index::HeapIndex;
 use crate::scan::Scan;
+use crate::view::HeapView;
 
-/// Largest sub-record [`HeapIndex::read_object`] returns (bigger ones give `None`).
+/// Largest sub-record [`HeapView::read_object`] returns (bigger ones give `None`).
 pub const MAX_OBJECT_READ: u64 = 1 << 20;
 /// Bytes read at a time while walking a unit.
 const WALK_WINDOW: u64 = 1 << 20;
-/// Longest string [`HeapIndex::string_value`] decodes, in characters.
+/// Longest string [`HeapView::string_value`] decodes, in characters.
 pub const MAX_STRING_CHARS: usize = 1024;
 
 /// The walk position inside a unit, with a window of bytes read ahead.
@@ -62,7 +63,7 @@ fn is_object(tag: u8) -> bool {
     )
 }
 
-impl HeapIndex {
+impl HeapView<'_> {
     /// File offset and length of the sub-record of raw id `raw` (an instance or array; `None`
     /// for class objects and the synthetic system class loader).
     pub fn locate_object<S: DumpSource + ?Sized>(
@@ -76,7 +77,7 @@ impl HeapIndex {
         }
         let mut ordinal = u64::from(raw - index.class_count());
         let mut unit = None;
-        for (u, &count) in self.units.iter().zip(&self.unit_objects) {
+        for (u, &count) in self.units.iter().zip(self.unit_objects) {
             if ordinal < u64::from(count) {
                 unit = Some(*u);
                 break;
@@ -142,7 +143,6 @@ impl HeapIndex {
     pub fn instance_field<S: DumpSource + ?Sized>(
         &self,
         src: &S,
-        scan: &Scan,
         address: u64,
         declared_in: Option<&str>,
         field: &str,
@@ -170,7 +170,7 @@ impl HeapIndex {
             };
             let here = declared_in.is_none_or(|n| n == c.name);
             for fd in &c.fields {
-                if here && scan.strings.get(fd.name_id) == Some(field.as_bytes()) {
+                if here && self.strings.get(fd.name_id) == Some(field.as_bytes()) {
                     let data = inst.field_bytes.get(offset..).unwrap_or_default();
                     return Ok(Value::decode(fd.ty, data, id_size).ok().map(|(v, _)| v));
                 }
@@ -191,18 +191,16 @@ impl HeapIndex {
     pub fn string_value<S: DumpSource + ?Sized>(
         &self,
         src: &S,
-        scan: &Scan,
         address: u64,
         buf: &mut Vec<u8>,
     ) -> Result<Option<String>, IndexError> {
         let string = Some("java.lang.String");
-        let Some(Value::Object(array)) =
-            self.instance_field(src, scan, address, string, "value", buf)?
+        let Some(Value::Object(array)) = self.instance_field(src, address, string, "value", buf)?
         else {
             return Ok(None);
         };
         let utf16 = matches!(
-            self.instance_field(src, scan, address, string, "coder", buf)?,
+            self.instance_field(src, address, string, "coder", buf)?,
             Some(Value::Byte(1))
         );
         let Some(raw) = self.address_index.raw_id(array) else {
@@ -237,14 +235,73 @@ impl HeapIndex {
     pub fn thread_name<S: DumpSource + ?Sized>(
         &self,
         src: &S,
+        address: u64,
+        buf: &mut Vec<u8>,
+    ) -> Result<Option<String>, IndexError> {
+        match self.instance_field(src, address, Some("java.lang.Thread"), "name", buf)? {
+            Some(Value::Object(addr)) if addr != 0 => self.string_value(src, addr, buf),
+            _ => Ok(None),
+        }
+    }
+}
+
+/// The same reads on an in-memory index, with the string table of its scan.
+impl HeapIndex {
+    /// See [`HeapView::locate_object`].
+    pub fn locate_object<S: DumpSource + ?Sized>(
+        &self,
+        src: &S,
+        scan: &Scan,
+        raw: u32,
+    ) -> Result<Option<(u64, u64)>, IndexError> {
+        self.view(&scan.strings)?.locate_object(src, raw)
+    }
+
+    /// See [`HeapView::read_object`].
+    pub fn read_object<S: DumpSource + ?Sized>(
+        &self,
+        src: &S,
+        scan: &Scan,
+        raw: u32,
+        buf: &mut Vec<u8>,
+    ) -> Result<bool, IndexError> {
+        self.view(&scan.strings)?.read_object(src, raw, buf)
+    }
+
+    /// See [`HeapView::instance_field`].
+    pub fn instance_field<S: DumpSource + ?Sized>(
+        &self,
+        src: &S,
+        scan: &Scan,
+        address: u64,
+        declared_in: Option<&str>,
+        field: &str,
+        buf: &mut Vec<u8>,
+    ) -> Result<Option<Value>, IndexError> {
+        self.view(&scan.strings)?
+            .instance_field(src, address, declared_in, field, buf)
+    }
+
+    /// See [`HeapView::string_value`].
+    pub fn string_value<S: DumpSource + ?Sized>(
+        &self,
+        src: &S,
         scan: &Scan,
         address: u64,
         buf: &mut Vec<u8>,
     ) -> Result<Option<String>, IndexError> {
-        match self.instance_field(src, scan, address, Some("java.lang.Thread"), "name", buf)? {
-            Some(Value::Object(addr)) if addr != 0 => self.string_value(src, scan, addr, buf),
-            _ => Ok(None),
-        }
+        self.view(&scan.strings)?.string_value(src, address, buf)
+    }
+
+    /// See [`HeapView::thread_name`].
+    pub fn thread_name<S: DumpSource + ?Sized>(
+        &self,
+        src: &S,
+        scan: &Scan,
+        address: u64,
+        buf: &mut Vec<u8>,
+    ) -> Result<Option<String>, IndexError> {
+        self.view(&scan.strings)?.thread_name(src, address, buf)
     }
 }
 

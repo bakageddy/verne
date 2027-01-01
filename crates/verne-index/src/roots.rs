@@ -162,6 +162,12 @@ impl Roots {
         out
     }
 
+    /// The objects of the GC roots, in root order: what the kernels take as roots.
+    pub fn object_ids(&self) -> Vec<u32> {
+        // One u32 per root record (thousands, not millions): the kernels take a plain slice.
+        self.entries.iter().map(|r| r.object).collect()
+    }
+
     /// Distinct objects the thread-scoped roots of thread object `thread` hold.
     pub fn locals_of(&self, thread: u32) -> &[u32] {
         let Ok(i) = self.thread_ids.binary_search(&thread) else {

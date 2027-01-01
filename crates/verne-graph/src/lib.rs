@@ -55,7 +55,10 @@ pub use renumber::{
     final_ids_from_children, map_dominators, map_nodes, map_nodes_and_dominators, node_columns,
     permute_sizes, permute_u32, permute_u64, renumber,
 };
-pub use retained::{retained_sizes, retained_sizes_accumulate, retained_sizes_prepare};
+pub use retained::{
+    group_retained, group_retained_in_tasks, retained_sizes, retained_sizes_accumulate,
+    retained_sizes_prepare,
+};
 pub use transpose::{predecessors, transpose, transpose_from};
 
 /// Sentinel for "unreached", "no parent" and "no dominator".
@@ -89,6 +92,9 @@ pub enum GraphError {
     /// The graph has `u32::MAX` nodes or more, so preorder numbers would collide with [`NONE`].
     #[error("graph has {nodes} nodes; at most {} are supported", u32::MAX - 1)]
     TooManyNodes { nodes: u64 },
+    /// An output array could not be allocated (an index file could not be created).
+    #[error("cannot allocate output {what}: {reason}")]
+    Output { what: &'static str, reason: String },
     /// The worker thread pool could not be started ([`with_threads`]).
     #[error("cannot start the worker threads: {0}")]
     ThreadPool(String),

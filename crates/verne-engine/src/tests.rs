@@ -132,6 +132,8 @@ impl Heap {
                 &roots,
                 Backing::Heap,
                 Tuning::default(),
+                &verne_store::Outputs::ram(),
+                &verne_graph::dominance::OutputNames::default(),
                 &mut |_| {},
             )
             .unwrap()
@@ -161,7 +163,7 @@ struct Built {
     heap: Heap,
     offsets: Offsets,
     targets: Vec<u32>,
-    dom: Dominance,
+    dom: Dominance<'static>,
     reachable_bytes: u64,
     unreachable: (u64, u64),
 }

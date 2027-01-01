@@ -499,7 +499,12 @@ fn transpose_matches_naive() {
 // ---------------------------------------------------------------------------------------------
 // Node-id results (`dominance`): the same answers as the renumbering pipeline, kept by node.
 
-fn dominance_of(degree: &[u32], targets: &[u32], shallow: &[u32], roots: &[u32]) -> Dominance {
+fn dominance_of(
+    degree: &[u32],
+    targets: &[u32],
+    shallow: &[u32],
+    roots: &[u32],
+) -> Dominance<'static> {
     let off = Offsets::from_degrees(degree).unwrap();
     let graph = Csr::new(off.view(), targets).unwrap();
     let mut stages = Vec::new();
@@ -509,6 +514,8 @@ fn dominance_of(degree: &[u32], targets: &[u32], shallow: &[u32], roots: &[u32])
         roots,
         Backing::HugePages,
         Tuning::default(),
+        &verne_store::Outputs::ram(),
+        &crate::dominance::OutputNames::default(),
         &mut |s| stages.push(s),
     )
     .unwrap();
@@ -518,7 +525,7 @@ fn dominance_of(degree: &[u32], targets: &[u32], shallow: &[u32], roots: &[u32])
 
 /// `d` agrees with the renumbering pipeline's `out` on every node, and its inbound graph is
 /// the transpose of the edges from reached sources.
-fn check_dominance(degree: &[u32], targets: &[u32], out: &Output, d: &Dominance) {
+fn check_dominance(degree: &[u32], targets: &[u32], out: &Output, d: &Dominance<'_>) {
     let n = degree.len();
     assert_eq!(d.dfs, out.dfs);
     assert_eq!(*d.dom_pos, *out.node_to_final);
@@ -589,5 +596,56 @@ fn dominance_matches_on_synthetic_graphs_for_any_thread_count() {
             .unwrap();
         let d = pool.install(|| dominance_of(&degree, &targets, &shallow, &roots));
         check_dominance(&degree, &targets, &out, &d);
+    }
+}
+
+#[test]
+fn group_retained_counts_outermost_instances_at_any_task_size() {
+    let mut rng = Rng(0x60A1_5EED);
+    for case in 0..300 {
+        let n = 1 + rng.below(if case % 10 == 0 { 80 } else { 20 });
+        let mut adj: Vec<Vec<u32>> = vec![Vec::new(); n as usize];
+        for u in 0..n {
+            for _ in 0..rng.below(4) {
+                adj[u as usize].push(rng.below(n));
+            }
+        }
+        let roots: Vec<u32> = (0..=rng.below(3.min(n))).map(|_| rng.below(n)).collect();
+        let shallow: Vec<u32> = (0..n).map(|i| 8 + i % 5).collect();
+        let degree: Vec<u32> = adj.iter().map(|l| l.len() as u32).collect();
+        let flat: Vec<u32> = adj.iter().flatten().copied().collect();
+        let d = dominance_of(&degree, &flat, &shallow, &roots);
+        let groups = 1 + rng.below(4) as usize;
+        let group = |v: u32| v % groups as u32;
+        // Naive: a reached node counts unless a strict dominator is in its group.
+        let mut want = vec![0u64; groups];
+        for v in 0..n {
+            if d.dom_pos[v as usize] == NONE {
+                continue;
+            }
+            let mut u = d.idom[v as usize];
+            let mut covered = false;
+            while u != VIRTUAL_ROOT {
+                covered |= group(u) == group(v);
+                u = d.idom[u as usize];
+            }
+            if !covered {
+                want[group(v) as usize] += d.retained[v as usize];
+            }
+        }
+        for task in [1usize, 2, 3, 7, 1 << 20] {
+            let got = crate::group_retained_in_tasks(
+                task,
+                &d.dom_order,
+                &d.dom_pos,
+                &d.idom,
+                &d.subtree,
+                &d.retained,
+                groups,
+                group,
+            )
+            .unwrap();
+            assert_eq!(got, want, "case {case}, task {task}");
+        }
     }
 }

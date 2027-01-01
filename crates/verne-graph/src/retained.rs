@@ -80,3 +80,102 @@ pub fn retained_sizes_accumulate(
     crate::trace::mark("accumulate");
     Ok(())
 }
+
+/// Positions of dominator-tree preorder handled by one task of [`group_retained`].
+const GROUP_TASK: usize = 1 << 20;
+
+/// Retained size of each group of nodes (a class's instances, say): the sum of the retained
+/// sizes of the group's nodes that no other node of the same group dominates, which is the
+/// size of everything the group keeps alive together.
+///
+/// Inputs are node-id columns as [`dominance`](crate::dominance::dominance) gives them:
+/// `dom_order` (position → node, reached nodes only), `dom_pos`, `idom`
+/// ([`VIRTUAL_ROOT`](crate::VIRTUAL_ROOT) at the top), `subtree` and `retained`; `group(v)` is
+/// the group of node `v`, below `groups` (others are skipped).
+///
+/// One pass over the preorder: a node is counted unless an earlier node of its group covers
+/// its position (`pos < cover[group]`, the end of that node's subtree). Subtrees nest, so the
+/// outermost covering node is the one that matters. The preorder is split into parallel
+/// tasks; each starts by walking the dominator chain of its first node, which sets `cover`
+/// from the ancestors before it. Same result on any number of threads.
+#[allow(clippy::cast_possible_truncation)]
+pub fn group_retained<G>(
+    dom_order: &[u32],
+    dom_pos: &[u32],
+    idom: &[u32],
+    subtree: &[u32],
+    retained: &[u64],
+    groups: usize,
+    group: G,
+) -> Result<Vec<u64>, GraphError>
+where
+    G: Fn(u32) -> u32 + Sync + Send,
+{
+    group_retained_in_tasks(
+        GROUP_TASK, dom_order, dom_pos, idom, subtree, retained, groups, group,
+    )
+}
+
+/// [`group_retained`] with tasks of `task` positions (for tests of the task boundaries).
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments, clippy::cast_possible_truncation)]
+pub fn group_retained_in_tasks<G>(
+    task: usize,
+    dom_order: &[u32],
+    dom_pos: &[u32],
+    idom: &[u32],
+    subtree: &[u32],
+    retained: &[u64],
+    groups: usize,
+    group: G,
+) -> Result<Vec<u64>, GraphError>
+where
+    G: Fn(u32) -> u32 + Sync + Send,
+{
+    let task = task.max(1);
+    let n = idom.len() as u64;
+    check_len("dom_pos", n, dom_pos.len())?;
+    check_len("subtree", n, subtree.len())?;
+    check_len("retained", n, retained.len())?;
+    let get = |a: &[u32], v: u32| a.get(v as usize).copied().unwrap_or(crate::NONE);
+    let tasks = dom_order.len().div_ceil(task);
+    let parts = par::map_tasks(tasks, |t| {
+        let lo = t * task;
+        let hi = (lo + task).min(dom_order.len());
+        let mut cover = vec![0u32; groups];
+        let mut sum = vec![0u64; groups];
+        // Ancestors of the first node, innermost first; the outermost of a group ends last.
+        if let Some(&first) = dom_order.get(lo) {
+            let mut u = get(idom, first);
+            let mut guard = dom_order.len();
+            while u != crate::VIRTUAL_ROOT && u != crate::NONE && guard > 0 {
+                let g = group(u) as usize;
+                let end = get(dom_pos, u).saturating_add(get(subtree, u));
+                if let Some(c) = cover.get_mut(g) {
+                    *c = (*c).max(end);
+                }
+                u = get(idom, u);
+                guard -= 1;
+            }
+        }
+        for (p, &v) in (lo as u32..).zip(dom_order.get(lo..hi).unwrap_or_default()) {
+            let g = group(v) as usize;
+            let Some(c) = cover.get_mut(g) else { continue };
+            if p < *c {
+                continue;
+            }
+            *c = p.saturating_add(get(subtree, v));
+            if let Some(s) = sum.get_mut(g) {
+                *s += retained.get(v as usize).copied().unwrap_or(0);
+            }
+        }
+        sum
+    });
+    let mut total = vec![0u64; groups];
+    for part in parts {
+        for (t, s) in total.iter_mut().zip(part) {
+            *t += s;
+        }
+    }
+    Ok(total)
+}

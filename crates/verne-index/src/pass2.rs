@@ -62,7 +62,7 @@ use std::collections::BTreeMap;
 use std::sync::{Condvar, Mutex, PoisonError};
 
 use verne_hprof::{BasicType, IdSize, IdSlice};
-use verne_store::{Borrowed, DumpSource, HugePageArray, Owned, Storage};
+use verne_store::{Backing, Borrowed, Column, DumpSource, HugePageArray, Outputs, Owned, Storage};
 
 use crate::address::AddressIndex;
 use crate::classes::ClassTable;
@@ -145,11 +145,11 @@ impl Pass2Stats {
 /// first-touch page faults about 500-fold; `targets` is allocated for an upper bound of the edge
 /// count and only its used prefix is exposed (untouched pages are never resident).
 #[derive(Debug)]
-pub struct RawGraph {
+pub struct RawGraph<'o> {
     degree: HugePageArray<u32>,
-    targets: HugePageArray<u32>,
+    targets: Column<'o, u32>,
     edges: usize,
-    shallow: HugePageArray<u32>,
+    shallow: Column<'o, u32>,
     /// `(raw id, size)` of objects of 4 GiB or more, ascending ids.
     pub shallow_overflow: Vec<(u32, u64)>,
     pub stats: Pass2Stats,
@@ -257,7 +257,7 @@ impl<S: Storage> ClassHistogram<S> {
     }
 }
 
-impl RawGraph {
+impl<'o> RawGraph<'o> {
     /// Out-degree per raw id.
     pub fn degree(&self) -> &[u32] {
         &self.degree
@@ -309,7 +309,7 @@ impl RawGraph {
 
     /// Takes the graph apart without copying: out-degrees, targets (exactly the used edges),
     /// shallow sizes, the shallow-size overflow list and the counters.
-    pub fn into_parts(self) -> RawGraphParts {
+    pub fn into_parts(self) -> RawGraphParts<'o> {
         let Self {
             degree,
             mut targets,
@@ -349,13 +349,13 @@ impl RawGraph {
 
 /// The pieces of a [`RawGraph`], from [`RawGraph::into_parts`].
 #[derive(Debug)]
-pub struct RawGraphParts {
+pub struct RawGraphParts<'o> {
     /// Out-degree per raw id.
     pub degree: HugePageArray<u32>,
     /// All adjacency lists concatenated, exactly the edge count long.
-    pub targets: HugePageArray<u32>,
+    pub targets: Column<'o, u32>,
     /// Shallow size per raw id ([`SHALLOW_OVERFLOW`] → `shallow_overflow`).
-    pub shallow: HugePageArray<u32>,
+    pub shallow: Column<'o, u32>,
     /// `(raw id, size)` of objects of 4 GiB or more, ascending ids.
     pub shallow_overflow: Vec<(u32, u64)>,
     pub stats: Pass2Stats,
@@ -445,16 +445,16 @@ struct Scratch {
 /// bounded: a worker whose unit would push it past [`Pass2Options::pending_limit`] waits (holding its own
 /// buffer) until the units before it are in. The worker holding the lowest unit never waits, so
 /// progress is guaranteed; an error in any unit releases all waiters ([`Sink::abort`]).
-struct Sink {
-    state: Mutex<SinkState>,
+struct Sink<'o> {
+    state: Mutex<SinkState<'o>>,
     advanced: Condvar,
     limit: usize,
 }
 
-struct SinkState {
+struct SinkState<'o> {
     next: usize,
     pending: BTreeMap<usize, Vec<u32>>,
-    targets: HugePageArray<u32>,
+    targets: Column<'o, u32>,
     len: usize,
     spare: Vec<Vec<u32>>,
     overflowed: bool,
@@ -463,7 +463,7 @@ struct SinkState {
     max_pending_bytes: usize,
 }
 
-impl SinkState {
+impl SinkState<'_> {
     fn append(&mut self, b: &[u32]) {
         let end = self.len + b.len();
         if let Some(dst) = self.targets.get_mut(self.len..end) {
@@ -482,8 +482,8 @@ impl SinkState {
     }
 }
 
-impl Sink {
-    fn lock(&self) -> std::sync::MutexGuard<'_, SinkState> {
+impl<'o> Sink<'o> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, SinkState<'o>> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -540,9 +540,9 @@ impl Sink {
     }
 }
 
-struct P2<'c, 'w> {
+struct P2<'c, 'w, 'o> {
     ctx: &'c Ctx<'c>,
-    sink: &'c Sink,
+    sink: &'c Sink<'o>,
     unit: usize,
     s: &'w mut Scratch,
     /// This worker's `[objects, shallow bytes]` per class (merged after the pass).
@@ -564,7 +564,7 @@ struct P2<'c, 'w> {
     stats: Pass2Stats,
 }
 
-impl P2<'_, '_> {
+impl P2<'_, '_, '_> {
     fn set_next_thread(&mut self) {
         self.next_thread = self
             .ctx
@@ -767,7 +767,7 @@ impl P2<'_, '_> {
     }
 }
 
-impl Visitor for P2<'_, '_> {
+impl Visitor for P2<'_, '_, '_> {
     fn class_dump(&mut self, _cd: &verne_hprof::ClassDump<'_>) -> Result<(), IndexError> {
         Ok(())
     }
@@ -922,6 +922,24 @@ pub struct Pass2Options {
     pub pending_limit: u64,
 }
 
+/// Where pass 2 puts the arrays it keeps: shallow sizes and edge targets, by name (the
+/// out-degrees are scratch and stay in RAM).
+#[derive(Debug, Clone, Copy)]
+pub struct Pass2Outputs<'a, 'o> {
+    pub out: &'a Outputs<'o>,
+    pub shallow: &'static str,
+    pub targets: &'static str,
+}
+
+impl Pass2Outputs<'_, '_> {
+    /// Everything in RAM.
+    pub const RAM: Pass2Outputs<'static, 'static> = Pass2Outputs {
+        out: &Outputs::RAM,
+        shallow: "shallow",
+        targets: "targets",
+    };
+}
+
 /// Default [`Pass2Options::pending_limit`]. On an idle machine far less is ever pending; under
 /// heavy contention (load 15 on 16 cores) an unbounded sink held 100-150 MB on the 2.7 GB dump.
 pub const DEFAULT_PENDING_LIMIT: u64 = 64 << 20;
@@ -973,11 +991,12 @@ fn class_edges(
 
 /// Stage 2 over all units.
 #[allow(clippy::too_many_lines, clippy::many_single_char_names)]
-pub fn pass2<S: DumpSource + ?Sized>(
+pub fn pass2<'o, S: DumpSource + ?Sized>(
     src: &S,
     input: &Pass2Input<'_>,
     opts: &Pass2Options,
-) -> Result<RawGraph, IndexError> {
+    out: &Pass2Outputs<'_, 'o>,
+) -> Result<RawGraph<'o>, IndexError> {
     let classes = input.classes;
     let index = input.index;
     let l = input.layout;
@@ -1034,9 +1053,9 @@ pub fn pass2<S: DumpSource + ?Sized>(
     let n = usize::try_from(index.len()).map_err(|_| IndexError::TooManyObjects)?;
     let class_count = classes.len();
     let mut degree = HugePageArray::<u32>::zeroed(n);
-    let mut shallow = HugePageArray::<u32>::zeroed(n);
+    let mut shallow = out.out.array::<u32>(out.shallow, n, Backing::HugePages)?;
     let cap = usize::try_from(input.edge_capacity).map_err(|_| IndexError::TooManyObjects)?;
-    let mut targets = HugePageArray::<u32>::zeroed(cap);
+    let mut targets = out.out.array::<u32>(out.targets, cap, Backing::HugePages)?;
     let mut class_targets = Vec::new();
     let mut stats = Pass2Stats::default();
     let (class_degree, rest_degree) = degree.split_at_mut(class_count);

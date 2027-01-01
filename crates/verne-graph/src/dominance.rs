@@ -4,11 +4,13 @@
 //! of per-node arrays (immediate dominator as a node id, retained size, subtree count, position
 //! in dominator-tree preorder), the preorder itself (`dom_order`) and the inbound graph in node
 //! ids restricted to reached sources. Scratch arrays are freed as soon as they are consumed.
+//!
+//! The outputs are allocated through an [`Outputs`] under the names in [`OutputNames`], so the
+//! caller decides, per array, whether it is built in RAM or straight in an index file.
 
-use verne_store::{Backing, HugePageArray};
+use verne_store::{Backing, Column, Element, HugePageArray, Outputs};
 
 use crate::offsets::{base_len, to_usize};
-use crate::pipeline::OwnedOffsets;
 use crate::renumber::NodeColumns;
 use crate::{
     Csr, DfsStats, GraphError, Offsets, Tuning, dfs, dominator_children, dominators,
@@ -45,27 +47,57 @@ impl DominanceStage {
     }
 }
 
+/// Names under which [`dominance`] allocates its outputs (see [`Outputs::array`]).
+#[derive(Debug, Clone, Copy)]
+pub struct OutputNames {
+    pub idom: &'static str,
+    pub retained: &'static str,
+    pub subtree: &'static str,
+    pub dom_pos: &'static str,
+    pub dom_order: &'static str,
+    /// The low words of the inbound offsets (the per-block bases are a small `Vec`).
+    pub in_low: &'static str,
+    pub in_sources: &'static str,
+}
+
+impl Default for OutputNames {
+    fn default() -> Self {
+        Self {
+            idom: "idom",
+            retained: "retained",
+            subtree: "subtree",
+            dom_pos: "dom_pos",
+            dom_order: "dom_order",
+            in_low: "in_low",
+            in_sources: "in_sources",
+        }
+    }
+}
+
+/// CSR offsets whose low words are an output column.
+pub type ColumnOffsets<'w> = Offsets<Column<'w, u32>, Vec<u64>>;
+
 /// What [`dominance`] produces. Arrays are indexed by node id unless stated.
 #[derive(Debug)]
-pub struct Dominance {
+pub struct Dominance<'w> {
     /// DFS counts (`reached` = `r`).
     pub dfs: DfsStats,
     /// Immediate dominator: a node id, [`VIRTUAL_ROOT`](crate::VIRTUAL_ROOT) or
     /// [`NONE`](crate::NONE) (unreached).
-    pub idom: HugePageArray<u32>,
+    pub idom: Column<'w, u32>,
     /// Retained bytes (0 when unreached).
-    pub retained: HugePageArray<u64>,
+    pub retained: Column<'w, u64>,
     /// Nodes retained, itself included (0 when unreached).
-    pub subtree: HugePageArray<u32>,
+    pub subtree: Column<'w, u32>,
     /// Position in dominator-tree preorder, children by retained size descending then node id
     /// ascending ([`NONE`](crate::NONE) when unreached).
-    pub dom_pos: HugePageArray<u32>,
+    pub dom_pos: Column<'w, u32>,
     /// Per position (`r` entries): node id.
-    pub dom_order: HugePageArray<u32>,
+    pub dom_order: Column<'w, u32>,
     /// Inbound graph (node ids, `n` lists): the sources of each node's incoming edges,
     /// ascending, reached sources only.
-    pub in_offsets: OwnedOffsets,
-    pub in_sources: HugePageArray<u32>,
+    pub in_offsets: ColumnOffsets<'w>,
+    pub in_sources: Column<'w, u32>,
 }
 
 /// Runs DFS, Semi-NCA dominators, retained sizes, the dominator-tree order and the inbound
@@ -74,16 +106,29 @@ pub struct Dominance {
 /// [`pipeline::run`](crate::pipeline::run): for the arrays the sequential kernels access at
 /// random.
 #[allow(clippy::too_many_lines)] // one straight sequence of stages; splitting it hides the lifetimes
-pub fn dominance(
+#[allow(clippy::too_many_arguments)]
+pub fn dominance<'w>(
     graph: Csr<'_>,
     shallow: &[u32],
     roots: &[u32],
     backing: Backing,
     tuning: Tuning,
+    out: &Outputs<'w>,
+    names: &OutputNames,
     observe: &mut dyn FnMut(DominanceStage),
-) -> Result<Dominance, GraphError> {
+) -> Result<Dominance<'w>, GraphError> {
+    fn output<'w, T: Element>(
+        out: &Outputs<'w>,
+        name: &'static str,
+        len: usize,
+    ) -> Result<Column<'w, T>, GraphError> {
+        out.array::<T>(name, len, Backing::Heap)
+            .map_err(|e| GraphError::Output {
+                what: name,
+                reason: error_chain(&e),
+            })
+    }
     let arr32 = |len: usize| HugePageArray::<u32>::with_backing(len, Backing::Heap);
-    let arr64 = |len: usize| HugePageArray::<u64>::with_backing(len, Backing::Heap);
     let rnd32 = |len: usize| HugePageArray::<u32>::with_backing(len, backing);
     let rnd64 = |len: usize| HugePageArray::<u64>::with_backing(len, backing);
     let n = graph.num_nodes();
@@ -158,11 +203,11 @@ pub fn dominance(
     drop(child_base);
 
     observe(DominanceStage::NodeColumns);
-    let mut node_idom = arr32(n);
-    let mut retained = arr64(n);
-    let mut subtree = arr32(n);
-    let mut dom_pos = arr32(n);
-    let mut dom_order = arr32(r);
+    let mut node_idom = output::<u32>(out, names.idom, n)?;
+    let mut retained = output::<u64>(out, names.retained, n)?;
+    let mut subtree = output::<u32>(out, names.subtree, n)?;
+    let mut dom_pos = output::<u32>(out, names.dom_pos, n)?;
+    let mut dom_order = output::<u32>(out, names.dom_order, r)?;
     node_columns(
         &fin,
         &order,
@@ -184,9 +229,9 @@ pub fn dominance(
     drop(sub);
 
     observe(DominanceStage::Inbound);
-    let mut in_low = arr32(n + 1);
+    let mut in_low = output::<u32>(out, names.in_low, n + 1)?;
     let mut in_base = vec![0u64; base_len(n)];
-    let mut in_sources = arr32(m);
+    let mut in_sources = output::<u32>(out, names.in_sources, m)?;
     let kept = transpose_from(graph, &dom_pos, &mut in_low, &mut in_base, &mut in_sources)?;
     if kept != stats.reached_edges {
         return Err(GraphError::Length {
@@ -208,4 +253,16 @@ pub fn dominance(
         in_offsets,
         in_sources,
     })
+}
+
+/// An error and its sources, `: `-separated.
+fn error_chain(e: &dyn std::error::Error) -> String {
+    let mut s = e.to_string();
+    let mut src = e.source();
+    while let Some(c) = src {
+        s.push_str(": ");
+        s.push_str(&c.to_string());
+        src = c.source();
+    }
+    s
 }
