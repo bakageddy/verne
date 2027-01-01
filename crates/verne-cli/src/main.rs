@@ -4,6 +4,7 @@
 //! - Never interactive. Results go to stdout, diagnostics to stderr, exit codes are stable.
 //! - This is the only crate that prints; all output goes through one output module.
 
+mod cmd;
 mod debug_graph;
 mod debug_index;
 mod debug_report;
@@ -14,24 +15,160 @@ mod rss;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
+
+use crate::cmd::{Common, Context};
+use crate::output::Format;
 
 #[derive(Debug, Parser)]
 #[command(
     name = "verne",
     version,
-    about = "Heap dump analysis for people and agents"
+    about = "Heap dump analysis for people and agents",
+    after_help = cmd::EXIT_CODES_HELP
 )]
 struct Cli {
     #[command(subcommand)]
     command: Command,
 }
 
+/// Options of every stable command.
+#[derive(Debug, Args)]
+struct CommonArgs {
+    #[arg(
+        long,
+        global = true,
+        value_name = "DIR",
+        help = "Root folder of the indexes (default: VERNE_INDEX_DIR, else the config file, \
+                else the OS cache directory)"
+    )]
+    index_dir: Option<PathBuf>,
+    /// Output format (default: table on a terminal, json otherwise).
+    #[arg(long, global = true, value_enum)]
+    format: Option<Format>,
+}
+
+impl CommonArgs {
+    fn context(&self) -> anyhow::Result<Context> {
+        Context::new(Common {
+            index_dir: self.index_dir.as_deref(),
+            format: self.format,
+        })
+    }
+}
+
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Build a dump's index: the graph stage, or with --full also dominators and retained
+    /// sizes. What exists is reused; a second run does nothing.
+    #[command(after_help = cmd::EXIT_CODES_HELP)]
+    Index {
+        /// Path to the `.hprof` file (read only).
+        dump: PathBuf,
+        /// Also build the full stage (dominators, retained sizes, inbound references).
+        #[arg(long)]
+        full: bool,
+        /// Rebuild from the dump even if an index exists.
+        #[arg(long)]
+        force: bool,
+        /// Worker threads (default: the config file, else one per physical core).
+        #[arg(long)]
+        threads: Option<usize>,
+        /// Where the arrays are built (for measurements).
+        #[arg(long, value_enum, default_value_t = Placement::Auto, hide = true)]
+        placement: Placement,
+        #[command(flatten)]
+        common: CommonArgs,
+    },
+    /// Show a dump's header and counts and the state of its index (none, graph, full).
+    /// Builds nothing.
+    #[command(after_help = cmd::EXIT_CODES_HELP)]
+    Info {
+        /// Path to the `.hprof` file (read only).
+        dump: PathBuf,
+        #[command(flatten)]
+        common: CommonArgs,
+    },
+    /// Objects and bytes per class. Builds the graph stage if there is no index. With the
+    /// graph stage only, every object is counted, unreachable ones included; with the full
+    /// stage, reachable objects only (as Eclipse MAT) and each class's retained size.
+    #[command(after_help = cmd::EXIT_CODES_HELP)]
+    Histogram {
+        /// Path to the `.hprof` file (read only).
+        dump: PathBuf,
+        /// Show at most this many classes.
+        #[arg(long)]
+        limit: Option<usize>,
+        /// Order of the classes, largest first.
+        #[arg(long, value_enum, default_value_t = cmd::histogram::Sort::Shallow)]
+        sort: cmd::histogram::Sort,
+        /// Worker threads, if the index has to be built.
+        #[arg(long)]
+        threads: Option<usize>,
+        #[command(flatten)]
+        common: CommonArgs,
+    },
+    /// The indexes in the index root.
+    #[command(subcommand)]
+    Cache(CacheCommand),
+    /// The configuration.
+    #[command(subcommand)]
+    Config(ConfigCommand),
     /// Developer tools: measurements and internals.
     #[command(subcommand)]
     Debug(DebugCommand),
+}
+
+#[derive(Debug, Subcommand)]
+enum CacheCommand {
+    /// List the indexes, least recently used first.
+    Ls {
+        #[command(flatten)]
+        common: CommonArgs,
+    },
+    /// Remove indexes by name (the folder name shown by `verne cache ls`).
+    Rm {
+        names: Vec<String>,
+        /// Remove every index.
+        #[arg(long, conflicts_with = "names")]
+        all: bool,
+        #[command(flatten)]
+        common: CommonArgs,
+    },
+    /// Remove least recently used indexes until the root holds at most --max-size.
+    Gc {
+        /// Size limit, such as `20GiB` or `500MB`.
+        #[arg(long, value_parser = parse_size)]
+        max_size: u64,
+        #[command(flatten)]
+        common: CommonArgs,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ConfigCommand {
+    /// Print the config file's path (it may not exist).
+    Path {
+        #[command(flatten)]
+        common: CommonArgs,
+    },
+    /// Print the effective settings and where each comes from.
+    Show {
+        #[command(flatten)]
+        common: CommonArgs,
+    },
+}
+
+/// `--placement` of `verne index`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum Placement {
+    Auto,
+    Ram,
+    File,
+}
+
+fn parse_size(s: &str) -> Result<u64, String> {
+    verne_store::config::parse_size(s).ok_or_else(|| format!("not a size: {s:?}"))
 }
 
 #[derive(Debug, Subcommand)]
@@ -98,12 +235,67 @@ fn parse_percent(s: &str) -> Result<f64, String> {
     }
 }
 
-/// Exit code for a failed command (usage errors exit with 2, from clap).
-const EXIT_FAILURE: u8 = 1;
-
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match cli.command {
+        Command::Index {
+            dump,
+            full,
+            force,
+            threads,
+            placement,
+            common,
+        } => common.context().and_then(|ctx| {
+            cmd::index::run(
+                &ctx,
+                &cmd::index::Args {
+                    dump: &dump,
+                    full,
+                    force,
+                    threads,
+                    placement: match placement {
+                        Placement::Auto => verne_index::disk::PlacementPolicy::Auto,
+                        Placement::Ram => verne_index::disk::PlacementPolicy::Ram,
+                        Placement::File => verne_index::disk::PlacementPolicy::File,
+                    },
+                },
+            )
+        }),
+        Command::Info { dump, common } => {
+            common.context().and_then(|ctx| cmd::info::run(&ctx, &dump))
+        }
+        Command::Histogram {
+            dump,
+            limit,
+            sort,
+            threads,
+            common,
+        } => common.context().and_then(|ctx| {
+            cmd::histogram::run(
+                &ctx,
+                &cmd::histogram::Args {
+                    dump: &dump,
+                    limit,
+                    sort,
+                    threads,
+                },
+            )
+        }),
+        Command::Cache(CacheCommand::Ls { common }) => {
+            common.context().and_then(|ctx| cmd::cache::ls(&ctx))
+        }
+        Command::Cache(CacheCommand::Rm { names, all, common }) => common
+            .context()
+            .and_then(|ctx| cmd::cache::rm(&ctx, &names, all)),
+        Command::Cache(CacheCommand::Gc { max_size, common }) => common
+            .context()
+            .and_then(|ctx| cmd::cache::gc(&ctx, max_size)),
+        Command::Config(ConfigCommand::Path { common }) => {
+            common.context().and_then(|ctx| cmd::config::path(&ctx))
+        }
+        Command::Config(ConfigCommand::Show { common }) => {
+            common.context().and_then(|ctx| cmd::config::show(&ctx))
+        }
         Command::Debug(DebugCommand::Scan { dump, threads }) => debug_scan::run(&dump, threads),
         Command::Debug(DebugCommand::Graph {
             dump,
@@ -135,7 +327,7 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             output::error(&e);
-            ExitCode::from(EXIT_FAILURE)
+            ExitCode::from(cmd::exit_code(&e))
         }
     }
 }

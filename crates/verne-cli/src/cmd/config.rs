@@ -1,0 +1,77 @@
+//! `verne config path|show`.
+
+use serde_json::json;
+use verne_store::config::MemoryBudget;
+use verne_store::index::RootSource;
+
+use super::Context;
+use crate::output::{self, Format};
+
+/// `verne config path`: where the config file is read from (it may not exist).
+pub(crate) fn path(ctx: &Context) -> anyhow::Result<()> {
+    let p = ctx.config_path.as_ref().map(|p| p.display().to_string());
+    let exists = ctx.config_path.as_ref().is_some_and(|p| p.is_file());
+    match ctx.format {
+        Format::Json => output::json(&json!({ "path": p, "exists": exists })),
+        Format::Table => output::text(&format!(
+            "{}\n",
+            p.unwrap_or_else(|| "(no config directory)".to_owned())
+        )),
+    }
+}
+
+fn root_source(s: RootSource) -> &'static str {
+    match s {
+        RootSource::Explicit => "--index-dir",
+        RootSource::Env => verne_store::index::INDEX_DIR_ENV,
+        RootSource::Config => "config file",
+        RootSource::Default => "default",
+    }
+}
+
+fn budget(b: MemoryBudget) -> String {
+    match b {
+        MemoryBudget::Auto => format!("auto ({})", output::bytes(b.resolve())),
+        MemoryBudget::Unlimited => "unlimited".to_owned(),
+        MemoryBudget::Bytes(n) => output::bytes(n),
+    }
+}
+
+/// `verne config show`: the effective settings and where each came from.
+pub(crate) fn show(ctx: &Context) -> anyhow::Result<()> {
+    let c = &ctx.config;
+    let threads = c.threads();
+    let threads_from = if c.threads.is_some() {
+        "config file"
+    } else {
+        "default"
+    };
+    match ctx.format {
+        Format::Json => output::json(&json!({
+            "config_file": ctx.config_path.as_ref().map(|p| p.display().to_string()),
+            "index_dir": ctx.root.dir().display().to_string(),
+            "index_dir_from": root_source(ctx.root.source()),
+            "threads": threads,
+            "threads_from": threads_from,
+            "memory_budget_bytes": c.memory_budget.resolve(),
+        })),
+        Format::Table => output::text(&output::fields(&[
+            (
+                "config file",
+                ctx.config_path
+                    .as_ref()
+                    .map_or_else(|| "(none)".to_owned(), |p| p.display().to_string()),
+            ),
+            (
+                "index dir",
+                format!(
+                    "{} ({})",
+                    ctx.root.dir().display(),
+                    root_source(ctx.root.source())
+                ),
+            ),
+            ("threads", format!("{threads} ({threads_from})")),
+            ("memory budget", budget(c.memory_budget)),
+        ])),
+    }
+}

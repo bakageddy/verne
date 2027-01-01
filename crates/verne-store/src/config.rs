@@ -90,9 +90,22 @@ impl Config {
     }
 }
 
-/// Path of `config.toml` in the OS config directory (`~/.config/verne/config.toml` on Linux),
-/// or `None` when the OS reports no home directory (and always on wasm32).
+/// Environment variable naming the config file, instead of the one in the OS config
+/// directory (for tests and for running several configurations side by side).
+pub const CONFIG_ENV: &str = "VERNE_CONFIG";
+
+/// Path of the config file: `VERNE_CONFIG` if set (and not empty), else `config.toml` in the
+/// OS config directory (`~/.config/verne/config.toml` on Linux); `None` when neither exists
+/// (no home directory, and always on wasm32).
 pub fn config_path() -> Option<PathBuf> {
+    config_path_with(|k| std::env::var_os(k))
+}
+
+/// [`config_path`] reading the environment through `env`.
+pub fn config_path_with(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    if let Some(p) = env(CONFIG_ENV).filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(p));
+    }
     dirs::config_dir().map(|d| d.join("config.toml"))
 }
 
@@ -364,6 +377,17 @@ mod tests {
             Config::load_from(dir.path()),
             Err(ConfigError::Read { .. })
         ));
+    }
+
+    #[test]
+    fn config_path_can_come_from_the_environment() {
+        let env = |k: &str| (k == CONFIG_ENV).then(|| std::ffi::OsString::from("/x/verne.toml"));
+        assert_eq!(config_path_with(env), Some(PathBuf::from("/x/verne.toml")));
+        let empty = |k: &str| (k == CONFIG_ENV).then(std::ffi::OsString::new);
+        assert_eq!(
+            config_path_with(empty),
+            dirs::config_dir().map(|d| d.join("config.toml"))
+        );
     }
 
     #[test]
