@@ -20,6 +20,12 @@ const BASIC_TYPES: usize = BasicType::ALL.len();
 /// Slots of the per-unit cache of recently seen instance class ids.
 const CLASS_CACHE: usize = 256;
 
+/// An empty class cache. Every id is a valid class id, so no single value can mark an empty
+/// slot; slot `s` starts with an id that hashes to slot `s + 1`, which no lookup in `s` matches.
+fn empty_class_cache() -> [u64; CLASS_CACHE] {
+    std::array::from_fn(|s| (((s + 1) % CLASS_CACHE) as u64) << 3)
+}
+
 /// Options for [`pass1`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Pass1Options {
@@ -247,8 +253,9 @@ impl Gcd {
             self.reference = Some(a);
             return;
         };
-        // Once at 8 or below the clamped result is 8 whatever follows (MAT stops there too).
-        if self.g != 0 && self.g <= 8 {
+        // 1 divides everything. (Stopping at 8 or below, where the clamped alignment is fixed,
+        // would leave `address_gcd` depending on the visiting order, so on the unit cuts.)
+        if self.g == 1 {
             return;
         }
         let d = a.abs_diff(r);
@@ -265,7 +272,7 @@ impl Gcd {
     fn merge(&mut self, o: Self) {
         let Some(r) = o.reference else { return };
         self.add(r);
-        if o.g != 0 && !(self.g != 0 && self.g <= 8) {
+        if o.g != 0 && self.g != 1 {
             self.g = gcd(self.g, o.g);
         }
     }
@@ -329,6 +336,7 @@ struct P1Visitor {
     inst_order: Vec<u64>,
     prev_array_class: Option<u64>,
     arrays: IdSet,
+    array_order: Vec<u64>,
 }
 
 impl P1Visitor {
@@ -337,11 +345,12 @@ impl P1Visitor {
             id8: id_size == IdSize::U8,
             r: UnitResult::default(),
             frag: FragmentBuilder::new(shift),
-            class_cache: [u64::MAX; CLASS_CACHE],
+            class_cache: empty_class_cache(),
             inst: IdSet::default(),
             inst_order: Vec::new(),
             prev_array_class: None,
             arrays: IdSet::default(),
+            array_order: Vec::new(),
         }
     }
 
@@ -351,11 +360,12 @@ impl P1Visitor {
             non_class_sorted: true,
             ..UnitResult::default()
         };
-        self.class_cache = [u64::MAX; CLASS_CACHE];
+        self.class_cache = empty_class_cache();
         self.prev_array_class = None;
         self.inst.clear();
         self.inst_order.clear();
         self.arrays.clear();
+        self.array_order.clear();
     }
 
     #[inline]
@@ -395,9 +405,9 @@ impl P1Visitor {
 
     fn finish(&mut self) -> UnitResult {
         self.r.instance_classes = std::mem::take(&mut self.inst_order);
-        let mut arrays: Vec<u64> = self.arrays.iter().copied().collect();
-        arrays.sort_unstable();
-        self.r.array_classes = arrays;
+        // First-seen order, as documented: sorting here would make the merged order, and so
+        // the placeholder classes' indices and names, depend on where the units are cut.
+        self.r.array_classes = std::mem::take(&mut self.array_order);
         self.r.duplicates = self.frag.duplicates;
         self.frag.duplicates = 0;
         std::mem::take(&mut self.r)
@@ -495,7 +505,9 @@ impl Visitor for P1Visitor {
             self.r.compressed.object_array(array_id, length);
         }
         if self.prev_array_class != Some(class_id) {
-            self.arrays.insert(class_id);
+            if self.arrays.insert(class_id) {
+                self.array_order.push(class_id);
+            }
             self.prev_array_class = Some(class_id);
         }
         Ok(())

@@ -732,3 +732,28 @@ fn bad_sub_records_are_errors() {
         .unwrap_err();
     assert_eq!(e.kind, ErrorKind::InvalidBasicType(3));
 }
+
+#[test]
+fn length_probe_rejects_what_the_parser_rejects() {
+    // Found by fuzzing: an Android no-data primitive array with element type 0. The parser
+    // rejects it; the length probe used to report its length as known.
+    for id in [IdSize::U4, IdSize::U8] {
+        for code in [0u8, 2, 3, 12] {
+            let mut rec = vec![sub_tag::PRIMITIVE_ARRAY_NODATA_DUMP];
+            rec.extend(vec![0; id.bytes_usize()]);
+            rec.extend([0, 0, 0, 0, 0, 0, 0, 5, code]);
+            let parsed = SubRecords::new(&rec, id).next().unwrap().unwrap_err();
+            assert_eq!(parsed.kind, ErrorKind::InvalidBasicType(code));
+            let probed = sub_record_len(&rec, id).unwrap_err();
+            assert_eq!(probed, parsed);
+            // A good type still probes from the header.
+            *rec.last_mut().unwrap() = BasicType::Int.code();
+            let n = u64::try_from(rec.len()).unwrap();
+            assert_eq!(sub_record_len(&rec, id), Ok(SubRecordLen::Known(n)));
+            assert_eq!(
+                sub_record_len(&rec[..rec.len() - 1], id),
+                Ok(SubRecordLen::NeedBytes(n))
+            );
+        }
+    }
+}

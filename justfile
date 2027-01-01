@@ -60,3 +60,33 @@ mat-check dump=env("VERNE_SAMPLE_DUMP"):
 mat-check-test:
     cargo clippy --manifest-path tools/mat-check/Cargo.toml --all-targets -- -D warnings
     cargo test --manifest-path tools/mat-check/Cargo.toml
+
+# Fuzzing. Needs a nightly toolchain and cargo-fuzz (`rustup toolchain install nightly
+# --profile minimal`, `cargo install cargo-fuzz`); `fuzz-test` needs neither. Targets: records,
+# sub_records, walker, front, index. Corpora and crashes go to fuzz/corpus and fuzz/artifacts.
+
+# Write the seed dumps (made with the testkit builder) into fuzz/corpus/<target>/.
+fuzz-seeds:
+    cargo run --quiet --release --manifest-path fuzz/Cargo.toml -p verne-fuzz-harness --bin seeds -- fuzz/corpus
+
+# Fuzz one target for `seconds` (one job; extra libFuzzer flags after, e.g. `-jobs=2 -workers=2`).
+# Inputs up to 64 KiB, 2 GiB RSS, no single allocation over 512 MiB, 10 s per input.
+fuzz target seconds="300" *flags: fuzz-seeds
+    cargo +nightly fuzz run {{ target }} fuzz/corpus/{{ target }} -- -max_total_time={{ seconds }} -max_len=65536 -rss_limit_mb=2048 -malloc_limit_mb=512 -timeout=10 -print_final_stats=1 {{ flags }}
+
+# Every target for `seconds` each, one after another: the repeatable smoke run.
+fuzz-smoke seconds="30": fuzz-seeds
+    just fuzz records {{ seconds }}
+    just fuzz sub_records {{ seconds }}
+    just fuzz walker {{ seconds }}
+    just fuzz front {{ seconds }}
+    just fuzz index {{ seconds }}
+
+# Replay one input (a crash from fuzz/artifacts, say) through a target.
+fuzz-replay target input:
+    cargo +nightly fuzz run {{ target }} {{ input }} -- -rss_limit_mb=2048 -malloc_limit_mb=512 -timeout=10
+
+# The same checks without libFuzzer, on stable: the seeds and seeded mutants of them
+# (VERNE_FUZZ_ITERS mutants per seed, VERNE_FUZZ_SEED for the generator).
+fuzz-test:
+    cargo test --release --manifest-path fuzz/Cargo.toml -p verne-fuzz-harness

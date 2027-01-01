@@ -1898,3 +1898,144 @@ fn thread_names_are_read_back_from_the_dump() {
     assert_eq!(name(0x4_0000), None, "not an instance");
     assert_eq!(name(C_THREAD), None, "class objects have no record");
 }
+
+#[test]
+fn placeholder_sized_from_a_bogus_instance_size_stays_small() {
+    // Found by fuzzing: a class dump declaring an instance size of 4 GiB whose superclass has
+    // no CLASS_DUMP. The placeholder superclass used to get one int field per 4 bytes of the
+    // declared size (a 16 GiB allocation from a 100-byte dump).
+    for id in [IdSize::U4, IdSize::U8] {
+        let mut b = HprofBuilder::new(id);
+        b.begin_segment();
+        plain_class(&mut b, C_OBJECT, 0);
+        for (k, sup) in [0x1700u64, 0x1740, 0x1780].into_iter().enumerate() {
+            b.class_dump(&ClassDumpSpec {
+                class_id: C_FOO + 0x40 * k as u64,
+                super_class_id: sup,
+                instance_size: u32::MAX,
+                ..ClassDumpSpec::default()
+            });
+        }
+        let data = b.finish();
+        let file_len = data.len();
+        let fe = build(data, &opts(1));
+        let fields: usize = fe
+            .classes
+            .classes
+            .iter()
+            .filter(|c| c.placeholder)
+            .map(|c| c.fields.len())
+            .sum();
+        assert!(fields <= file_len / 4 + 6, "{fields} placeholder fields");
+    }
+}
+
+#[test]
+fn address_gcd_does_not_depend_on_unit_cuts() {
+    // Found by fuzzing: pass 1 stopped refining the GCD once it reached 8 or below, so
+    // `address_gcd` depended on the order the addresses came in, and so on the unit cuts.
+    let mut b = HprofBuilder::new(IdSize::U4);
+    b.begin_segment();
+    for a in [0x100u64, 0x108, 0x10c, 0x200, 0x204] {
+        b.primitive_array(a, 0, BasicType::Byte, &[Value::Byte(1)]);
+    }
+    let src = MemorySource::new(b.finish());
+    let s = scan(&src).unwrap();
+    let mut seen = Vec::new();
+    for fine_unit in [DEFAULT_FINE_UNIT, 1] {
+        let opts = Pass1Options {
+            threads: 1,
+            fine_unit,
+            ..Pass1Options::default()
+        };
+        let p = pass1(&src, IdSize::U4, units_of(&src, &s), &opts).unwrap();
+        seen.push(p.layout.address_gcd);
+    }
+    assert_eq!(seen, [4, 4]);
+}
+
+#[test]
+fn instance_class_id_of_all_ones_is_recorded() {
+    // Found by fuzzing: pass 1's cache of recent instance class ids marked empty slots with
+    // u64::MAX, so an instance whose class id is 0xffff_ffff_ffff_ffff was never recorded as
+    // needing a class, and pass 2 then failed with an internal error.
+    let mut b = HprofBuilder::new(IdSize::U8);
+    b.begin_segment();
+    plain_class(&mut b, C_OBJECT, 0);
+    b.instance(0x4_0000, 0, u64::MAX, &[]);
+    b.instance(0x4_0040, 0, 0, &[]);
+    b.simple_root(GcRootKind::JniGlobal, 0x4_0000);
+    let src = MemorySource::new(b.finish());
+    let s = scan(&src).unwrap();
+    let p = pass1(
+        &src,
+        IdSize::U8,
+        units_of(&src, &s),
+        &Pass1Options::default(),
+    )
+    .unwrap();
+    assert_eq!(p.instance_classes, [u64::MAX, 0]);
+    let fe = build_raw_graph(&src, &s, &opts(1)).unwrap();
+    let class = fe.index.class_index(u64::MAX).unwrap();
+    assert_eq!(edges(&fe, id_of(&fe, 0x4_0000)), [class]);
+}
+
+#[test]
+fn array_placeholders_do_not_depend_on_unit_cuts() {
+    // Found by fuzzing: pass 1 sorted each unit's object array class ids before merging the
+    // units in order, so the order of the `unknown-class-N[]` placeholders (their class
+    // indices and names) depended on where the units were cut.
+    let mut b = HprofBuilder::new(IdSize::U4);
+    b.begin_segment();
+    plain_class(&mut b, C_OBJECT, 0);
+    b.object_array(0x4_0000, 0, 0x9_0000, &[]);
+    b.object_array(0x4_0040, 0, 0x8_0000, &[]);
+    b.object_array(0x4_0080, 0, 0x9_0000, &[0x4_0000]);
+    b.simple_root(GcRootKind::JniGlobal, 0x4_0080);
+    let data = b.finish();
+    let mut seen = Vec::new();
+    for (split_above, unit_target) in [(DEFAULT_SPLIT_ABOVE, DEFAULT_UNIT_TARGET), (16, 1)] {
+        let fe = build(
+            data.clone(),
+            &FrontOptions {
+                threads: 1,
+                split_above,
+                unit_target,
+                ..FrontOptions::default()
+            },
+        );
+        let order: Vec<u64> = fe
+            .classes
+            .classes
+            .iter()
+            .filter(|c| c.is_array && c.placeholder)
+            .map(|c| c.address)
+            .collect();
+        assert_eq!(order, [0x9_0000, 0x8_0000], "units of {unit_target}");
+        seen.push(fe);
+    }
+    assert_same_graph(&seen[0], &seen[1]);
+}
+
+#[test]
+fn many_placeholder_classes_are_linear() {
+    // Found by reading: every placeholder class looked up java.lang.Object by name among all
+    // classes, so N instances of N distinct undumped classes took O(N^2) string compares.
+    let n = 200_000u64;
+    let mut b = HprofBuilder::new(IdSize::U4);
+    // No java.lang.Object, so each lookup scanned the whole table.
+    b.begin_segment();
+    for k in 0..n {
+        b.instance(0x100_0000 + k * 16, 0, 0x4000_0000 + k * 8, &[]);
+    }
+    let t = std::time::Instant::now();
+    let fe = build(b.finish(), &opts(1));
+    assert_eq!(u64::from(fe.classes.placeholders), n + 2);
+    assert!(fe.classes.classes.iter().all(|c| c.super_address == 0));
+    // Well under a second; the quadratic lookup took over 100 s.
+    assert!(
+        t.elapsed().as_secs() < 10,
+        "{n} placeholders in {:?}",
+        t.elapsed()
+    );
+}

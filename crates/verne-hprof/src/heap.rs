@@ -686,7 +686,14 @@ pub fn sub_record_len(prefix: &[u8], id_size: IdSize) -> Result<SubRecordLen> {
                 parse_class_dump(r, id_size)?;
                 Ok(r.pos_u64())
             }
-            t::PRIMITIVE_ARRAY_NODATA_DUMP => Ok(fixed(1, 9)),
+            t::PRIMITIVE_ARRAY_NODATA_DUMP => {
+                // The parser rejects a bad element type, so the probe must too.
+                r.id(id_size)?;
+                r.u4()?;
+                r.u4()?;
+                primitive_type(r)?;
+                Ok(fixed(1, 9))
+            }
             t::ROOT_JNI_GLOBAL => Ok(fixed(2, 0)),
             t::ROOT_JNI_LOCAL
             | t::ROOT_JAVA_FRAME

@@ -173,6 +173,9 @@ struct Builder<'a> {
     next_free: u64,
     align: u64,
     unknown: u32,
+    /// Address of `java.lang.Object` (0 if none), the superclass of every placeholder. Looked up
+    /// once: a lookup by name per placeholder was quadratic in the number of placeholders.
+    object_address: u64,
 }
 
 impl Builder<'_> {
@@ -200,10 +203,7 @@ impl Builder<'_> {
     }
 
     fn placeholder(&self, address: u64, name: String, fields: Box<[FieldDecl]>) -> ClassInfo {
-        let super_address = self
-            .find("java.lang.Object")
-            .and_then(|i| self.classes.get(usize::try_from(i).ok()?))
-            .map_or(0, |c| c.address);
+        let super_address = self.object_address;
         let is_array = name.ends_with("[]");
         ClassInfo {
             address,
@@ -272,6 +272,7 @@ impl ClassTable {
             next_free: 0,
             align: u64::from(p1.layout.object_alignment),
             unknown: 0,
+            object_address: 0,
         };
         let mut duplicate_class_dumps = 0u64;
         for cd in class_dumps {
@@ -304,6 +305,11 @@ impl ClassTable {
             })?;
         }
         let dumped = b.classes.len();
+        // Placeholders are never named java.lang.Object, so the dumped classes decide it.
+        b.object_address = b
+            .find("java.lang.Object")
+            .and_then(|i| b.classes.get(usize::try_from(i).ok()?))
+            .map_or(0, |c| c.address);
 
         // 1. java.lang.Class and java.lang.ClassLoader.
         for name in ["java.lang.Class", "java.lang.ClassLoader"] {
@@ -346,6 +352,10 @@ impl ClassTable {
                 required.push((id, payload));
             }
         }
+        // A declared instance size is not backed by bytes of the file, and a placeholder gets a
+        // field per 4 bytes of its size: the sizes derived from it are capped, together, at the
+        // file's length, so a bogus size cannot make the table allocate without bound.
+        let mut derived_budget = scan.file_len;
         for c in b.classes.iter().take(dumped) {
             if c.super_address == 0
                 || b.by_address.contains_key(&c.super_address)
@@ -355,6 +365,8 @@ impl ClassTable {
             }
             let own: u32 = c.fields.iter().map(|f| hprof_size(f.ty, id_size)).sum();
             let size = c.declared_instance_size.saturating_sub(own);
+            let size = u32::try_from(u64::from(size).min(derived_budget)).unwrap_or(0);
+            derived_budget -= u64::from(size);
             required_at.insert(c.super_address, required.len());
             required.push((c.super_address, size));
         }
