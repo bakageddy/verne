@@ -594,6 +594,35 @@ fn wide_hierarchy() -> Vec<u8> {
     b.finish()
 }
 
+/// A chain of 500 arrays, each holding the next and an Android no-data array of 4 GiB: every
+/// huge object adds to the retained size of the whole chain above it.
+fn huge_chain() -> Vec<u8> {
+    const LONGS: u64 = 0x1_01f0;
+    let mut b = HprofBuilder::new(IdSize::U4);
+    names(&mut b);
+    b.utf8(0x120, "[J");
+    b.load_class(&LoadClass {
+        class_serial: 0x120,
+        class_id: LONGS,
+        stack_trace_serial: 0,
+        name_id: 0x120,
+    });
+    b.begin_segment();
+    plain_class(&mut b, C_OBJECT, 0);
+    plain_class(&mut b, C_OBJ_ARR, C_OBJECT);
+    plain_class(&mut b, LONGS, C_OBJECT);
+    let holder = |i: u64| 0x10_0000 + i * 0x20;
+    let big = |i: u64| 0x80_0000 + i * 0x20;
+    for i in 0..500 {
+        let next = if i + 1 < 500 { holder(i + 1) } else { 0 };
+        b.object_array(holder(i), 0, C_OBJ_ARR, &[next, big(i)]);
+        b.primitive_array_nodata(big(i), 0, BasicType::Long, 1 << 29);
+    }
+    b.simple_root(GcRootKind::JniGlobal, holder(0));
+    b.end_segment();
+    b.finish()
+}
+
 /// Edge cases of the empty heap.
 fn empty() -> Vec<Vec<u8>> {
     let header_only = HprofBuilder::new(IdSize::U8).finish();
@@ -622,6 +651,7 @@ pub fn all() -> Vec<(String, Vec<u8>)> {
     }
     out.push(("scattered-id8".to_owned(), scattered(IdSize::U8)));
     out.push(("wide-hierarchy-id4".to_owned(), wide_hierarchy()));
+    out.push(("huge-chain-id4".to_owned(), huge_chain()));
     out.push(("compressed-id8".to_owned(), compressed()));
     out.push(("android-id4".to_owned(), android()));
     for (i, d) in empty().into_iter().enumerate() {

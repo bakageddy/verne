@@ -2333,3 +2333,48 @@ fn class_cycles_are_reported() {
         Err(IndexError::ClassCycle { .. })
     ));
 }
+
+#[test]
+fn many_huge_objects_under_a_deep_dominator_chain() {
+    // A chain of 3,000 arrays, each holding the next and a 4 GiB Android no-data array: the
+    // extras used to be added along the whole chain once per huge object (4.5 million steps
+    // here, quadratic in the dump's size); now each chain object is visited once.
+    const DEPTH: u64 = 3_000;
+    let mut b = HprofBuilder::new(IdSize::U8);
+    names(&mut b);
+    b.utf8(0x98, "[J");
+    b.load_class(&LoadClass {
+        class_serial: 98,
+        class_id: 0x1a10,
+        stack_trace_serial: 0,
+        name_id: 0x98,
+    });
+    b.begin_segment();
+    plain_class(&mut b, C_OBJECT, 0);
+    plain_class(&mut b, C_CLASS, C_OBJECT);
+    plain_class(&mut b, C_LOADER, C_OBJECT);
+    plain_class(&mut b, C_OBJ_ARR, C_OBJECT);
+    plain_class(&mut b, 0x1a10, C_OBJECT);
+    let holder = |i: u64| 0x100_0000 + i * 0x40;
+    let big = |i: u64| 0x900_0000 + i * 0x40;
+    for i in 0..DEPTH {
+        let next = if i + 1 < DEPTH { holder(i + 1) } else { 0 };
+        b.object_array(holder(i), 0, C_OBJ_ARR, &[next, big(i)]);
+        b.primitive_array_nodata(big(i), 0, BasicType::Long, 1 << 29);
+    }
+    b.simple_root(GcRootKind::JniGlobal, holder(0));
+    b.end_segment();
+    let data = b.finish();
+    let (fe, hi) = index_of(&data, 2);
+    assert_eq!(fe.graph.shallow_overflow.len() as u64, DEPTH);
+    let huge = hi.shallow_of(id_of(&fe, big(0))).unwrap();
+    for i in [0, 1, DEPTH / 2, DEPTH - 1] {
+        let h = id_of(&fe, holder(i));
+        let below = DEPTH - i;
+        assert_eq!(
+            hi.retained[h as usize],
+            below * (huge + hi.shallow_of(h).unwrap()),
+            "holder {i}"
+        );
+    }
+}

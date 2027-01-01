@@ -591,7 +591,13 @@ pub fn build_full_stage<'w>(
             &mut stage_obs,
         )?;
         clock.start("summary");
-        add_huge_objects(g.shallow, g.shallow_overflow, &dom.idom, &mut dom.retained);
+        add_huge_objects(
+            g.shallow,
+            g.shallow_overflow,
+            &dom.idom,
+            &dom.dom_pos,
+            &mut dom.retained,
+        );
         let classes = g.classes as usize;
         let class_retained = group_retained(
             &dom.dom_order,
@@ -663,23 +669,58 @@ fn reachable_histogram(all: &[[u64; 2]], unreachable: &[UnreachableClass]) -> Ve
 
 /// The kernels saw objects of 4 GiB or more as [`SHALLOW_OVERFLOW`] bytes; adds the rest of
 /// their size to their own and all their dominators' retained sizes.
-fn add_huge_objects(shallow: &[u32], overflow: &[(u32, u64)], idom: &[u32], retained: &mut [u64]) {
+///
+/// Each object on the dominator paths of the huge objects is visited once, children before
+/// their dominator (largest dominator-tree preorder position first), carrying the sum of the
+/// extras below it. Walking each huge object's path alone cost (huge objects) times (tree
+/// depth), which a small dump can make huge: an Android `PRIMITIVE_ARRAY_NODATA` record of 18
+/// bytes declares an array of up to 32 GiB.
+fn add_huge_objects(
+    shallow: &[u32],
+    overflow: &[(u32, u64)],
+    idom: &[u32],
+    dom_pos: &[u32],
+    retained: &mut [u64],
+) {
+    /// Extras waiting to be added, by object, and those objects by preorder position.
+    #[derive(Default)]
+    struct Pending {
+        extra: std::collections::HashMap<u32, u64>,
+        next: std::collections::BinaryHeap<(u32, u32)>,
+    }
+    impl Pending {
+        fn add(&mut self, v: u32, extra: u64, dom_pos: &[u32]) {
+            let Some(&pos) = dom_pos.get(v as usize) else {
+                return;
+            };
+            let e = self.extra.entry(v).or_insert_with(|| {
+                self.next.push((pos, v));
+                0
+            });
+            *e += extra;
+        }
+    }
+    let mut p = Pending::default();
     for &(id, size) in overflow {
         if shallow.get(id as usize) != Some(&SHALLOW_OVERFLOW) {
             continue;
         }
-        let extra = size - u64::from(SHALLOW_OVERFLOW);
-        let mut v = id;
         // Unreachable objects have idom NONE and retained 0: leave them alone.
-        if idom.get(v as usize).is_none_or(|&d| d == NONE) {
+        if idom.get(id as usize).is_none_or(|&d| d == NONE) {
             continue;
         }
-        while let Some(x) = retained.get_mut(v as usize) {
+        p.add(id, size - u64::from(SHALLOW_OVERFLOW), dom_pos);
+    }
+    while let Some((_, v)) = p.next.pop() {
+        let extra = p.extra.remove(&v).unwrap_or(0);
+        if let Some(x) = retained.get_mut(v as usize) {
             *x += extra;
-            match idom.get(v as usize) {
-                Some(&d) if d != VIRTUAL_ROOT && d != NONE => v = d,
-                _ => break,
-            }
+        }
+        if let Some(&d) = idom.get(v as usize)
+            && d != VIRTUAL_ROOT
+            && d != NONE
+        {
+            p.add(d, extra, dom_pos);
         }
     }
 }
