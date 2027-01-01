@@ -47,6 +47,14 @@ pub(crate) trait TreeSource: Send + Sync + 'static {
     fn target(&self, _node: Self::Node) -> Option<Target> {
         None
     }
+    /// The same rows in another order (children sorted as they are read); `None` when the
+    /// order is fixed.
+    fn sorted_by(&self, _col: usize, _descending: bool) -> Option<Self>
+    where
+        Self: Sized,
+    {
+        None
+    }
 }
 
 pub(crate) struct TreeModel<S: TreeSource> {
@@ -176,6 +184,11 @@ impl<S: TreeSource> TableModel for TreeModel<S> {
         self.shown.get(&r.node).map(|c| &c[..])
     }
 
+    fn kind(&self, row: u64) -> Option<crate::ui::style::Kind> {
+        let r = self.tree.row(row)?;
+        self.shown.get(&r.node)?.kind
+    }
+
     fn tree_info(&self, row: u64) -> Option<TreeInfo> {
         let r = self.tree.row(row)?;
         Some(TreeInfo {
@@ -189,6 +202,18 @@ impl<S: TreeSource> TableModel for TreeModel<S> {
     fn start(&mut self, cx: &mut Context<VTable<Self>>) {
         let root = self.tree.root_ticket();
         self.expand(root, cx);
+    }
+
+    fn sort_by(&mut self, col: usize, descending: bool, cx: &mut Context<VTable<Self>>) -> bool {
+        let Some(src) = self.src.sorted_by(col, descending) else {
+            return false;
+        };
+        // A new tree: the levels read so far are in the old order.
+        let generation = self.generation + 1;
+        *self = Self::new(Arc::new(src));
+        self.generation = generation;
+        self.start(cx);
+        true
     }
 
     fn rows_needed(&mut self, rows: Range<u64>, cx: &mut Context<VTable<Self>>) {
@@ -265,10 +290,6 @@ impl<S: TreeSource> TableModel for TreeModel<S> {
 
     fn target(&self, row: u64) -> Option<Target> {
         self.src.target(self.tree.row(row)?.node)
-    }
-
-    fn is_tree(&self) -> bool {
-        true
     }
 }
 

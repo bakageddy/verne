@@ -11,26 +11,30 @@
 
 use std::sync::Arc;
 
+use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme as _, ElementExt as _,
+    ActiveTheme as _, Disableable as _, ElementExt as _, Icon, Sizable as _,
+    button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
     h_flex,
     tab::{Tab, TabBar},
     v_flex,
 };
 use gpui_kit::{
-    AnyElement, AppContext as _, Bounds, Context, Entity, EventEmitter, IntoElement,
-    ParentElement as _, Pixels, Render, SharedString, Styled as _, Subscription, Window, div,
+    AnyElement, AppContext as _, Bounds, Context, Entity, EventEmitter, FontWeight, IntoElement,
+    ParentElement as _, Pixels, Render, SharedString, Styled as _, Subscription, Window, div, px,
 };
 
 use crate::adapter::Heap;
 use crate::format::{bytes, group_digits, percent};
-use crate::inspector::Fields;
-use crate::objects::{Dir, PathTree, RefTree, object_label, root_kinds_of};
+use crate::inspector::{Fields, RowKind};
+use crate::objects::{Dir, PathTree, RefTree, labelled, root_kinds_of};
 use crate::platform;
 use crate::ui::paged::PagedModel;
+use crate::ui::registry::ViewKind;
+use crate::ui::style::{TEXT_MD, TEXT_SM, marker, name_runs, pal, sp};
 use crate::ui::tree_table::TreeModel;
-use crate::ui::vtable::{Anchor, LayoutProbe, TableEvent, VTable};
+use crate::ui::vtable::{Anchor, LayoutProbe, ObjectAction, TableEvent, Target, VTable};
 
 pub(crate) type RefTable = VTable<TreeModel<RefTree>>;
 pub(crate) type PathTable = VTable<TreeModel<PathTree>>;
@@ -77,6 +81,8 @@ pub(crate) struct ObjectPanel {
     /// The path search in flight: `(subject, include_weak)`.
     pub path_pending: Option<(u32, bool)>,
     pub fields_pending: Option<u32>,
+    /// What the Fields tab shows first: an array's length and type, or how many fields.
+    pub fields_summary: SharedString,
     /// The current step of the full stage, while it builds.
     pub full_step: Option<SharedString>,
     pub probe_out: Option<std::rc::Rc<std::cell::RefCell<LayoutProbe>>>,
@@ -102,6 +108,7 @@ impl ObjectPanel {
             include_weak: false,
             path_pending: None,
             fields_pending: None,
+            fields_summary: SharedString::default(),
             full_step: None,
             probe_out: None,
             weak_toggle: std::rc::Rc::default(),
@@ -258,20 +265,42 @@ impl ObjectPanel {
                     return;
                 }
                 this.fields_pending = None;
-                let status: SharedString = match (&fields.error, fields.length) {
+                let count = |k: RowKind| fields.head.iter().filter(|r| r.kind == k).count();
+                let (n_fields, n_statics) = (count(RowKind::Field), count(RowKind::Static));
+                let plural = |n: usize, one: &str, many: &str| {
+                    format!(
+                        "{} {}",
+                        group_digits(n as u64),
+                        if n == 1 { one } else { many }
+                    )
+                };
+                let summary: SharedString = match (&fields.error, fields.element_type) {
                     (Some(e), _) => format!("Cannot read the object: {e}").into(),
-                    (None, 0) => SharedString::default(),
-                    (None, n) => format!(
-                        "{} elements of type {}",
-                        group_digits(n),
-                        fields.element_type
+                    (None, "") if n_statics > 0 => format!(
+                        "A class: {} of its own, {}",
+                        plural(n_statics, "static field", "static fields"),
+                        plural(
+                            count(RowKind::InstanceFieldDecl),
+                            "instance field declared",
+                            "instance fields declared"
+                        )
+                    )
+                    .into(),
+                    (None, "") => plural(n_fields, "field", "fields").into(),
+                    (None, t) => format!(
+                        "An array of {}, type {t}",
+                        plural(
+                            usize::try_from(fields.length).unwrap_or(usize::MAX),
+                            "element",
+                            "elements"
+                        )
                     )
                     .into(),
                 };
                 let table = cx.new(|cx| VTable::new(PagedModel::new(fields), cx));
                 this.fields_sub =
                     Some(cx.subscribe(&table, |_, _, e: &TableEvent, cx| cx.emit(*e)));
-                table.update(cx, |t, _| t.status = status);
+                this.fields_summary = summary;
                 this.fields = Some(table);
                 cx.notify();
             });
@@ -279,59 +308,145 @@ impl ObjectPanel {
         .detach();
     }
 
+    /// The header: what the object is (its kind, its name), its facts, and the actions a row's
+    /// menu offers on it, as buttons.
+    #[allow(clippy::too_many_lines)] // the header's parts, in display order
     fn render_summary(&self, id: u32, cx: &mut Context<Self>) -> AnyElement {
-        let theme = cx.theme();
+        let p = pal(cx);
+        let mono = cx.theme().mono_font_family.clone();
         let h = &self.heap;
         let retained = h.has_full().then(|| h.retained(id));
         let roots = root_kinds_of(h, id);
-        let (label, address) = h
+        let (label, kind, address, class) = h
             .with(|q| {
+                let (label, kind) = labelled(q, id, crate::objects::ROW_STRING_CHARS);
                 (
-                    object_label(q, id, crate::objects::ROW_STRING_CHARS),
+                    label,
+                    kind,
                     q.index.address_of(id).unwrap_or(0),
+                    q.index.class_of(id),
                 )
             })
-            .unwrap_or_else(|_| (format!("object {id}"), 0));
+            .unwrap_or_else(|_| (format!("object {id}"), None, 0, None));
+        let target = Target { object: id, class };
         let fact = |k: &'static str, v: String| {
             h_flex()
-                .gap_2()
-                .child(div().text_color(theme.muted_foreground).child(k))
-                .child(div().font_family(theme.mono_font_family.clone()).child(v))
+                .gap(px(sp::S))
+                .child(div().text_color(p.text_muted).child(k))
+                .child(div().font_family(mono.clone()).child(v))
+        };
+        let full = h.has_full();
+        let action = |name: &'static str,
+                      icon: IconName,
+                      label: &'static str,
+                      a: ObjectAction,
+                      enabled: bool,
+                      cx: &mut Context<Self>| {
+            Button::new(name)
+                .ghost()
+                .small()
+                .icon(Icon::from(icon))
+                .label(label)
+                .disabled(!enabled)
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    cx.emit(TableEvent::Object { action: a, target });
+                }))
         };
         v_flex()
-            .px_2()
-            .py_1()
-            .gap_1()
-            .text_sm()
+            .px(px(sp::L))
+            .py(px(sp::M))
+            .gap(px(sp::S))
+            .text_size(px(TEXT_SM))
             .child(
-                div()
-                    .font_weight(gpui_kit::FontWeight::BOLD)
-                    .overflow_hidden()
-                    .text_ellipsis()
-                    .whitespace_nowrap()
-                    .child(label),
+                h_flex()
+                    .gap(px(sp::M))
+                    .children(kind.map(|k| marker(k, p, &mono)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
+                            .text_size(px(TEXT_MD + 1.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(name_runs(label.into(), p)),
+                    )
+                    .children(kind.map(|k| {
+                        div()
+                            .flex_shrink_0()
+                            .text_color(p.text_faint)
+                            .child(k.name())
+                    })),
             )
             .child(
                 h_flex()
-                    .gap_6()
+                    .gap(px(sp::XL))
                     .flex_wrap()
                     .child(fact("id", id.to_string()))
                     .child(fact("address", format!("{address:#x}")))
-                    .child(fact("shallow", group_digits(h.shallow(id))))
+                    .child(fact("shallow", bytes(h.shallow(id))))
                     .child(fact(
                         "retained",
                         retained.map_or_else(
                             || "\u{2026}".to_owned(),
-                            |r| format!("{} ({})", group_digits(r), bytes(r)),
+                            |r| {
+                                format!(
+                                    "{} ({} of reachable)",
+                                    bytes(r),
+                                    percent(r, h.reachable_bytes())
+                                )
+                            },
                         ),
-                    ))
-                    .child(fact(
-                        "of reachable",
-                        retained.map_or_else(String::new, |r| percent(r, h.reachable_bytes())),
                     ))
                     .child(fact(
                         "GC root",
                         if roots.is_empty() { "no".into() } else { roots },
+                    )),
+            )
+            .child(
+                h_flex()
+                    .gap(px(sp::XS))
+                    .flex_wrap()
+                    .child(action(
+                        "p-instances",
+                        crate::ui::registry::spec(ViewKind::Instances).icon,
+                        "Instances of the class",
+                        ObjectAction::ListInstances,
+                        class.is_some(),
+                        cx,
+                    ))
+                    .child(action(
+                        "p-dominators",
+                        crate::ui::registry::spec(ViewKind::Dominators).icon,
+                        "In the dominator tree",
+                        ObjectAction::ShowInDominatorTree,
+                        true,
+                        cx,
+                    ))
+                    .child(action(
+                        "p-retained",
+                        crate::ui::registry::spec(ViewKind::RetainedSet).icon,
+                        "Retained set",
+                        ObjectAction::RetainedSet,
+                        full,
+                        cx,
+                    ))
+                    .child(action(
+                        "p-idom",
+                        crate::ui::registry::spec(ViewKind::ImmediateDominators).icon,
+                        "Immediate dominators",
+                        ObjectAction::ImmediateDominators,
+                        full,
+                        cx,
+                    ))
+                    .child(action(
+                        "p-copy",
+                        IconName::Copy,
+                        "Copy address",
+                        ObjectAction::CopyAddress,
+                        true,
+                        cx,
                     )),
             )
             .into_any_element()
@@ -415,7 +530,18 @@ impl Render for ObjectPanel {
                 .map_or_else(|| div().into_any_element(), IntoElement::into_any_element),
             PanelTab::Path => self.render_path(cx),
             PanelTab::Fields => match &self.fields {
-                Some(t) => t.clone().into_any_element(),
+                Some(t) => v_flex()
+                    .size_full()
+                    .child(
+                        div()
+                            .px(px(sp::L))
+                            .py(px(sp::S))
+                            .text_size(px(TEXT_SM))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(self.fields_summary.clone()),
+                    )
+                    .child(div().flex_1().min_h_0().child(t.clone()))
+                    .into_any_element(),
                 None => div()
                     .p_4()
                     .text_sm()

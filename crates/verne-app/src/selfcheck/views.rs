@@ -19,14 +19,14 @@ use verne_index::verne_graph::{NONE, VIRTUAL_ROOT};
 use crate::inspector::{Fields, RowKind};
 
 use super::{Phase, SelfCheck, key, round3};
+use super::{TAB_DOMINATORS, TAB_HISTOGRAM, TAB_INSTANCES, TAB_THREADS};
 use crate::adapter::Heap;
 use crate::objects::{InstCol, dominators_of};
 use crate::platform::Scripted;
-use crate::ui::main_view::{
-    HistTable, InstTable, MainView, TAB_DOMINATORS, TAB_HISTOGRAM, TAB_INSTANCES, TAB_THREADS,
-};
+use crate::ui::main_view::MainView;
 use crate::ui::paged::RowSource as _;
 use crate::ui::shell::{Screen, Shell};
+use crate::ui::views::{histogram::HistTable, instances::InstTable};
 use crate::ui::vtable::TableModel as _;
 
 /// Pixels the column resize drags the column border by.
@@ -46,6 +46,7 @@ pub(super) struct State {
     thumb_from: Option<Point<Pixels>>,
     thumb_to_fraction: f64,
     copied_before: usize,
+    menu_downs: usize,
     expect_copy: Option<String>,
     /// Column and direction of the sort being checked.
     sort: (usize, bool),
@@ -151,9 +152,11 @@ fn is_root(heap: &Heap, id: u32) -> bool {
 
 /// Sorts the histogram by object count, largest first (the class the views run lists).
 fn by_count(m: &Entity<MainView>, cx: &mut Context<Shell>) {
-    let h = m.read(cx).hist.clone();
-    h.update(cx, |t, _| t.sort = Some((1, true)));
-    m.update(cx, |v, cx| {
+    let Some(h) = m.read(cx).histogram() else {
+        return;
+    };
+    h.update(cx, |v, cx| {
+        v.table.update(cx, |t, _| t.sort = Some((1, true)));
         v.query.sort = crate::sources::HistCol::Objects;
         v.query.descending = true;
         v.requery(crate::ui::vtable::Anchor::Top, cx);
@@ -195,6 +198,11 @@ fn inst_sorted(heap: &Heap, ids: &[u32], col: InstCol, desc: bool) -> bool {
         if desc { a >= b } else { a <= b }
     })
 }
+
+/// The keys that open the sidebar's views, in order.
+const VIEW_KEYS: [&str; 9] = [
+    "ctrl-1", "ctrl-2", "ctrl-3", "ctrl-4", "ctrl-5", "ctrl-6", "ctrl-7", "ctrl-8", "ctrl-9",
+];
 
 impl SelfCheck {
     fn step_to(&mut self, step: u32) {
@@ -264,7 +272,9 @@ impl SelfCheck {
         window: &mut Window,
         cx: &mut Context<Shell>,
     ) {
-        let h = Self::hist(m, cx);
+        let Some(h) = self.hist_or_fail(m, cx) else {
+            return;
+        };
         let Some(s) = scripted(cx) else { return };
         let (header, thumb, rows, first_cells) = {
             let p = self.probe_hist.borrow();
@@ -368,7 +378,7 @@ impl SelfCheck {
                 );
                 self.step_to(7);
             }
-            // Context menu: right-click a row, pick the first item (Copy cell) with the keys.
+            // Context menu: right-click a row, pick "Copy cell" with the keys.
             7 => {
                 let Some(&(row, b)) = rows.get(2).or(rows.first()) else {
                     let _ = self.timed_out("context_menu_copy_cell");
@@ -380,12 +390,22 @@ impl SelfCheck {
                 let at = point(x, b.center().y);
                 self.vs.copied_before = s.copied.borrow().len();
                 self.vs.expect_copy = h.read(cx).cell_text(row, 0).map(|t| t.to_string());
+                // Down once per item up to "Copy cell" (separators are skipped).
+                self.vs.menu_downs = h
+                    .read(cx)
+                    .menu_items(row, 0)
+                    .iter()
+                    .flatten()
+                    .position(|(l, _)| l.as_ref() == "Copy cell")
+                    .map_or(1, |i| i + 1);
                 mouse_down(window, cx, at, MouseButton::Right);
                 mouse_up(window, cx, at, MouseButton::Right);
                 self.step_to(8);
             }
             8 => {
-                key(window, cx, "down");
+                for _ in 0..self.vs.menu_downs {
+                    key(window, cx, "down");
+                }
                 self.step_to(9);
             }
             9 => {
@@ -453,9 +473,11 @@ impl SelfCheck {
         window: &mut Window,
         cx: &mut Context<Shell>,
     ) {
-        let h = Self::hist(m, cx);
+        let Some(h) = self.hist_or_fail(m, cx) else {
+            return;
+        };
         let cols = h.read(cx).columns.len();
-        let pending = m.read(cx).queries_pending;
+        let pending = m.read(cx).queries_pending(cx);
         let header = self.probe_hist.borrow().header_cells.clone();
         let (col, desc) = self.vs.sort;
         match self.vs.step {
@@ -512,7 +534,7 @@ impl SelfCheck {
         let button = m.read(cx).theme_button.get();
         match self.vs.step {
             0 | 2 => {
-                if m.read(cx).queries_pending > 0 {
+                if m.read(cx).queries_pending(cx) > 0 {
                     return;
                 }
                 let Some(b) = button else {
@@ -557,8 +579,10 @@ impl SelfCheck {
         window: &mut Window,
         cx: &mut Context<Shell>,
     ) {
-        let h = Self::hist(m, cx);
-        let heap = m.read(cx).heap.clone();
+        let Some(h) = self.hist_or_fail(m, cx) else {
+            return;
+        };
+        let heap = m.read(cx).heap(cx);
         match self.vs.step {
             0 => {
                 m.update(cx, |v, cx| v.set_tab(TAB_HISTOGRAM, window, cx));
@@ -569,7 +593,7 @@ impl SelfCheck {
             }
             1 => {
                 let t = h.read(cx);
-                if m.read(cx).queries_pending > 0 || t.sort != Some((1, true)) {
+                if m.read(cx).queries_pending(cx) > 0 || t.sort != Some((1, true)) {
                     let _ = self.timed_out("list_instances");
                     return;
                 }
@@ -581,10 +605,7 @@ impl SelfCheck {
             }
             2 => {
                 let mv = m.read(cx);
-                let list = mv
-                    .instances
-                    .as_ref()
-                    .map(|t| t.read(cx).model.source().clone());
+                let list = mv.inst_table(cx).map(|t| t.read(cx).model.source().clone());
                 let Some(list) = list.filter(|l| Some(l.class) == self.vs.class) else {
                     if self.timed_out("list_instances") {
                         self.next(Phase::Done);
@@ -615,15 +636,15 @@ impl SelfCheck {
                 );
                 self.check(
                     "instances_tab_shown",
-                    mv.tab == TAB_INSTANCES,
-                    format!("tab {}", mv.tab),
+                    mv.active_kind() == Some(TAB_INSTANCES),
+                    format!("tab {:?}", mv.active_kind()),
                 );
                 self.vs.sort = (0, false);
                 self.step_to(3);
             }
             // Sort by each column once (the header click picks the direction).
             3 => {
-                let Some(t) = m.read(cx).instances.clone() else {
+                let Some(t) = m.read(cx).inst_table(cx) else {
                     return;
                 };
                 let (col, _) = self.vs.sort;
@@ -631,7 +652,7 @@ impl SelfCheck {
                 self.step_to(4);
             }
             4 => {
-                let Some(t) = m.read(cx).instances.clone() else {
+                let Some(t) = m.read(cx).inst_table(cx) else {
                     return;
                 };
                 let (col, _) = self.vs.sort;
@@ -639,7 +660,7 @@ impl SelfCheck {
                 let list = t.read(cx).model.source().clone();
                 let c = InstCol::from_index(col);
                 let applied = want.is_some_and(|(_, d)| list.sort == (c, d));
-                if m.read(cx).instances_pending.is_some() || !applied {
+                if m.read(cx).instances_pending(cx) || !applied {
                     let _ = self.timed_out("instances_sort");
                     return;
                 }
@@ -679,7 +700,7 @@ impl SelfCheck {
         window: &mut Window,
         cx: &mut Context<Shell>,
     ) {
-        let heap = m.read(cx).heap.clone();
+        let heap = m.read(cx).heap(cx);
         let panel = m.read(cx).panel.clone();
         let Some(obj) = self.vs.object else {
             self.check("object_panel", false, "no instance to inspect".into());
@@ -924,21 +945,22 @@ impl SelfCheck {
     }
 
     /// "Show in dominator tree" (Ctrl+D) from the instance list: the tree expands down to the
-    /// object and selects it; then Back and Forward walk the panel's history.
+    /// object and selects it; then Back and Forward walk the history across tabs.
+    #[allow(clippy::too_many_lines)] // one scripted step per arm
     pub(super) fn reveal(
         &mut self,
         m: &Entity<MainView>,
         window: &mut Window,
         cx: &mut Context<Shell>,
     ) {
-        let heap = m.read(cx).heap.clone();
+        let heap = m.read(cx).heap(cx);
         let Some(obj) = self.vs.object else {
             self.next(Phase::Threads);
             return;
         };
         match self.vs.step {
             0 => {
-                let Some(t) = m.read(cx).instances.clone() else {
+                let Some(t) = m.read(cx).inst_table(cx) else {
                     return;
                 };
                 m.update(cx, |v, cx| v.set_tab(TAB_INSTANCES, window, cx));
@@ -956,7 +978,7 @@ impl SelfCheck {
                 if !reachable {
                     self.check(
                         "show_in_dominator_tree",
-                        m.read(cx).tab == TAB_INSTANCES,
+                        m.read(cx).active_kind() == Some(TAB_INSTANCES),
                         "unreachable object: stays put".into(),
                     );
                     self.step_to(2);
@@ -988,37 +1010,72 @@ impl SelfCheck {
                         && on_row.map(|x| x.1 as usize + 1) == Some(chain.len())
                         && t.selected == row
                         && visible
-                        && m.read(cx).tab == TAB_DOMINATORS,
+                        && m.read(cx).active_kind() == Some(TAB_DOMINATORS),
                     format!("row {row:?}, visible {visible}"),
                 );
                 self.step_to(2);
             }
-            // History: Back shows the class row selected before, Forward the object again.
+            // History across tabs: Back shows the instance list with the object, Back again
+            // the histogram with the class row selected before; Forward twice the dominator
+            // tree with the object again.
             2 => {
-                let hist = m.read(cx).history.clone();
-                self.field("history_entries", json!(hist.len()));
+                let n = m.read(cx).history.len();
+                self.field("history_entries", json!(n));
                 key(window, cx, "alt-left");
                 self.step_to(3);
             }
             3 => {
                 let mv = m.read(cx);
+                let shown = mv.panel.read(cx).subject;
+                self.check(
+                    "back_shows_the_previous_tab_and_object",
+                    mv.active_kind() == Some(TAB_INSTANCES)
+                        && mv.current() == Some(obj)
+                        && shown == Some(obj),
+                    format!(
+                        "history position {}, tab {:?}, current {:?}, shown {shown:?}, class {:?}",
+                        mv.history_pos,
+                        mv.active_kind(),
+                        mv.current(),
+                        self.vs.class
+                    ),
+                );
+                key(window, cx, "alt-left");
+                self.step_to(4);
+            }
+            4 => {
+                let mv = m.read(cx);
                 let want = self.vs.class;
                 let shown = mv.panel.read(cx).subject;
                 self.check(
                     "back_shows_the_previous_object",
-                    mv.current() == want && shown == want,
-                    format!("history position {}", mv.history_pos),
+                    mv.active_kind() == Some(TAB_HISTOGRAM)
+                        && mv.current() == want
+                        && shown == want,
+                    format!(
+                        "history position {}, tab {:?}, current {:?}, shown {shown:?}, class {:?}",
+                        mv.history_pos,
+                        mv.active_kind(),
+                        mv.current(),
+                        self.vs.class
+                    ),
                 );
                 key(window, cx, "alt-right");
-                self.step_to(4);
+                self.step_to(5);
+            }
+            5 => {
+                key(window, cx, "alt-right");
+                self.step_to(6);
             }
             _ => {
                 let mv = m.read(cx);
                 let shown = mv.panel.read(cx).subject;
                 self.check(
                     "forward_shows_the_next_object",
-                    mv.current() == Some(obj) && shown == Some(obj),
-                    String::new(),
+                    mv.active_kind() == Some(TAB_DOMINATORS)
+                        && mv.current() == Some(obj)
+                        && shown == Some(obj),
+                    format!("tab {:?}", mv.active_kind()),
                 );
                 self.vs.step = 0;
                 self.next(Phase::Threads);
@@ -1026,7 +1083,7 @@ impl SelfCheck {
         }
     }
 
-    /// The threads tab (Ctrl+5): largest retained first, one row per thread of the report, and
+    /// The threads tab (by its Ctrl+<n> key): largest retained first, one row per thread of the report, and
     /// what each frame holds is a real object, retained by the thread when it says so.
     pub(super) fn threads(
         &mut self,
@@ -1034,24 +1091,26 @@ impl SelfCheck {
         window: &mut Window,
         cx: &mut Context<Shell>,
     ) {
-        let heap = m.read(cx).heap.clone();
+        let heap = m.read(cx).heap(cx);
         match self.vs.step {
             0 => {
-                if !matches!(m.read(cx).threads, Some(Ok(_))) {
-                    if self.timed_out("threads_tab") {
-                        self.next(Phase::Leaks);
-                    }
-                    return;
-                }
-                // From the tab on screen (the dominator tree), by key.
+                // From the tab on screen (the dominator tree), by key: the threads are read
+                // when their view opens.
                 if let Some(d) = Self::dom(m, cx) {
                     d.read(cx).focus.clone().focus(window, cx);
                 }
-                key(window, cx, "ctrl-5");
+                // Ctrl+<n> opens the sidebar's n-th view.
+                let n = crate::ui::registry::sidebar().position(|s| s.kind == TAB_THREADS);
+                if let Some(k) = n.and_then(|n| VIEW_KEYS.get(n)) {
+                    key(window, cx, k);
+                }
                 self.step_to(1);
             }
             1 => {
-                let Some(Ok(t)) = m.read(cx).threads.clone() else {
+                let Some(t) = m.read(cx).threads_table(cx) else {
+                    if self.timed_out("threads_tab") {
+                        self.next(Phase::Leaks);
+                    }
                     return;
                 };
                 if !t.read(cx).model.loaded() {
@@ -1091,7 +1150,7 @@ impl SelfCheck {
                 );
                 self.check(
                     "threads_tab_shown_by_key",
-                    m.read(cx).tab == TAB_THREADS,
+                    m.read(cx).active_kind() == Some(TAB_THREADS),
                     String::new(),
                 );
                 let expandable = tb.model.tree_info(0).is_some_and(|i| i.expandable);
@@ -1107,7 +1166,7 @@ impl SelfCheck {
                 self.step_to(2);
             }
             _ => {
-                let Some(Ok(t)) = m.read(cx).threads.clone() else {
+                let Some(t) = m.read(cx).threads_table(cx) else {
                     return;
                 };
                 let tb = t.read(cx);
@@ -1141,7 +1200,7 @@ impl SelfCheck {
         window: &mut Window,
         cx: &mut Context<Shell>,
     ) {
-        let heap = m.read(cx).heap.clone();
+        let heap = m.read(cx).heap(cx);
         let panel = m.read(cx).panel.clone();
         let shown = |want: u32, cx: &App| {
             panel.read(cx).fields.as_ref().and_then(|t| {
@@ -1253,11 +1312,9 @@ impl SelfCheck {
         let (inst, leak) = {
             let mv = m.read(cx);
             (
-                mv.instances.clone(),
-                match &mv.leak {
-                    Some(Ok(t)) => Some(t.clone()),
-                    _ => None,
-                },
+                mv.inst_table(cx),
+                mv.leak_view()
+                    .and_then(|l| l.read(cx).table.done().cloned()),
             )
         };
         if let Some(t) = inst {

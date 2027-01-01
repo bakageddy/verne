@@ -54,6 +54,27 @@ pub(crate) fn ms_since_process_start() -> Option<f64> {
     None
 }
 
+/// With `VERNE_APP_STARTUP_MARKS=1`, prints the start-up milestones to stderr once, when the
+/// first view is being drawn (`name`): how a launch with a dump on the command line is measured
+/// (the self-checks open theirs from the start screen).
+pub(crate) fn report_startup_once(name: &'static str) {
+    static DONE: AtomicBool = AtomicBool::new(false);
+    if DONE.load(Ordering::Relaxed) || std::env::var_os("VERNE_APP_STARTUP_MARKS").is_none() {
+        return;
+    }
+    DONE.store(true, Ordering::Relaxed);
+    mark(name);
+    let marks: Vec<String> = marks()
+        .iter()
+        .map(|(n, ms)| format!("{n} {ms:.1}"))
+        .collect();
+    crate::out::err(&format!(
+        "startup (ms since main): {}; since process start: {:?}",
+        marks.join(", "),
+        ms_since_process_start()
+    ));
+}
+
 /// Set once the first frame has been painted (read by the GPU watchdog).
 pub(crate) static FIRST_FRAME: AtomicBool = AtomicBool::new(false);
 

@@ -1,95 +1,92 @@
-//! The main window once a dump's graph stage is open: tabs for the overview, the class
-//! histogram, the dominator tree, the instances of a class, the threads and the leak report,
-//! with the object panel under the tabs that list objects.
+//! The main window once a dump's graph stage is open: the top bar (the dump, back and forward,
+//! the go-to box, the settings menu), the sidebar of views, the tabs of the views opened, the
+//! object panel under the views that list objects, and the status bar.
 //!
-//! The window opens on the graph stage (objects, references, classes, roots) and the full stage
-//! (dominators, retained sizes, inbound references) is built meanwhile. Views that need it say
-//! "computing dominators and retained sizes" with the step running, and fill in when
-//! [`MainView::set_full`] brings it, keeping the tab, scroll and selection.
+//! Every view comes from the registry ([`crate::ui::registry::VIEWS`]): the sidebar lists the
+//! registry's views; a tab is a view opened for an argument (nothing, a class, an object);
+//! opening a view that is open focuses its tab. A view that needs the full stage opens at
+//! once and waits in its tab until [`MainView::set_full`] brings the stage.
 //!
 //! "An object" is the unit of navigation: every table reports the object of its rows
 //! ([`Target`]), and [`MainView::on_object`] turns an action on it (select, inspect, show in
-//! the dominator tree, list its class's instances) into a view change, recorded in a history
-//! that Back and Forward walk.
+//! the dominator tree, list its class's instances, ...) into a view change. The history
+//! records the tabs and the objects shown; Back and Forward walk it across tabs.
 
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use crate::ui::object_panel::NEEDS_FULL;
-
-use crate::adapter::Heap;
-use crate::format::{bytes, group_digits, seconds};
-use crate::metrics;
-use crate::objects::{InstCol, Instances, Lines, ThreadTree, Threads, dominators_of, leak_report};
-use crate::platform;
-use crate::sources::{Dominators, HistCol, HistQuery, Histogram};
-use crate::ui::object_panel::{ObjectPanel, PanelTab};
-use crate::ui::paged::PagedModel;
-use crate::ui::style::{LABEL_W, PANEL_H};
-use crate::ui::tree_table::TreeModel;
-use crate::ui::vtable::{Anchor, ObjectAction, TableEvent, Target, VTable};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, ElementExt as _,
-    button::{Button, ButtonVariants as _},
-    h_flex,
+    ActiveTheme as _, ElementExt as _, Icon, IconName, Sizable as _, h_flex,
     input::{Input, InputEvent, InputState},
-    tab::{Tab, TabBar},
-    theme::{Theme, ThemeMode},
+    menu::{PopupMenu, PopupMenuItem},
+    theme::ThemeMode,
+    tooltip::Tooltip,
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Bounds, Context, Entity, InteractiveElement as _,
-    IntoElement, KeyBinding, ParentElement as _, Pixels, Render, SharedString, Styled as _,
-    Subscription, Window, actions, div, px,
+    AnyElement, App, AppContext as _, Bounds, Context, DismissEvent, DragMoveEvent, Empty, Entity,
+    FocusHandle, Focusable as _, FontWeight, InteractiveElement as _, IntoElement, KeyBinding,
+    KeyDownEvent, MouseButton, MouseDownEvent, ParentElement as _, Pixels, Point, Render,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window, actions,
+    anchored, deferred, div, px,
 };
 
-pub(crate) type HistTable = VTable<PagedModel<Histogram>>;
-pub(crate) type DomTable = VTable<TreeModel<Dominators>>;
-pub(crate) type InstTable = VTable<PagedModel<Instances>>;
-pub(crate) type ThreadTable = VTable<TreeModel<ThreadTree>>;
-pub(crate) type LeakTable = VTable<Lines>;
+use crate::adapter::Heap;
+use crate::format::{bytes, group_digits};
+use crate::metrics;
+use crate::platform;
+use crate::ui::body::{AnyBody, AnyTable, BodyEvent, DumpState, Memory};
+use crate::ui::object_panel::{NEEDS_FULL, ObjectPanel, PanelTab};
+use crate::ui::registry::{self, Arg, Stage, ViewKind, ViewSpec};
+use crate::ui::style::{
+    self, PANEL_H, PANEL_MIN_H, RADIUS, SIDEBAR_FOLDED_W, SIDEBAR_W, SPLITTER_H, STATUSBAR_H,
+    StateTone, TABBAR_H, TEXT_MD, TEXT_SM, TOPBAR_H, VIEW_MIN_H, centred_state, heading, key_cap,
+    pal, sp,
+};
+use crate::ui::views::dominators::{DomTable, DominatorView};
+use crate::ui::views::histogram::{HistTable, HistogramView};
+use crate::ui::views::instances::{InstTable, InstancesView};
+use crate::ui::views::leaks::LeakView;
+use crate::ui::views::threads::{ThreadTable, ThreadsView};
+use crate::ui::vtable::{ObjectAction, TableEvent, Target};
 
-pub(crate) const TAB_OVERVIEW: usize = 0;
-pub(crate) const TAB_HISTOGRAM: usize = 1;
-pub(crate) const TAB_DOMINATORS: usize = 2;
-pub(crate) const TAB_INSTANCES: usize = 3;
-pub(crate) const TAB_THREADS: usize = 4;
-pub(crate) const TAB_LEAKS: usize = 5;
-const TAB_NAMES: [&str; 6] = [
-    "Overview",
-    "Histogram",
-    "Dominator tree",
-    "Instances",
-    "Threads",
-    "Leak report",
-];
-/// Selections remembered for Back.
+/// Places remembered for Back.
 const HISTORY: usize = 1000;
-/// How often the overview reads the process's memory.
+/// How often the status bar reads the process's memory.
 const MEMORY_EVERY: Duration = Duration::from_secs(2);
-
-/// Resident memory: allocated, of mapped files, and the peak.
-#[derive(Clone, Copy, Default)]
-pub(crate) struct Memory {
-    anon: Option<u64>,
-    file: Option<u64>,
-    peak: Option<u64>,
-}
+/// How often views computing redraw their elapsed time.
+const TICK: Duration = Duration::from_millis(500);
+/// Matches the go-to box lists.
+pub(crate) const GOTO_MAX: usize = 12;
+/// Class names the go-to box ranks before keeping [`GOTO_MAX`].
+const GOTO_CANDIDATES: usize = 400;
 
 actions!(
     main_view,
     [
         Back,
         Forward,
-        ShowOverview,
-        ShowHistogram,
-        ShowDominators,
-        ShowInstances,
-        ShowThreads,
-        ShowLeaks,
+        CloseTab,
+        NextTab,
+        PrevTab,
+        GoTo,
+        ToggleSidebar,
+        FocusSidebar,
+        SidebarUp,
+        SidebarDown,
+        SidebarOpen,
+        View1,
+        View2,
+        View3,
+        View4,
+        View5,
+        View6,
+        View7,
+        View8,
+        View9,
         PanelOutgoing,
         PanelIncoming,
         PanelPath,
@@ -99,102 +96,144 @@ actions!(
     ]
 );
 
-/// Key bindings of the main window (context `MainView`).
+/// Key bindings of the main window (context `MainView`, the sidebar's `Sidebar`).
 pub(crate) fn bind_keys(cx: &mut App) {
     let ctx = Some("MainView");
     cx.bind_keys([
         KeyBinding::new("alt-left", Back, ctx),
         KeyBinding::new("alt-right", Forward, ctx),
-        KeyBinding::new("ctrl-1", ShowOverview, ctx),
-        KeyBinding::new("ctrl-2", ShowHistogram, ctx),
-        KeyBinding::new("ctrl-3", ShowDominators, ctx),
-        KeyBinding::new("ctrl-4", ShowInstances, ctx),
-        KeyBinding::new("ctrl-5", ShowThreads, ctx),
-        KeyBinding::new("ctrl-6", ShowLeaks, ctx),
+        KeyBinding::new("ctrl-w", CloseTab, ctx),
+        KeyBinding::new("cmd-w", CloseTab, ctx),
+        KeyBinding::new("ctrl-tab", NextTab, ctx),
+        KeyBinding::new("ctrl-shift-tab", PrevTab, ctx),
+        KeyBinding::new("ctrl-k", GoTo, ctx),
+        KeyBinding::new("cmd-k", GoTo, ctx),
+        KeyBinding::new("ctrl-b", ToggleSidebar, ctx),
+        KeyBinding::new("ctrl-0", FocusSidebar, ctx),
+        KeyBinding::new("ctrl-1", View1, ctx),
+        KeyBinding::new("ctrl-2", View2, ctx),
+        KeyBinding::new("ctrl-3", View3, ctx),
+        KeyBinding::new("ctrl-4", View4, ctx),
+        KeyBinding::new("ctrl-5", View5, ctx),
+        KeyBinding::new("ctrl-6", View6, ctx),
+        KeyBinding::new("ctrl-7", View7, ctx),
+        KeyBinding::new("ctrl-8", View8, ctx),
+        KeyBinding::new("ctrl-9", View9, ctx),
         KeyBinding::new("alt-o", PanelOutgoing, ctx),
         KeyBinding::new("alt-i", PanelIncoming, ctx),
         KeyBinding::new("alt-p", PanelPath, ctx),
         KeyBinding::new("alt-f", PanelFields, ctx),
         KeyBinding::new("f6", SwitchFocus, ctx),
         KeyBinding::new("ctrl-f", FocusFilter, ctx),
+        KeyBinding::new("up", SidebarUp, Some("Sidebar")),
+        KeyBinding::new("down", SidebarDown, Some("Sidebar")),
+        KeyBinding::new("enter", SidebarOpen, Some("Sidebar")),
+        KeyBinding::new("space", SidebarOpen, Some("Sidebar")),
     ]);
 }
 
 /// Where an object event came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum From {
-    /// A tab's table: selecting a row shows its object in the panel.
+    /// A tab's view: selecting a row shows its object in the panel.
     Main,
     /// The panel's own tables: selecting a row only selects it.
     Panel,
 }
 
+/// A place in the history: a tab, and the object the panel showed there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Place {
+    pub kind: ViewKind,
+    pub arg: Arg,
+    pub object: Option<u32>,
+}
+
+/// An open view.
+pub(crate) struct Tab {
+    /// Stable across reordering (element ids).
+    pub id: u64,
+    pub kind: ViewKind,
+    pub arg: Arg,
+    pub title: SharedString,
+    /// The view; `None` while it waits for the full stage.
+    pub body: Option<Rc<dyn AnyBody>>,
+}
+
+/// A match of the go-to box.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum GoItem {
+    Object { id: u32, label: SharedString },
+    Class { id: u32, name: SharedString },
+}
+
+#[derive(Clone)]
+struct SplitDrag;
+
 pub(crate) struct MainView {
-    pub heap: Arc<Heap>,
-    pub tab: usize,
-    pub hist: Entity<HistTable>,
-    /// The dominator tree, once the full stage is there.
-    pub dom: Option<Entity<DomTable>>,
-    pub filter: Entity<InputState>,
-    pub query: HistQuery,
-    /// Bumped per query; results of older queries are dropped.
-    query_gen: u64,
-    /// Queries sent and not back yet.
-    pub queries_pending: usize,
-    /// The full stage's step running now, while it builds.
-    pub full_step: Option<SharedString>,
-    /// Why the full stage could not be built.
-    pub full_error: Option<SharedString>,
-    /// The leak report once built, or why it failed.
-    pub leak: Option<Result<Entity<LeakTable>, SharedString>>,
-    pub leak_lines: usize,
-    pub leak_seconds: Option<f64>,
-    /// The process's memory, last read (see `watch_memory`).
-    memory: Option<Memory>,
-    pub threads: Option<Result<Entity<ThreadTable>, SharedString>>,
-    pub threads_seconds: Option<f64>,
-    pub instances: Option<Entity<InstTable>>,
-    /// The class whose instances are being listed (or re-sorted) in the background.
-    pub instances_pending: Option<u32>,
-    inst_gen: u64,
+    pub state: Entity<DumpState>,
+    pub tabs: Vec<Tab>,
+    pub active: Option<usize>,
+    next_tab: u64,
     pub panel: Entity<ObjectPanel>,
-    /// Objects shown in the panel, oldest first, and the position of the current one.
-    pub history: Vec<u32>,
+    /// The panel's height, as the splitter left it.
+    pub panel_h: f32,
+    split_start: (Pixels, f32),
+    content_bounds: Rc<Cell<Bounds<Pixels>>>,
+    /// Tabs and objects visited, oldest first, and the position of the current one.
+    pub history: Vec<Place>,
     pub history_pos: usize,
-    /// Status line of the tab bar (why an action did nothing, what is computing).
+    /// Why an action did nothing (the status bar).
     pub note: SharedString,
-    /// Where the theme button was last painted (the self-check clicks it).
+    pub sidebar_open: bool,
+    pub sidebar_focus: FocusHandle,
+    /// The sidebar row the keys move (an index into [`registry::sidebar`]).
+    pub sidebar_sel: usize,
+    focus: FocusHandle,
+    pub goto: Entity<InputState>,
+    pub goto_results: Vec<GoItem>,
+    pub goto_sel: usize,
+    /// Searches sent and not back yet.
+    pub goto_pending: usize,
+    goto_gen: u64,
+    pub goto_text: String,
+    /// Where the settings button was last painted (the self-check clicks it).
     pub theme_button: Rc<Cell<Option<Bounds<Pixels>>>>,
-    subs: Vec<Subscription>,
-    inst_subs: Vec<Subscription>,
+    menu: Option<(Entity<PopupMenu>, Point<Pixels>, Subscription)>,
+    /// The theme picked in the menu; `None` follows the system.
+    pub theme_choice: Option<ThemeMode>,
+    /// The tab strip's scroll (the active tab is scrolled into view).
+    tab_scroll: gpui_kit::ScrollHandle,
+    _subs: Vec<Subscription>,
+}
+
+fn title_of(spec: &ViewSpec, arg: Arg, heap: &Heap) -> SharedString {
+    match arg {
+        Arg::None => spec.title.into(),
+        Arg::Class(c) => format!("{} of {}", spec.title, heap.class_name(c)).into(),
+        Arg::Object(id) => {
+            let label = heap
+                .with(|q| crate::objects::object_label(q, id, 40))
+                .unwrap_or_else(|_| format!("object {id}"));
+            format!("{} of {label}", spec.title).into()
+        }
+    }
 }
 
 impl MainView {
     pub(crate) fn new(heap: Arc<Heap>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let query = HistQuery::default();
-        let first = Arc::new(Histogram::build(heap.clone(), &query));
-        let hist = cx.new(|cx| {
-            let mut t = VTable::new(PagedModel::new(first), cx);
-            t.sort = Some((2, true));
-            t
+        let state = cx.new(|_| DumpState {
+            heap: heap.clone(),
+            full_step: None,
+            full_error: None,
+            memory: None,
+            counts: heap.counts(),
         });
         let panel = cx.new(|_| ObjectPanel::new(heap.clone()));
-        let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter class names"));
+        let goto = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Go to an object id, an 0x address or a class")
+        });
         let subs = vec![
-            cx.subscribe_in(
-                &hist,
-                window,
-                |this: &mut Self, _, e: &TableEvent, window, cx| match *e {
-                    TableEvent::Sort { col, descending } => {
-                        this.query.sort = HistCol::from_index(col);
-                        this.query.descending = descending;
-                        this.requery(Anchor::Top, cx);
-                    }
-                    TableEvent::Object { action, target } => {
-                        this.on_object(From::Main, action, target, window, cx);
-                    }
-                },
-            ),
             cx.subscribe_in(
                 &panel,
                 window,
@@ -205,81 +244,77 @@ impl MainView {
                 },
             ),
             cx.subscribe_in(
-                &filter,
+                &goto,
                 window,
-                |this: &mut Self, state, e: &InputEvent, _, cx| {
-                    if matches!(e, InputEvent::Change) {
-                        let value = state.read(cx).value().to_string();
-                        if value != this.query.filter {
-                            this.query.filter = value;
-                            this.requery(Anchor::Top, cx);
-                        }
+                |this: &mut Self, state, e: &InputEvent, window, cx| match e {
+                    InputEvent::Change => {
+                        let text = state.read(cx).value().to_string();
+                        this.search(text, cx);
                     }
+                    InputEvent::PressEnter { .. } => this.go_selected(window, cx),
+                    _ => {}
                 },
             ),
         ];
         let mut this = Self {
-            heap,
-            tab: TAB_OVERVIEW,
-            hist,
-            dom: None,
-            filter,
-            query,
-            query_gen: 0,
-            queries_pending: 0,
-            full_step: None,
-            full_error: None,
-            leak: None,
-            leak_lines: 0,
-            leak_seconds: None,
-            memory: None,
-            threads: None,
-            threads_seconds: None,
-            instances: None,
-            instances_pending: None,
-            inst_gen: 0,
+            state,
+            tabs: Vec::new(),
+            active: None,
+            next_tab: 0,
             panel,
+            panel_h: PANEL_H,
+            split_start: (px(0.), PANEL_H),
+            content_bounds: Rc::default(),
             history: Vec::new(),
             history_pos: 0,
             note: SharedString::default(),
+            sidebar_open: true,
+            sidebar_focus: cx.focus_handle(),
+            sidebar_sel: 0,
+            focus: cx.focus_handle(),
+            goto,
+            goto_results: Vec::new(),
+            goto_sel: 0,
+            goto_pending: 0,
+            goto_gen: 0,
+            goto_text: String::new(),
             theme_button: Rc::default(),
-            subs,
-            inst_subs: Vec::new(),
+            menu: None,
+            theme_choice: None,
+            tab_scroll: gpui_kit::ScrollHandle::new(),
+            _subs: subs,
         };
-        if this.heap.has_full() {
-            this.start_full_views(window, cx);
-        }
+        this.open_view(ViewKind::Overview, Arg::None, window, cx);
         Self::watch_memory(window, cx);
+        Self::tick(window, cx);
         this
     }
 
-    /// Reads the process's memory every two seconds while the overview shows, off the UI
-    /// thread: `/proc/self/smaps_rollup` walks every mapping, tens of milliseconds with a large
-    /// index mapped, too slow for a frame.
+    pub(crate) fn heap(&self, cx: &App) -> Arc<Heap> {
+        self.state.read(cx).heap.clone()
+    }
+
+    /// Reads the process's memory every two seconds, off the UI thread: `smaps_rollup` walks
+    /// every mapping, tens of milliseconds with a large index mapped, too slow for a frame.
     fn watch_memory(window: &mut Window, cx: &mut Context<Self>) {
         cx.spawn_in(window, async move |this, cx| {
             loop {
-                let Ok(overview) = this.update(cx, |this, _| this.tab == TAB_OVERVIEW) else {
+                let read = cx
+                    .background_executor()
+                    .spawn(async { (metrics::rss_split(), metrics::peak_rss_bytes()) });
+                let (split, peak) = read.await;
+                let ok = this.update(cx, |this, cx| {
+                    this.state.update(cx, |s, cx| {
+                        s.memory = Some(Memory {
+                            anon: split.map(|s| s.0),
+                            file: split.map(|s| s.1),
+                            peak,
+                        });
+                        cx.notify();
+                    });
+                });
+                if ok.is_err() {
                     return;
-                };
-                if overview {
-                    let read = cx
-                        .background_executor()
-                        .spawn(async { (metrics::rss_split(), metrics::peak_rss_bytes()) });
-                    let (split, peak) = read.await;
-                    if this
-                        .update(cx, |this, cx| {
-                            this.memory = Some(Memory {
-                                anon: split.map(|s| s.0),
-                                file: split.map(|s| s.1),
-                                peak,
-                            });
-                            cx.notify();
-                        })
-                        .is_err()
-                    {
-                        return;
-                    }
                 }
                 cx.background_executor().timer(MEMORY_EVERY).await;
             }
@@ -287,88 +322,351 @@ impl MainView {
         .detach();
     }
 
-    /// Swaps in the full stage: the histogram gains its retained column and reachable counts
-    /// (same scroll, same selection), the instance list is listed again keeping its
-    /// selection, the panel fills in, and the dominator tree, threads and leak report start.
+    /// Redraws while something computes, so elapsed times move.
+    fn tick(window: &mut Window, cx: &mut Context<Self>) {
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(TICK).await;
+                let ok = this.update(cx, |this, cx| {
+                    let building = {
+                        let s = this.state.read(cx);
+                        !s.heap.has_full() && s.full_error.is_none()
+                    };
+                    if building || this.active_busy(cx).is_some() {
+                        cx.notify();
+                    }
+                });
+                if ok.is_err() {
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
+
+    // ---- the full stage ----
+
+    /// Swaps in the full stage: views waiting for it open, the others fill in (keeping their
+    /// scroll and selection), and the panel fills in.
     pub(crate) fn set_full(
         &mut self,
         heap: Arc<Heap>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.heap = heap.clone();
-        self.full_step = None;
-        self.requery(Anchor::Keep, cx);
+        self.state.update(cx, |s, cx| {
+            s.heap = heap.clone();
+            s.counts = heap.counts();
+            s.full_step = None;
+            cx.notify();
+        });
         self.panel.update(cx, |p, cx| p.set_heap(heap.clone(), cx));
-        if let Some(t) = &self.instances {
-            let class = t.read(cx).model.source().class;
-            self.inst_gen += 1;
-            let generation = self.inst_gen;
-            self.instances_pending = Some(class);
-            let work = platform::background(cx, move || Instances::build(heap, class));
-            cx.spawn_in(window, async move |this, cx| {
-                let list = Arc::new(work.await);
-                let _ = this.update_in(cx, |this, window, cx| {
-                    if generation != this.inst_gen {
-                        return;
-                    }
-                    this.instances_pending = None;
-                    this.set_instances(list, Anchor::Keep, window, cx);
-                });
-            })
-            .detach();
+        for i in 0..self.tabs.len() {
+            match self.tabs[i].body.clone() {
+                Some(b) => b.set_heap(heap.clone(), window, cx),
+                None => self.create_body(i, window, cx),
+            }
         }
-        self.start_full_views(window, cx);
+        if let Some(i) = self.active {
+            self.focus_tab(i, window, cx);
+        }
         cx.notify();
     }
 
     /// The step of the full stage running now (shown where views wait for it).
     pub(crate) fn set_full_step(&mut self, step: Option<SharedString>, cx: &mut Context<Self>) {
-        if self.full_step != step {
+        if self.state.read(cx).full_step != step {
             self.panel.update(cx, |p, cx| {
                 p.full_step.clone_from(&step);
                 cx.notify();
             });
-            self.full_step = step;
+            self.state.update(cx, |s, cx| {
+                s.full_step = step;
+                cx.notify();
+            });
             cx.notify();
         }
     }
 
     pub(crate) fn set_full_error(&mut self, e: SharedString, cx: &mut Context<Self>) {
-        self.full_error = Some(e);
-        self.full_step = None;
+        self.state.update(cx, |s, cx| {
+            s.full_error = Some(e);
+            s.full_step = None;
+            cx.notify();
+        });
         cx.notify();
     }
 
-    /// Creates the views that need the full stage.
-    fn start_full_views(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let vh = self.hist.read(cx).scroll.viewport_h;
-        let dom = cx.new(|cx| {
-            let mut t = VTable::new(
-                TreeModel::new(Arc::new(Dominators::new(self.heap.clone()))),
-                cx,
-            );
-            t.scroll.viewport_h = vh;
-            t
-        });
-        self.subs.push(cx.subscribe_in(
-            &dom,
-            window,
-            |this: &mut Self, _, e: &TableEvent, window, cx| {
-                if let TableEvent::Object { action, target } = *e {
-                    this.on_object(From::Main, action, target, window, cx);
-                }
-            },
-        ));
-        if self.tab == TAB_DOMINATORS {
-            dom.read(cx).focus.clone().focus(window, cx);
-        }
-        self.dom = Some(dom);
-        self.compute_threads(window, cx);
-        self.compute_leak_report(window, cx);
+    // ---- tabs ----
+
+    /// The tab of `kind` for `arg`, if open.
+    pub(crate) fn tab_of(&self, kind: ViewKind, arg: Arg) -> Option<usize> {
+        self.tabs
+            .iter()
+            .position(|t| t.kind == kind && t.arg == arg)
     }
 
-    // ---- objects and navigation ----
+    /// The active tab's view kind.
+    pub(crate) fn active_kind(&self) -> Option<ViewKind> {
+        self.active.and_then(|i| self.tabs.get(i)).map(|t| t.kind)
+    }
+
+    /// The view of the first tab of `kind`, as its own type.
+    pub(crate) fn body_of<V: 'static>(&self, kind: ViewKind) -> Option<Entity<V>> {
+        self.tabs.iter().filter(|t| t.kind == kind).find_map(|t| {
+            t.body
+                .as_ref()?
+                .as_any()
+                .downcast_ref::<Entity<V>>()
+                .cloned()
+        })
+    }
+
+    /// The main table of the first tab of `kind`.
+    pub(crate) fn table_of(&self, kind: ViewKind, cx: &App) -> Option<Rc<dyn AnyTable>> {
+        self.tabs
+            .iter()
+            .filter(|t| t.kind == kind)
+            .find_map(|t| t.body.as_ref()?.table(cx))
+    }
+
+    /// The active tab's main table.
+    pub(crate) fn active_table(&self, cx: &App) -> Option<Rc<dyn AnyTable>> {
+        let t = self.tabs.get(self.active?)?;
+        t.body.as_ref()?.table(cx)
+    }
+
+    pub(crate) fn histogram(&self) -> Option<Entity<HistogramView>> {
+        self.body_of::<HistogramView>(ViewKind::Histogram)
+    }
+
+    fn active_busy(&self, cx: &App) -> Option<SharedString> {
+        let t = self.tabs.get(self.active?)?;
+        t.body.as_ref()?.busy(cx)
+    }
+
+    /// Whether the active view waits for the full stage or computes.
+    pub(crate) fn active_waiting(&self, cx: &App) -> bool {
+        self.active
+            .and_then(|i| self.tabs.get(i))
+            .is_some_and(|t| t.body.as_ref().is_none_or(|b| b.busy(cx).is_some()))
+    }
+
+    /// Opens `kind` for `arg` (or focuses its tab) and records it in the history.
+    pub(crate) fn open_view(
+        &mut self,
+        kind: ViewKind,
+        arg: Arg,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> usize {
+        let i = self.show_view(kind, arg, window, cx);
+        self.record(Place {
+            kind,
+            arg,
+            object: None,
+        });
+        i
+    }
+
+    fn show_view(
+        &mut self,
+        kind: ViewKind,
+        arg: Arg,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> usize {
+        let i = if let Some(i) = self.tab_of(kind, arg) {
+            i
+        } else {
+            let spec = registry::spec(kind);
+            let heap = self.heap(cx);
+            self.next_tab += 1;
+            self.tabs.push(Tab {
+                id: self.next_tab,
+                kind,
+                arg,
+                title: title_of(spec, arg, &heap),
+                body: None,
+            });
+            let i = self.tabs.len() - 1;
+            if spec.needs == Stage::Graph || heap.has_full() {
+                self.create_body(i, window, cx);
+            }
+            i
+        };
+        self.note = SharedString::default();
+        self.active = Some(i);
+        self.tab_scroll.scroll_to_item(i);
+        if let Some(s) = registry::sidebar().position(|s| s.kind == kind) {
+            self.sidebar_sel = s;
+        }
+        self.focus_tab(i, window, cx);
+        cx.notify();
+        i
+    }
+
+    fn create_body(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get(i) else { return };
+        let spec = registry::spec(tab.kind);
+        // A table's height is known after layout: give a new one the height of a table laid
+        // out so far so its first frame lays out the right number of rows.
+        let vh = self
+            .tabs
+            .iter()
+            .filter_map(|t| t.body.as_ref()?.table(cx))
+            .map(|t| t.viewport_h(cx))
+            .fold(0.0, f64::max);
+        let body = (spec.open)(&self.state, tab.arg, window, cx);
+        if vh > 0.0
+            && let Some(t) = body.table(cx)
+            && t.viewport_h(cx) <= 0.0
+        {
+            t.set_viewport_h(vh, cx);
+        }
+        // Lives as long as the view: closing the tab drops both.
+        body.subscribe(window, cx).detach();
+        if let Some(tab) = self.tabs.get_mut(i) {
+            tab.body = Some(body);
+        }
+    }
+
+    /// A view's event.
+    pub(crate) fn on_body_event(
+        &mut self,
+        e: BodyEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match e {
+            BodyEvent::Object { action, target } => {
+                self.on_object(From::Main, action, target, window, cx);
+            }
+            BodyEvent::Changed => cx.notify(),
+        }
+    }
+
+    /// Focuses tab `i`'s table (or the window, for a view without one).
+    fn focus_tab(&self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let table = self
+            .tabs
+            .get(i)
+            .and_then(|t| t.body.as_ref())
+            .and_then(|b| b.table(cx));
+        match table {
+            Some(t) => t.focus(cx).focus(window, cx),
+            None => self.focus.focus(window, cx),
+        }
+    }
+
+    pub(crate) fn activate(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(t) = self.tabs.get(i) {
+            let (kind, arg) = (t.kind, t.arg);
+            self.open_view(kind, arg, window, cx);
+        }
+    }
+
+    pub(crate) fn close_tab(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if i >= self.tabs.len() {
+            return;
+        }
+        self.tabs.remove(i);
+        self.active = match self.active {
+            _ if self.tabs.is_empty() => None,
+            Some(a) if a > i => Some(a - 1),
+            Some(a) if a == i => Some(i.min(self.tabs.len() - 1)),
+            a => a,
+        };
+        if let Some(a) = self.active {
+            self.focus_tab(a, window, cx);
+        } else {
+            self.focus.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn cycle_tab(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let n = self.tabs.len();
+        if n == 0 {
+            return;
+        }
+        let cur = self.active.unwrap_or(0);
+        let next = (cur.cast_signed() + delta)
+            .rem_euclid(n.cast_signed())
+            .cast_unsigned();
+        self.activate(next, window, cx);
+    }
+
+    fn open_nth(&mut self, n: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(s) = registry::sidebar().nth(n) {
+            self.open_view(s.kind, Arg::None, window, cx);
+        }
+    }
+
+    // ---- history ----
+
+    fn record(&mut self, p: Place) {
+        let cur = self.history.get(self.history_pos).copied();
+        match cur {
+            Some(c) if c == p => return,
+            // A tab opened, then an object shown in it: one place.
+            Some(c) if c.kind == p.kind && c.arg == p.arg && c.object.is_none() => {
+                self.history[self.history_pos] = p;
+                return;
+            }
+            // Going back to a tab already recorded with an object keeps that object.
+            Some(c) if c.kind == p.kind && c.arg == p.arg && p.object.is_none() => return,
+            _ => {}
+        }
+        if !self.history.is_empty() {
+            self.history.truncate(self.history_pos + 1);
+        }
+        self.history.push(p);
+        if self.history.len() > HISTORY {
+            self.history.remove(0);
+        }
+        self.history_pos = self.history.len() - 1;
+    }
+
+    /// The object the panel shows, as the history has it.
+    pub(crate) fn current(&self) -> Option<u32> {
+        self.history.get(self.history_pos).and_then(|p| p.object)
+    }
+
+    pub(crate) fn can_back(&self) -> bool {
+        self.history_pos > 0
+    }
+
+    pub(crate) fn can_forward(&self) -> bool {
+        self.history_pos + 1 < self.history.len()
+    }
+
+    pub(crate) fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.can_back() {
+            self.history_pos -= 1;
+            self.go_history(window, cx);
+        }
+    }
+
+    pub(crate) fn forward(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.can_forward() {
+            self.history_pos += 1;
+            self.go_history(window, cx);
+        }
+    }
+
+    fn go_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(p) = self.history.get(self.history_pos).copied() else {
+            return;
+        };
+        self.show_view(p.kind, p.arg, window, cx);
+        if let Some(id) = p.object {
+            self.panel.update(cx, |panel, cx| panel.show(id, cx));
+        }
+        cx.notify();
+    }
+
+    // ---- objects ----
 
     /// An action on an object in any table.
     fn on_object(
@@ -389,343 +687,89 @@ impl MainView {
                 Some(c) => self.list_instances(c, window, cx),
                 None => self.note = "That object has no class".into(),
             },
+            ObjectAction::PathsFromRoots => {
+                self.inspect(target.object, cx);
+                self.panel_tab(PanelTab::Path, window, cx);
+            }
+            ObjectAction::CopyAddress => {
+                let heap = self.heap(cx);
+                let address = heap
+                    .with(|q| q.index.address_of(target.object).unwrap_or(0))
+                    .unwrap_or(0);
+                platform::copy_text(cx, format!("{address:#x}"));
+                self.note = "Copied the address".into();
+            }
+            ObjectAction::CopyClassName => {
+                let heap = self.heap(cx);
+                let class = target.class.or_else(|| heap.class_of(target.object));
+                match class {
+                    Some(c) => {
+                        platform::copy_text(cx, heap.class_name(c));
+                        self.note = "Copied the class name".into();
+                    }
+                    None => self.note = "That object has no class".into(),
+                }
+            }
+            ObjectAction::RetainedSet | ObjectAction::ImmediateDominators => {
+                let kind = if action == ObjectAction::RetainedSet {
+                    ViewKind::RetainedSet
+                } else {
+                    ViewKind::ImmediateDominators
+                };
+                // A class row stands for the class's instances; any other for its object.
+                let arg = if target.class == Some(target.object) {
+                    Arg::Class(target.object)
+                } else {
+                    Arg::Object(target.object)
+                };
+                self.open_view(kind, arg, window, cx);
+            }
         }
         cx.notify();
     }
 
     /// Shows `id` in the object panel and records it in the history.
     pub(crate) fn inspect(&mut self, id: u32, cx: &mut Context<Self>) {
-        if self.history.get(self.history_pos) != Some(&id) {
-            self.history.truncate(self.history_pos + 1);
-            self.history.push(id);
-            if self.history.len() > HISTORY {
-                self.history.remove(0);
-            }
-            self.history_pos = self.history.len() - 1;
+        if let Some(t) = self.active.and_then(|i| self.tabs.get(i)) {
+            let (kind, arg) = (t.kind, t.arg);
+            self.record(Place {
+                kind,
+                arg,
+                object: Some(id),
+            });
         }
         self.panel.update(cx, |p, cx| p.show(id, cx));
         cx.notify();
     }
 
-    /// The object the panel shows.
-    pub(crate) fn current(&self) -> Option<u32> {
-        self.history.get(self.history_pos).copied()
-    }
-
-    pub(crate) fn back(&mut self, cx: &mut Context<Self>) {
-        if self.history_pos > 0 && !self.history.is_empty() {
-            self.history_pos -= 1;
-            self.go_history(cx);
-        }
-    }
-
-    pub(crate) fn forward(&mut self, cx: &mut Context<Self>) {
-        if self.history_pos + 1 < self.history.len() {
-            self.history_pos += 1;
-            self.go_history(cx);
-        }
-    }
-
-    fn go_history(&mut self, cx: &mut Context<Self>) {
-        if let Some(id) = self.current() {
-            self.panel.update(cx, |p, cx| p.show(id, cx));
-        }
-        cx.notify();
-    }
-
-    /// Expands the dominator tree down to `id` and selects it.
+    /// Opens the dominator tree expanded down to `id`, selected.
     pub(crate) fn show_in_dominator_tree(
         &mut self,
         id: u32,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.heap.has_full() {
-            self.set_tab(TAB_DOMINATORS, window, cx);
+        self.open_view(ViewKind::Dominators, Arg::None, window, cx);
+        if !self.heap(cx).has_full() {
             self.note = format!("{NEEDS_FULL}\u{2026}").into();
             return;
         }
-        let Some(chain) = dominators_of(&self.heap, id) else {
+        let revealed = self
+            .body_of::<DominatorView>(ViewKind::Dominators)
+            .is_some_and(|d| d.update(cx, |d, cx| d.reveal(id, cx)));
+        if !revealed {
             self.note = "Not in the dominator tree: the object is unreachable".into();
-            return;
-        };
-        self.set_tab(TAB_DOMINATORS, window, cx);
-        if let Some(dom) = &self.dom {
-            dom.update(cx, |t, cx| t.reveal(chain, cx));
         }
     }
 
-    /// Lists the instances of `class` in the Instances tab (computed in the background).
+    /// Opens the instances of `class` in a tab of their own.
     pub(crate) fn list_instances(
         &mut self,
         class: u32,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.set_tab(TAB_INSTANCES, window, cx);
-        let shown = self
-            .instances
-            .as_ref()
-            .map(|t| t.read(cx).model.source().class);
-        if shown == Some(class) || self.instances_pending == Some(class) {
-            return;
-        }
-        self.inst_gen += 1;
-        let generation = self.inst_gen;
-        self.instances_pending = Some(class);
-        let heap = self.heap.clone();
-        let work = platform::background(cx, move || Instances::build(heap, class));
-        cx.spawn_in(window, async move |this, cx| {
-            let list = Arc::new(work.await);
-            let _ = this.update_in(cx, |this, window, cx| {
-                if generation != this.inst_gen {
-                    return;
-                }
-                this.instances_pending = None;
-                this.set_instances(list, Anchor::Top, window, cx);
-            });
-        })
-        .detach();
-    }
-
-    fn set_instances(
-        &mut self,
-        list: Arc<Instances>,
-        anchor: Anchor,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let (col, desc) = list.sort;
-        let sort_col = col.index();
-        let which = if list.full {
-            "reachable instances"
-        } else {
-            "instances (reachable or not; retained sizes follow)"
-        };
-        let status: SharedString = format!(
-            "{} {which} of {}, listed in {}",
-            group_digits(list.ids.len() as u64),
-            list.class_name(),
-            seconds(list.seconds)
-        )
-        .into();
-        if let Some(t) = &self.instances
-            && t.read(cx).model.source().class == list.class
-        {
-            t.update(cx, |t, cx| {
-                t.sort = Some((sort_col, desc));
-                t.status = status;
-                t.mutate(anchor, cx, |m, _| m.set_source(list));
-            });
-            cx.notify();
-            return;
-        }
-        let vh = self.hist.read(cx).scroll.viewport_h;
-        let table = cx.new(|cx| {
-            let mut t = VTable::new(PagedModel::new(list), cx);
-            t.sort = Some((sort_col, desc));
-            t.status = status;
-            t.scroll.viewport_h = vh;
-            t
-        });
-        self.inst_subs = vec![cx.subscribe_in(
-            &table,
-            window,
-            |this: &mut Self, t, e: &TableEvent, window, cx| match *e {
-                TableEvent::Sort { col, descending } => {
-                    let list = t.read(cx).model.source().clone();
-                    this.resort_instances(&list, InstCol::from_index(col), descending, window, cx);
-                }
-                TableEvent::Object { action, target } => {
-                    this.on_object(From::Main, action, target, window, cx);
-                }
-            },
-        )];
-        if self.tab == TAB_INSTANCES {
-            table.read(cx).focus.clone().focus(window, cx);
-        }
-        self.instances = Some(table);
-        cx.notify();
-    }
-
-    fn resort_instances(
-        &mut self,
-        list: &Arc<Instances>,
-        col: InstCol,
-        descending: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.inst_gen += 1;
-        let generation = self.inst_gen;
-        self.instances_pending = Some(list.class);
-        let list = list.clone();
-        let work = platform::background(cx, move || list.sorted(col, descending));
-        cx.spawn_in(window, async move |this, cx| {
-            let list = Arc::new(work.await);
-            let _ = this.update_in(cx, |this, window, cx| {
-                if generation != this.inst_gen {
-                    return;
-                }
-                this.instances_pending = None;
-                this.set_instances(list, Anchor::Top, window, cx);
-            });
-        })
-        .detach();
-    }
-
-    // ---- background work ----
-
-    /// Reads every thread with its frames in the background (needs the full stage).
-    fn compute_threads(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let heap = self.heap.clone();
-        let work = platform::background(cx, move || {
-            let t = Instant::now();
-            let r = Threads::build(&heap);
-            (r, t.elapsed().as_secs_f64())
-        });
-        cx.spawn_in(window, async move |this, cx| {
-            let (r, s) = work.await;
-            let _ = this.update_in(cx, |this, window, cx| {
-                this.threads_seconds = Some(s);
-                this.threads = Some(match r {
-                    Ok(threads) => Ok(this.threads_arrived(threads, window, cx)),
-                    Err(e) => Err(format!("The threads cannot be read: {e}").into()),
-                });
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    fn threads_arrived(
-        &mut self,
-        threads: Threads,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Entity<ThreadTable> {
-        let vh = self.hist.read(cx).scroll.viewport_h;
-        let src = Arc::new(ThreadTree::new(self.heap.clone(), Arc::new(threads)));
-        let table = cx.new(|cx| {
-            let mut t = VTable::new(TreeModel::new(src), cx);
-            t.scroll.viewport_h = vh;
-            t
-        });
-        self.subs.push(cx.subscribe_in(
-            &table,
-            window,
-            |this: &mut Self, _, e: &TableEvent, window, cx| {
-                if let TableEvent::Object { action, target } = *e {
-                    this.on_object(From::Main, action, target, window, cx);
-                }
-            },
-        ));
-        table
-    }
-
-    /// Builds the leak report in the background (needs the full stage).
-    fn compute_leak_report(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let heap = self.heap.clone();
-        let work = platform::background(cx, move || {
-            let t = Instant::now();
-            let r = leak_report(&heap);
-            (r, t.elapsed().as_secs_f64())
-        });
-        cx.spawn_in(window, async move |this, cx| {
-            let (r, s) = work.await;
-            let _ = this.update_in(cx, |this, _, cx| {
-                this.leak_seconds = Some(s);
-                this.leak = Some(match r {
-                    Ok(lines) => {
-                        this.leak_lines = lines.len();
-                        let vh = this.hist.read(cx).scroll.viewport_h;
-                        Ok(cx.new(|cx| {
-                            let mut t = VTable::new(Lines { lines }, cx);
-                            t.scroll.viewport_h = vh;
-                            t
-                        }))
-                    }
-                    Err(e) => Err(format!("The leak report failed: {e}").into()),
-                });
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    /// Rebuilds the histogram's rows for the current query in the background.
-    pub(crate) fn requery(&mut self, anchor: Anchor, cx: &mut Context<Self>) {
-        self.query_gen += 1;
-        self.queries_pending += 1;
-        let generation = self.query_gen;
-        let (heap, q) = (self.heap.clone(), self.query.clone());
-        let work = platform::background(cx, move || Histogram::build(heap, &q));
-        cx.spawn(async move |this, cx| {
-            let h = Arc::new(work.await);
-            let _ = this.update(cx, |this, cx| {
-                this.queries_pending -= 1;
-                if generation != this.query_gen {
-                    return;
-                }
-                this.hist.update(cx, |t, cx| {
-                    t.mutate(anchor, cx, |m, _| m.set_source(h));
-                });
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    pub(crate) fn histogram_has_retained(&self, cx: &gpui_kit::App) -> bool {
-        self.hist.read(cx).model.source().has_retained()
-    }
-
-    // ---- tabs and focus ----
-
-    fn tab_focus(&self, ix: usize, cx: &App) -> Option<gpui_kit::FocusHandle> {
-        match ix {
-            TAB_HISTOGRAM => Some(self.hist.read(cx).focus.clone()),
-            TAB_DOMINATORS => self.dom.as_ref().map(|t| t.read(cx).focus.clone()),
-            TAB_INSTANCES => self.instances.as_ref().map(|t| t.read(cx).focus.clone()),
-            TAB_THREADS => match &self.threads {
-                Some(Ok(t)) => Some(t.read(cx).focus.clone()),
-                _ => None,
-            },
-            TAB_LEAKS => match &self.leak {
-                Some(Ok(t)) => Some(t.read(cx).focus.clone()),
-                _ => None,
-            },
-            _ => None,
-        }
-    }
-
-    pub(crate) fn set_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        self.tab = ix;
-        self.note = SharedString::default();
-        // A table's body height is known after layout; give the new tab the height of the
-        // tallest table laid out so far so its first frame lays out the right number of rows.
-        let dom_vh = self
-            .dom
-            .as_ref()
-            .map_or(0.0, |d| d.read(cx).scroll.viewport_h);
-        let vh = self.hist.read(cx).scroll.viewport_h.max(dom_vh);
-        // Only a table not laid out yet takes it: one laid out knows its own body's height.
-        self.hist.update(cx, |t, _| {
-            if t.scroll.viewport_h <= 0.0 {
-                t.scroll.viewport_h = vh;
-            }
-        });
-        if let Some(d) = &self.dom {
-            d.update(cx, |t, _| {
-                if t.scroll.viewport_h <= 0.0 {
-                    t.scroll.viewport_h = vh;
-                }
-            });
-        }
-        if let Some(f) = self.tab_focus(ix, cx) {
-            f.focus(window, cx);
-        }
-        cx.notify();
+        self.open_view(ViewKind::Instances, Arg::Class(class), window, cx);
     }
 
     fn panel_tab(&mut self, tab: PanelTab, window: &mut Window, cx: &mut Context<Self>) {
@@ -735,374 +779,932 @@ impl MainView {
         });
     }
 
-    /// F6: between the tab's table and the panel's.
+    /// Whether the active view lists objects (and is there: not waiting for the full stage).
+    fn shows_panel(&self) -> bool {
+        self.active
+            .and_then(|i| self.tabs.get(i))
+            .is_some_and(|t| t.body.is_some() && registry::spec(t.kind).panel)
+    }
+
+    /// F6: the sidebar, the view's table, the panel's table, in turn.
     fn switch_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let main = self.tab_focus(self.tab, cx);
-        if main
+        let main = self.active_table(cx).map(|t| t.focus(cx));
+        let in_main = main
             .as_ref()
-            .is_some_and(|f| f.contains_focused(window, cx))
-        {
+            .is_some_and(|f| f.contains_focused(window, cx));
+        let in_sidebar = self.sidebar_focus.contains_focused(window, cx);
+        if in_sidebar {
+            match main {
+                Some(f) => f.focus(window, cx),
+                None => self.focus.focus(window, cx),
+            }
+        } else if in_main && self.shows_panel() {
             self.panel.update(cx, |p, cx| p.focus_table(window, cx));
-        } else if let Some(f) = main {
-            f.focus(window, cx);
+        } else {
+            self.focus_sidebar(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn focus_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sidebar_open = true;
+        self.sidebar_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn focus_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let body = self
+            .active
+            .and_then(|i| self.tabs.get(i))
+            .and_then(|t| t.body.clone());
+        if body.is_some_and(|b| b.focus_filter(window, cx)) {
+            return;
+        }
+        self.open_view(ViewKind::Histogram, Arg::None, window, cx);
+        if let Some(h) = self.histogram() {
+            h.update(cx, |h, cx| {
+                crate::ui::body::Body::focus_filter(h, window, cx);
+            });
         }
     }
 
-    fn shows_panel(&self) -> bool {
-        matches!(
-            self.tab,
-            TAB_HISTOGRAM | TAB_DOMINATORS | TAB_INSTANCES | TAB_THREADS
+    // ---- go to ----
+
+    /// Looks `text` up in the background: an object id, an address, or class names containing
+    /// it (the class table, not the objects).
+    pub(crate) fn search(&mut self, text: String, cx: &mut Context<Self>) {
+        self.goto_gen += 1;
+        let generation = self.goto_gen;
+        self.goto_text.clone_from(&text);
+        if text.trim().is_empty() {
+            self.goto_results.clear();
+            cx.notify();
+            return;
+        }
+        self.goto_pending += 1;
+        let heap = self.heap(cx);
+        let work = platform::background(cx, move || go_matches(&heap, text.trim()));
+        cx.spawn(async move |this, cx| {
+            let found = work.await;
+            let _ = this.update(cx, |this, cx| {
+                this.goto_pending -= 1;
+                if generation == this.goto_gen {
+                    this.goto_results = found;
+                    this.goto_sel = 0;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn go_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(item) = self.goto_results.get(self.goto_sel).cloned() else {
+            if self.goto_pending == 0 && !self.goto_text.trim().is_empty() {
+                self.note = "Nothing matches".into();
+                cx.notify();
+            }
+            return;
+        };
+        self.go(&item, window, cx);
+    }
+
+    /// Opens a go-to match: an object in the dominator tree (or the panel, before the full
+    /// stage), a class's instances.
+    pub(crate) fn go(&mut self, item: &GoItem, window: &mut Window, cx: &mut Context<Self>) {
+        self.goto_results.clear();
+        self.goto_text.clear();
+        self.goto.update(cx, |s, cx| s.set_value("", window, cx));
+        match *item {
+            GoItem::Class { id, .. } => self.list_instances(id, window, cx),
+            GoItem::Object { id, .. } => {
+                if self.heap(cx).has_full()
+                    && crate::objects::dominators_of(&self.heap(cx), id).is_some()
+                {
+                    self.show_in_dominator_tree(id, window, cx);
+                } else {
+                    if !self.shows_panel() {
+                        self.open_view(ViewKind::Histogram, Arg::None, window, cx);
+                    }
+                    self.inspect(id, cx);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn goto_keys(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let n = self.goto_results.len();
+        match e.keystroke.key.as_str() {
+            "down" if n > 0 => self.goto_sel = (self.goto_sel + 1) % n,
+            "up" if n > 0 => self.goto_sel = (self.goto_sel + n - 1) % n,
+            "escape" => {
+                self.goto_results.clear();
+                self.goto.update(cx, |s, cx| s.set_value("", window, cx));
+                if let Some(a) = self.active {
+                    self.focus_tab(a, window, cx);
+                }
+            }
+            _ => return,
+        }
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    // ---- theme ----
+
+    pub(crate) fn set_theme(
+        &mut self,
+        choice: Option<ThemeMode>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.theme_choice = choice;
+        let mode = choice.unwrap_or_else(|| style::system_mode(window.appearance()));
+        style::set_mode(mode, window, cx);
+        cx.notify();
+    }
+
+    fn open_menu(&mut self, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let this = cx.entity().downgrade();
+        let choice = self.theme_choice;
+        let menu = PopupMenu::build(window, cx, move |mut menu, _, _| {
+            menu = menu.item(PopupMenuItem::label("Theme"));
+            for (label, c) in [
+                ("Follow the system", None),
+                ("Light", Some(ThemeMode::Light)),
+                ("Dark", Some(ThemeMode::Dark)),
+            ] {
+                let this = this.clone();
+                menu = menu.item(PopupMenuItem::new(label).checked(choice == c).on_click(
+                    move |_, window, cx| {
+                        let _ = this.update(cx, |t, cx| t.set_theme(c, window, cx));
+                    },
+                ));
+            }
+            let this2 = this.clone();
+            menu.item(PopupMenuItem::separator()).item(
+                PopupMenuItem::new("Fold the sidebar")
+                    .checked(false)
+                    .on_click(move |_, _, cx| {
+                        let _ = this2.update(cx, |t, cx| {
+                            t.sidebar_open = !t.sidebar_open;
+                            cx.notify();
+                        });
+                    }),
+            )
+        });
+        let sub = cx.subscribe_in(&menu, window, |this, _, _: &DismissEvent, window, cx| {
+            this.menu = None;
+            if let Some(a) = this.active {
+                this.focus_tab(a, window, cx);
+            }
+            cx.notify();
+        });
+        menu.read(cx).focus_handle(cx).focus(window, cx);
+        self.menu = Some((menu, at, sub));
+        cx.notify();
+    }
+
+    // ---- the views, as the self-check and the shots tour reach them ----
+
+    /// Opens a sidebar view.
+    /// Shows the last tab of `kind` opened (for a kind that takes an argument), or opens it.
+    pub(crate) fn set_tab(&mut self, kind: ViewKind, window: &mut Window, cx: &mut Context<Self>) {
+        let arg = self
+            .tabs
+            .iter()
+            .rev()
+            .find(|t| t.kind == kind)
+            .map_or(Arg::None, |t| t.arg);
+        self.open_view(kind, arg, window, cx);
+    }
+
+    pub(crate) fn hist_table(&self, cx: &App) -> Option<Entity<HistTable>> {
+        Some(self.histogram()?.read(cx).table.clone())
+    }
+
+    pub(crate) fn dom_table(&self, cx: &App) -> Option<Entity<DomTable>> {
+        Some(
+            self.body_of::<DominatorView>(ViewKind::Dominators)?
+                .read(cx)
+                .table
+                .clone(),
         )
+    }
+
+    /// Histogram queries in flight.
+    pub(crate) fn queries_pending(&self, cx: &App) -> usize {
+        self.histogram().map_or(0, |h| h.read(cx).queries_pending)
+    }
+
+    /// The instance view of the active tab, else the first one open.
+    pub(crate) fn instances_view(&self) -> Option<Entity<InstancesView>> {
+        let active = self
+            .active
+            .and_then(|i| self.tabs.get(i))
+            .filter(|t| t.kind == ViewKind::Instances)
+            .and_then(|t| {
+                t.body
+                    .as_ref()?
+                    .as_any()
+                    .downcast_ref::<Entity<InstancesView>>()
+                    .cloned()
+            });
+        active.or_else(|| self.body_of::<InstancesView>(ViewKind::Instances))
+    }
+
+    pub(crate) fn inst_table(&self, cx: &App) -> Option<Entity<InstTable>> {
+        self.instances_view()?.read(cx).table_entity().cloned()
+    }
+
+    /// Whether an instance list is being listed or sorted.
+    pub(crate) fn instances_pending(&self, cx: &App) -> bool {
+        self.instances_view()
+            .is_some_and(|v| v.read(cx).pending.is_some())
+    }
+
+    pub(crate) fn threads_table(&self, cx: &App) -> Option<Entity<ThreadTable>> {
+        self.body_of::<ThreadsView>(ViewKind::Threads)?
+            .read(cx)
+            .table
+            .done()
+            .cloned()
+    }
+
+    pub(crate) fn leak_view(&self) -> Option<Entity<LeakView>> {
+        self.body_of::<LeakView>(ViewKind::LeakReport)
     }
 
     // ---- rendering ----
 
-    fn render_placeholder(text: impl Into<SharedString>, cx: &App) -> AnyElement {
+    fn icon_button(
+        id: &'static str,
+        icon: IconName,
+        enabled: bool,
+        cx: &App,
+    ) -> gpui_kit::Stateful<gpui_kit::Div> {
+        let p = pal(cx);
         div()
-            .size_full()
-            .p_4()
-            .text_sm()
-            .text_color(cx.theme().muted_foreground)
-            .child(text.into())
-            .into_any_element()
-    }
-
-    /// What a view waiting for the full stage says.
-    fn waiting(&self, what: &str, cx: &App) -> AnyElement {
-        if let Some(e) = &self.full_error {
-            return Self::render_placeholder(
-                format!("{what} need the full stage, which failed: {e}"),
-                cx,
-            );
-        }
-        let step = self
-            .full_step
-            .as_ref()
-            .map_or_else(String::new, |s| format!(" ({s})"));
-        Self::render_placeholder(
-            format!("{NEEDS_FULL}{step}\u{2026} {what} appear when they are ready."),
-            cx,
-        )
-    }
-
-    fn render_dominators(&self, cx: &mut Context<Self>) -> AnyElement {
-        match &self.dom {
-            Some(t) => t.clone().into_any_element(),
-            None => self.waiting("The dominator tree and retained sizes", cx),
-        }
-    }
-
-    fn render_leaks(&self, cx: &mut Context<Self>) -> AnyElement {
-        match &self.leak {
-            None if !self.heap.has_full() => self.waiting("The leak report and its suspects", cx),
-            None => Self::render_placeholder("Building the leak report\u{2026}", cx),
-            Some(Err(e)) => div()
-                .p_4()
-                .text_color(cx.theme().danger)
-                .child(e.clone())
-                .into_any_element(),
-            Some(Ok(t)) => t.clone().into_any_element(),
-        }
-    }
-
-    fn render_instances(&self, cx: &mut Context<Self>) -> AnyElement {
-        match (&self.instances, self.instances_pending) {
-            (Some(t), _) => t.clone().into_any_element(),
-            (None, Some(c)) => Self::render_placeholder(
-                format!(
-                    "Listing the instances of {}\u{2026}",
-                    self.heap.class_name(c)
-                ),
-                cx,
-            ),
-            (None, None) => Self::render_placeholder(
-                "Choose \u{201c}List instances of the class\u{201d} on a histogram row or an \
-                 object (Ctrl+I) to list its class's objects here, largest first.",
-                cx,
-            ),
-        }
-    }
-
-    fn render_threads(&self, cx: &mut Context<Self>) -> AnyElement {
-        match &self.threads {
-            Some(Ok(t)) => t.clone().into_any_element(),
-            Some(Err(e)) => Self::render_placeholder(e.clone(), cx),
-            None if !self.heap.has_full() => {
-                self.waiting("The threads and what their frames hold", cx)
-            }
-            None => Self::render_placeholder("Reading the threads and their stacks\u{2026}", cx),
-        }
-    }
-
-    fn render_histogram(&self, cx: &mut Context<Self>) -> AnyElement {
-        let theme = cx.theme();
-        v_flex()
-            .size_full()
-            .child(
-                h_flex()
-                    .p_1()
-                    .gap_2()
-                    .child(
-                        div()
-                            .w(px(420.))
-                            .child(Input::new(&self.filter).cleanable(true)),
-                    )
-                    .child(div().text_xs().text_color(theme.muted_foreground).child(
-                        if self.heap.has_full() {
-                            SharedString::from(
-                                "Reachable objects only (as MAT). Retained (min): objects of a \
-                                 class not dominated by another of the same class.",
-                            )
-                        } else {
-                            let step = self
-                                .full_step
-                                .as_ref()
-                                .map_or_else(String::new, |s| format!(" ({s})"));
-                            format!(
-                                "All objects, reachable or not. {NEEDS_FULL}{step}\u{2026}: \
-                                 reachable counts and retained sizes follow."
-                            )
-                            .into()
-                        },
-                    )),
-            )
-            .child(div().flex_1().min_h_0().child(self.hist.clone()))
-            .into_any_element()
-    }
-
-    #[allow(clippy::too_many_lines)] // one line per fact, in display order
-    fn render_overview(&self, cx: &mut Context<Self>) -> AnyElement {
-        let theme = cx.theme();
-        let h = &self.heap;
-        let c = h.counts();
-        let line = |k: &str, v: String| {
-            h_flex()
-                .gap_4()
-                .child(
-                    div()
-                        .w(px(LABEL_W))
-                        .text_color(theme.muted_foreground)
-                        .child(k.to_owned()),
-                )
-                .child(div().font_family(theme.mono_font_family.clone()).child(v))
-        };
-        let section = |title: &str| {
-            div()
-                .mt_4()
-                .mb_1()
-                .font_weight(gpui_kit::FontWeight::BOLD)
-                .child(title.to_owned())
-        };
-        let pending = || {
-            self.full_step
-                .as_ref()
-                .map_or_else(|| "computing".to_owned(), |s| format!("computing ({s})"))
-        };
-        let full_count = |v: Option<u64>| v.map_or_else(pending, group_digits);
-        let full_bytes = |v: Option<u64>| {
-            v.map_or_else(pending, |b| format!("{} ({})", group_digits(b), bytes(b)))
-        };
-        let stage = if h.has_full() {
-            "full (graph, dominators, retained sizes, inbound references)".to_owned()
-        } else if let Some(e) = &self.full_error {
-            format!("graph; the full stage failed: {e}")
-        } else {
-            format!("graph; {}", pending())
-        };
-        let mut col = v_flex()
-            .p_4()
-            .gap_1()
-            .text_sm()
-            .child(section("Dump"))
-            .child(line("File", h.run.path.display().to_string()))
-            .child(line(
-                "Size",
-                format!(
-                    "{} ({} bytes)",
-                    bytes(h.run.file_bytes),
-                    group_digits(h.run.file_bytes)
-                ),
-            ))
-            .child(section("Index"))
-            .child(line(
-                "Location",
-                h.run
-                    .index_dir
-                    .as_ref()
-                    .map_or_else(|| "in memory".into(), |d| d.display().to_string()),
-            ))
-            .child(line(
-                "Size",
-                h.run.index_bytes.map_or_else(
-                    || "n/a".into(),
-                    |b| format!("{} ({} bytes)", bytes(b), group_digits(b)),
-                ),
-            ))
-            .child(line("Stage", stage))
-            .child(section("Counts"))
-            .child(line("Objects", group_digits(c.objects)))
-            .child(line("Classes", group_digits(c.classes)))
-            .child(line("Threads", group_digits(c.threads)))
-            .child(line("GC roots", group_digits(c.gc_roots)))
-            .child(line(
-                "References (outbound)",
-                group_digits(c.outbound_edges),
-            ))
-            .child(line(
-                "References (inbound, reachable)",
-                full_count(c.inbound_edges),
-            ))
-            .child(line("All bytes", full_bytes(Some(c.total_bytes))))
-            .child(line("Reachable objects", full_count(c.reachable_objects)))
-            .child(line("Reachable bytes", full_bytes(c.reachable_bytes)))
-            .child(line(
-                "Unreachable objects",
-                full_count(c.unreachable_objects),
-            ))
-            .child(line("Unreachable bytes", full_bytes(c.unreachable_bytes)))
-            .child(section(if h.run.built_graph || h.run.built_full {
-                "Indexing (this run)"
+            .id(id)
+            .size(px(28.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(RADIUS))
+            .text_color(if enabled {
+                p.text_muted
             } else {
-                "Indexing (when the index was built)"
-            }));
-        let mut total = 0.0;
-        for (stage, s) in h.run.graph_times.iter().chain(&h.run.full_times) {
-            total += s;
-            col = col.child(line(&stage.replace('_', " "), seconds(*s)));
-        }
-        let m = self.memory.unwrap_or_default();
-        let (anon, file) = (m.anon, m.file);
-        col = col
-            .child(line("total", seconds(total)))
-            .child(line("opened in", seconds(h.run.open_seconds)))
-            .child(line(
-                "threads",
-                self.threads_seconds.map_or_else(pending, seconds),
-            ))
-            .child(line(
-                "leak report",
-                self.leak_seconds.map_or_else(pending, seconds),
-            ))
-            .child(section("Memory"))
-            .child(line(
-                "Resident, allocated",
-                anon.map_or_else(|| "n/a".into(), bytes),
-            ))
-            .child(line(
-                "Resident, mapped files",
-                file.map_or_else(|| "n/a".into(), bytes),
-            ))
-            .child(line(
-                "Peak resident",
-                m.peak.map_or_else(|| "n/a".into(), bytes),
-            ));
-        div()
-            .size_full()
-            .overflow_hidden()
-            .child(col)
-            .into_any_element()
+                p.border_strong
+            })
+            .when(enabled, |d| {
+                d.cursor_pointer()
+                    .hover(|s| s.bg(p.hover).text_color(p.text))
+            })
+            .child(Icon::new(icon).size(px(16.)))
     }
 
-    fn render_bar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let theme = cx.theme().clone();
-        let dark = theme.mode.is_dark();
-        let can_back = self.history_pos > 0;
-        let can_forward = self.history_pos + 1 < self.history.len();
+    #[allow(clippy::too_many_lines)] // the bar's parts, left to right
+    fn render_topbar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let p = pal(cx);
+        let heap = self.heap(cx);
+        let name = heap
+            .run
+            .path
+            .file_name()
+            .map_or_else(String::new, |f| f.to_string_lossy().into_owned());
+        let size = bytes(heap.run.file_bytes);
+        let full_path: SharedString = heap.run.path.display().to_string().into();
         let theme_button = self.theme_button.clone();
+        let dark = cx.theme().mode.is_dark();
+        let results = self.render_goto_results(cx);
         h_flex()
-            .justify_between()
-            .pr_2()
+            .h(px(TOPBAR_H))
+            .flex_shrink_0()
+            .px(px(sp::M))
+            .gap(px(sp::S))
+            .bg(p.surface)
+            .border_b_1()
+            .border_color(p.border)
             .child(
-                TabBar::new("tabs")
-                    .selected_index(self.tab)
-                    .children(TAB_NAMES.map(|n| Tab::new().label(n)))
-                    .on_click(cx.listener(|this, ix: &usize, window, cx| {
-                        this.set_tab(*ix, window, cx);
-                    })),
+                Self::icon_button(
+                    "sidebar-toggle",
+                    if self.sidebar_open {
+                        IconName::PanelLeftClose
+                    } else {
+                        IconName::PanelLeftOpen
+                    },
+                    true,
+                    cx,
+                )
+                .tooltip(|w, cx| Tooltip::new("Fold or unfold the sidebar (Ctrl+B)").build(w, cx))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.sidebar_open = !this.sidebar_open;
+                    cx.notify();
+                })),
             )
             .child(
                 h_flex()
-                    .gap_2()
-                    .items_center()
+                    .id("dump-name")
+                    .min_w_0()
+                    .gap(px(sp::M))
+                    .px(px(sp::S))
                     .child(
-                        div().text_xs().text_color(theme.muted_foreground).child(
-                            if self
-                                .dom
-                                .as_ref()
-                                .is_some_and(|d| d.read(cx).model.revealing())
-                            {
-                                "Finding the object in the dominator tree\u{2026}".into()
-                            } else {
-                                self.note.clone()
-                            },
-                        ),
-                    )
-                    .child(
-                        Button::new("back")
-                            .ghost()
-                            .label("\u{2190} Back")
-                            .disabled(!can_back)
-                            .tooltip("Previous object (Alt+Left)")
-                            .on_click(cx.listener(|this, _, _, cx| this.back(cx))),
-                    )
-                    .child(
-                        Button::new("forward")
-                            .ghost()
-                            .label("Forward \u{2192}")
-                            .disabled(!can_forward)
-                            .tooltip("Next object (Alt+Right)")
-                            .on_click(cx.listener(|this, _, _, cx| this.forward(cx))),
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(px(TEXT_MD))
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
+                            .child(name),
                     )
                     .child(
                         div()
-                            .on_prepaint(move |b, _, _| theme_button.set(Some(b)))
-                            .child(
-                                Button::new("theme")
-                                    .label(if dark { "Light theme" } else { "Dark theme" })
-                                    .on_click(move |_, window, cx| {
-                                        let mode = if dark {
-                                            ThemeMode::Light
-                                        } else {
-                                            ThemeMode::Dark
-                                        };
-                                        Theme::change(mode, Some(window), cx);
-                                    }),
-                            ),
+                            .text_size(px(TEXT_SM))
+                            .text_color(p.text_muted)
+                            .whitespace_nowrap()
+                            .child(size),
+                    )
+                    .tooltip(move |w, cx| Tooltip::new(full_path.clone()).build(w, cx)),
+            )
+            .child(div().w(px(sp::M)))
+            .child(
+                Self::icon_button("back", IconName::ArrowLeft, self.can_back(), cx)
+                    .tooltip(|w, cx| Tooltip::new("Back (Alt+Left)").build(w, cx))
+                    .on_click(cx.listener(|this, _, window, cx| this.back(window, cx))),
+            )
+            .child(
+                Self::icon_button("forward", IconName::ArrowRight, self.can_forward(), cx)
+                    .tooltip(|w, cx| Tooltip::new("Forward (Alt+Right)").build(w, cx))
+                    .on_click(cx.listener(|this, _, window, cx| this.forward(window, cx))),
+            )
+            .child(
+                h_flex().flex_1().justify_center().child(
+                    div()
+                        .relative()
+                        .w(px(440.))
+                        .capture_key_down(cx.listener(Self::goto_keys))
+                        .child(
+                            Input::new(&self.goto)
+                                .small()
+                                .prefix(
+                                    Icon::new(IconName::Search)
+                                        .size(px(14.))
+                                        .text_color(p.text_faint),
+                                )
+                                .suffix(key_cap("Ctrl K", p))
+                                .cleanable(false),
+                        )
+                        .children(results),
+                ),
+            )
+            .child(
+                div()
+                    .on_prepaint(move |b, _, _| theme_button.set(Some(b)))
+                    .child(
+                        Self::icon_button(
+                            "theme",
+                            if dark { IconName::Sun } else { IconName::Moon },
+                            true,
+                            cx,
+                        )
+                        .tooltip(move |w, cx| {
+                            Tooltip::new(if dark { "Light theme" } else { "Dark theme" })
+                                .build(w, cx)
+                        })
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                let mode = if dark {
+                                    ThemeMode::Light
+                                } else {
+                                    ThemeMode::Dark
+                                };
+                                this.set_theme(Some(mode), window, cx);
+                            },
+                        )),
+                    ),
+            )
+            .child(
+                Self::icon_button("settings", IconName::Settings, true, cx)
+                    .tooltip(|w, cx| Tooltip::new("Theme and layout").build(w, cx))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, e: &MouseDownEvent, window, cx| {
+                            this.open_menu(e.position, window, cx);
+                        }),
                     ),
             )
     }
+
+    fn render_goto_results(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.goto_text.trim().is_empty() {
+            return None;
+        }
+        let p = pal(cx);
+        let mono = cx.theme().mono_font_family.clone();
+        let rows: Vec<AnyElement> = if self.goto_results.is_empty() {
+            vec![
+                div()
+                    .px(px(sp::M))
+                    .py(px(sp::S))
+                    .text_color(p.text_muted)
+                    .child(if self.goto_pending > 0 {
+                        "Looking\u{2026}"
+                    } else {
+                        "No object or class matches"
+                    })
+                    .into_any_element(),
+            ]
+        } else {
+            self.goto_results
+                .iter()
+                .enumerate()
+                .map(|(i, item)| {
+                    let (kind, text, hint) = match item {
+                        GoItem::Object { label, .. } => {
+                            (style::Kind::Instance, label.clone(), "open the object")
+                        }
+                        GoItem::Class { name, .. } => {
+                            (style::Kind::Class, name.clone(), "list instances")
+                        }
+                    };
+                    let item = item.clone();
+                    h_flex()
+                        .id(("goto", i))
+                        .h(px(28.))
+                        .px(px(sp::M))
+                        .gap(px(sp::M))
+                        .rounded(px(RADIUS))
+                        .cursor_pointer()
+                        .when(i == self.goto_sel, |d| d.bg(p.selected))
+                        .hover(|s| s.bg(p.hover))
+                        .child(style::marker(kind, p, &mono))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .whitespace_nowrap()
+                                .child(style::name_runs(text, p)),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(TEXT_SM))
+                                .text_color(p.text_faint)
+                                .child(hint),
+                        )
+                        .on_click(
+                            cx.listener(move |this, _, window, cx| this.go(&item, window, cx)),
+                        )
+                        .into_any_element()
+                })
+                .collect()
+        };
+        Some(
+            deferred(
+                anchored().child(
+                    v_flex()
+                        .occlude()
+                        .mt(px(34.))
+                        .w(px(440.))
+                        .p(px(sp::S))
+                        .bg(p.raised)
+                        .border_1()
+                        .border_color(p.border_strong)
+                        .rounded(px(style::RADIUS_LG))
+                        .text_size(px(TEXT_MD))
+                        .children(rows),
+                ),
+            )
+            .with_priority(1)
+            .into_any_element(),
+        )
+    }
+
+    fn render_sidebar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let p = pal(cx);
+        let open = self.sidebar_open;
+        let active = self.active_kind();
+        let focused = self.sidebar_focus.is_focused(window);
+        let waiting = !self.heap(cx).has_full();
+        let mut col = v_flex()
+            .id("sidebar")
+            .track_focus(&self.sidebar_focus)
+            .key_context("Sidebar")
+            .w(px(if open { SIDEBAR_W } else { SIDEBAR_FOLDED_W }))
+            .flex_shrink_0()
+            .h_full()
+            .py(px(sp::M))
+            .px(px(sp::S + 2.))
+            .gap(px(1.))
+            .bg(p.surface)
+            .border_r_1()
+            .border_color(p.border)
+            .on_action(cx.listener(|this, _: &SidebarUp, _, cx| {
+                this.sidebar_sel = this.sidebar_sel.saturating_sub(1);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &SidebarDown, _, cx| {
+                let n = registry::sidebar().count();
+                this.sidebar_sel = (this.sidebar_sel + 1).min(n.saturating_sub(1));
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &SidebarOpen, window, cx| {
+                let n = this.sidebar_sel;
+                this.open_nth(n, window, cx);
+            }));
+        let mut last_group = None;
+        for (i, s) in registry::sidebar().enumerate() {
+            if s.group != last_group {
+                last_group = s.group;
+                if let Some(g) = s.group {
+                    col = col.child(if open {
+                        div()
+                            .px(px(sp::M))
+                            .pt(px(if i == 0 { sp::XS } else { sp::L }))
+                            .pb(px(sp::XS))
+                            .child(heading(g.title(), p))
+                            .into_any_element()
+                    } else {
+                        div()
+                            .my(px(sp::S))
+                            .mx(px(sp::S))
+                            .h(px(1.))
+                            .when(i > 0, |d| d.bg(p.border))
+                            .into_any_element()
+                    });
+                }
+            }
+            let is_active = active == Some(s.kind);
+            let kb = focused && self.sidebar_sel == i;
+            let waits = waiting && s.needs == Stage::Full;
+            let kind = s.kind;
+            let title = s.title;
+            let item = h_flex()
+                .id(("nav", i))
+                .h(px(28.))
+                .px(px(sp::M))
+                .gap(px(sp::M))
+                .rounded(px(RADIUS))
+                .cursor_pointer()
+                .text_size(px(TEXT_MD))
+                .text_color(if is_active { p.text } else { p.text_muted })
+                .when(is_active, |d| {
+                    d.bg(p.selected).font_weight(FontWeight::MEDIUM)
+                })
+                .when(!is_active, |d| {
+                    d.hover(|s| s.bg(p.hover).text_color(p.text))
+                })
+                .when(kb, |d| d.border_1().border_color(p.accent))
+                .child(Icon::from(s.icon).size(px(16.)).text_color(if is_active {
+                    p.accent
+                } else {
+                    p.text_muted
+                }))
+                .when(open, |d| {
+                    d.child(div().flex_1().whitespace_nowrap().child(title))
+                        .when(waits, |d| {
+                            d.child(
+                                div()
+                                    .size(px(6.))
+                                    .rounded_full()
+                                    .bg(p.text_faint)
+                                    .flex_shrink_0(),
+                            )
+                        })
+                })
+                .when(!open, |d| {
+                    d.tooltip(move |w, cx| Tooltip::new(title).build(w, cx))
+                })
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_view(kind, Arg::None, window, cx);
+                }));
+            col = col.child(item);
+        }
+        col
+    }
+
+    fn render_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let p = pal(cx);
+        let waiting = !self.heap(cx).has_full();
+        let tabs = self.tabs.iter().enumerate().map(|(i, t)| {
+            let active = self.active == Some(i);
+            let spec = registry::spec(t.kind);
+            let busy = match &t.body {
+                None => waiting,
+                Some(b) => b.busy(cx).is_some(),
+            };
+            let title = t.title.clone();
+            let tip = t.title.clone();
+            h_flex()
+                .id(("tab", t.id))
+                .h_full()
+                .flex_shrink(1.)
+                .min_w(px(120.))
+                .max_w(px(260.))
+                .px(px(sp::M))
+                .gap(px(sp::S + 2.))
+                .relative()
+                .cursor_pointer()
+                .text_size(px(TEXT_MD))
+                .border_r_1()
+                .border_color(p.border)
+                .when(active, |d| d.bg(p.canvas).text_color(p.text))
+                .when(!active, |d| {
+                    d.text_color(p.text_muted)
+                        .hover(|s| s.bg(p.hover).text_color(p.text))
+                })
+                .when(active, |d| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .right_0()
+                            .h(px(2.))
+                            .bg(p.accent),
+                    )
+                })
+                .child(
+                    Icon::from(if busy {
+                        IconName::LoaderCircle.into()
+                    } else {
+                        spec.icon
+                    })
+                    .size(px(14.))
+                    .text_color(if busy || active {
+                        p.accent
+                    } else {
+                        p.text_faint
+                    }),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .whitespace_nowrap()
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .id(("close", t.id))
+                        .size(px(18.))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(RADIUS))
+                        .text_color(p.text_faint)
+                        .hover(|s| s.bg(p.track).text_color(p.text))
+                        .child(Icon::new(IconName::Close).size(px(12.)))
+                        .tooltip(|w, cx| {
+                            Tooltip::new("Close (Ctrl+W, or middle-click the tab)").build(w, cx)
+                        })
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.close_tab(i, window, cx);
+                        })),
+                )
+                .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                .on_mouse_down(
+                    MouseButton::Middle,
+                    cx.listener(move |this, _, window, cx| this.close_tab(i, window, cx)),
+                )
+                .on_click(cx.listener(move |this, _, window, cx| this.activate(i, window, cx)))
+        });
+        h_flex()
+            .id("tabs")
+            .h(px(TABBAR_H))
+            .flex_shrink_0()
+            .w_full()
+            .overflow_x_scroll()
+            .track_scroll(&self.tab_scroll)
+            .bg(p.surface)
+            .border_b_1()
+            .border_color(p.border)
+            .children(tabs)
+    }
+
+    fn render_content(&self, cx: &mut Context<Self>) -> AnyElement {
+        let p = pal(cx);
+        let Some(t) = self.active.and_then(|i| self.tabs.get(i)) else {
+            return centred_state(
+                StateTone::Empty,
+                "No view open",
+                Some(
+                    "Open one from the sidebar, or go to an object or a class with Ctrl+K.".into(),
+                ),
+                None,
+                p,
+            )
+            .into_any_element();
+        };
+        if let Some(b) = &t.body {
+            return b.view().into_any_element();
+        }
+        let spec = registry::spec(t.kind);
+        let st = self.state.read(cx);
+        match &st.full_error {
+            Some(e) => centred_state(
+                StateTone::Failed,
+                format!("{} needs the dominators, which failed", spec.title),
+                Some(e.clone()),
+                None,
+                p,
+            ),
+            None => centred_state(
+                StateTone::Waiting,
+                format!("{NEEDS_FULL}\u{2026}"),
+                Some(format!("{} opens here when they are ready.", spec.title).into()),
+                st.waiting_step(),
+                p,
+            ),
+        }
+        .into_any_element()
+    }
+
+    fn render_status(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let p = pal(cx);
+        let st = self.state.read(cx);
+        let heap = &st.heap;
+        let c = st.counts;
+        let (dot, stage): (gpui_kit::Hsla, SharedString) = if heap.has_full() {
+            (p.success, "Index complete".into())
+        } else if let Some(_e) = &st.full_error {
+            (p.danger, "Dominators failed: graph views only".into())
+        } else {
+            (
+                p.accent,
+                match &st.full_step {
+                    Some(s) => format!("{NEEDS_FULL}: {s}").into(),
+                    None => format!("{NEEDS_FULL}\u{2026}").into(),
+                },
+            )
+        };
+        let busy = self.active_busy(cx);
+        let note = self.note.clone();
+        let anon = st.memory.and_then(|m| m.anon);
+        let sep = || div().w(px(1.)).h(px(12.)).bg(p.border_strong);
+        h_flex()
+            .h(px(STATUSBAR_H))
+            .flex_shrink_0()
+            .px(px(sp::L))
+            .gap(px(sp::L))
+            .bg(p.surface)
+            .border_t_1()
+            .border_color(p.border)
+            .text_size(px(TEXT_SM))
+            .text_color(p.text_muted)
+            .child(
+                h_flex()
+                    .gap(px(sp::S + 2.))
+                    .child(div().size(px(7.)).rounded_full().bg(dot))
+                    .child(stage),
+            )
+            .when_some(busy, |d, b| {
+                d.child(sep()).child(
+                    h_flex()
+                        .gap(px(sp::S))
+                        .text_color(p.text)
+                        .child(
+                            Icon::new(IconName::LoaderCircle)
+                                .size(px(12.))
+                                .text_color(p.accent),
+                        )
+                        .child(format!("{b}\u{2026}")),
+                )
+            })
+            .when(!note.is_empty(), |d| {
+                d.child(sep())
+                    .child(div().text_color(p.warning).child(note))
+            })
+            .child(div().flex_1())
+            .child(format!("{} objects", group_digits(c.objects)))
+            .child(sep())
+            .child(format!("{} classes", group_digits(c.classes)))
+            .child(sep())
+            .child(format!(
+                "memory {}",
+                anon.map_or_else(|| "n/a".into(), bytes)
+            ))
+    }
+}
+
+/// The matches of `text` in the go-to box: at most [`GOTO_MAX`].
+pub(crate) fn go_matches(heap: &Heap, text: &str) -> Vec<GoItem> {
+    let mut out = Vec::new();
+    let _ = heap.with(|q| {
+        let count = u64::from(q.index.objects);
+        let object = |id: u32| GoItem::Object {
+            id,
+            label: crate::objects::object_label(q, id, crate::objects::ROW_STRING_CHARS).into(),
+        };
+        if let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+            if let Some(id) = u64::from_str_radix(hex, 16)
+                .ok()
+                .and_then(|a| q.objects.id_at(a))
+            {
+                out.push(object(id));
+            }
+            return;
+        }
+        if let Ok(id) = text.parse::<u32>()
+            && u64::from(id) < count
+        {
+            out.push(object(id));
+        }
+        // Class names containing the text: exact simple names first, then shorter names.
+        let needle = text.to_ascii_lowercase();
+        let classes = &q.index.classes;
+        let mut found: Vec<(u8, usize, u32)> = Vec::new();
+        for c in 0..u32::try_from(classes.len()).unwrap_or(u32::MAX) {
+            let Some(cl) = classes.get(c) else { continue };
+            let name = cl.name.as_str();
+            if !contains_ignore_case(name, &needle) {
+                continue;
+            }
+            let simple = &name[style::package_len(name)..];
+            let rank = if simple.eq_ignore_ascii_case(text) {
+                0
+            } else if simple.to_ascii_lowercase().starts_with(&needle) {
+                1
+            } else {
+                2
+            };
+            found.push((rank, name.len(), c));
+            if found.len() >= GOTO_CANDIDATES {
+                break;
+            }
+        }
+        found.sort_unstable();
+        for (_, _, c) in found.into_iter().take(GOTO_MAX.saturating_sub(out.len())) {
+            let name = classes.get(c).map_or("?", |cl| cl.name.as_str());
+            out.push(GoItem::Class {
+                id: c,
+                name: name.to_owned().into(),
+            });
+        }
+    });
+    out
+}
+
+fn contains_ignore_case(haystack: &str, lower_needle: &str) -> bool {
+    let (h, n) = (haystack.as_bytes(), lower_needle.as_bytes());
+    n.is_empty() || h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
 }
 
 impl Render for MainView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let content: AnyElement = match self.tab {
-            TAB_HISTOGRAM => self.render_histogram(cx),
-            TAB_DOMINATORS => self.render_dominators(cx),
-            TAB_INSTANCES => self.render_instances(cx),
-            TAB_THREADS => self.render_threads(cx),
-            TAB_LEAKS => self.render_leaks(cx),
-            _ => self.render_overview(cx),
-        };
+    #[allow(clippy::too_many_lines)] // the window's layout and its key actions
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = pal(cx);
         let panel = self.shows_panel().then(|| self.panel.clone());
+        let content_bounds = self.content_bounds.clone();
+        let menu = self.menu.as_ref().map(|(m, at, _)| {
+            deferred(
+                anchored()
+                    .position(*at)
+                    .snap_to_window_with_margin(px(sp::M))
+                    .child(m.clone()),
+            )
+            .with_priority(2)
+        });
+        let panel_h = self.panel_h;
         v_flex()
             .size_full()
+            .track_focus(&self.focus)
             .key_context("MainView")
-            .on_action(cx.listener(|this, _: &Back, _, cx| this.back(cx)))
-            .on_action(cx.listener(|this, _: &Forward, _, cx| this.forward(cx)))
-            .on_action(
-                cx.listener(|this, _: &ShowOverview, w, cx| this.set_tab(TAB_OVERVIEW, w, cx)),
-            )
-            .on_action(
-                cx.listener(|this, _: &ShowHistogram, w, cx| this.set_tab(TAB_HISTOGRAM, w, cx)),
-            )
-            .on_action(
-                cx.listener(|this, _: &ShowDominators, w, cx| this.set_tab(TAB_DOMINATORS, w, cx)),
-            )
-            .on_action(
-                cx.listener(|this, _: &ShowInstances, w, cx| this.set_tab(TAB_INSTANCES, w, cx)),
-            )
-            .on_action(cx.listener(|this, _: &ShowThreads, w, cx| this.set_tab(TAB_THREADS, w, cx)))
-            .on_action(cx.listener(|this, _: &ShowLeaks, w, cx| this.set_tab(TAB_LEAKS, w, cx)))
+            .bg(p.canvas)
+            .text_color(p.text)
+            .on_action(cx.listener(|this, _: &Back, w, cx| this.back(w, cx)))
+            .on_action(cx.listener(|this, _: &Forward, w, cx| this.forward(w, cx)))
+            .on_action(cx.listener(|this, _: &CloseTab, w, cx| {
+                if let Some(a) = this.active {
+                    this.close_tab(a, w, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &NextTab, w, cx| this.cycle_tab(1, w, cx)))
+            .on_action(cx.listener(|this, _: &PrevTab, w, cx| this.cycle_tab(-1, w, cx)))
+            .on_action(cx.listener(|this, _: &GoTo, w, cx| {
+                this.goto.update(cx, |s, cx| s.focus(w, cx));
+            }))
+            .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
+                this.sidebar_open = !this.sidebar_open;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &FocusSidebar, w, cx| this.focus_sidebar(w, cx)))
+            .on_action(cx.listener(|this, _: &View1, w, cx| this.open_nth(0, w, cx)))
+            .on_action(cx.listener(|this, _: &View2, w, cx| this.open_nth(1, w, cx)))
+            .on_action(cx.listener(|this, _: &View3, w, cx| this.open_nth(2, w, cx)))
+            .on_action(cx.listener(|this, _: &View4, w, cx| this.open_nth(3, w, cx)))
+            .on_action(cx.listener(|this, _: &View5, w, cx| this.open_nth(4, w, cx)))
+            .on_action(cx.listener(|this, _: &View6, w, cx| this.open_nth(5, w, cx)))
+            .on_action(cx.listener(|this, _: &View7, w, cx| this.open_nth(6, w, cx)))
+            .on_action(cx.listener(|this, _: &View8, w, cx| this.open_nth(7, w, cx)))
+            .on_action(cx.listener(|this, _: &View9, w, cx| this.open_nth(8, w, cx)))
             .on_action(cx.listener(|this, _: &PanelOutgoing, w, cx| {
                 this.panel_tab(PanelTab::Outgoing, w, cx);
             }))
@@ -1116,14 +1718,65 @@ impl Render for MainView {
                 cx.listener(|this, _: &PanelFields, w, cx| this.panel_tab(PanelTab::Fields, w, cx)),
             )
             .on_action(cx.listener(|this, _: &SwitchFocus, w, cx| this.switch_focus(w, cx)))
-            .on_action(cx.listener(|this, _: &FocusFilter, w, cx| {
-                this.set_tab(TAB_HISTOGRAM, w, cx);
-                this.filter.update(cx, |s, cx| s.focus(w, cx));
-            }))
-            .child(self.render_bar(cx))
-            .child(div().flex_1().min_h_0().child(content))
-            .when_some(panel, |d, p| {
-                d.child(div().h(px(PANEL_H)).flex_shrink_0().child(p))
-            })
+            .on_action(cx.listener(|this, _: &FocusFilter, w, cx| this.focus_filter(w, cx)))
+            .child(self.render_topbar(cx))
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .child(self.render_sidebar(window, cx))
+                    .child(
+                        v_flex()
+                            .id("workspace")
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .on_prepaint(move |b, _, _| content_bounds.set(b))
+                            .on_drag_move(cx.listener(
+                                |this, e: &DragMoveEvent<SplitDrag>, _, cx| {
+                                    let (y0, h0) = this.split_start;
+                                    let total = f32::from(this.content_bounds.get().size.height);
+                                    let max = (total - VIEW_MIN_H - TABBAR_H).max(PANEL_MIN_H);
+                                    this.panel_h = (h0 - f32::from(e.event.position.y - y0))
+                                        .clamp(PANEL_MIN_H, max);
+                                    cx.notify();
+                                },
+                            ))
+                            .child(self.render_tabs(cx))
+                            .child(div().flex_1().min_h_0().child(self.render_content(cx)))
+                            .when_some(panel, |d, panel| {
+                                d.child(
+                                    div()
+                                        .id("splitter")
+                                        .h(px(SPLITTER_H))
+                                        .flex_shrink_0()
+                                        .cursor_row_resize()
+                                        .bg(p.surface)
+                                        .border_t_1()
+                                        .border_color(p.border)
+                                        .hover(|s| s.bg(p.accent_soft))
+                                        .child(
+                                            div()
+                                                .mx_auto()
+                                                .mt(px(1.))
+                                                .w(px(32.))
+                                                .h(px(2.))
+                                                .rounded_full()
+                                                .bg(p.border_strong),
+                                        )
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, e: &MouseDownEvent, _, _| {
+                                                this.split_start = (e.position.y, this.panel_h);
+                                            }),
+                                        )
+                                        .on_drag(SplitDrag, |_, _, _, cx| cx.new(|_| Empty)),
+                                )
+                                .child(div().h(px(panel_h)).flex_shrink_0().child(panel))
+                            }),
+                    ),
+            )
+            .child(self.render_status(cx))
+            .children(menu)
     }
 }

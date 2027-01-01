@@ -77,6 +77,10 @@ impl<S: RowSource> TableModel for PagedModel<S> {
         self.cache.get(row).map(|r| &r[..])
     }
 
+    fn kind(&self, row: u64) -> Option<crate::ui::style::Kind> {
+        self.cache.get(row)?.kind
+    }
+
     fn rows_needed(&mut self, rows: Range<u64>, cx: &mut Context<VTable<Self>>) {
         let count = self.src.row_count();
         for req in self.cache.want(rows, count) {

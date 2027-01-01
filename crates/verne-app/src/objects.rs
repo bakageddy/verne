@@ -20,6 +20,7 @@ use crate::format::{group_digits, percent};
 use crate::lazy_tree::ChildList;
 use crate::sources::Window;
 use crate::ui::paged::RowSource;
+use crate::ui::style::Kind;
 use crate::ui::tree_table::TreeSource;
 use crate::ui::vtable::{ColumnSpec, Row, TableModel, Target, VTable};
 
@@ -46,7 +47,15 @@ pub(crate) fn brief_label(b: &ObjectBrief<'_>) -> String {
 /// The label of object `id` ([`brief_label`]); strings show up to `string_chars` characters
 /// (reads the dump; 0 reads nothing).
 pub(crate) fn object_label(q: &Query<'_, '_>, id: u32, string_chars: usize) -> String {
-    brief(&q.objects, id, string_chars).map_or_else(|_| format!("object {id}"), |b| brief_label(&b))
+    labelled(q, id, string_chars).0
+}
+
+/// The label of object `id` with its kind (what its row's marker shows).
+pub(crate) fn labelled(q: &Query<'_, '_>, id: u32, string_chars: usize) -> (String, Option<Kind>) {
+    brief(&q.objects, id, string_chars).map_or_else(
+        |_| (format!("object {id}"), None),
+        |b| (brief_label(&b), Some(Kind::of(b.kind))),
+    )
 }
 
 /// The object `id` as a row target.
@@ -75,7 +84,7 @@ pub(crate) fn size_columns() -> [ColumnSpec; 3] {
     [
         ColumnSpec::number("Shallow bytes", 130.),
         ColumnSpec::number("Retained bytes", 150.),
-        ColumnSpec::number("% of reachable", 120.),
+        ColumnSpec::share("% of reachable", 150.),
     ]
 }
 
@@ -100,7 +109,7 @@ pub(crate) fn size_cells(q: &Query<'_, '_>, id: u32, base: u64) -> [SharedString
 }
 
 fn empty_row(n: usize) -> Row {
-    vec![SharedString::default(); n].into_boxed_slice()
+    vec![SharedString::default(); n].into()
 }
 
 // ---- references ----
@@ -321,7 +330,7 @@ impl TreeSource for RefTree {
             Dir::Incoming => ("Referred to by", "Through"),
         };
         vec![
-            ColumnSpec::text(first, 520.),
+            ColumnSpec::name(first, 360.),
             ColumnSpec::mono(how, 170.),
             s,
             r,
@@ -390,14 +399,9 @@ impl TreeSource for RefTree {
                     .zip(how)
                     .map(|((n, _), h)| {
                         let [a, b, c] = size_cells(q, n.id, self.base);
-                        let cells: [SharedString; 5] = [
-                            object_label(q, n.id, ROW_STRING_CHARS).into(),
-                            h.into(),
-                            a,
-                            b,
-                            c,
-                        ];
-                        Row::from(cells)
+                        let (label, kind) = labelled(q, n.id, ROW_STRING_CHARS);
+                        let cells: [SharedString; 5] = [label.into(), h.into(), a, b, c];
+                        Row::from(cells).with_kind(kind)
                     })
                     .collect()
             })
@@ -476,7 +480,11 @@ fn path_rows(q: &Query<'_, '_>, m: &MergedPaths<'_, '_>, base: u64) -> Vec<PathR
             PathRow {
                 id,
                 parent: n.parent.and_then(|p| u32::try_from(p).ok()),
-                cells: Row::from(cells),
+                cells: Row::from(cells).with_kind(Some(if n.root_kinds.is_empty() {
+                    Kind::of(n.object.kind)
+                } else {
+                    Kind::GcRoot
+                })),
             }
         })
         .collect()
@@ -616,7 +624,7 @@ impl TreeSource for PathTree {
     fn columns(&self) -> Vec<ColumnSpec> {
         let [s, r, p] = size_columns();
         vec![
-            ColumnSpec::text("Object, then what refers to it", 480.),
+            ColumnSpec::name("Object, then what refers to it", 360.),
             ColumnSpec::mono("Through", 150.),
             ColumnSpec::text("GC root", 280.),
             s,
@@ -783,7 +791,7 @@ impl Instances {
 impl RowSource for Instances {
     fn columns(&self) -> Vec<ColumnSpec> {
         let [s, r, p] = size_columns();
-        vec![ColumnSpec::text("Object", 560.), s, r, p]
+        vec![ColumnSpec::name("Object", 360.), s, r, p]
     }
 
     fn row_count(&self) -> u64 {
@@ -796,9 +804,9 @@ impl RowSource for Instances {
                 rows.filter_map(|r| self.ids.get(usize::try_from(r).ok()?).copied())
                     .map(|id| {
                         let [a, b, c] = size_cells(q, id, self.base);
-                        let cells: [SharedString; 4] =
-                            [object_label(q, id, ROW_STRING_CHARS).into(), a, b, c];
-                        Row::from(cells)
+                        let (label, kind) = labelled(q, id, ROW_STRING_CHARS);
+                        let cells: [SharedString; 4] = [label.into(), a, b, c];
+                        Row::from(cells).with_kind(kind)
                     })
                     .collect()
             })
@@ -944,6 +952,12 @@ impl ThreadTree {
 
     fn row(&self, q: &Query<'_, '_>, node: ThreadNode) -> Row {
         let empty = SharedString::default;
+        let kind = match node {
+            ThreadNode::Root => None,
+            ThreadNode::Thread(_) => Some(Kind::Thread),
+            ThreadNode::Frame(..) => Some(Kind::Group),
+            ThreadNode::Held(..) => Some(Kind::GcRoot),
+        };
         let cells: [SharedString; 5] = match node {
             ThreadNode::Root => [empty(), empty(), empty(), empty(), empty()],
             ThreadNode::Thread(t) => {
@@ -989,7 +1003,7 @@ impl ThreadTree {
                 ]
             }
         };
-        Row::from(cells)
+        Row::from(cells).with_kind(kind)
     }
 }
 
@@ -1004,7 +1018,7 @@ impl TreeSource for ThreadTree {
     fn columns(&self) -> Vec<ColumnSpec> {
         let [s, r, p] = size_columns();
         vec![
-            ColumnSpec::text("Thread / frame / object held", 560.),
+            ColumnSpec::name("Thread / frame / object held", 360.),
             ColumnSpec::text("Class / root", 260.),
             s,
             r,
@@ -1076,7 +1090,7 @@ pub(crate) struct Lines {
 
 impl TableModel for Lines {
     fn columns(&self) -> Vec<ColumnSpec> {
-        vec![ColumnSpec::mono("Leak report", 1600.)]
+        vec![ColumnSpec::mono("Leak report", 600.).flexible()]
     }
 
     fn row_count(&self) -> u64 {
@@ -1091,12 +1105,62 @@ impl TableModel for Lines {
     fn rows_needed(&mut self, _rows: Range<u64>, _cx: &mut gpui_kit::Context<VTable<Self>>) {}
 }
 
-/// Builds the leak report's text (seconds of work on a large dump: run it in the background).
+/// One object of the leak report, as the view shows it.
+#[derive(Debug, Clone)]
+pub(crate) struct LeakObject {
+    pub id: u32,
+    pub label: SharedString,
+    pub kind: Option<Kind>,
+    pub retained: u64,
+}
+
+/// What a suspect's accumulation point holds, by class.
+#[derive(Debug, Clone)]
+pub(crate) struct HeldClass {
+    pub class: u32,
+    pub name: SharedString,
+    pub objects: u64,
+    pub shallow: u64,
+    pub percent: f64,
+}
+
+/// One leak suspect, as the view shows it.
+#[derive(Debug, Clone)]
+pub(crate) struct LeakSuspect {
+    pub title: SharedString,
+    pub retained: u64,
+    pub percent: f64,
+    /// The GC root's kinds, then the path from it (the root first, the suspect last).
+    pub root_kinds: SharedString,
+    pub path: Vec<LeakObject>,
+    /// Whether the path was found (it can stop at the search limit).
+    pub path_note: Option<SharedString>,
+    /// From the suspect down to the accumulation point.
+    pub chain: Vec<LeakObject>,
+    pub linked_run: Option<SharedString>,
+    pub holds: Vec<HeldClass>,
+    /// What `holds` leaves out: classes, objects, bytes.
+    pub rest: (u64, u64, u64),
+}
+
+/// The leak report: its verdict, its suspects, and its text (the "copy as text" and the text
+/// view). Bounded by the report: a few suspects, each with a path, a chain and the classes its
+/// accumulation point holds as the engine lists them.
+#[derive(Debug, Clone)]
+pub(crate) struct LeakModel {
+    pub verdict: SharedString,
+    pub suspects: Vec<LeakSuspect>,
+    /// The report as text (what "copy" copies), and its lines (the text view's rows).
+    pub text: SharedString,
+    pub lines: Vec<SharedString>,
+}
+
+/// Builds the leak report (seconds of work on a large dump: run it in the background).
 /// Paths to GC roots leave out what MAT's leak report leaves out, as `verne report` does
 /// ([`Excludes::leak_suspects`]).
-pub(crate) fn leak_report(heap: &Heap) -> Result<Vec<SharedString>, String> {
+pub(crate) fn leak_report(heap: &Heap) -> Result<LeakModel, String> {
     let names = heap.session.thread_names().map_err(|e| e.to_string())?;
-    let r = heap.with(|q| -> Result<Vec<SharedString>, String> {
+    let r = heap.with(|q| -> Result<LeakModel, String> {
         let h = q.heap().map_err(|e| e.to_string())?;
         let filter = Excludes::leak_suspects(q.objects);
         let report =
@@ -1105,10 +1169,86 @@ pub(crate) fn leak_report(heap: &Heap) -> Result<Vec<SharedString>, String> {
             return Err(e.to_string());
         }
         let text = verne_engine::TextReport::new(&report).to_string();
-        Ok(text
-            .lines()
-            .map(|l| SharedString::from(l.to_owned()))
-            .collect())
+        let obj = |o: &verne_engine::ObjectRef<'_>| {
+            let (label, kind) = labelled(q, o.id, 60);
+            LeakObject {
+                id: o.id,
+                label: label.into(),
+                kind,
+                retained: o.retained_bytes,
+            }
+        };
+        let suspects = report
+            .suspects
+            .iter()
+            .map(|s| {
+                let title = match (s.kind, &s.object, &s.group) {
+                    (verne_engine::SuspectKind::ClassGroup, _, Some(g)) => {
+                        format!("{} instances of {}", group_digits(g.instances), g.class)
+                    }
+                    (verne_engine::SuspectKind::Thread, Some(o), _) => format!(
+                        "Thread {} ({})",
+                        s.thread_name.unwrap_or("without a name"),
+                        obj(o).label
+                    ),
+                    (_, Some(o), _) => obj(o).label.to_string(),
+                    _ => "A suspect".to_owned(),
+                };
+                let k = &s.kept_alive_by;
+                let path_note = match k.status {
+                    verne_engine::PathStatus::Found => None,
+                    verne_engine::PathStatus::SearchLimit => {
+                        Some("The search for a path stopped at its limit.".into())
+                    }
+                    verne_engine::PathStatus::NotFound => {
+                        Some("No path from a GC root was found.".into())
+                    }
+                };
+                let a = &s.accumulation;
+                LeakSuspect {
+                    title: title.into(),
+                    retained: s.retained_bytes,
+                    percent: s.retained_percent,
+                    root_kinds: k.root_kinds.join(", ").into(),
+                    path: k.path.iter().map(obj).collect(),
+                    path_note,
+                    chain: a.chain.iter().map(|c| obj(&c.object)).collect(),
+                    linked_run: a.linked_run.as_ref().map(|l| {
+                        format!(
+                            "A linked list of {} {} objects",
+                            group_digits(l.objects),
+                            l.class
+                        )
+                        .into()
+                    }),
+                    holds: a
+                        .holds
+                        .iter()
+                        .map(|c| HeldClass {
+                            class: c.class_id,
+                            name: c.class.to_owned().into(),
+                            objects: c.objects,
+                            shallow: c.shallow_bytes,
+                            percent: c.percent,
+                        })
+                        .collect(),
+                    rest: (
+                        a.holds_rest.classes,
+                        a.holds_rest.objects,
+                        a.holds_rest.shallow_bytes,
+                    ),
+                }
+            })
+            .collect();
+        Ok(LeakModel {
+            verdict: verne_engine::Verdict(&report).to_string().into(),
+            suspects,
+            lines: text
+                .lines()
+                .map(|l| SharedString::from(l.to_owned()))
+                .collect(),
+            text: text.into(),
+        })
     });
     r.map_err(|e| e.to_string())?
 }

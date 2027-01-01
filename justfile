@@ -85,6 +85,11 @@ app-selfcheck-private-views dump limit="19" *flags:
     cargo build --release -p verne-app
     env -u WAYLAND_DISPLAY VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json VERNE_APP_FIRST_FRAME_TIMEOUT_MS=15000 VERNE_APP_SELFCHECK_LIMIT_S={{ limit }} xvfb-run -a -s "-screen 0 1600x1000x24" ./target/release/verne-app --selfcheck-views "{{ dump }}" {{ flags }}
 
+# The error screens' self-check on the private X display.
+app-selfcheck-private-errors fixture:
+    cargo build --release -p verne-app
+    env -u WAYLAND_DISPLAY VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json VERNE_APP_FIRST_FRAME_TIMEOUT_MS=15000 VERNE_INDEX_DIR="${VERNE_INDEX_DIR:-{{ justfile_directory() }}/target/selfcheck-index}" xvfb-run -a -s "-screen 0 1600x1000x24" ./target/release/verne-app --selfcheck-errors "{{ fixture }}"
+
 # Screenshots of every view and state, both themes, on fixture g1 on the private X display:
 # one PNG per stop in target/shots/. The app prints `SHOT <name> <x> <y> <w> <h>` at each stop
 # and waits for a line on stdin before going on; this script captures the window then.

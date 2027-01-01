@@ -39,6 +39,7 @@ mod open;
 mod out;
 mod paging;
 mod platform;
+mod records;
 mod scroll;
 mod selfcheck;
 mod sources;
@@ -109,11 +110,11 @@ fn main() {
 
     let app = gpui_kit::application();
     metrics::mark("platform_created");
-    app.with_assets(gpui_kit::assets::Assets).run(move |cx| {
+    app.with_assets(ui::style::AppAssets).run(move |cx| {
         metrics::mark("event_loop_started");
         gpui_kit::init(cx);
         metrics::mark("kit_initialized");
-        ui::style::pick_ui_font(cx);
+        ui::style::install_themes(cx);
         metrics::mark("ui_font_picked");
         ui::style::warm_first_font(cx);
         ui::vtable::bind_keys(cx);
@@ -147,13 +148,16 @@ fn main() {
         } else {
             dump
         };
+        // A dump named on the command line starts opening now: an existing index is read
+        // while the window is created and draws its first frame.
+        let pending = dump.map(|path| Shell::begin(Shell::request(path, cx), cx));
         metrics::mark("window_requested");
         let task = gpui_kit::open_window(opts, cx, move |window, cx| {
             metrics::mark("window_created");
             cx.new(|cx| {
                 let mut shell = Shell::new(started, check);
-                if let Some(path) = dump {
-                    shell.open(path, window, cx);
+                if let Some(p) = pending {
+                    shell.adopt(p, window, cx);
                 }
                 shell
             })
