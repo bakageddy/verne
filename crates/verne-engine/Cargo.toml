@@ -1,0 +1,27 @@
+[package]
+name = "verne-engine"
+description = "Analyses over a verne index: the leak report (suspects, accumulation points, threads)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[features]
+default = ["parallel"]
+# Split the whole-heap pass across rayon's workers. Off for wasm32.
+parallel = ["dep:rayon", "verne-index/parallel"]
+
+[dependencies]
+verne-hprof.workspace = true
+verne-store.workspace = true
+verne-graph.workspace = true
+verne-index.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+rayon = { workspace = true, optional = true }
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

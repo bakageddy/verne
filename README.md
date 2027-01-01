@@ -18,8 +18,8 @@ Early, and moving. What exists today:
 
 - HPROF parsing, the object reference graph, the dominator tree and retained sizes, all computed
   in memory.
-- Developer commands that run the pipeline and print timings, counts, and the largest retained
-  objects and threads as JSON.
+- Developer commands that run the pipeline and print timings and counts as JSON.
+- A leak report (suspects, accumulation points, paths to GC roots, threads), as text or JSON.
 - Results identical to Eclipse MAT 1.17 on a 46-million-object dump: the same immediate
   dominator, retained size and class for every reachable object.
 
@@ -50,8 +50,20 @@ cargo build --release
 ```
 
 `debug index` runs the whole pipeline and prints one JSON object: per-stage timings, memory,
-object and edge counts, the 20 objects and the 20 threads that retain the most memory, and the
-unreachable objects by class.
+object and edge counts, and the unreachable objects by class.
+
+```
+./target/release/verne debug report /path/to/dump.hprof [--threshold 10] [--format text|json] [--threads 5]
+```
+
+`debug report` answers "which object is leaking, or which thread holds this much memory". It
+lists the suspects (objects, threads, or classes whose instances together retain at least the
+threshold share of the heap), where each one's memory accumulates and what it is made of, the
+shortest path from a GC root that keeps it alive (with the thread and stack frame when a thread
+holds it), every thread with its retained size and the objects its frames hold, and the top
+consumers, under a one-paragraph verdict. `--format json` is for scripts and agents; its
+structure is documented in `docs/report-json.md`. It will become `verne report` once the index
+is stored on disk.
 
 Two smaller developer commands exist: `verne debug graph` stops after the reference graph, and
 `verne debug scan` stops after the first pass over the file.
@@ -67,6 +79,7 @@ them, and `.gitignore` excludes dump and index files.
 | `crates/verne-store` | Storage: dump sources, huge-page arrays, prefetch hints, CPU topology. The only crate allowed to use `unsafe`. |
 | `crates/verne-graph` | Graph kernels on plain slices: DFS, Semi-NCA dominators, retained sizes, dominator order, transpose. |
 | `crates/verne-index` | The indexing pipeline: scan, address index, class table, reference graph, and the full in-memory index. |
+| `crates/verne-engine` | Analyses over borrowed views of an index: the leak report. |
 | `crates/verne-cli` | The `verne` binary. |
 | `fixtures/` | Java programs that produce small heap dumps with known contents, under nine JVM configurations. |
 | `tools/mat-check` | Compares verne's results with Eclipse MAT's own index files for the same dump. |
@@ -78,6 +91,7 @@ them, and `.gitignore` excludes dump and index files.
 just ci          # format check, clippy with warnings as errors, tests, wasm32 build
 just fixtures    # generate the fixture dumps (needs JDK 21)
 cargo test -p verne-index --release --test fixtures -- --ignored
+cargo test -p verne-engine --release --test fixtures -- --ignored
 just mat-check /path/to/dump.hprof   # needs MAT's index files next to the dump
 ```
 

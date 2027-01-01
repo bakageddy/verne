@@ -6,6 +6,7 @@
 
 mod debug_graph;
 mod debug_index;
+mod debug_report;
 mod debug_scan;
 mod output;
 mod rss;
@@ -70,6 +71,31 @@ enum DebugCommand {
         #[arg(long, default_value_t = 0)]
         threads: usize,
     },
+    /// Build the index in memory and print the leak report: suspects, where their memory
+    /// accumulates and what keeps it alive, threads, and the top consumers.
+    Report {
+        /// Path to the `.hprof` file (read only).
+        dump: PathBuf,
+        /// A suspect retains at least this share of the reachable heap, in percent.
+        #[arg(long, default_value_t = 10.0, value_parser = parse_percent)]
+        threshold: f64,
+        /// `text` for a person, `json` for scripts and agents (see docs/report-json.md).
+        #[arg(long, value_enum, default_value_t = debug_report::Format::Text)]
+        format: debug_report::Format,
+        /// Threads shown with their stack and the objects each frame holds.
+        #[arg(long, default_value_t = 5)]
+        threads: usize,
+    },
+}
+
+/// A percentage above 0 and at most 100.
+fn parse_percent(s: &str) -> Result<f64, String> {
+    let v: f64 = s.parse().map_err(|e| format!("{e}"))?;
+    if v > 0.0 && v <= 100.0 {
+        Ok(v)
+    } else {
+        Err("must be above 0 and at most 100".to_owned())
+    }
 }
 
 /// Exit code for a failed command (usage errors exit with 2, from clap).
@@ -93,6 +119,17 @@ fn main() -> ExitCode {
             pending_limit,
         }),
         Command::Debug(DebugCommand::Index { dump, threads }) => debug_index::run(&dump, threads),
+        Command::Debug(DebugCommand::Report {
+            dump,
+            threshold,
+            format,
+            threads,
+        }) => debug_report::run(&debug_report::Args {
+            dump: &dump,
+            threshold,
+            format,
+            threads,
+        }),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

@@ -516,7 +516,23 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "serde",
  "serde_json",
+ "verne-engine",
+ "verne-hprof",
+ "verne-index",
+ "verne-store",
+]
+
+[[package]]
+name = "verne-engine"
+version = "0.1.0"
+dependencies = [
+ "rayon",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "verne-graph",
  "verne-hprof",
  "verne-index",
  "verne-store",
