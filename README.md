@@ -27,6 +27,14 @@ Early, and moving. What exists today:
   `histogram` of a set by class, superclass, loader or package, `retained` (the exact retained
   set and size), `immediate-dominators`; and whole-heap listings `roots`, `loaders`,
   `duplicate-classes`, `big-drops` and `top`, as Eclipse MAT defines them.
+- JDK collections read as Eclipse MAT reads them (the same size, capacity and entries for
+  each of its collection classes): `verne collection` (one collection's entries or elements,
+  paged, each with a label such as a string's text or an enum's name), `collections-by-size`,
+  `collection-fill`, `map-collisions`, and for arrays `arrays-by-size`, `array-fill` and
+  `constant-arrays`; over the heap or a set.
+- Strings: `verne duplicate-strings` (texts held by several strings, the most wasteful first),
+  `find-strings <regex>`, `char-array-waste` (for dumps of JDK 6 to 7u5), and
+  `system-properties`; `verne info` shows the JVM version and arguments.
 - Two dumps of one program compared (`verne diff <older> <newer>`): the histograms' difference
   by class, superclass, loader or package (Eclipse MAT's "Compare Snapshots"), the class-grouped
   dominator tree matched by class-name path (`--dominators`), threads matched by name
@@ -122,6 +130,11 @@ documented in `docs/report-json.md`.
 ./target/release/verne loaders /path/to/dump.hprof
 ./target/release/verne big-drops /path/to/dump.hprof
 ./target/release/verne top /path/to/dump.hprof
+./target/release/verne collections-by-size /path/to/dump.hprof [--class java.util.HashMap]
+./target/release/verne collection /path/to/dump.hprof 0x7f0012345678 [--offset 25]
+./target/release/verne duplicate-strings /path/to/dump.hprof [--limit 50]
+./target/release/verne find-strings /path/to/dump.hprof 'jdbc:.*' [--whole]
+./target/release/verne system-properties /path/to/dump.hprof
 ./target/release/verne diff /path/to/older.hprof /path/to/newer.hprof [--group-by package] [--full]
 ./target/release/verne diff /path/to/older.hprof /path/to/newer.hprof --dominators --depth 2
 ./target/release/verne diff /path/to/older.hprof /path/to/newer.hprof --threads
