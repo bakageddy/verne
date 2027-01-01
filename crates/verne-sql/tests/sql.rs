@@ -19,7 +19,7 @@ use common::{explain, indexed, numbers, query, rows};
 use verne_sql::arrow::array::{Array, AsArray, RecordBatch};
 use verne_sql::arrow::datatypes::UInt64Type;
 use verne_sql::format::{Format, Writer};
-use verne_sql::{Error, Query, Sink};
+use verne_sql::{Error, Part, Query, Sink};
 
 fn small() -> &'static common::Indexed {
     static S: std::sync::OnceLock<common::Indexed> = std::sync::OnceLock::new();
@@ -750,6 +750,68 @@ fn dropped_and_timed_out_queries_stop() {
         a - start < 300_000 / 64,
         "{a} batches: the query finished before it was dropped"
     );
+}
+
+/// Every part of a started query, awaited on `futures`' executor (not Tokio's).
+fn parts(rows: &mut verne_sql::Rows) -> (Option<String>, u64, Option<Error>) {
+    futures::executor::block_on(async {
+        let (mut first, mut n) = (None, 0);
+        while let Some(p) = rows.next().await {
+            match p {
+                Ok(Part::Schema(s)) => {
+                    assert_eq!(n, 0, "the schema comes first");
+                    first = Some(s.field(0).name().clone());
+                }
+                Ok(Part::Batch(b)) => {
+                    assert!(first.is_some(), "a batch before the schema");
+                    assert!(b.num_rows() > 0, "an empty batch");
+                    n += b.num_rows() as u64;
+                }
+                Err(e) => return (first, n, Some(e)),
+            }
+        }
+        (first, n, None)
+    })
+}
+
+#[test]
+fn started_queries_hand_out_their_parts_and_stop_when_dropped() {
+    let sql = big().sql_with(true, |o| o.batch_size = 64);
+    // Cut at the limit, and said so.
+    let mut rows = sql.start("SELECT id FROM objects", Some(1000));
+    let (first, n, e) = parts(&mut rows);
+    assert_eq!((first.as_deref(), n, e.is_none()), (Some("id"), 1000, true));
+    assert_eq!((rows.rows(), rows.truncated()), (1000, true));
+    // Whole under it.
+    let mut rows = sql.start("SELECT id FROM objects WHERE id < 100", Some(1000));
+    let (_, n, _) = parts(&mut rows);
+    assert_eq!((n, rows.rows(), rows.truncated()), (100, 100, false));
+    // An empty result still has its schema.
+    let mut rows = sql.start("SELECT id FROM objects WHERE id > id", None);
+    let (first, n, _) = parts(&mut rows);
+    assert_eq!((first.as_deref(), n), (Some("id"), 0));
+    // A wrong query: its error, with the CLI's wording.
+    let mut rows = sql.start("SELEC id FROM objects", None);
+    let (first, _, e) = parts(&mut rows);
+    assert!(first.is_none());
+    assert!(matches!(e, Some(Error::Sql { .. })), "{e:?}");
+    // Dropped while it runs: its scans stop and its tasks end.
+    let start = sql.scan_batches();
+    let rows = sql.start(SLOW, None);
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(sql.scan_batches() > start, "the query did not start");
+    assert!(sql.running_tasks() > 0);
+    drop(rows);
+    let a = settled(&sql);
+    assert!(
+        a - start < 300_000 / 64,
+        "{a} batches: the query finished before it was dropped"
+    );
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while sql.running_tasks() > 0 {
+        assert!(Instant::now() < deadline, "tasks still alive after 30 s");
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 #[test]
