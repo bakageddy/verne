@@ -1094,7 +1094,7 @@ impl SelfCheck {
             }
             return;
         };
-        let lines = leak.as_ref().map_or(0, Vec::len);
+        let lines = if leak.is_ok() { mv.leak_lines } else { 0 };
         let secs = mv.leak_seconds;
         if n == 0 || mv.tab != TAB_LEAKS {
             m.update(cx, |v, cx| v.set_tab(TAB_LEAKS, window, cx));

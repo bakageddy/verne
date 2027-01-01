@@ -24,6 +24,7 @@ mod format;
 mod gpu;
 mod lazy_tree;
 mod metrics;
+mod objects;
 mod out;
 mod paging;
 mod platform;
@@ -94,6 +95,7 @@ fn main() {
         metrics::mark("ui_font_picked");
         ui::style::warm_first_font(cx);
         ui::vtable::bind_keys(cx);
+        ui::main_view::bind_keys(cx);
         let bounds = Bounds::centered(None, size(px(1280.), px(820.)), cx);
         let opts = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),

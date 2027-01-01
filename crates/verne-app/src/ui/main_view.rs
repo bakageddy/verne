@@ -1,40 +1,125 @@
-//! The main window once a dump is indexed: tabs for the overview, the class histogram and the
-//! dominator tree.
+//! The main window once a dump is indexed: tabs for the overview, the class histogram, the
+//! dominator tree, the instances of a class, the threads and the leak report, with the object
+//! panel under the tabs that list objects.
+//!
+//! "An object" is the unit of navigation: every table reports the object of its rows
+//! ([`Target`]), and [`MainView::on_object`] turns an action on it (select, inspect, show in
+//! the dominator tree, list its class's instances) into a view change, recorded in a history
+//! that Back and Forward walk.
 
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
 use gpui_kit::component::{
-    ActiveTheme as _,
-    button::Button,
+    ActiveTheme as _, Disableable as _, ElementExt as _,
+    button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputEvent, InputState},
     tab::{Tab, TabBar},
     theme::{Theme, ThemeMode},
     v_flex,
 };
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Window, div, px,
+    AnyElement, App, AppContext as _, Bounds, Context, Entity, InteractiveElement as _,
+    IntoElement, KeyBinding, ParentElement as _, Pixels, Render, SharedString, Styled as _,
+    Subscription, Window, actions, div, px,
 };
+use verne_engine::{Options, TextReport, ThreadNames};
 
 use crate::adapter::Heap;
 use crate::format::{bytes, group_digits, seconds};
 use crate::metrics;
+use crate::objects::{InstCol, Instances, Lines, ThreadTree, Threads, dominators_of};
 use crate::platform;
 use crate::sources::{Dominators, HistCol, HistQuery, Histogram};
+use crate::ui::object_panel::{ObjectPanel, PanelTab};
 use crate::ui::paged::PagedModel;
+use crate::ui::style::{LABEL_W, PANEL_H};
 use crate::ui::tree_table::TreeModel;
-use crate::ui::vtable::{Anchor, TableEvent, VTable};
+use crate::ui::vtable::{Anchor, ObjectAction, TableEvent, Target, VTable};
 
 pub(crate) type HistTable = VTable<PagedModel<Histogram>>;
 pub(crate) type DomTable = VTable<TreeModel<Dominators>>;
+pub(crate) type InstTable = VTable<PagedModel<Instances>>;
+pub(crate) type ThreadTable = VTable<TreeModel<ThreadTree>>;
+pub(crate) type LeakTable = VTable<Lines>;
 
 pub(crate) const TAB_OVERVIEW: usize = 0;
 pub(crate) const TAB_HISTOGRAM: usize = 1;
 pub(crate) const TAB_DOMINATORS: usize = 2;
-pub(crate) const TAB_LEAKS: usize = 3;
+pub(crate) const TAB_INSTANCES: usize = 3;
+pub(crate) const TAB_THREADS: usize = 4;
+pub(crate) const TAB_LEAKS: usize = 5;
+const TAB_NAMES: [&str; 6] = [
+    "Overview",
+    "Histogram",
+    "Dominator tree",
+    "Instances",
+    "Threads",
+    "Leak report",
+];
+/// Selections remembered for Back.
+const HISTORY: usize = 1000;
+
+actions!(
+    main_view,
+    [
+        Back,
+        Forward,
+        ShowOverview,
+        ShowHistogram,
+        ShowDominators,
+        ShowInstances,
+        ShowThreads,
+        ShowLeaks,
+        PanelOutgoing,
+        PanelIncoming,
+        PanelPath,
+        PanelFields,
+        SwitchFocus,
+        FocusFilter
+    ]
+);
+
+/// Key bindings of the main window (context `MainView`).
+pub(crate) fn bind_keys(cx: &mut App) {
+    let ctx = Some("MainView");
+    cx.bind_keys([
+        KeyBinding::new("alt-left", Back, ctx),
+        KeyBinding::new("alt-right", Forward, ctx),
+        KeyBinding::new("ctrl-1", ShowOverview, ctx),
+        KeyBinding::new("ctrl-2", ShowHistogram, ctx),
+        KeyBinding::new("ctrl-3", ShowDominators, ctx),
+        KeyBinding::new("ctrl-4", ShowInstances, ctx),
+        KeyBinding::new("ctrl-5", ShowThreads, ctx),
+        KeyBinding::new("ctrl-6", ShowLeaks, ctx),
+        KeyBinding::new("alt-o", PanelOutgoing, ctx),
+        KeyBinding::new("alt-i", PanelIncoming, ctx),
+        KeyBinding::new("alt-p", PanelPath, ctx),
+        KeyBinding::new("alt-f", PanelFields, ctx),
+        KeyBinding::new("f6", SwitchFocus, ctx),
+        KeyBinding::new("ctrl-f", FocusFilter, ctx),
+    ]);
+}
+
+/// Where an object event came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum From {
+    /// A tab's table: selecting a row shows its object in the panel.
+    Main,
+    /// The panel's own tables: selecting a row only selects it.
+    Panel,
+}
+
+/// The leak report's outputs, taken out of the report in one background run.
+struct ReportOut {
+    lines: Vec<SharedString>,
+    threads: Threads,
+    names: ThreadNames,
+}
 
 pub(crate) struct MainView {
     pub heap: Arc<Heap>,
@@ -49,10 +134,25 @@ pub(crate) struct MainView {
     pub queries_pending: usize,
     retained: Option<Arc<[u64]>>,
     pub retained_seconds: Option<f64>,
-    /// The leak report's lines once built, or why it failed.
-    pub leak: Option<Result<Vec<SharedString>, SharedString>>,
+    /// The leak report once built, or why it failed.
+    pub leak: Option<Result<Entity<LeakTable>, SharedString>>,
+    pub leak_lines: usize,
     pub leak_seconds: Option<f64>,
-    _subs: Vec<Subscription>,
+    pub threads: Option<Entity<ThreadTable>>,
+    pub instances: Option<Entity<InstTable>>,
+    /// The class whose instances are being listed (or re-sorted) in the background.
+    pub instances_pending: Option<u32>,
+    inst_gen: u64,
+    pub panel: Entity<ObjectPanel>,
+    /// Objects shown in the panel, oldest first, and the position of the current one.
+    pub history: Vec<u32>,
+    pub history_pos: usize,
+    /// Status line of the tab bar (why an action did nothing, what is computing).
+    pub note: SharedString,
+    /// Where the theme button was last painted (the self-check clicks it).
+    pub theme_button: Rc<Cell<Option<Bounds<Pixels>>>>,
+    subs: Vec<Subscription>,
+    inst_subs: Vec<Subscription>,
 }
 
 impl MainView {
@@ -70,15 +170,41 @@ impl MainView {
                 cx,
             )
         });
+        let panel = cx.new(|_| ObjectPanel::new(heap.clone()));
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter class names"));
         let subs = vec![
-            cx.subscribe(&hist, |this: &mut Self, _, e: &TableEvent, cx| match *e {
-                TableEvent::Sort { col, descending } => {
-                    this.query.sort = HistCol::from_index(col);
-                    this.query.descending = descending;
-                    this.requery(Anchor::Top, cx);
-                }
-            }),
+            cx.subscribe_in(
+                &hist,
+                window,
+                |this: &mut Self, _, e: &TableEvent, window, cx| match *e {
+                    TableEvent::Sort { col, descending } => {
+                        this.query.sort = HistCol::from_index(col);
+                        this.query.descending = descending;
+                        this.requery(Anchor::Top, cx);
+                    }
+                    TableEvent::Object { action, target } => {
+                        this.on_object(From::Main, action, target, window, cx);
+                    }
+                },
+            ),
+            cx.subscribe_in(
+                &dom,
+                window,
+                |this: &mut Self, _, e: &TableEvent, window, cx| {
+                    if let TableEvent::Object { action, target } = *e {
+                        this.on_object(From::Main, action, target, window, cx);
+                    }
+                },
+            ),
+            cx.subscribe_in(
+                &panel,
+                window,
+                |this: &mut Self, _, e: &TableEvent, window, cx| {
+                    if let TableEvent::Object { action, target } = *e {
+                        this.on_object(From::Panel, action, target, window, cx);
+                    }
+                },
+            ),
             cx.subscribe_in(
                 &filter,
                 window,
@@ -105,13 +231,218 @@ impl MainView {
             retained: None,
             retained_seconds: None,
             leak: None,
+            leak_lines: 0,
             leak_seconds: None,
-            _subs: subs,
+            threads: None,
+            instances: None,
+            instances_pending: None,
+            inst_gen: 0,
+            panel,
+            history: Vec::new(),
+            history_pos: 0,
+            note: SharedString::default(),
+            theme_button: Rc::default(),
+            subs,
+            inst_subs: Vec::new(),
         };
         this.compute_retained(cx);
-        this.compute_leak_report(cx);
+        this.compute_leak_report(window, cx);
         this
     }
+
+    // ---- objects and navigation ----
+
+    /// An action on an object in any table.
+    fn on_object(
+        &mut self,
+        from: From,
+        action: ObjectAction,
+        target: Target,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            ObjectAction::Select if from == From::Panel => {}
+            ObjectAction::Select | ObjectAction::Inspect => self.inspect(target.object, cx),
+            ObjectAction::ShowInDominatorTree => {
+                self.show_in_dominator_tree(target.object, window, cx);
+            }
+            ObjectAction::ListInstances => match target.class {
+                Some(c) => self.list_instances(c, window, cx),
+                None => self.note = "That object has no class".into(),
+            },
+        }
+        cx.notify();
+    }
+
+    /// Shows `id` in the object panel and records it in the history.
+    pub(crate) fn inspect(&mut self, id: u32, cx: &mut Context<Self>) {
+        if self.history.get(self.history_pos) != Some(&id) {
+            self.history.truncate(self.history_pos + 1);
+            self.history.push(id);
+            if self.history.len() > HISTORY {
+                self.history.remove(0);
+            }
+            self.history_pos = self.history.len() - 1;
+        }
+        self.panel.update(cx, |p, cx| p.show(id, cx));
+        cx.notify();
+    }
+
+    /// The object the panel shows.
+    pub(crate) fn current(&self) -> Option<u32> {
+        self.history.get(self.history_pos).copied()
+    }
+
+    pub(crate) fn back(&mut self, cx: &mut Context<Self>) {
+        if self.history_pos > 0 && !self.history.is_empty() {
+            self.history_pos -= 1;
+            self.go_history(cx);
+        }
+    }
+
+    pub(crate) fn forward(&mut self, cx: &mut Context<Self>) {
+        if self.history_pos + 1 < self.history.len() {
+            self.history_pos += 1;
+            self.go_history(cx);
+        }
+    }
+
+    fn go_history(&mut self, cx: &mut Context<Self>) {
+        if let Some(id) = self.current() {
+            self.panel.update(cx, |p, cx| p.show(id, cx));
+        }
+        cx.notify();
+    }
+
+    /// Expands the dominator tree down to `id` and selects it.
+    pub(crate) fn show_in_dominator_tree(
+        &mut self,
+        id: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(chain) = dominators_of(&self.heap, id) else {
+            self.note = "Not in the dominator tree: the object is unreachable".into();
+            return;
+        };
+        self.set_tab(TAB_DOMINATORS, window, cx);
+        self.dom.update(cx, |t, cx| t.reveal(chain, cx));
+    }
+
+    /// Lists the instances of `class` in the Instances tab (computed in the background).
+    pub(crate) fn list_instances(
+        &mut self,
+        class: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_tab(TAB_INSTANCES, window, cx);
+        let shown = self
+            .instances
+            .as_ref()
+            .map(|t| t.read(cx).model.source().class);
+        if shown == Some(class) || self.instances_pending == Some(class) {
+            return;
+        }
+        self.inst_gen += 1;
+        let generation = self.inst_gen;
+        self.instances_pending = Some(class);
+        let heap = self.heap.clone();
+        let work = platform::background(cx, move || Instances::build(heap, class));
+        cx.spawn_in(window, async move |this, cx| {
+            let list = Arc::new(work.await);
+            let _ = this.update_in(cx, |this, window, cx| {
+                if generation != this.inst_gen {
+                    return;
+                }
+                this.instances_pending = None;
+                this.set_instances(list, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn set_instances(&mut self, list: Arc<Instances>, window: &mut Window, cx: &mut Context<Self>) {
+        let (col, desc) = list.sort;
+        let sort_col = match col {
+            InstCol::Object => 0,
+            InstCol::Shallow => 1,
+            InstCol::Retained => 2,
+        };
+        let status: SharedString = format!(
+            "{} instances of {}, listed in {}",
+            group_digits(list.ids.len() as u64),
+            list.class_name(),
+            seconds(list.seconds)
+        )
+        .into();
+        if let Some(t) = &self.instances
+            && t.read(cx).model.source().class == list.class
+        {
+            t.update(cx, |t, cx| {
+                t.sort = Some((sort_col, desc));
+                t.status = status;
+                t.mutate(Anchor::Top, cx, |m, _| m.set_source(list));
+            });
+            cx.notify();
+            return;
+        }
+        let vh = self.hist.read(cx).scroll.viewport_h;
+        let table = cx.new(|cx| {
+            let mut t = VTable::new(PagedModel::new(list), cx);
+            t.sort = Some((sort_col, desc));
+            t.status = status;
+            t.scroll.viewport_h = vh;
+            t
+        });
+        self.inst_subs = vec![cx.subscribe_in(
+            &table,
+            window,
+            |this: &mut Self, t, e: &TableEvent, window, cx| match *e {
+                TableEvent::Sort { col, descending } => {
+                    let list = t.read(cx).model.source().clone();
+                    this.resort_instances(&list, InstCol::from_index(col), descending, window, cx);
+                }
+                TableEvent::Object { action, target } => {
+                    this.on_object(From::Main, action, target, window, cx);
+                }
+            },
+        )];
+        if self.tab == TAB_INSTANCES {
+            table.read(cx).focus.clone().focus(window, cx);
+        }
+        self.instances = Some(table);
+        cx.notify();
+    }
+
+    fn resort_instances(
+        &mut self,
+        list: &Arc<Instances>,
+        col: InstCol,
+        descending: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.inst_gen += 1;
+        let generation = self.inst_gen;
+        self.instances_pending = Some(list.class);
+        let list = list.clone();
+        let work = platform::background(cx, move || list.sorted(col, descending));
+        cx.spawn_in(window, async move |this, cx| {
+            let list = Arc::new(work.await);
+            let _ = this.update_in(cx, |this, window, cx| {
+                if generation != this.inst_gen {
+                    return;
+                }
+                this.instances_pending = None;
+                this.set_instances(list, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    // ---- background work ----
 
     /// Computes the histogram's retained column in the background, then shows it.
     fn compute_retained(&mut self, cx: &mut Context<Self>) {
@@ -132,66 +463,87 @@ impl MainView {
         .detach();
     }
 
-    /// Builds the leak report in the background.
-    fn compute_leak_report(&mut self, cx: &mut Context<Self>) {
+    /// Builds the leak report in the background, once, with every thread's frames: the
+    /// Threads tab shows them all, the text keeps the report's usual detail.
+    fn compute_leak_report(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let heap = self.heap.clone();
         let work = platform::background(cx, move || {
             let t = Instant::now();
-            let lines = heap
-                .leak_report()
-                .map(|text| {
-                    text.lines()
-                        .map(|l| SharedString::from(l.to_owned()))
-                        .collect()
+            let all = Options {
+                thread_details: usize::MAX,
+                ..Options::default()
+            };
+            let out = heap
+                .with_report(&all, |report, _, names| {
+                    let threads = Threads::from_report(report);
+                    // The text's thread section as `Options::default()` details it.
+                    let keep = Options::default().thread_details;
+                    report.options.thread_details = keep;
+                    for (i, t) in report.threads.iter_mut().enumerate() {
+                        if i >= keep && !t.is_suspect {
+                            t.detailed = false;
+                            t.frames.clear();
+                            t.other_locals.clear();
+                        }
+                    }
+                    let text = TextReport::new(report).to_string();
+                    ReportOut {
+                        lines: text
+                            .lines()
+                            .map(|l| SharedString::from(l.to_owned()))
+                            .collect(),
+                        threads,
+                        names: names.clone(),
+                    }
                 })
                 .map_err(|e| SharedString::from(format!("The leak report failed: {e:#}")));
-            (lines, t.elapsed().as_secs_f64())
+            (out, t.elapsed().as_secs_f64())
         });
-        cx.spawn(async move |this, cx| {
-            let (lines, s) = work.await;
-            let _ = this.update(cx, |this, cx| {
-                this.leak = Some(lines);
+        cx.spawn_in(window, async move |this, cx| {
+            let (out, s) = work.await;
+            let _ = this.update_in(cx, |this, window, cx| {
                 this.leak_seconds = Some(s);
+                this.leak = Some(out.map(|o| this.report_arrived(o, window, cx)));
                 cx.notify();
             });
         })
         .detach();
     }
 
-    fn render_leaks(&self, cx: &mut Context<Self>) -> AnyElement {
-        let theme = cx.theme();
-        let body: Vec<AnyElement> = match &self.leak {
-            None => vec![
-                div()
-                    .child("Building the leak report...")
-                    .into_any_element(),
-            ],
-            Some(Err(e)) => vec![
-                div()
-                    .text_color(theme.danger)
-                    .child(e.clone())
-                    .into_any_element(),
-            ],
-            Some(Ok(lines)) => lines
-                .iter()
-                .map(|l| {
-                    div()
-                        .whitespace_nowrap()
-                        .min_h(px(16.))
-                        .child(l.clone())
-                        .into_any_element()
-                })
-                .collect(),
-        };
-        div()
-            .id("leak-report")
-            .size_full()
-            .overflow_scroll()
-            .p_4()
-            .text_sm()
-            .font_family(theme.mono_font_family.clone())
-            .children(body)
-            .into_any_element()
+    fn report_arrived(
+        &mut self,
+        out: ReportOut,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<LeakTable> {
+        let names = Arc::new(out.names);
+        self.panel.update(cx, |p, _| p.set_names(names));
+        let vh = self.hist.read(cx).scroll.viewport_h;
+        let src = Arc::new(ThreadTree {
+            heap: self.heap.clone(),
+            threads: Arc::new(out.threads),
+        });
+        let threads = cx.new(|cx| {
+            let mut t = VTable::new(TreeModel::new(src), cx);
+            t.scroll.viewport_h = vh;
+            t
+        });
+        self.subs.push(cx.subscribe_in(
+            &threads,
+            window,
+            |this: &mut Self, _, e: &TableEvent, window, cx| {
+                if let TableEvent::Object { action, target } = *e {
+                    this.on_object(From::Main, action, target, window, cx);
+                }
+            },
+        ));
+        self.threads = Some(threads);
+        self.leak_lines = out.lines.len();
+        cx.new(|cx| {
+            let mut t = VTable::new(Lines { lines: out.lines }, cx);
+            t.scroll.viewport_h = vh;
+            t
+        })
     }
 
     /// Rebuilds the histogram's rows for the current query in the background.
@@ -221,10 +573,27 @@ impl MainView {
         self.hist.read(cx).model.source().has_retained()
     }
 
+    // ---- tabs and focus ----
+
+    fn tab_focus(&self, ix: usize, cx: &App) -> Option<gpui_kit::FocusHandle> {
+        match ix {
+            TAB_HISTOGRAM => Some(self.hist.read(cx).focus.clone()),
+            TAB_DOMINATORS => Some(self.dom.read(cx).focus.clone()),
+            TAB_INSTANCES => self.instances.as_ref().map(|t| t.read(cx).focus.clone()),
+            TAB_THREADS => self.threads.as_ref().map(|t| t.read(cx).focus.clone()),
+            TAB_LEAKS => match &self.leak {
+                Some(Ok(t)) => Some(t.read(cx).focus.clone()),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     pub(crate) fn set_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.tab = ix;
-        // A table's body height is known after layout; give the new tab the current height so
-        // its first frame lays out the right number of rows.
+        self.note = SharedString::default();
+        // A table's body height is known after layout; give the new tab the height of the
+        // tallest table laid out so far so its first frame lays out the right number of rows.
         let vh = self
             .hist
             .read(cx)
@@ -233,12 +602,111 @@ impl MainView {
             .max(self.dom.read(cx).scroll.viewport_h);
         self.hist.update(cx, |t, _| t.scroll.viewport_h = vh);
         self.dom.update(cx, |t, _| t.scroll.viewport_h = vh);
-        match ix {
-            TAB_HISTOGRAM => self.hist.read(cx).focus.clone().focus(window, cx),
-            TAB_DOMINATORS => self.dom.read(cx).focus.clone().focus(window, cx),
-            _ => {}
+        if let Some(f) = self.tab_focus(ix, cx) {
+            f.focus(window, cx);
         }
         cx.notify();
+    }
+
+    fn panel_tab(&mut self, tab: PanelTab, window: &mut Window, cx: &mut Context<Self>) {
+        self.panel.update(cx, |p, cx| {
+            p.set_tab(tab, cx);
+            p.focus_table(window, cx);
+        });
+    }
+
+    /// F6: between the tab's table and the panel's.
+    fn switch_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let main = self.tab_focus(self.tab, cx);
+        if main
+            .as_ref()
+            .is_some_and(|f| f.contains_focused(window, cx))
+        {
+            self.panel.update(cx, |p, cx| p.focus_table(window, cx));
+        } else if let Some(f) = main {
+            f.focus(window, cx);
+        }
+    }
+
+    fn shows_panel(&self) -> bool {
+        matches!(
+            self.tab,
+            TAB_HISTOGRAM | TAB_DOMINATORS | TAB_INSTANCES | TAB_THREADS
+        )
+    }
+
+    // ---- rendering ----
+
+    fn render_placeholder(text: impl Into<SharedString>, cx: &App) -> AnyElement {
+        div()
+            .size_full()
+            .p_4()
+            .text_sm()
+            .text_color(cx.theme().muted_foreground)
+            .child(text.into())
+            .into_any_element()
+    }
+
+    fn render_leaks(&self, cx: &mut Context<Self>) -> AnyElement {
+        match &self.leak {
+            None => Self::render_placeholder("Building the leak report\u{2026}", cx),
+            Some(Err(e)) => div()
+                .p_4()
+                .text_color(cx.theme().danger)
+                .child(e.clone())
+                .into_any_element(),
+            Some(Ok(t)) => t.clone().into_any_element(),
+        }
+    }
+
+    fn render_instances(&self, cx: &mut Context<Self>) -> AnyElement {
+        match (&self.instances, self.instances_pending) {
+            (Some(t), _) => t.clone().into_any_element(),
+            (None, Some(c)) => Self::render_placeholder(
+                format!(
+                    "Listing the instances of {}\u{2026}",
+                    self.heap.class_name(c)
+                ),
+                cx,
+            ),
+            (None, None) => Self::render_placeholder(
+                "Choose \u{201c}List instances of the class\u{201d} on a histogram row or an \
+                 object (Ctrl+I) to list its class's objects here, largest first.",
+                cx,
+            ),
+        }
+    }
+
+    fn render_threads(&self, cx: &mut Context<Self>) -> AnyElement {
+        match (&self.threads, &self.leak) {
+            (Some(t), _) => t.clone().into_any_element(),
+            (None, Some(Err(e))) => Self::render_placeholder(e.clone(), cx),
+            _ => Self::render_placeholder("Reading the threads and their stacks\u{2026}", cx),
+        }
+    }
+
+    fn render_histogram(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        v_flex()
+            .size_full()
+            .child(
+                h_flex()
+                    .p_1()
+                    .gap_2()
+                    .child(
+                        div()
+                            .w(px(420.))
+                            .child(Input::new(&self.filter).cleanable(true)),
+                    )
+                    .child(div().text_xs().text_color(theme.muted_foreground).child(
+                        SharedString::from(
+                            "Objects and bytes include unreachable objects. Retained (min): \
+                             objects of a class not dominated by another of the same class.",
+                        ),
+                    )),
+            )
+            .child(div().flex_1().min_h_0().child(self.hist.clone()))
+            .into_any_element()
     }
 
     #[allow(clippy::too_many_lines)] // one line per fact, in display order
@@ -251,7 +719,7 @@ impl MainView {
                 .gap_4()
                 .child(
                     div()
-                        .w(px(260.))
+                        .w(px(LABEL_W))
                         .text_color(theme.muted_foreground)
                         .child(k.to_owned()),
                 )
@@ -349,66 +817,122 @@ impl MainView {
             .child(col)
             .into_any_element()
     }
+
+    fn render_bar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let theme = cx.theme().clone();
+        let dark = theme.mode.is_dark();
+        let can_back = self.history_pos > 0;
+        let can_forward = self.history_pos + 1 < self.history.len();
+        let theme_button = self.theme_button.clone();
+        h_flex()
+            .justify_between()
+            .pr_2()
+            .child(
+                TabBar::new("tabs")
+                    .selected_index(self.tab)
+                    .children(TAB_NAMES.map(|n| Tab::new().label(n)))
+                    .on_click(cx.listener(|this, ix: &usize, window, cx| {
+                        this.set_tab(*ix, window, cx);
+                    })),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(div().text_xs().text_color(theme.muted_foreground).child(
+                        if self.dom.read(cx).model.revealing() {
+                            "Finding the object in the dominator tree\u{2026}".into()
+                        } else {
+                            self.note.clone()
+                        },
+                    ))
+                    .child(
+                        Button::new("back")
+                            .ghost()
+                            .label("\u{2190} Back")
+                            .disabled(!can_back)
+                            .tooltip("Previous object (Alt+Left)")
+                            .on_click(cx.listener(|this, _, _, cx| this.back(cx))),
+                    )
+                    .child(
+                        Button::new("forward")
+                            .ghost()
+                            .label("Forward \u{2192}")
+                            .disabled(!can_forward)
+                            .tooltip("Next object (Alt+Right)")
+                            .on_click(cx.listener(|this, _, _, cx| this.forward(cx))),
+                    )
+                    .child(
+                        div()
+                            .on_prepaint(move |b, _, _| theme_button.set(Some(b)))
+                            .child(
+                                Button::new("theme")
+                                    .label(if dark { "Light theme" } else { "Dark theme" })
+                                    .on_click(move |_, window, cx| {
+                                        let mode = if dark {
+                                            ThemeMode::Light
+                                        } else {
+                                            ThemeMode::Dark
+                                        };
+                                        Theme::change(mode, Some(window), cx);
+                                    }),
+                            ),
+                    ),
+            )
+    }
 }
 
 impl Render for MainView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme().clone();
-        let dark = theme.mode.is_dark();
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let content: AnyElement = match self.tab {
-            TAB_HISTOGRAM => v_flex()
-                .size_full()
-                .child(
-                    h_flex()
-                        .p_1()
-                        .gap_2()
-                        .child(div().w(px(420.)).child(Input::new(&self.filter).cleanable(true)))
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child(SharedString::from(
-                                    "Objects and bytes include unreachable objects. Retained (min): objects of a class not dominated by another of the same class.",
-                                )),
-                        ),
-                )
-                .child(div().flex_1().min_h_0().child(self.hist.clone()))
-                .into_any_element(),
+            TAB_HISTOGRAM => self.render_histogram(cx),
             TAB_DOMINATORS => self.dom.clone().into_any_element(),
+            TAB_INSTANCES => self.render_instances(cx),
+            TAB_THREADS => self.render_threads(cx),
             TAB_LEAKS => self.render_leaks(cx),
             _ => self.render_overview(cx),
         };
-        let _ = window;
+        let panel = self.shows_panel().then(|| self.panel.clone());
         v_flex()
             .size_full()
-            .child(
-                h_flex()
-                    .justify_between()
-                    .pr_2()
-                    .child(
-                        TabBar::new("tabs")
-                            .selected_index(self.tab)
-                            .child(Tab::new().label("Overview"))
-                            .child(Tab::new().label("Histogram"))
-                            .child(Tab::new().label("Dominator tree"))
-                            .child(Tab::new().label("Leak report"))
-                            .on_click(cx.listener(|this, ix: &usize, window, cx| {
-                                this.set_tab(*ix, window, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("theme")
-                            .label(if dark { "Light theme" } else { "Dark theme" })
-                            .on_click(move |_, window, cx| {
-                                let mode = if dark {
-                                    ThemeMode::Light
-                                } else {
-                                    ThemeMode::Dark
-                                };
-                                Theme::change(mode, Some(window), cx);
-                            }),
-                    ),
+            .key_context("MainView")
+            .on_action(cx.listener(|this, _: &Back, _, cx| this.back(cx)))
+            .on_action(cx.listener(|this, _: &Forward, _, cx| this.forward(cx)))
+            .on_action(
+                cx.listener(|this, _: &ShowOverview, w, cx| this.set_tab(TAB_OVERVIEW, w, cx)),
             )
+            .on_action(
+                cx.listener(|this, _: &ShowHistogram, w, cx| this.set_tab(TAB_HISTOGRAM, w, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &ShowDominators, w, cx| this.set_tab(TAB_DOMINATORS, w, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &ShowInstances, w, cx| this.set_tab(TAB_INSTANCES, w, cx)),
+            )
+            .on_action(cx.listener(|this, _: &ShowThreads, w, cx| this.set_tab(TAB_THREADS, w, cx)))
+            .on_action(cx.listener(|this, _: &ShowLeaks, w, cx| this.set_tab(TAB_LEAKS, w, cx)))
+            .on_action(cx.listener(|this, _: &PanelOutgoing, w, cx| {
+                this.panel_tab(PanelTab::Outgoing, w, cx);
+            }))
+            .on_action(cx.listener(|this, _: &PanelIncoming, w, cx| {
+                this.panel_tab(PanelTab::Incoming, w, cx);
+            }))
+            .on_action(
+                cx.listener(|this, _: &PanelPath, w, cx| this.panel_tab(PanelTab::Path, w, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &PanelFields, w, cx| this.panel_tab(PanelTab::Fields, w, cx)),
+            )
+            .on_action(cx.listener(|this, _: &SwitchFocus, w, cx| this.switch_focus(w, cx)))
+            .on_action(cx.listener(|this, _: &FocusFilter, w, cx| {
+                this.set_tab(TAB_HISTOGRAM, w, cx);
+                this.filter.update(cx, |s, cx| s.focus(w, cx));
+            }))
+            .child(self.render_bar(cx))
             .child(div().flex_1().min_h_0().child(content))
+            .when_some(panel, |d, p| {
+                d.child(div().h(px(PANEL_H)).flex_shrink_0().child(p))
+            })
     }
 }

@@ -1,8 +1,25 @@
-//! The app's type: which installed font the interface uses, and warming the font variants
-//! it draws.
+//! The app's visual decisions in one place: sizes, spacing and type, and the fonts warmed at
+//! start-up. Colours come from gpui-kit's theme tokens (`cx.theme()`), never from here.
 
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::{App, Font, FontWeight, Hsla, SharedString, TextRun, WindowTextSystem, font, px};
+
+/// Height of a table row and of a table header, in pixels.
+pub(crate) const ROW_H: f64 = 26.0;
+/// Narrowest a column can be dragged to.
+pub(crate) const MIN_COL_W: f32 = 40.0;
+/// Width of a table's scrollbar track.
+pub(crate) const SCROLLBAR_W: f32 = 12.0;
+/// Indent per tree level.
+pub(crate) const INDENT: f32 = 14.0;
+/// Width of a tree row's disclosure triangle.
+pub(crate) const DISCLOSURE_W: f32 = 16.0;
+/// Height of a table's status line.
+pub(crate) const STATUS_H: f32 = 22.0;
+/// Width of the label column of a key-value list (overview, object panel).
+pub(crate) const LABEL_W: f32 = 260.0;
+/// Height of the object panel under the main tables.
+pub(crate) const PANEL_H: f32 = 330.0;
 
 /// Sans families tried, in order, for the interface text when the theme asks for GPUI's
 /// virtual `.SystemUIFont` (which on Linux means a font GPUI expects the app to embed).

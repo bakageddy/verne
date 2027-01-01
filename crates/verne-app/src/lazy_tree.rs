@@ -20,18 +20,40 @@ use std::collections::BTreeMap;
 /// Child indices from the root to a node.
 pub(crate) type Path = Vec<u32>;
 
+/// A node's child list as the tree reads it: by index. A `Vec` is a list computed once; a
+/// view over borrowed data (the references of an object with millions of them) answers each
+/// index without storing the list.
+pub(crate) trait ChildList<N> {
+    fn count(&self) -> u64;
+    fn at(&self, i: u32) -> Option<N>;
+    /// Entries held in memory (0 for a view over borrowed data).
+    fn stored(&self) -> u64 {
+        self.count()
+    }
+}
+
+impl<N: Copy> ChildList<N> for Vec<N> {
+    fn count(&self) -> u64 {
+        self.len() as u64
+    }
+
+    fn at(&self, i: u32) -> Option<N> {
+        self.as_slice().get(i as usize).copied()
+    }
+}
+
 #[derive(Debug)]
-struct Expanded<N> {
+struct Expanded<N, L> {
     node: N,
     /// `None` while the child list is being computed.
-    children: Option<Vec<N>>,
+    children: Option<L>,
     ticket: u64,
     /// Visible rows below this node: its children and their visible descendants.
     total: u64,
-    kids: BTreeMap<u32, Expanded<N>>,
+    kids: BTreeMap<u32, Expanded<N, L>>,
 }
 
-impl<N> Expanded<N> {
+impl<N, L: ChildList<N>> Expanded<N, L> {
     fn loading(node: N, ticket: u64) -> Self {
         Self {
             node,
@@ -43,7 +65,7 @@ impl<N> Expanded<N> {
     }
 
     fn stored(&self) -> (u64, u64) {
-        let own = self.children.as_ref().map_or(0, |c| c.len() as u64);
+        let own = self.children.as_ref().map_or(0, ChildList::stored);
         self.kids.values().fold((1, own), |(n, c), k| {
             let (kn, kc) = k.stored();
             (n + kn, c + kc)
@@ -81,8 +103,8 @@ pub(crate) enum Toggle<N> {
 }
 
 #[derive(Debug)]
-pub(crate) struct LazyTree<N> {
-    root: Expanded<N>,
+pub(crate) struct LazyTree<N, L = Vec<N>> {
+    root: Expanded<N, L>,
     next_ticket: u64,
 }
 
@@ -90,7 +112,7 @@ fn delta_of(n: u64) -> i64 {
     i64::try_from(n).unwrap_or(i64::MAX)
 }
 
-impl<N: Copy> LazyTree<N> {
+impl<N: Copy, L: ChildList<N>> LazyTree<N, L> {
     /// A tree whose root (never shown) is `root`, its child list not computed yet: fill it with
     /// [`LazyTree::root_ticket`].
     pub(crate) fn new(root: N) -> Self {
@@ -129,7 +151,7 @@ impl<N: Copy> LazyTree<N> {
         let mut cur = &self.root;
         let mut depth = 0;
         'descend: loop {
-            let children = cur.children.as_deref()?;
+            let children = cur.children.as_ref()?;
             let mut next_plain = 0u64;
             for (&ci, kid) in &cur.kids {
                 let plain = u64::from(ci) - next_plain;
@@ -158,7 +180,7 @@ impl<N: Copy> LazyTree<N> {
                 next_plain = u64::from(ci) + 1;
             }
             let ci = u32::try_from(next_plain + k).ok()?;
-            let node = *children.get(ci as usize)?;
+            let node = children.at(ci)?;
             step(ci);
             return Some(RowRef {
                 node,
@@ -190,7 +212,7 @@ impl<N: Copy> LazyTree<N> {
             let Some(children) = cur.children.as_ref() else {
                 break;
             };
-            if ci as usize >= children.len() {
+            if u64::from(ci) >= children.count() {
                 break;
             }
             let hidden: u64 = cur.kids.range(..ci).map(|(_, k)| k.total).sum();
@@ -208,6 +230,33 @@ impl<N: Copy> LazyTree<N> {
             }
         }
         last
+    }
+
+    fn expanded_at(&self, path: &[u32]) -> Option<&Expanded<N, L>> {
+        let mut cur = &self.root;
+        for ci in path {
+            cur = cur.kids.get(ci)?;
+        }
+        Some(cur)
+    }
+
+    /// Whether the node at `path` is expanded (`Some`), and then whether its child list has
+    /// arrived. The root (`[]`) is always expanded.
+    pub(crate) fn expansion(&self, path: &[u32]) -> Option<bool> {
+        self.expanded_at(path).map(|x| x.children.is_some())
+    }
+
+    /// The index of the first child of the expanded node at `path` that `is` accepts, looking at
+    /// the first `limit` children (one step each).
+    pub(crate) fn find_child(
+        &self,
+        path: &[u32],
+        limit: u64,
+        is: impl Fn(N) -> bool,
+    ) -> Option<u32> {
+        let list = self.expanded_at(path)?.children.as_ref()?;
+        let n = u32::try_from(list.count().min(limit)).unwrap_or(u32::MAX);
+        (0..n).find(|&i| list.at(i).is_some_and(&is))
     }
 
     /// Expands or collapses row `k`. `expandable` says whether a node has children at all.
@@ -245,9 +294,9 @@ impl<N: Copy> LazyTree<N> {
 
     /// Delivers the child list of an expanding node. Returns the change in row count, or `None`
     /// when the request is stale (the node was collapsed or re-expanded since).
-    pub(crate) fn fill(&mut self, e: &Expanding<N>, children: Vec<N>) -> Option<i64> {
-        let n = children.len() as u64;
-        let apply = |x: &mut Expanded<N>| {
+    pub(crate) fn fill(&mut self, e: &Expanding<N>, children: L) -> Option<i64> {
+        let n = children.count();
+        let apply = |x: &mut Expanded<N, L>| {
             if x.ticket != e.ticket || x.children.is_some() {
                 return None;
             }
@@ -267,10 +316,10 @@ impl<N: Copy> LazyTree<N> {
 
 /// Runs `f` on the expanded children of the node at `parents` and adds the row-count change it
 /// returns to every node on the way (the root included).
-fn adjust<N>(
-    cur: &mut Expanded<N>,
+fn adjust<N, L>(
+    cur: &mut Expanded<N, L>,
     parents: &[u32],
-    f: impl FnOnce(&mut BTreeMap<u32, Expanded<N>>) -> Option<i64>,
+    f: impl FnOnce(&mut BTreeMap<u32, Expanded<N, L>>) -> Option<i64>,
 ) -> Option<i64> {
     let delta = match parents.split_first() {
         None => f(&mut cur.kids)?,
@@ -374,8 +423,50 @@ mod tests {
     }
 
     #[test]
+    fn finds_children_and_expansion_state_by_path() {
+        let mut t = tree();
+        assert_eq!(t.expansion(&[]), Some(true));
+        assert_eq!(t.expansion(&[3]), None);
+        assert_eq!(t.find_child(&[], 1000, |n| n == 4), Some(3));
+        assert_eq!(t.find_child(&[], 3, |n| n == 4), None, "beyond the limit");
+        let Toggle::Expanding(e) = t.toggle(3, expandable) else {
+            panic!()
+        };
+        assert_eq!(t.expansion(&[3]), Some(false), "loading");
+        t.fill(&e, children(4));
+        assert_eq!(t.expansion(&[3]), Some(true));
+        assert_eq!(t.find_child(&[3], 10, |n| n == 43), Some(2));
+    }
+
+    /// A child list computed per index, like an object's references read in place.
+    struct Counted(u64);
+
+    impl ChildList<u64> for Counted {
+        fn count(&self) -> u64 {
+            self.0
+        }
+
+        fn at(&self, i: u32) -> Option<u64> {
+            (u64::from(i) < self.0).then_some(u64::from(i) * 2)
+        }
+
+        fn stored(&self) -> u64 {
+            0
+        }
+    }
+
+    #[test]
+    fn a_computed_child_list_stores_nothing() {
+        let mut t: LazyTree<u64, Counted> = LazyTree::new(0);
+        let root = t.root_ticket();
+        assert_eq!(t.fill(&root, Counted(5_000_000)), Some(5_000_000));
+        assert_eq!(t.row(4_999_999).map(|r| r.node), Some(9_999_998));
+        assert_eq!(t.stored(), (1, 0));
+    }
+
+    #[test]
     fn a_million_children_cost_one_list() {
-        let mut t = LazyTree::new(0u64);
+        let mut t: LazyTree<u64> = LazyTree::new(0);
         let root = t.root_ticket();
         t.fill(&root, (1..=1_000_000).collect());
         assert_eq!(t.row(999_999).map(|r| r.node), Some(1_000_000));

@@ -12,15 +12,17 @@ use std::sync::Arc;
 
 use gpui_kit::{Context, SharedString};
 
-use crate::lazy_tree::{Expanding, LazyTree, RowRef, Toggle};
+use crate::lazy_tree::{ChildList, Expanding, LazyTree, RowRef, Toggle};
 use crate::platform;
-use crate::ui::vtable::{Anchor, ColumnSpec, Row, RowKey, TableModel, TreeInfo, VTable};
+use crate::ui::vtable::{Anchor, ColumnSpec, Row, RowKey, TableModel, Target, TreeInfo, VTable};
 
 /// Children lists at most this expensive are computed on the UI thread.
 pub(crate) const SYNC_COST: u64 = 1 << 16;
 
 pub(crate) trait TreeSource: Send + Sync + 'static {
     type Node: Copy + Eq + Hash + Send + Sync + 'static;
+    /// A node's child list: computed once (`Vec`) or read in place by index.
+    type Kids: ChildList<Self::Node> + Send + 'static;
     fn columns(&self) -> Vec<ColumnSpec>;
     /// The root, never shown; its children are the first level.
     fn root(&self) -> Self::Node;
@@ -28,19 +30,45 @@ pub(crate) trait TreeSource: Send + Sync + 'static {
     /// An upper bound on the work of `children(node)`, in steps.
     fn cost(&self, node: Self::Node) -> u64;
     /// The children, in display order.
-    fn children(&self, node: Self::Node) -> Vec<Self::Node>;
+    fn children(&self, node: Self::Node) -> Self::Kids;
     /// The formatted cells of a row.
     fn cells(&self, node: Self::Node, parent: Self::Node) -> Row;
+    /// The object a node stands for.
+    fn target(&self, _node: Self::Node) -> Option<Target> {
+        None
+    }
 }
 
 pub(crate) struct TreeModel<S: TreeSource> {
     src: Arc<S>,
-    tree: LazyTree<S::Node>,
+    tree: LazyTree<S::Node, S::Kids>,
     /// Formatted cells of the nodes on screen.
     shown: HashMap<S::Node, Row>,
     shown_rows: Range<u64>,
     /// Background child computations not back yet.
     pub pending: usize,
+    /// A walk down to a node in progress ([`VTable::reveal`]).
+    reveal: Option<Reveal<S::Node>>,
+    /// How the last walk ended.
+    pub revealed: Option<Revealed<S::Node>>,
+}
+
+#[derive(Debug)]
+struct Reveal<N> {
+    /// The nodes from the first level down to the one to show.
+    chain: Vec<N>,
+    /// Child indices of the part of the chain found so far.
+    path: Vec<u32>,
+}
+
+/// The end of a [`VTable::reveal`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Revealed<N> {
+    pub node: N,
+    /// The row it is on, or `None` when a node of the chain was not among its parent's children.
+    pub row: Option<u64>,
+    /// Child indices from the root.
+    pub path: Vec<u32>,
 }
 
 impl<S: TreeSource> TreeModel<S> {
@@ -52,7 +80,14 @@ impl<S: TreeSource> TreeModel<S> {
             shown: HashMap::new(),
             shown_rows: 0..0,
             pending: 0,
+            reveal: None,
+            revealed: None,
         }
+    }
+
+    /// Whether a [`VTable::reveal`] is still walking.
+    pub(crate) fn revealing(&self) -> bool {
+        self.reveal.is_some()
     }
 
     pub(crate) fn source(&self) -> &Arc<S> {
@@ -87,12 +122,13 @@ impl<S: TreeSource> TreeModel<S> {
             let _ = this.update(cx, |table, cx| {
                 table.model.pending -= 1;
                 table.mutate(Anchor::Keep, cx, |m, _| m.filled(&e, children));
+                table.continue_reveal(cx);
             });
         })
         .detach();
     }
 
-    fn filled(&mut self, e: &Expanding<S::Node>, children: Vec<S::Node>) {
+    fn filled(&mut self, e: &Expanding<S::Node>, children: S::Kids) {
         if self.tree.fill(e, children).is_some() {
             self.shown_rows = 0..0; // rows moved
         }
@@ -161,4 +197,94 @@ impl<S: TreeSource> TableModel for TreeModel<S> {
     fn row_of_key(&self, key: &[u32]) -> Option<u64> {
         self.tree.row_of_path(key)
     }
+
+    fn target(&self, row: u64) -> Option<Target> {
+        self.src.target(self.tree.row(row)?.node)
+    }
+
+    fn is_tree(&self) -> bool {
+        true
+    }
+}
+
+impl<S: TreeSource> VTable<TreeModel<S>> {
+    /// Expands the tree down `chain` (a node of the first level, one of its children, and so
+    /// on) and selects the last node, scrolling the least that shows it. Expansions keep the
+    /// first visible row in place, as a click would. Child lists computed in the background
+    /// are waited for; the result lands in [`TreeModel::revealed`].
+    pub(crate) fn reveal(&mut self, chain: Vec<S::Node>, cx: &mut Context<Self>) {
+        self.model.revealed = None;
+        self.model.reveal = (!chain.is_empty()).then(|| Reveal {
+            chain,
+            path: Vec::new(),
+        });
+        self.continue_reveal(cx);
+    }
+
+    fn continue_reveal(&mut self, cx: &mut Context<Self>) {
+        // Each turn either descends one level or expands one node; a node expanded in the
+        // background ends the turn and the fill resumes it.
+        while let Some(r) = self.model.reveal.as_ref() {
+            match self.model.tree.expansion(&r.path) {
+                Some(true) => {}
+                Some(false) => return,
+                None => {
+                    let Some(row) = self.model.tree.row_of_path(&r.path) else {
+                        self.end_reveal(None);
+                        return;
+                    };
+                    self.toggle(row, cx);
+                    if self.model.tree.expansion(&r_path(self)) != Some(true) {
+                        return;
+                    }
+                }
+            }
+            let Some(r) = self.model.reveal.as_ref() else {
+                return;
+            };
+            let Some(&want) = r.chain.get(r.path.len()) else {
+                self.end_reveal(None);
+                return;
+            };
+            let Some(ci) = self.model.tree.find_child(&r.path, u64::MAX, |n| n == want) else {
+                self.end_reveal(None);
+                return;
+            };
+            let done = {
+                let Some(r) = self.model.reveal.as_mut() else {
+                    return;
+                };
+                r.path.push(ci);
+                r.path.len() == r.chain.len()
+            };
+            if done {
+                let path = r_path(self);
+                let row = self.model.tree.row_of_path(&path);
+                if let Some(row) = row {
+                    self.select(row, cx);
+                }
+                self.end_reveal(row);
+                return;
+            }
+        }
+    }
+
+    fn end_reveal(&mut self, row: Option<u64>) {
+        if let Some(r) = self.model.reveal.take()
+            && let Some(&node) = r.chain.last()
+        {
+            self.model.revealed = Some(Revealed {
+                node,
+                row,
+                path: r.path,
+            });
+        }
+    }
+}
+
+fn r_path<S: TreeSource>(t: &VTable<TreeModel<S>>) -> Vec<u32> {
+    t.model
+        .reveal
+        .as_ref()
+        .map_or_else(Vec::new, |r| r.path.clone())
 }

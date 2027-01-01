@@ -1,6 +1,7 @@
 //! GPUI views and widgets.
 
 pub(crate) mod main_view;
+pub(crate) mod object_panel;
 pub(crate) mod paged;
 pub(crate) mod shell;
 pub(crate) mod style;
