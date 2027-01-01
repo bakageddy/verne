@@ -1,0 +1,17 @@
+[package]
+name = "gpui-table-spike"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+gpui-kit = "1"
+anyhow = "1"
+env_logger = { version = "0.11", default-features = false }
+
+# Only for `perf` investigation; the numbers in the report use `--release`.
+[profile.profiling]
+inherits = "release"
+debug = "line-tables-only"
