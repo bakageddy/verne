@@ -17,7 +17,9 @@ use gpui_kit::{
 
 use crate::adapter::Heap;
 use crate::ui::main_view::MainView;
-use crate::ui::vtable::{LayoutProbe, ObjectAction, TableEvent, TableModel, Target, VTable};
+use crate::ui::vtable::{
+    LayoutProbe, ObjectAction, RowKey, SortKey, TableEvent, TableModel, Target, VTable,
+};
 
 /// The open dump, as every view sees it.
 pub(crate) struct DumpState {
@@ -65,6 +67,7 @@ impl From<TableEvent> for Option<BodyEvent> {
     fn from(e: TableEvent) -> Self {
         match e {
             TableEvent::Object { action, target } => Some(BodyEvent::Object { action, target }),
+            TableEvent::Busy => Some(BodyEvent::Changed),
             TableEvent::Sort { .. } => None,
         }
     }
@@ -108,8 +111,10 @@ impl<B: Body> AnyBody for Entity<B> {
         self.read(cx).table()
     }
 
+    /// The view's own work, else its table's (a sort, a child list).
     fn busy(&self, cx: &App) -> Option<SharedString> {
-        self.read(cx).busy(cx)
+        let b = self.read(cx);
+        b.busy(cx).or_else(|| b.table()?.busy(cx))
     }
 
     fn set_heap(&self, heap: Arc<Heap>, window: &mut Window, cx: &mut App) {
@@ -138,6 +143,14 @@ pub(crate) trait AnyTable {
     fn columns(&self, cx: &App) -> usize;
     fn header_click(&self, col: usize, cx: &mut App);
     fn sort(&self, cx: &App) -> Option<(usize, bool)>;
+    fn sortable(&self, col: usize, cx: &App) -> bool;
+    /// Row `row`'s depth in the tree (0 for a flat list), its key in column `col` and its
+    /// identity: what the self-check compares sorts with.
+    fn sort_probe(&self, row: u64, col: usize, cx: &App) -> (u32, Option<SortKey>, Option<RowKey>);
+    fn busy(&self, cx: &App) -> Option<SharedString>;
+    /// The first visible row.
+    fn first_visible(&self, cx: &App) -> u64;
+    fn selected(&self, cx: &App) -> Option<u64>;
     fn viewport_h(&self, cx: &App) -> f64;
     fn set_viewport_h(&self, h: f64, cx: &mut App);
     fn set_fraction(&self, f: f64, cx: &mut App);
@@ -172,7 +185,32 @@ impl<M: TableModel> AnyTable for Entity<VTable<M>> {
     }
 
     fn sort(&self, cx: &App) -> Option<(usize, bool)> {
-        self.read(cx).sort
+        self.read(cx).sort()
+    }
+
+    fn sortable(&self, col: usize, cx: &App) -> bool {
+        self.read(cx).model.sortable(col)
+    }
+
+    fn sort_probe(&self, row: u64, col: usize, cx: &App) -> (u32, Option<SortKey>, Option<RowKey>) {
+        let m = &self.read(cx).model;
+        (
+            m.tree_info(row).map_or(0, |t| t.depth),
+            m.sort_key(row, col),
+            m.row_key(row),
+        )
+    }
+
+    fn busy(&self, cx: &App) -> Option<SharedString> {
+        self.read(cx).model.busy()
+    }
+
+    fn first_visible(&self, cx: &App) -> u64 {
+        self.read(cx).scroll.first
+    }
+
+    fn selected(&self, cx: &App) -> Option<u64> {
+        self.read(cx).selected
     }
 
     fn viewport_h(&self, cx: &App) -> f64 {

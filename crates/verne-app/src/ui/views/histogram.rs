@@ -110,7 +110,6 @@ impl HistogramView {
         let note = footer(&first, &query);
         let table = cx.new(|cx| {
             let mut t = VTable::new(PagedModel::new(first), cx);
-            t.sort = Some((2, true));
             t.status = note;
             t.default_action = ObjectAction::ListInstances;
             t

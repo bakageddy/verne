@@ -297,6 +297,28 @@ pub(crate) struct TreeInfo {
     pub loading: bool,
 }
 
+/// What a row is ordered by in one column: the raw figure or name the sort compares, never the
+/// formatted text. Variants order as listed: a row without a value comes first (ascending).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum SortKey {
+    Missing,
+    Num(i128),
+    /// An object by its class's rank by name ([`crate::adapter::Heap::class_ranks`]), then its
+    /// address.
+    Name(u32, u64),
+    Text(String),
+}
+
+impl SortKey {
+    /// A float as an integer that orders as the float does (`total_cmp`).
+    pub(crate) fn float(f: f64) -> Self {
+        let b = f.to_bits().cast_signed();
+        Self::Num(i128::from(
+            b ^ (((b >> 63).cast_unsigned() >> 1).cast_signed()),
+        ))
+    }
+}
+
 /// What the table needs from its data.
 pub(crate) trait TableModel: Sized + 'static {
     fn columns(&self) -> Vec<ColumnSpec>;
@@ -326,10 +348,28 @@ pub(crate) trait TableModel: Sized + 'static {
     fn target(&self, _row: u64) -> Option<Target> {
         None
     }
-    /// Sorts by column `col` itself (in the background); `false` leaves the sort to the
-    /// table's owner ([`TableEvent::Sort`]).
+    /// Whether a click on column `col`'s header sorts by it (else the header is inert).
+    fn sortable(&self, _col: usize) -> bool {
+        false
+    }
+    /// The column the rows are ordered by, and whether largest (or Z) first; `None` when no
+    /// column's. The header's arrow shows this, so it is the model's own order, never a wish.
+    fn sort_order(&self) -> Option<(usize, bool)> {
+        None
+    }
+    /// Row `row`'s key in column `col`, for the self-check; `None` when the row's level keeps
+    /// its own order (stack frames, a summary's groups).
+    fn sort_key(&self, _row: u64, _col: usize) -> Option<SortKey> {
+        None
+    }
+    /// Sorts by column `col` itself (in the background when long); `false` leaves the sort to
+    /// the table's owner ([`TableEvent::Sort`]), which replaces the rows.
     fn sort_by(&mut self, _col: usize, _descending: bool, _cx: &mut Context<VTable<Self>>) -> bool {
         false
+    }
+    /// What the model computes in the background now (a sort, a child list).
+    fn busy(&self) -> Option<SharedString> {
+        None
     }
     /// Drops the formatted rows so they are formatted again (the size switch changed).
     fn reformat(&mut self) {}
@@ -341,6 +381,8 @@ pub(crate) enum TableEvent {
     /// A header was clicked and the model does not sort itself. The owner sorts; the table
     /// only shows the indicator.
     Sort { col: usize, descending: bool },
+    /// The model's busy state changed ([`TableModel::busy`]).
+    Busy,
     /// An action on a row's object (selection included).
     Object {
         action: ObjectAction,
@@ -398,7 +440,6 @@ pub(crate) struct VTable<M: TableModel> {
     pub columns: Vec<ColumnSpec>,
     pub selected: Option<u64>,
     pub sel_col: usize,
-    pub sort: Option<(usize, bool)>,
     /// The footer's note (what the rows are, why an action did nothing).
     pub status: SharedString,
     /// What Enter does on a row with an object.
@@ -432,7 +473,6 @@ impl<M: TableModel> VTable<M> {
             scroll: Scroll::new(ROW_H, 600.0),
             selected: None,
             sel_col: 0,
-            sort: None,
             status: SharedString::default(),
             default_action: ObjectAction::Inspect,
             avail_w: 0.0,
@@ -618,18 +658,26 @@ impl<M: TableModel> VTable<M> {
         }
     }
 
+    /// The order the rows are in, as the model reports it (what the header's arrow shows).
+    pub(crate) fn sort(&self) -> Option<(usize, bool)> {
+        self.model.sort_order()
+    }
+
+    /// A click on column `col`'s header: sorts by it (the other way when it is the order
+    /// already), from the top; nothing when the column does not sort.
     pub(crate) fn header_click(&mut self, col: usize, cx: &mut Context<Self>) {
-        let descending = match self.sort {
+        if !self.model.sortable(col) {
+            return;
+        }
+        let descending = match self.sort() {
             Some((c, d)) if c == col => !d,
             // Numbers start with the largest; text starts at A.
             _ => self.columns.get(col).is_some_and(ColumnSpec::numeric),
         };
-        self.sort = Some((col, descending));
-        let handled = self.model.sort_by(col, descending, cx);
+        let handled = self.mutate(Anchor::Top, cx, |m, cx| m.sort_by(col, descending, cx));
         if !handled {
             cx.emit(TableEvent::Sort { col, descending });
         }
-        cx.notify();
     }
 
     /// The items of `row`'s menu (`None` is a separator): the object actions when the row has
@@ -743,10 +791,11 @@ impl<M: TableModel> VTable<M> {
             .font_weight(FontWeight::MEDIUM)
             .on_prepaint(move |b, _, _| header_bounds.set(b))
             .children(self.columns.iter().enumerate().map(|(ix, col)| {
-                let sorted = match self.sort {
+                let sorted = match self.sort() {
                     Some((c, d)) if c == ix => Some(d),
                     _ => None,
                 };
+                let sortable = self.model.sortable(ix);
                 let numeric = col.numeric();
                 let indicator = sorted.map(|d| {
                     Icon::new(if d {
@@ -769,8 +818,10 @@ impl<M: TableModel> VTable<M> {
                     .whitespace_nowrap()
                     .when(numeric, gpui_kit::Styled::justify_end)
                     .when(sorted.is_some(), |d| d.text_color(p.text))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(p.hover).text_color(p.text))
+                    .when(sortable, |d| {
+                        d.cursor_pointer()
+                            .hover(|s| s.bg(p.hover).text_color(p.text))
+                    })
                     .when(numeric, |d| d.children(indicator.clone()))
                     .child(col.name.clone())
                     .when(!numeric, |d| d.children(indicator))

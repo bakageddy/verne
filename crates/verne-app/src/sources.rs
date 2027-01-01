@@ -18,7 +18,7 @@ use crate::objects::{size_cells, target_in};
 use crate::ui::paged::RowSource;
 use crate::ui::style::Kind;
 use crate::ui::tree_table::TreeSource;
-use crate::ui::vtable::{ColumnSpec, Row, Target};
+use crate::ui::vtable::{ColumnSpec, Row, SortKey, Target};
 
 /// Histogram columns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,6 +31,16 @@ pub(crate) enum HistCol {
 }
 
 impl HistCol {
+    pub(crate) fn index(self) -> usize {
+        match self {
+            Self::Name => 0,
+            Self::Objects => 1,
+            Self::Shallow => 2,
+            Self::Retained => 3,
+            Self::Share => 4,
+        }
+    }
+
     pub(crate) fn from_index(col: usize) -> Self {
         [
             Self::Name,
@@ -107,6 +117,10 @@ pub(crate) struct Histogram {
     grouping: HistogramGrouping,
     /// Bytes the share column divides by: the scope's shallow bytes.
     total: u64,
+    /// The order of the rows: `(column, descending)`.
+    sort: (usize, bool),
+    /// Whether any row has a retained size (the column sorts only then).
+    retained: bool,
     /// Why there are no rows, when the query could not run (a bad regular expression).
     pub error: Option<String>,
 }
@@ -147,19 +161,30 @@ impl Histogram {
     /// stage, the reachable ones with the full stage; or the unreachable ones), then the
     /// substring filter and the orders the engine does not give (by name, smallest first).
     pub(crate) fn build(heap: Arc<Heap>, q: &HistQuery) -> Self {
+        let sort = (q.sort.index(), q.descending);
         match Self::rows(&heap, q) {
-            Ok((rows, total)) => Self {
-                heap,
-                rows,
-                grouping: q.grouping,
-                total,
-                error: None,
-            },
+            Ok((rows, total)) => {
+                let retained = match &rows {
+                    Rows::Classes(_) => heap.has_full(),
+                    Rows::Groups(g) => g.iter().any(|r| r.retained.is_some()),
+                };
+                Self {
+                    heap,
+                    rows,
+                    grouping: q.grouping,
+                    total,
+                    sort,
+                    retained,
+                    error: None,
+                }
+            }
             Err(e) => Self {
                 heap,
                 rows: Rows::Groups(Vec::new()),
                 grouping: q.grouping,
                 total: 0,
+                sort,
+                retained: false,
                 error: Some(e),
             },
         }
@@ -200,7 +225,7 @@ impl Histogram {
                 .filter_map(|r| r.key_id)
                 .collect();
             if q.sort == HistCol::Name {
-                order.sort_by(|&a, &b| class_name(&v, a).cmp(class_name(&v, b)));
+                order.sort_by(|&a, &b| class_name(&v, a).cmp(class_name(&v, b)).then(a.cmp(&b)));
                 if q.descending {
                     order.reverse();
                 }
@@ -227,7 +252,7 @@ impl Histogram {
                 })
                 .collect();
             if q.sort == HistCol::Name {
-                rows.sort_by(|a, b| a.label.cmp(&b.label));
+                rows.sort_by(|a, b| a.label.cmp(&b.label).then(a.key.cmp(&b.key)));
                 if q.descending {
                     rows.reverse();
                 }
@@ -387,6 +412,31 @@ impl RowSource for Histogram {
         }
     }
 
+    /// Every column sorts (the owner queries again), the retained one once there are
+    /// retained sizes.
+    fn sortable(&self, col: usize) -> bool {
+        col < 5 && (col != 3 || self.retained)
+    }
+
+    fn sort_order(&self) -> Option<(usize, bool)> {
+        Some(self.sort)
+    }
+
+    fn owner_sorts(&self) -> bool {
+        true
+    }
+
+    fn sort_key(&self, row: u64, col: usize) -> Option<SortKey> {
+        let (objects, shallow, retained) = self.values(row)?;
+        Some(match col {
+            0 => SortKey::Text(self.name(row)?),
+            1 => SortKey::Num(i128::from(objects)),
+            // As the engine sorts: no retained size counts as none.
+            3 => SortKey::Num(i128::from(retained.unwrap_or(0))),
+            _ => SortKey::Num(i128::from(shallow)),
+        })
+    }
+
     /// A class row stands for its class object (class index = id of the class object); a
     /// loader row for the loader; a package row for nothing.
     fn target(&self, row: u64) -> Option<Target> {
@@ -439,13 +489,17 @@ impl Window {
     }
 }
 
-/// A dominator-tree node's children: kept whole when there are few, else read by number.
+/// A dominator-tree node's children: kept whole when there are few or when sorted by
+/// another key than the retained size (4 bytes a child), else read by number.
 pub(crate) enum DomKids {
     Small(Vec<u32>),
+    /// The stored order (largest retained first), read by number; `reversed` reads it from
+    /// the end (smallest first).
     Large {
         heap: Arc<Heap>,
         children: DomChildren,
         window: Mutex<Window>,
+        reversed: bool,
     },
 }
 
@@ -464,15 +518,26 @@ impl ChildList<DomNode> for DomKids {
                 heap,
                 children,
                 window,
-            } => Window::get(window, u64::from(i), children.len(), |start, count| {
-                heap.with(|q| match &q.heap {
-                    Some(h) => (start..start + count)
-                        .filter_map(|k| children.get(h, k))
-                        .collect(),
-                    None => Vec::new(),
+                reversed,
+            } => {
+                let len = children.len();
+                let i = u64::from(i);
+                if i >= len {
+                    return None;
+                }
+                // Reversed, entry `i` is stored entry `len - 1 - i`: the window holds stored
+                // entries.
+                let k = if *reversed { len - 1 - i } else { i };
+                Window::get(window, k, len, |start, count| {
+                    heap.with(|q| match &q.heap {
+                        Some(h) => (start..start + count)
+                            .filter_map(|k| children.get(h, k))
+                            .collect(),
+                        None => Vec::new(),
+                    })
+                    .unwrap_or_default()
                 })
-                .unwrap_or_default()
-            }),
+            }
         }
     }
 
@@ -484,17 +549,29 @@ impl ChildList<DomNode> for DomKids {
     }
 }
 
+/// The dominator tree's columns.
+const DOM_NAME: usize = 0;
+const DOM_RETAINED: usize = 2;
+const DOM_SHARE: usize = 3;
+
 /// The dominator tree (needs the full stage).
 pub(crate) struct Dominators {
     pub heap: Arc<Heap>,
     /// Bytes the share column divides by (reachable bytes).
     pub base: u64,
+    /// The order of each level's children: `(column, descending)`. Largest retained first is
+    /// the stored order.
+    sort: (usize, bool),
 }
 
 impl Dominators {
     pub(crate) fn new(heap: Arc<Heap>) -> Self {
         let base = heap.reachable_bytes();
-        Self { heap, base }
+        Self {
+            heap,
+            base,
+            sort: (DOM_RETAINED, true),
+        }
     }
 
     /// Objects `node` retains, itself included (the index view alone: called per row drawn).
@@ -510,7 +587,47 @@ impl Dominators {
             }
         })
     }
+
+    /// Whether the children are in the stored order or the stored order read backwards.
+    fn by_retained(&self) -> bool {
+        matches!(self.sort.0, DOM_RETAINED | DOM_SHARE)
+    }
+
+    /// Sorts a level's children by the name (class rank, address) or the shallow size, ties
+    /// by id; on several threads when long.
+    fn sort_ids(&self, ids: &mut [u32]) {
+        let (col, desc) = self.sort;
+        if col == DOM_NAME {
+            crate::objects::sort_objects(&self.heap, ids, 0, desc);
+            return;
+        }
+        let Ok(v) = self.heap.session.index() else {
+            return;
+        };
+        sort_by_key_par(ids, desc, |&id| (v.shallow_of(id).unwrap_or(0), id));
+    }
 }
+
+/// Sorts `items` by `key` (largest first when `desc`), on several threads when long. The key
+/// must be unique (end it with the id) for the order not to depend on the threads.
+pub(crate) fn sort_by_key_par<T: Send, K: Ord + Send>(
+    items: &mut [T],
+    desc: bool,
+    key: impl Fn(&T) -> K + Sync,
+) {
+    use rayon::slice::ParallelSliceMut as _;
+    use std::cmp::Reverse;
+    match (items.len() >= 1 << 15, desc) {
+        (true, false) => items.par_sort_unstable_by_key(|x| key(x)),
+        (true, true) => items.par_sort_unstable_by_key(|x| Reverse(key(x))),
+        (false, false) => items.sort_unstable_by_key(|x| key(x)),
+        (false, true) => items.sort_unstable_by_key(|x| Reverse(key(x))),
+    }
+}
+
+/// How much a child list sorted by a key costs against one listed in the stored order (the
+/// lists longer than a few thousand are sorted off the UI thread).
+pub(crate) const SORT_COST: u64 = 16;
 
 impl TreeSource for Dominators {
     type Node = DomNode;
@@ -538,29 +655,49 @@ impl TreeSource for Dominators {
         true
     }
 
-    /// One step per object below the node (the walk skips subtrees, so this is an upper bound).
+    /// One step per object below the node (the walk skips subtrees, so this is an upper
+    /// bound), [`SORT_COST`] when the children are sorted by a key.
     fn cost(&self, node: DomNode) -> u64 {
-        self.subtree(node).saturating_sub(1)
+        let n = self.subtree(node).saturating_sub(1);
+        if self.by_retained() {
+            n
+        } else {
+            n.saturating_mul(SORT_COST)
+        }
     }
 
     fn children(&self, node: DomNode) -> DomKids {
         let node = (node != DOM_ROOT).then_some(node);
+        let by_retained = self.by_retained();
+        let reversed = by_retained && !self.sort.1;
         let kids = self.heap.with(|q| {
             let Some(h) = q.heap.as_ref() else {
                 return DomKids::Small(Vec::new());
             };
-            let children = DomChildren::new(h, node);
-            if children.len() <= SMALL {
-                let v = match node {
+            let all = || -> Vec<u32> {
+                match node {
                     Some(n) => h.children(n).collect(),
                     None => h.top_level().collect(),
-                };
+                }
+            };
+            if !by_retained {
+                let mut v = all();
+                self.sort_ids(&mut v);
+                return DomKids::Small(v);
+            }
+            let children = DomChildren::new(h, node);
+            if children.len() <= SMALL {
+                let mut v = all();
+                if reversed {
+                    v.reverse();
+                }
                 DomKids::Small(v)
             } else {
                 DomKids::Large {
                     heap: self.heap.clone(),
                     children,
                     window: Mutex::default(),
+                    reversed,
                 }
             }
         });
@@ -588,6 +725,28 @@ impl TreeSource for Dominators {
             return None;
         }
         self.heap.with(|q| target_in(q, node)).ok()
+    }
+
+    fn sortable(&self, col: usize) -> bool {
+        col <= DOM_SHARE
+    }
+
+    fn sort_order(&self) -> Option<(usize, bool)> {
+        Some(self.sort)
+    }
+
+    /// The share sorts as the retained size it is a share of.
+    fn sort_key(&self, node: DomNode, col: usize) -> Option<SortKey> {
+        let col = if col == DOM_SHARE { DOM_RETAINED } else { col };
+        crate::objects::object_key(&self.heap, node, col)
+    }
+
+    fn sorted_by(&self, col: usize, descending: bool) -> Option<Self> {
+        Some(Self {
+            heap: self.heap.clone(),
+            base: self.base,
+            sort: (col, descending),
+        })
     }
 }
 

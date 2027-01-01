@@ -24,7 +24,9 @@ use verne_engine::{
 
 use crate::adapter::Heap;
 use crate::format::{bytes, group_digits, seconds};
-use crate::objects::{ROW_STRING_CHARS, labelled, size_cells, size_columns, target_in};
+use crate::objects::{
+    ROW_STRING_CHARS, labelled, object_key, size_cells, size_columns, sort_objects, target_in,
+};
 use crate::open::query_threads;
 use crate::platform;
 use crate::records::{Name, Rec, Records, Val};
@@ -34,7 +36,7 @@ use crate::ui::registry::Arg;
 use crate::ui::style::{Kind, TEXT_SM, pal};
 use crate::ui::views::summary::{Built, open_with};
 use crate::ui::views::{Figure, Work, chip, toolbar};
-use crate::ui::vtable::{Anchor, ColumnSpec, ObjectAction, Row, Target, VTable};
+use crate::ui::vtable::{Anchor, ColumnSpec, ObjectAction, Row, SortKey, Target, VTable};
 
 /// Groups of duplicate strings listed, most waste first.
 pub(crate) const DUPLICATE_GROUPS: usize = 10_000;
@@ -154,7 +156,8 @@ pub(crate) fn build_duplicates(heap: &Arc<Heap>, _: Arg, _: usize) -> Result<Bui
         status_words(heap)
     );
     Ok(Built::new(
-        Records::list(heap.clone(), cols, recs, d.wasted_bytes),
+        // The engine's order: most waste first.
+        Records::list(heap.clone(), cols, recs, d.wasted_bytes).by(4, true),
         status,
     )
     .figures(figures)
@@ -233,7 +236,8 @@ pub(crate) fn build_char_waste(heap: &Arc<Heap>, _: Arg, _: usize) -> Result<Bui
         ColumnSpec::share("% of the waste", 150.),
     ];
     let mut b = Built::new(
-        Records::list(heap.clone(), cols, recs, w.wasted_bytes),
+        // The engine's order: most unused characters first.
+        Records::list(heap.clone(), cols, recs, w.wasted_bytes).by(2, true),
         format!(
             "Character arrays strings use only part of{}",
             if w.referrers_checked {
@@ -269,6 +273,7 @@ pub(crate) struct IdList {
     pub ids: Vec<u32>,
     base: u64,
     first: &'static str,
+    sort: Option<(usize, bool)>,
 }
 
 impl IdList {
@@ -279,6 +284,7 @@ impl IdList {
             ids,
             base,
             first,
+            sort: None,
         }
     }
 }
@@ -319,6 +325,32 @@ impl RowSource for IdList {
     fn target(&self, row: u64) -> Option<Target> {
         let id = *self.ids.get(usize::try_from(row).ok()?)?;
         self.heap.with(|q| target_in(q, id)).ok()
+    }
+
+    /// Every column; the retained ones with the full stage.
+    fn sortable(&self, col: usize) -> bool {
+        col < 2 || (col < 4 && self.heap.has_full())
+    }
+
+    /// Listed by object id (no column's order) until a header is clicked.
+    fn sort_order(&self) -> Option<(usize, bool)> {
+        self.sort
+    }
+
+    fn sort_key(&self, row: u64, col: usize) -> Option<SortKey> {
+        object_key(&self.heap, *self.ids.get(usize::try_from(row).ok()?)?, col)
+    }
+
+    fn sorted_by(&self, col: usize, descending: bool) -> Option<Self> {
+        let mut ids = self.ids.clone();
+        sort_objects(&self.heap, &mut ids, col, descending);
+        Some(Self {
+            heap: self.heap.clone(),
+            ids,
+            base: self.base,
+            first: self.first,
+            sort: Some((col, descending)),
+        })
     }
 }
 
@@ -658,12 +690,19 @@ pub(crate) struct PropRow {
 pub(crate) struct Props {
     heap: Arc<Heap>,
     rows: Arc<Vec<PropRow>>,
-    /// Indexes into `rows`, in key order.
+    /// Indexes into `rows`, in the order of `sort`.
     shown: Vec<u32>,
+    /// `(column, descending)`: key or value, ties by index.
+    sort: (usize, bool),
 }
 
 impl Props {
-    fn filtered(heap: Arc<Heap>, rows: Arc<Vec<PropRow>>, filter: &str) -> Self {
+    fn filtered(
+        heap: Arc<Heap>,
+        rows: Arc<Vec<PropRow>>,
+        filter: &str,
+        sort: (usize, bool),
+    ) -> Self {
         let needle = filter.to_lowercase();
         let shown = (0..u32::try_from(rows.len()).unwrap_or(u32::MAX))
             .filter(|&i| {
@@ -674,7 +713,31 @@ impl Props {
                     })
             })
             .collect();
-        Self { heap, rows, shown }
+        let mut me = Self {
+            heap,
+            rows,
+            shown,
+            sort,
+        };
+        me.order();
+        me
+    }
+
+    fn text(&self, i: u32, col: usize) -> &str {
+        self.rows
+            .get(i as usize)
+            .map_or("", |r| if col == 0 { &r.key } else { &r.value })
+    }
+
+    /// Sorts `shown` by `sort`.
+    fn order(&mut self) {
+        let (col, desc) = self.sort;
+        let mut shown = std::mem::take(&mut self.shown);
+        shown.sort_by(|&a, &b| {
+            let o = self.text(a, col).cmp(self.text(b, col));
+            (if desc { o.reverse() } else { o }).then(a.cmp(&b))
+        });
+        self.shown = shown;
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -720,6 +783,30 @@ impl RowSource for Props {
     fn target(&self, row: u64) -> Option<Target> {
         let id = self.row(row)?.object?;
         self.heap.with(|q| target_in(q, id)).ok()
+    }
+
+    fn sortable(&self, col: usize) -> bool {
+        col < 2
+    }
+
+    fn sort_order(&self) -> Option<(usize, bool)> {
+        Some(self.sort)
+    }
+
+    fn sort_key(&self, row: u64, col: usize) -> Option<SortKey> {
+        let i = *self.shown.get(usize::try_from(row).ok()?)?;
+        Some(SortKey::Text(self.text(i, col).to_owned()))
+    }
+
+    fn sorted_by(&self, col: usize, descending: bool) -> Option<Self> {
+        let mut me = Self {
+            heap: self.heap.clone(),
+            rows: self.rows.clone(),
+            shown: self.shown.clone(),
+            sort: (col, descending),
+        };
+        me.order();
+        Some(me)
     }
 }
 
@@ -825,12 +912,12 @@ impl PropsView {
                         let rows = Arc::new(rows);
                         this.source = words.into();
                         let filter = this.filter.read(cx).value().to_string();
-                        let src = Arc::new(Props::filtered(heap, rows.clone(), &filter));
+                        let src =
+                            Arc::new(Props::filtered(heap, rows.clone(), &filter, (0, false)));
                         let status = this.source.clone();
                         let table = cx.new(|cx| {
                             let mut t = VTable::new(PagedModel::new(src), cx);
                             t.status = status;
-                            t.sort = Some((0, false));
                             t
                         });
                         forward_objects(&table, cx).detach();
@@ -850,7 +937,8 @@ impl PropsView {
             return;
         };
         let heap = self.state.read(cx).heap.clone();
-        let src = Arc::new(Props::filtered(heap, rows.clone(), text));
+        let sort = t.read(cx).model.source().sort;
+        let src = Arc::new(Props::filtered(heap, rows.clone(), text, sort));
         let status: SharedString = if text.is_empty() {
             self.source.clone()
         } else {
