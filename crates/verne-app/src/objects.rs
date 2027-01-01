@@ -1105,12 +1105,62 @@ impl TableModel for Lines {
     fn rows_needed(&mut self, _rows: Range<u64>, _cx: &mut gpui_kit::Context<VTable<Self>>) {}
 }
 
-/// Builds the leak report's text (seconds of work on a large dump: run it in the background).
+/// One object of the leak report, as the view shows it.
+#[derive(Debug, Clone)]
+pub(crate) struct LeakObject {
+    pub id: u32,
+    pub label: SharedString,
+    pub kind: Option<Kind>,
+    pub retained: u64,
+}
+
+/// What a suspect's accumulation point holds, by class.
+#[derive(Debug, Clone)]
+pub(crate) struct HeldClass {
+    pub class: u32,
+    pub name: SharedString,
+    pub objects: u64,
+    pub shallow: u64,
+    pub percent: f64,
+}
+
+/// One leak suspect, as the view shows it.
+#[derive(Debug, Clone)]
+pub(crate) struct LeakSuspect {
+    pub title: SharedString,
+    pub retained: u64,
+    pub percent: f64,
+    /// The GC root's kinds, then the path from it (the root first, the suspect last).
+    pub root_kinds: SharedString,
+    pub path: Vec<LeakObject>,
+    /// Whether the path was found (it can stop at the search limit).
+    pub path_note: Option<SharedString>,
+    /// From the suspect down to the accumulation point.
+    pub chain: Vec<LeakObject>,
+    pub linked_run: Option<SharedString>,
+    pub holds: Vec<HeldClass>,
+    /// What `holds` leaves out: classes, objects, bytes.
+    pub rest: (u64, u64, u64),
+}
+
+/// The leak report: its verdict, its suspects, and its text (the "copy as text" and the text
+/// view). Bounded by the report: a few suspects, each with a path, a chain and the classes its
+/// accumulation point holds as the engine lists them.
+#[derive(Debug, Clone)]
+pub(crate) struct LeakModel {
+    pub verdict: SharedString,
+    pub suspects: Vec<LeakSuspect>,
+    /// The report as text (what "copy" copies), and its lines (the text view's rows).
+    pub text: SharedString,
+    pub lines: Vec<SharedString>,
+}
+
+/// Builds the leak report (seconds of work on a large dump: run it in the background).
 /// Paths to GC roots leave out what MAT's leak report leaves out, as `verne report` does
 /// ([`Excludes::leak_suspects`]).
-pub(crate) fn leak_report(heap: &Heap) -> Result<Vec<SharedString>, String> {
+pub(crate) fn leak_report(heap: &Heap) -> Result<LeakModel, String> {
     let names = heap.session.thread_names().map_err(|e| e.to_string())?;
-    let r = heap.with(|q| -> Result<Vec<SharedString>, String> {
+    let r = heap.with(|q| -> Result<LeakModel, String> {
         let h = q.heap().map_err(|e| e.to_string())?;
         let filter = Excludes::leak_suspects(q.objects);
         let report =
@@ -1119,10 +1169,86 @@ pub(crate) fn leak_report(heap: &Heap) -> Result<Vec<SharedString>, String> {
             return Err(e.to_string());
         }
         let text = verne_engine::TextReport::new(&report).to_string();
-        Ok(text
-            .lines()
-            .map(|l| SharedString::from(l.to_owned()))
-            .collect())
+        let obj = |o: &verne_engine::ObjectRef<'_>| {
+            let (label, kind) = labelled(q, o.id, 60);
+            LeakObject {
+                id: o.id,
+                label: label.into(),
+                kind,
+                retained: o.retained_bytes,
+            }
+        };
+        let suspects = report
+            .suspects
+            .iter()
+            .map(|s| {
+                let title = match (s.kind, &s.object, &s.group) {
+                    (verne_engine::SuspectKind::ClassGroup, _, Some(g)) => {
+                        format!("{} instances of {}", group_digits(g.instances), g.class)
+                    }
+                    (verne_engine::SuspectKind::Thread, Some(o), _) => format!(
+                        "Thread {} ({})",
+                        s.thread_name.unwrap_or("without a name"),
+                        obj(o).label
+                    ),
+                    (_, Some(o), _) => obj(o).label.to_string(),
+                    _ => "A suspect".to_owned(),
+                };
+                let k = &s.kept_alive_by;
+                let path_note = match k.status {
+                    verne_engine::PathStatus::Found => None,
+                    verne_engine::PathStatus::SearchLimit => {
+                        Some("The search for a path stopped at its limit.".into())
+                    }
+                    verne_engine::PathStatus::NotFound => {
+                        Some("No path from a GC root was found.".into())
+                    }
+                };
+                let a = &s.accumulation;
+                LeakSuspect {
+                    title: title.into(),
+                    retained: s.retained_bytes,
+                    percent: s.retained_percent,
+                    root_kinds: k.root_kinds.join(", ").into(),
+                    path: k.path.iter().map(obj).collect(),
+                    path_note,
+                    chain: a.chain.iter().map(|c| obj(&c.object)).collect(),
+                    linked_run: a.linked_run.as_ref().map(|l| {
+                        format!(
+                            "A linked list of {} {} objects",
+                            group_digits(l.objects),
+                            l.class
+                        )
+                        .into()
+                    }),
+                    holds: a
+                        .holds
+                        .iter()
+                        .map(|c| HeldClass {
+                            class: c.class_id,
+                            name: c.class.to_owned().into(),
+                            objects: c.objects,
+                            shallow: c.shallow_bytes,
+                            percent: c.percent,
+                        })
+                        .collect(),
+                    rest: (
+                        a.holds_rest.classes,
+                        a.holds_rest.objects,
+                        a.holds_rest.shallow_bytes,
+                    ),
+                }
+            })
+            .collect();
+        Ok(LeakModel {
+            verdict: verne_engine::Verdict(&report).to_string().into(),
+            suspects,
+            lines: text
+                .lines()
+                .map(|l| SharedString::from(l.to_owned()))
+                .collect(),
+            text: text.into(),
+        })
     });
     r.map_err(|e| e.to_string())?
 }

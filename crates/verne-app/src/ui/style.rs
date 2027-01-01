@@ -172,10 +172,6 @@ pub(crate) const LIGHT: Spec = Spec {
 
 /// One theme's colours, ready to draw with.
 #[derive(Debug, Clone, Copy)]
-#[allow(
-    dead_code,
-    reason = "TEMP: the leak report and grouping views use the rest"
-)]
 pub(crate) struct Palette {
     pub dark: bool,
     pub canvas: Hsla,
@@ -189,14 +185,10 @@ pub(crate) struct Palette {
     pub hover: Hsla,
     pub selected: Hsla,
     pub accent: Hsla,
-    pub accent_strong: Hsla,
-    /// Text on [`Palette::accent_strong`].
-    pub on_accent: Hsla,
     /// The accent, faint: a focused table's selected cell outline, the go-to box's matches.
     pub accent_soft: Hsla,
     pub track: Hsla,
     pub danger: Hsla,
-    pub danger_soft: Hsla,
     pub warning: Hsla,
     pub warning_soft: Hsla,
     pub success: Hsla,
@@ -229,12 +221,9 @@ impl Palette {
             hover: hsla(s.hover),
             selected: hsla(s.selected),
             accent: hsla(s.accent),
-            accent_strong: hsla(s.accent_strong),
-            on_accent: hsla(0xffffff),
             accent_soft: soft(s.accent, if s.dark { 0.22 } else { 0.14 }),
             track: hsla(s.track),
             danger: hsla(s.danger),
-            danger_soft: soft(s.danger, if s.dark { 0.14 } else { 0.09 }),
             warning: hsla(s.warning),
             warning_soft: soft(s.warning, if s.dark { 0.14 } else { 0.10 }),
             success: hsla(s.success),

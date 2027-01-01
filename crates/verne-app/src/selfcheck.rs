@@ -675,7 +675,19 @@ impl SelfCheck {
         self.last_phase = self.phase;
         let drawn = view(shell).and_then(|m| m.read(cx).active_kind());
         // A tab whose table was replaced (a new instance list) starts over too.
-        let table = view(shell).and_then(|m| m.read(cx).inst_table(cx).map(|t| t.entity_id()));
+        // So does the leak report shown as text (its table appears then).
+        let table = view(shell).and_then(|m| {
+            let mv = m.read(cx);
+            match mv.leak_view().filter(|_| drawn == Some(TAB_LEAKS)) {
+                Some(l) => l
+                    .read(cx)
+                    .table
+                    .done()
+                    .filter(|_| l.read(cx).as_text)
+                    .map(gpui_kit::Entity::entity_id),
+                None => mv.inst_table(cx).map(|t| t.entity_id()),
+            }
+        });
         let same_table = table == self.drawn_table;
         self.drawn_table = table;
         self.tab_frames = if drawn == self.drawn && same_table {
@@ -698,7 +710,7 @@ impl SelfCheck {
             TAB_LEAKS
                 if mv
                     .leak_view()
-                    .is_some_and(|l| l.read(cx).table.done().is_some()) =>
+                    .is_some_and(|l| l.read(cx).as_text && l.read(cx).table.done().is_some()) =>
             {
                 verify(&self.probe_leak.borrow())
             }
@@ -1718,6 +1730,32 @@ impl SelfCheck {
         if n < 5 {
             return; // a few frames of the report on screen, for the timings
         }
+        if !leak.read(cx).as_text {
+            // The structured report first: the verdict, and per suspect its path and chain.
+            let (verdict, suspects, with_chain) =
+                leak.read(cx).model.as_ref().map_or((false, 0, false), |m| {
+                    (
+                        !m.verdict.is_empty(),
+                        m.suspects.len(),
+                        m.suspects.iter().all(|s| !s.chain.is_empty()),
+                    )
+                });
+            self.field("leak_suspects", json!(suspects));
+            self.check(
+                "leak_report_shows_the_verdict_and_the_suspects",
+                verdict && with_chain,
+                format!("{suspects} suspects"),
+            );
+            leak.update(cx, |l, cx| {
+                l.as_text = true;
+                cx.notify();
+            });
+            self.n = 1;
+            return;
+        }
+        if n < 5 {
+            return;
+        }
         self.field("leak_report_s", json!(secs.map(round3)));
         self.field("leak_report_lines", json!(lines));
         self.check("leak_report_built", lines > 0, format!("{lines} lines"));
@@ -1727,6 +1765,10 @@ impl SelfCheck {
             first.is_some(),
             format!("first row drawn {first:?}"),
         );
+        leak.update(cx, |l, cx| {
+            l.as_text = false;
+            cx.notify();
+        });
         self.next(Phase::Recents);
     }
 
