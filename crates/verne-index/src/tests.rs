@@ -1771,3 +1771,130 @@ fn full_pipeline_adds_the_size_of_huge_objects_to_their_dominators() {
         hi.shallow_of(holder).unwrap() + big_size
     );
 }
+
+/// Threads named through `java.lang.String`: JDK 9+ LATIN1 and UTF16 `byte[]`, JDK 8 `char[]`,
+/// and a thread subclass whose own fields come first in the instance data.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn thread_names_are_read_back_from_the_dump() {
+    const S_NAME: u64 = 0x80;
+    const S_VALUE: u64 = 0x81;
+    const S_CODER: u64 = 0x82;
+    const S_STRING: u64 = 0x83;
+    const S_BYTES: u64 = 0x84;
+    const S_CHARS: u64 = 0x85;
+    const S_WORKER: u64 = 0x86;
+    const C_STRING: u64 = 0x1700;
+    const C_BYTES: u64 = 0x1800;
+    const C_CHARS: u64 = 0x1900;
+    const C_WORKER: u64 = 0x1a00;
+    let mut b = HprofBuilder::new(IdSize::U8);
+    names(&mut b);
+    for (s, c, n) in [
+        (S_STRING, C_STRING, "java/lang/String"),
+        (S_BYTES, C_BYTES, "[B"),
+        (S_CHARS, C_CHARS, "[C"),
+        (S_WORKER, C_WORKER, "Worker"),
+    ] {
+        b.utf8(s, n);
+        b.load_class(&LoadClass {
+            class_serial: u32::try_from(s).unwrap(),
+            class_id: c,
+            stack_trace_serial: 0,
+            name_id: s,
+        });
+    }
+    b.utf8(S_NAME, "name")
+        .utf8(S_VALUE, "value")
+        .utf8(S_CODER, "coder");
+    b.begin_segment();
+    plain_class(&mut b, C_OBJECT, 0);
+    plain_class(&mut b, C_CLASS, C_OBJECT);
+    plain_class(&mut b, C_LOADER, C_OBJECT);
+    plain_class(&mut b, C_BYTES, C_OBJECT);
+    plain_class(&mut b, C_CHARS, C_OBJECT);
+    b.class_dump(&ClassDumpSpec {
+        class_id: C_THREAD,
+        super_class_id: C_OBJECT,
+        instance_fields: &[(S_FIELD, BasicType::Int), (S_NAME, BasicType::Object)],
+        ..ClassDumpSpec::default()
+    });
+    b.class_dump(&ClassDumpSpec {
+        class_id: C_WORKER,
+        super_class_id: C_THREAD,
+        // A field called `name` in the subclass must not be taken for Thread.name.
+        instance_fields: &[(S_NAME, BasicType::Object)],
+        ..ClassDumpSpec::default()
+    });
+    b.class_dump(&ClassDumpSpec {
+        class_id: C_STRING,
+        super_class_id: C_OBJECT,
+        instance_fields: &[(S_VALUE, BasicType::Object), (S_CODER, BasicType::Byte)],
+        ..ClassDumpSpec::default()
+    });
+    let bytes =
+        |s: &[u8]| -> Vec<Value> { s.iter().map(|&x| Value::Byte(x.cast_signed())).collect() };
+    let latin1: Vec<u8> = vec![b'm', b'a', b'i', b'n', b'-', 0xe9];
+    let utf16: Vec<u8> = "வேர்-根".encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let chars: Vec<Value> = "jdk8".encode_utf16().map(Value::Char).collect();
+    b.primitive_array(0x4_0000, 0, BasicType::Byte, &bytes(&latin1));
+    b.primitive_array(0x4_0100, 0, BasicType::Byte, &bytes(&utf16));
+    b.primitive_array(0x4_0200, 0, BasicType::Char, &chars);
+    b.instance(
+        0x5_0000,
+        0,
+        C_STRING,
+        &[Value::Object(0x4_0000), Value::Byte(0)],
+    );
+    b.instance(
+        0x5_0100,
+        0,
+        C_STRING,
+        &[Value::Object(0x4_0100), Value::Byte(1)],
+    );
+    b.instance(
+        0x5_0200,
+        0,
+        C_STRING,
+        &[Value::Object(0x4_0200), Value::Byte(0)],
+    );
+    b.instance(
+        0x6_0000,
+        0,
+        C_THREAD,
+        &[Value::Int(1), Value::Object(0x5_0000)],
+    );
+    b.instance(
+        0x6_0100,
+        0,
+        C_WORKER,
+        &[
+            Value::Object(0x5_0000),
+            Value::Int(2),
+            Value::Object(0x5_0100),
+        ],
+    );
+    b.instance(
+        0x6_0200,
+        0,
+        C_THREAD,
+        &[Value::Int(3), Value::Object(0x5_0200)],
+    );
+    b.instance(0x6_0300, 0, C_THREAD, &[Value::Int(4), Value::Object(0)]);
+    for (serial, t) in (1u32..).zip([0x6_0000u64, 0x6_0100, 0x6_0200, 0x6_0300]) {
+        b.root(&thread_root(GcRootKind::ThreadObject, t, serial, 0));
+    }
+    b.end_segment();
+    let data = b.finish();
+    let src = MemorySource::new(data);
+    let s = scan(&src).unwrap();
+    let hi = build_index(&src, &s, &IndexOptions::default(), &mut |_| {}).unwrap();
+    let mut buf = Vec::new();
+    let mut name = |a: u64| hi.thread_name(&src, &s, a, &mut buf).unwrap();
+    assert_eq!(name(0x6_0000).as_deref(), Some("main-\u{e9}"));
+    assert_eq!(name(0x6_0100).as_deref(), Some("வேர்-根"));
+    assert_eq!(name(0x6_0200).as_deref(), Some("jdk8"));
+    assert_eq!(name(0x6_0300), None);
+    assert_eq!(name(0x4_0000), None, "not an instance");
+    assert_eq!(name(C_THREAD), None, "class objects have no record");
+}

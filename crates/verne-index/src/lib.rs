@@ -16,6 +16,7 @@ mod classes;
 mod error;
 mod front;
 mod index;
+mod object;
 mod par;
 mod pass1;
 mod pass2;
@@ -32,6 +33,7 @@ pub use classes::{ClassInfo, ClassTable, display_name, primitive_array_name};
 pub use error::IndexError;
 pub use front::{FrontEnd, FrontOptions, StageTimes, build_raw_graph};
 pub use index::{Graph, HeapIndex, IndexOptions, StageTime, UnreachableClass, build_index};
+pub use object::{MAX_OBJECT_READ, MAX_STRING_CHARS};
 pub use pass1::{
     ClassDumpRecord, DEFAULT_FINE_UNIT, HeapLayout, Pass1, Pass1Options, RawRoot, StaticValue,
     SubRecordCounts, pass1,
