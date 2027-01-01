@@ -15,6 +15,7 @@
 //! raises the time limit.
 
 mod errors;
+mod shots;
 mod views;
 
 use std::cell::RefCell;
@@ -55,6 +56,8 @@ pub(crate) enum Mode {
     /// The error screens: a locked index, a truncated dump, a dump that changes while it is
     /// indexed (needs `VERNE_INDEX_DIR`: it writes scratch indexes and a truncated copy there).
     Errors,
+    /// The screenshot tour ([`shots`]).
+    Shots,
 }
 
 /// Exit status of the process, set by [`SelfCheck::finish`].
@@ -117,10 +120,12 @@ fn remove_scratch() {
 /// The seams the self-check runs the app through: the file dialog answers `dump`, the full
 /// stage waits for the script, and a fresh index root when asked for.
 pub(crate) fn scripted(dump: Option<PathBuf>, mode: Mode) -> Scripted {
-    let fresh = mode == Mode::Tables && std::env::var_os(FRESH_ENV).is_some_and(|v| v == "1");
+    let fresh = (mode == Mode::Tables && std::env::var_os(FRESH_ENV).is_some_and(|v| v == "1"))
+        || mode == Mode::Shots;
     Scripted {
         dialog_answer: dump,
         gate: Some(Arc::new(Gate::default())),
+        hold_graph: (mode == Mode::Shots).then(|| Arc::new(Gate::default())),
         index_root: if fresh { scratch_dir("fresh") } else { None },
         ..Scripted::default()
     }
@@ -162,6 +167,7 @@ enum Phase {
     ErrLocked,
     ErrTruncated,
     ErrChanged,
+    Tour,
     Done,
 }
 
@@ -311,6 +317,7 @@ pub(crate) struct SelfCheck {
     staged: Option<(Option<u32>, Option<u32>, Instant)>,
     reopen_asked: Option<Instant>,
     es: errors::State,
+    tour: shots::Tour,
     unfiltered: u64,
     anchor_node: Option<(DomNode, u64, DomNode)>,
     power: PowerSeen,
@@ -467,12 +474,16 @@ impl SelfCheck {
             json!(before_main.map(round3)),
         );
         fields.insert("mode".into(), json!(format!("{mode:?}")));
+        if mode == Mode::Shots {
+            shots::listen();
+        }
         fields.insert("time_limit_s".into(), json!(hard_limit().as_secs()));
         fields.insert("software_rendering".into(), json!(software_rendering()));
         Self {
             mode,
             started,
             phase: match mode {
+                Mode::Shots => Phase::Tour,
                 Mode::Errors => Phase::ErrLocked,
                 Mode::Tables | Mode::Views => Phase::Open,
             },
@@ -507,6 +518,7 @@ impl SelfCheck {
             staged: None,
             reopen_asked: None,
             es: errors::State::default(),
+            tour: shots::Tour::default(),
             unfiltered: 0,
             anchor_node: None,
             power: PowerSeen::default(),
@@ -591,6 +603,7 @@ impl SelfCheck {
             (Phase::ErrLocked, _) => self.err_locked(shell, window, cx),
             (Phase::ErrTruncated, _) => self.err_truncated(shell, window, cx),
             (Phase::ErrChanged, _) => self.err_changed(shell, window, cx),
+            (Phase::Tour, _) => self.tour(shell, window, cx),
             (_, None) => {
                 self.check(
                     "main_window_shown",

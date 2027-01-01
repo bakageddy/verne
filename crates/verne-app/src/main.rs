@@ -53,8 +53,9 @@ use gpui_kit::{AppContext as _, Bounds, TitlebarOptions, WindowBounds, WindowOpt
 use selfcheck::SelfCheck;
 use ui::shell::Shell;
 
-const USAGE: &str =
-    "usage: verne-app [<dump.hprof>] | --selfcheck <dump.hprof> | --selfcheck-views <dump.hprof>";
+const USAGE: &str = "usage: verne-app [<dump.hprof>]
+       verne-app --selfcheck | --selfcheck-views | --selfcheck-errors <dump.hprof> [--in-memory]
+       verne-app --shots <dump.hprof>   (prints SHOT lines, waits for a line on stdin at each)";
 
 struct Args {
     dump: Option<PathBuf>,
@@ -75,6 +76,7 @@ fn parse_args() -> Result<Args, String> {
             Some("--selfcheck") => args.selfcheck = Some(selfcheck::Mode::Tables),
             Some("--selfcheck-views") => args.selfcheck = Some(selfcheck::Mode::Views),
             Some("--selfcheck-errors") => args.selfcheck = Some(selfcheck::Mode::Errors),
+            Some("--shots") => args.selfcheck = Some(selfcheck::Mode::Shots),
             Some("-h" | "--help") => return Err(USAGE.into()),
             Some(s) if s.starts_with('-') => return Err(format!("unknown option {s}\n{USAGE}")),
             _ if args.dump.is_none() => args.dump = Some(PathBuf::from(a)),

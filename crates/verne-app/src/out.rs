@@ -6,6 +6,14 @@ pub(crate) fn err(line: &str) {
     eprintln!("{line}");
 }
 
+/// One line on stdout, flushed (the screenshot tour's stops).
+pub(crate) fn line(text: &str) {
+    use std::io::Write as _;
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "{text}");
+    let _ = out.flush();
+}
+
 /// The self-check's result on stdout.
 pub(crate) fn json(value: &serde_json::Value) {
     // A process that restarted itself leaves the result to the restarted one.
