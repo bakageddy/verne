@@ -8,6 +8,8 @@
 
 pub(crate) mod big_drops;
 pub(crate) mod cache;
+pub(crate) mod collection;
+pub(crate) mod collections;
 pub(crate) mod config;
 pub(crate) mod diff;
 pub(crate) mod dominators;
@@ -28,6 +30,8 @@ pub(crate) mod schema;
 pub(crate) mod select;
 #[cfg(feature = "sql")]
 pub(crate) mod sql;
+pub(crate) mod strings;
+pub(crate) mod sysprops;
 pub(crate) mod threads;
 pub(crate) mod top;
 

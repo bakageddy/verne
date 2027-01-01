@@ -268,6 +268,13 @@ impl fmt::Debug for Fields<'_, '_> {
     }
 }
 
+impl<'b> Fields<'_, 'b> {
+    /// The field bytes not yet decoded: all of the instance's field data before iterating.
+    pub fn data(&self) -> &'b [u8] {
+        self.data
+    }
+}
+
 impl<'v> Iterator for Fields<'v, '_> {
     type Item = Field<'v>;
 

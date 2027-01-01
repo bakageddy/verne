@@ -527,6 +527,19 @@ impl Env {
         j
     }
 
+    /// Runs a command with `--format table`, expecting success.
+    fn table(&self, args: &[&str]) -> String {
+        let mut a = args.to_vec();
+        a.extend(["--format", "table"]);
+        let out = self.run(&a);
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    }
+
     fn code(&self, args: &[&str]) -> Option<i32> {
         let mut a = args.to_vec();
         a.extend(["--format", "json"]);
@@ -612,8 +625,26 @@ fn json_matches_cli_json_md() {
     }
     let rm = e.json(&["cache", "rm", "00000000000000000000000000000000"]);
     formats.insert(cli_schema::validate(&rm));
+    let c = Env::with(&collections_dump());
+    let d = c.dump_arg();
+    let list = format!("0x{LIST:x}");
+    for args in [
+        &["collection", d, &list][..],
+        &["duplicate-strings", d],
+        &["find-strings", d, "i"],
+        &["char-array-waste", d],
+        &["system-properties", d],
+        &["collections-by-size", d],
+        &["collection-fill", d],
+        &["map-collisions", d],
+        &["arrays-by-size", d],
+        &["array-fill", d],
+        &["constant-arrays", d],
+    ] {
+        formats.insert(cli_schema::validate(&c.json(args)));
+    }
     // Every format of docs/cli-json.md and the report.
-    assert_eq!(formats.len(), 28, "{formats:?}");
+    assert_eq!(formats.len(), 39, "{formats:?}");
 }
 
 #[test]
@@ -1170,4 +1201,351 @@ fn diff_compares_two_dumps() {
         e.code(&["diff", base, cur, "--dominators", "--threads"]),
         Some(2)
     );
+}
+
+const C_OBJECTS: u64 = 0x1900;
+const C_ABSTRACT_LIST: u64 = 0x1a00;
+const C_ARRAY_LIST: u64 = 0x1b00;
+const C_HASH_MAP: u64 = 0x1c00;
+const C_NODE_HM: u64 = 0x1d00;
+const C_NODES: u64 = 0x1e00;
+const C_MY_LIST: u64 = 0x1f00;
+const LIST: u64 = 0x4_0000;
+const EMPTY_LIST: u64 = 0x4_0100;
+const MAP: u64 = 0x4_0200;
+const MY_LIST: u64 = 0x4_0300;
+const ELEMENTS: u64 = 0x4_1000;
+const NO_ELEMENTS: u64 = 0x4_1100;
+const TABLE: u64 = 0x4_1200;
+const NODE_1: u64 = 0x4_2000;
+const NODE_2: u64 = 0x4_2100;
+const ITEM_A: u64 = 0x4_3000;
+const ITEM_B: u64 = 0x4_3100;
+const C_STR: u64 = 0x2000;
+const C_SYSTEM: u64 = 0x2100;
+const STR_1: u64 = 0x4_5000;
+const STR_2: u64 = 0x4_5100;
+const STR_3: u64 = 0x4_5200;
+const SEVENS: u64 = 0x4_4000;
+const MIXED: u64 = 0x4_4100;
+
+/// JDK collections: an `ArrayList` of 2 in 5 slots, an empty one, a `HashMap` of 2 entries
+/// chained in one slot of 4, and a list subclass MAT has no layout for; an `int[3]` of 7s and
+/// an `int[2]` of two values.
+fn collections_dump() -> Vec<u8> {
+    let mut b = HprofBuilder::new(IdSize::U8);
+    let names = [
+        (C_OBJECT, "java/lang/Object"),
+        (C_CLASS, "java/lang/Class"),
+        (C_OBJECTS, "[Ljava/lang/Object;"),
+        (C_ABSTRACT_LIST, "java/util/AbstractList"),
+        (C_ARRAY_LIST, "java/util/ArrayList"),
+        (C_HASH_MAP, "java/util/HashMap"),
+        (C_NODE_HM, "java/util/HashMap$Node"),
+        (C_NODES, "[Ljava/util/HashMap$Node;"),
+        (C_MY_LIST, "com/example/MyList"),
+        (C_STR, "java/lang/String"),
+        (C_SYSTEM, "java/lang/System"),
+    ];
+    for (serial, (c, n)) in (1u32..).zip(names) {
+        b.utf8(u64::from(serial), n);
+        b.load_class(&LoadClass {
+            class_serial: serial,
+            class_id: c,
+            stack_trace_serial: 0,
+            name_id: u64::from(serial),
+        });
+    }
+    for (id, s) in [
+        (0x60, "size"),
+        (0x61, "elementData"),
+        (0x62, "table"),
+        (0x63, "hash"),
+        (0x64, "key"),
+        (0x65, "value"),
+        (0x66, "next"),
+        (0x67, "value"),
+        (0x68, "coder"),
+        (0x69, "props"),
+    ] {
+        b.utf8(id, s);
+    }
+    b.begin_segment();
+    // System.props: the map below (its keys are no strings).
+    b.class_dump(&ClassDumpSpec {
+        class_id: C_SYSTEM,
+        super_class_id: C_OBJECT,
+        static_fields: &[(0x69, Value::Object(MAP))],
+        ..ClassDumpSpec::default()
+    });
+    for (c, sup, fields) in [
+        (
+            C_STR,
+            C_OBJECT,
+            &[(0x67, BasicType::Object), (0x68, BasicType::Byte)][..],
+        ),
+        (C_OBJECT, 0, &[][..]),
+        (C_CLASS, C_OBJECT, &[][..]),
+        (C_OBJECTS, C_OBJECT, &[][..]),
+        (C_NODES, C_OBJECT, &[][..]),
+        (C_ABSTRACT_LIST, C_OBJECT, &[][..]),
+        (
+            C_ARRAY_LIST,
+            C_ABSTRACT_LIST,
+            &[(0x60, BasicType::Int), (0x61, BasicType::Object)][..],
+        ),
+        (
+            C_HASH_MAP,
+            C_OBJECT,
+            &[(0x62, BasicType::Object), (0x60, BasicType::Int)][..],
+        ),
+        (
+            C_NODE_HM,
+            C_OBJECT,
+            &[
+                (0x63, BasicType::Int),
+                (0x64, BasicType::Object),
+                (0x65, BasicType::Object),
+                (0x66, BasicType::Object),
+            ][..],
+        ),
+        (C_MY_LIST, C_ABSTRACT_LIST, &[][..]),
+    ] {
+        b.class_dump(&ClassDumpSpec {
+            class_id: c,
+            super_class_id: sup,
+            instance_fields: fields,
+            ..ClassDumpSpec::default()
+        });
+    }
+    b.instance(
+        LIST,
+        0,
+        C_ARRAY_LIST,
+        &[Value::Int(2), Value::Object(ELEMENTS)],
+    );
+    b.object_array(ELEMENTS, 0, C_OBJECTS, &[ITEM_A, ITEM_B, 0, 0, 0]);
+    b.instance(
+        EMPTY_LIST,
+        0,
+        C_ARRAY_LIST,
+        &[Value::Int(0), Value::Object(NO_ELEMENTS)],
+    );
+    b.object_array(NO_ELEMENTS, 0, C_OBJECTS, &[]);
+    b.instance(MAP, 0, C_HASH_MAP, &[Value::Object(TABLE), Value::Int(2)]);
+    b.object_array(TABLE, 0, C_NODES, &[NODE_1, 0, 0, 0]);
+    for (node, key, value, next) in [
+        (NODE_1, ITEM_A, ITEM_B, NODE_2),
+        (NODE_2, ITEM_B, ITEM_A, 0),
+    ] {
+        b.instance(
+            node,
+            0,
+            C_NODE_HM,
+            &[
+                Value::Int(0),
+                Value::Object(key),
+                Value::Object(value),
+                Value::Object(next),
+            ],
+        );
+    }
+    b.instance(MY_LIST, 0, C_MY_LIST, &[]);
+    b.primitive_array(SEVENS, 0, BasicType::Int, &[Value::Int(7); 3]);
+    // Two strings "twice" with their own arrays, one "once".
+    for (i, (s, text)) in (0u32..).zip([(STR_1, "twice"), (STR_2, "twice"), (STR_3, "once")]) {
+        let array = 0x4_6000 + 0x100 * u64::from(i);
+        let len = u32::try_from(text.len()).unwrap();
+        b.primitive_array_raw(array, 0, BasicType::Byte, len, text.as_bytes());
+        b.instance(s, 0, C_STR, &[Value::Object(array), Value::Byte(0)]);
+    }
+    b.primitive_array(MIXED, 0, BasicType::Int, &[Value::Int(1), Value::Int(2)]);
+    b.instance(ITEM_A, 0, C_OBJECT, &[]);
+    b.instance(ITEM_B, 0, C_OBJECT, &[]);
+    for r in [LIST, EMPTY_LIST, MAP, MY_LIST] {
+        b.simple_root(GcRootKind::Unknown, r);
+    }
+    b.end_segment().heap_dump_end();
+    b.finish()
+}
+
+/// `(bucket or size, objects)` of a collection command's rows.
+fn rows(j: &Json, key: &str) -> Vec<(f64, u64)> {
+    j["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| (r[key].as_f64().unwrap(), r["objects"].as_u64().unwrap()))
+        .collect()
+}
+
+#[test]
+fn collection_commands_read_the_jdk_layouts() {
+    let e = Env::with(&collections_dump());
+    let d = e.dump_arg();
+    // Two lists, a map, and the three object arrays; the list subclass has nothing to read.
+    let s = e.checked(&["collections-by-size", d]);
+    assert_eq!(s["stage"], "graph");
+    assert_eq!(s["reachable_only"], false);
+    assert_eq!(s["collections"], 6);
+    assert_eq!(s["skipped"], 1);
+    assert_eq!(s["unknown_layout"], 0);
+    assert_eq!(s["empty_objects"], 2);
+    let mut sizes = rows(&s, "size");
+    sizes.sort_by(|a, b| a.0.total_cmp(&b.0));
+    assert_eq!(sizes, [(0.0, 2), (1.0, 1), (2.0, 3)]);
+
+    // 2 of 5 and 2 of 4 land in MAT's bucket below 0.6, 1 of 4 below 0.4, the empty ones
+    // count as full.
+    let f = e.checked(&["collection-fill", d]);
+    assert_eq!(f["bucketed"], 6);
+    assert_eq!(
+        rows(&f, "upper"),
+        [
+            (0.399_999_999_999_999_47, 1),
+            (0.599_999_999_999_999_6, 3),
+            (1.0, 2)
+        ]
+    );
+    let wasted: Vec<u64> = f["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["wasted_bytes"].as_u64().unwrap())
+        .collect();
+    // 3 of 4 slots of the table, 3 + 2 + 3 of the others, 8-byte references.
+    assert_eq!(wasted, [24, 64, 0]);
+
+    // One map, its 2 entries in one slot.
+    let c = e.checked(&["map-collisions", d]);
+    assert_eq!(c["bucketed"], 1);
+    assert_eq!(rows(&c, "upper"), [(0.6, 1)]);
+    assert!(c["rows"][0]["wasted_bytes"].is_null());
+
+    // Over a set: the map alone; with the full stage, only what is reachable.
+    let m = e.checked(&["map-collisions", d, "--class", "java.util.HashMap"]);
+    assert_eq!(m["collections"], 1);
+    assert_eq!(m["set"]["objects"], 1);
+    // Arrays: three object arrays (lengths 5, 0 and 4), two int arrays, the strings' three
+    // byte arrays (two of length 5). Addresses 0x100 apart make every object 256 bytes, so
+    // arrays group by length alone here.
+    let a = e.checked(&["arrays-by-size", d]);
+    assert_eq!(a["arrays"], 8);
+    assert_eq!(a["rows"].as_array().unwrap().len(), 5, "{a}");
+    assert_eq!(a["rows"][0]["length"], 5);
+    assert_eq!(a["rows"][0]["objects"], 3);
+    let f = e.checked(&["array-fill", d]);
+    assert_eq!(f["collections"], 3);
+    assert_eq!(
+        rows(&f, "upper"),
+        [(0.399_999_999_999_999_9, 1), (0.6, 1), (1.0, 1)]
+    );
+    let k = e.checked(&["constant-arrays", d]);
+    assert_eq!(k["candidates"], 5);
+    assert_eq!(k["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(k["rows"][0]["element"], "int");
+    assert_eq!(k["rows"][0]["value"], 7);
+    assert_eq!(k["rows"][0]["length"], 3);
+    let t = e.table(&["constant-arrays", d]);
+    assert!(t.contains("int"), "{t}");
+
+    // Strings: one text twice.
+    let dup = e.checked(&["duplicate-strings", d]);
+    assert_eq!(
+        (dup["strings"].as_u64(), dup["groups"].as_u64()),
+        (Some(3), Some(1))
+    );
+    assert_eq!(dup["rows"][0]["text"], "twice");
+    assert_eq!(dup["rows"][0]["strings"], 2);
+    assert_eq!(dup["rows"][0]["value_arrays"], 2);
+    assert_eq!(dup["min_count"], 2);
+    let t = e.table(&["duplicate-strings", d]);
+    assert!(t.contains("\"twice\""), "{t}");
+    let f = e.checked(&["find-strings", d, "ic"]);
+    assert_eq!(f["matches"], 2);
+    assert_eq!(f["page"][0]["string"]["text"], "twice");
+    let f = e.checked(&["find-strings", d, "o.c", "--whole"]);
+    assert_eq!(f["matches"], 0);
+    let f = e.checked(&["find-strings", d, "o.ce", "--whole", "--limit", "1"]);
+    assert_eq!(f["matches"], 1);
+    assert_eq!(e.code(&["find-strings", d, "("]), Some(2));
+    let t = e.table(&["find-strings", d, "e"]);
+    assert!(t.contains("3 of 3 strings match"), "{t}");
+
+    // The test dump's strings are compact: no char[] waste.
+    let w = e.checked(&["char-array-waste", d]);
+    assert_eq!(
+        (w["applies"].as_bool(), w["arrays"].as_u64()),
+        (Some(false), Some(0))
+    );
+    assert_eq!(w["layout"], "compact");
+    let t = e.table(&["char-array-waste", d]);
+    assert!(t.contains("none can be partly unused"), "{t}");
+
+    // System properties: the map's two entries.
+    let p = e.checked(&["system-properties", d]);
+    assert_eq!(
+        (p["field"].as_str(), p["size"].as_i64()),
+        (Some("props"), Some(2))
+    );
+    assert_eq!(p["entries"].as_array().unwrap().len(), 2);
+    assert_eq!(p["entries"][0]["key"], Json::Null);
+    let t = e.table(&["system-properties", d]);
+    assert!(t.contains("2 properties in java.util.HashMap"), "{t}");
+    let info = e.checked(&["info", d]);
+    assert_eq!(info["jvm"]["java_version"], Json::Null);
+    assert_eq!(info["jvm"]["arguments"], Json::Null);
+
+    // One collection, a page at a time.
+    let list = format!("0x{LIST:x}");
+    let p = e.checked(&["collection", d, &list, "--limit", "1"]);
+    assert_eq!(p["layout"], "java.util.ArrayList");
+    assert_eq!(p["kind"], "list");
+    assert_eq!(
+        (p["size"].as_u64(), p["capacity"].as_u64()),
+        (Some(2), Some(5))
+    );
+    assert_eq!(p["members"][0]["value"]["address"], ITEM_A);
+    assert!(p["members"][0]["value"]["label"].is_null());
+    assert!(p["members"][0]["key"].is_null());
+    assert_eq!(p["more"], true);
+    let p = e.checked(&["collection", d, &list, "--offset", "1"]);
+    assert_eq!(p["members"][0]["value"]["object"]["address"], ITEM_B);
+    assert_eq!(p["more"], false);
+    let m = e.checked(&["collection", d, &format!("0x{MAP:x}")]);
+    assert_eq!(m["kind"], "map");
+    assert_eq!(m["collision_ratio"], 0.5);
+    let keys: Vec<u64> = m["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x["key"]["address"].as_u64().unwrap())
+        .collect();
+    assert_eq!(keys, [ITEM_A, ITEM_B]);
+    let t = e.table(&["collection", d, &format!("0x{MAP:x}")]);
+    assert!(
+        t.contains("Key") && t.contains("collision ratio 0.500"),
+        "{t}"
+    );
+    assert_eq!(
+        e.code(&["collection", d, &format!("0x{ITEM_A:x}")]),
+        Some(1)
+    );
+    assert_eq!(
+        e.code(&["collection", d, &format!("0x{MY_LIST:x}")]),
+        Some(1)
+    );
+
+    let t = e.table(&["collection-fill", d]);
+    assert!(t.contains("Fill ratio"), "{t}");
+    assert!(t.contains("0.6"), "{t}");
+    assert!(t.contains("unreachable ones included"), "{t}");
+    let t = e.table(&["collections-by-size", d, "--limit", "1"]);
+    assert!(t.contains("2 empty collections"), "{t}");
+    assert!(t.contains("(2 more sizes)"), "{t}");
+    let full = e.checked(&["collections-by-size", d, "--full"]);
+    assert_eq!(full["reachable_only"], true);
+    assert_eq!(full["collections"], 6);
+
+    assert_eq!(e.code(&["map-collisions", d, "--segments", "0"]), Some(2));
 }

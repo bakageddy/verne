@@ -533,6 +533,388 @@ content as `docs/sql-schema.md` (which `--format table` prints).
 | `rules` | string | How the attached dump's tables and functions are named, and how to match rows across dumps. |
 | `examples` | array of SchemaExample | Example queries over two dumps, the older one attached as `base`. |
 
+## Collections
+
+The collection commands read the JDK's collections as Eclipse MAT 1.17 does (its "collection
+extractors"; see the Collections section of `docs/mat-parity.md` for the classes known). An
+object takes the layout of the first known class it is or extends; a known class whose fields
+do not match any layout of the JDK that wrote the dump is counted in `unknown_layout`, not
+read. Over the heap, every object array is read as a collection too (its non-null slots
+against its length), as MAT does when given every object. With the graph stage only, every
+collection in the dump is read, unreachable ones included (`reachable_only` is false); with
+the full stage, those reachable from the GC roots.
+
+Every one of these commands starts with the fields `format`, `dump`, `stage`, then:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `set` | SetSummary or null | The set, when selectors were given (its members with a layout, and its object arrays). |
+| `reachable_only` | boolean | Whether only reachable objects were read (the full stage). |
+| `collections` | integer | Collections and object arrays read. |
+| `unknown_layout` | integer | Objects of a known collection class in a layout this dump's JDK does not match. |
+| `skipped` | integer | Objects of a known class with nothing to read (MAT's catch-alls for unknown subclasses of `AbstractList`, `AbstractMap`, `AbstractSet` and `AbstractCollection`, and views of such). |
+
+### `Collection`
+
+`verne collection <dump> <object> [--offset N] [--limit N]`: one collection's contents, a
+page at a time (MAT's "Hash Entries", "Extract List Values" and "Hash Set Values"): a map's
+entries, a list's or a set's elements, in the order the collection stores them (a hash
+map's table slots and chains, a tree's key order, a deque from its head). A set over a map
+lists the map's keys, a view of a map's values the values. An object array reads as a list
+of its non-null slots. Exits with code 1 when the object is no collection verne can read.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `format` | string ("verne-collection/1") | Version of this structure. |
+| `dump` | string | The dump's path. |
+| `stage` | string ("graph", "full") | The index stage used. |
+| `collection` | Brief | The collection. |
+| `layout` | string | The known class it is read as (itself or an ancestor; `java.lang.Object[]` for arrays). |
+| `kind` | string ("list", "set", "map") | What it holds. |
+| `size` | integer or null | Its size, as `collections-by-size` counts it. |
+| `capacity` | integer or null | Its capacity, as `collection-fill` counts it. |
+| `fill_ratio` | number or null | Size against capacity, as `collection-fill` buckets it. |
+| `collision_ratio` | number or null | Maps: as `map-collisions` buckets it. |
+| `offset` | integer | Members skipped before this page (`--offset`). |
+| `members` | array of CollectionMember | At most `--limit` members (default 25). |
+| `more` | boolean | Whether members follow this page. |
+
+### `CollectionMember`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `key` | CollectionItem or null | A map entry's key; `null` for lists and sets. |
+| `value` | CollectionItem | A map entry's value, or the element. |
+
+### `CollectionItem`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `address` | integer | The member's address; 0 for null. |
+| `object` | Brief or null | The object there; `null` for null and for addresses that are no object of the dump. |
+| `label` | string or null | What the object holds, in a few words (see "Labels"); null when its class has no rule or the fields it needs are null. |
+
+### Labels
+
+A label says what an object holds, for the classes whose fields make that plain (MAT's
+"class specific name"). A rule applies to the class it names and its subclasses:
+
+- `String`, `StringBuilder`, `StringBuffer`, `char[]`: the first 1,024 characters, those
+  outside ASCII 32 to 126 written `\uXXXX`, then `...` if cut. None for a `char[]` of zeros.
+- `byte[]`: the first 1,024 bytes, those outside ASCII 32 to 126 written `.`, then `...` if
+  cut. None when all are zero.
+- `Byte`, `Short`, `Integer`, `Long`, `Float`, `Double`, `Character`, `Boolean`,
+  `AtomicInteger`, `AtomicLong`: the value as Java prints it (`7`, `1.0E10`, `true`).
+- `AtomicBoolean`: `true` or `false`.
+- `Enum`, `Thread`, `ThreadGroup`: the label of their `name`.
+- `java.io.File`: the label of its `path` (MAT has no rule for it).
+- `java.net.URL`: `protocol:`, then `//authority`, the path, `?query` and `#ref`, those
+  present.
+- `StackTraceElement`: `class.method()`, then ` (file:line)`, ` (file)` or ` line`, as the
+  file and a positive line number are present.
+- A class object: the name of the class.
+
+### `CollectionsBySize`
+
+`verne collections-by-size <dump> [<selectors>]`: collections grouped by their number of
+elements or entries (MAT's "Collections Grouped By Size"). Sizes are MAT's: the size field,
+else the non-null slots of the backing array (`Arrays.asList`, `List.of`, `Set.of`), else the
+elements counted (linked queues without a counter).
+
+| Field | Type | Meaning |
+|---|---|---|
+| `format` | string ("verne-collections-by-size/1") | Version of this structure. |
+| `dump` | string | The dump's path. |
+| `stage` | string ("graph", "full") | The index stage used. |
+| `set` | SetSummary or null | See above. |
+| `reachable_only` | boolean | See above. |
+| `collections` | integer | See above. |
+| `unknown_layout` | integer | See above. |
+| `skipped` | integer | See above. |
+| `empty_objects` | integer | Collections of size 0. |
+| `empty_shallow_bytes` | integer | Their shallow sizes. |
+| `rows` | array of SizeRow | One per size, most shallow bytes first, then smaller sizes first. |
+
+### `SizeRow`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `size` | integer | Elements or entries. |
+| `objects` | integer | Collections of that size. |
+| `shallow_bytes` | integer | Their shallow sizes (the collection objects only). |
+
+### `CollectionFill`
+
+`verne collection-fill <dump> [--segments N] [<selectors>]`: how full collections are (MAT's
+"Collection Fill Ratio"): size against capacity, the length of the backing array (of a hash
+map's table; half the table of an identity map). Linked lists, trees and `TreeSet` have no
+capacity and are not bucketed; a hash map without a table counts as full, as in MAT. The
+buckets are MAT's: `--segments` per unit (default 5) up to 5.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `format` | string ("verne-collection-fill/1") | Version of this structure. |
+| `dump` | string | The dump's path. |
+| `stage` | string ("graph", "full") | The index stage used. |
+| `set` | SetSummary or null | See above. |
+| `reachable_only` | boolean | See above. |
+| `collections` | integer | See above. |
+| `unknown_layout` | integer | See above. |
+| `skipped` | integer | See above. |
+| `bucketed` | integer | Collections with a fill ratio. |
+| `segments` | integer | Buckets per unit. |
+| `upper_bound` | number | The last bucket's bound (5 here, 1 for collisions); above it, the bucket `1.7976931348623157e308`. |
+| `rows` | array of RatioRow | Buckets with collections, ascending. |
+
+### `MapCollisions`
+
+`verne map-collisions <dump> [--segments N] [<selectors>]`: how many entries of maps share a
+table slot (MAT's "Map Collision Ratio"): (entries − occupied slots) / entries, 0 for an empty
+map; for identity maps and `Map.of`, whose entries move to the next free slot, MAT's estimate
+from runs of occupied slots. Only what MAT reads as maps (sets over maps included). Buckets
+of `1 / --segments` (default 5) from 0 to 1.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `format` | string ("verne-map-collisions/1") | Version of this structure. |
+| `dump` | string | The dump's path. |
+| `stage` | string ("graph", "full") | The index stage used. |
+| `set` | SetSummary or null | See above. |
+| `reachable_only` | boolean | See above. |
+| `collections` | integer | See above. |
+| `unknown_layout` | integer | See above. |
+| `skipped` | integer | See above. |
+| `bucketed` | integer | Maps bucketed. |
+| `segments` | integer | Buckets per unit. |
+| `upper_bound` | number | 1. |
+| `rows` | array of RatioRow | Buckets with maps, ascending. |
+
+### `RatioRow`
+
+A bucket holds the ratios at most its bound and above the bound before it; 0 is a bucket of
+its own. Bounds are MAT's doubles (`0.3999999999999999`, computed as `upper − k / segments`);
+the table prints them with at most five decimals, as MAT does.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `upper` | number | The bucket's bound. |
+| `objects` | integer | Collections in the bucket. |
+| `shallow_bytes` | integer | Their shallow sizes. |
+| `wasted_bytes` | integer or null | Fill ratios: the empty part of the capacity in reference-sized slots, MAT's "Wasted Heap" (`capacity × reference size × (1 − fill)`, cut to an integer per collection); `null` for collisions. |
+
+### `ArraysBySize`
+
+`verne arrays-by-size <dump> [<selectors>]`: arrays, object and primitive, grouped by length
+and the shallow size of one (MAT's "Arrays Grouped By Size"; arrays of one length differ in
+size by element type).
+
+| Field | Type | Meaning |
+|---|---|---|
+| `format` | string ("verne-arrays-by-size/1") | Version of this structure. |
+| `dump` | string | The dump's path. |
+| `stage` | string ("graph", "full") | The index stage used. |
+| `set` | SetSummary or null | The set, when selectors were given (its arrays). |
+| `reachable_only` | boolean | Whether only reachable arrays were read (the full stage). |
+| `arrays` | integer | Arrays read. |
+| `without_data` | integer | Always 0 here (see `ConstantArrays`). |
+| `rows` | array of ArraySizeRow | Most shallow bytes first, then shorter first. |
+
+### `ArraySizeRow`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `length` | integer | Elements. |
+| `instance_bytes` | integer | The shallow size of one such array. |
+| `objects` | integer | Arrays in the group. |
+| `shallow_bytes` | integer | Their shallow sizes. |
+
+### `ArrayFill`
+
+`verne array-fill <dump> [--segments N] [<selectors>]`: how full object arrays are (MAT's
+"Array Fill Ratio"): non-null slots against length, 1 for an empty array, in buckets of
+`1 / --segments` (default 5) from 0 to 1. Only object arrays are read, over the heap and
+over a set (MAT's query reads any collection it is given, as `collection-fill` does with a
+bound of 1; given the arrays, the two agree).
+
+| Field | Type | Meaning |
+|---|---|---|
+| `format` | string ("verne-array-fill/1") | Version of this structure. |
+| `dump` | string | The dump's path. |
+| `stage` | string ("graph", "full") | The index stage used. |
+| `set` | SetSummary or null | The set, when selectors were given (its object arrays). |
+| `reachable_only` | boolean | Whether only reachable arrays were read (the full stage). |
+| `collections` | integer | Object arrays read. |
+| `unknown_layout` | integer | Always 0 here. |
+| `skipped` | integer | Always 0 here. |
+| `bucketed` | integer | Object arrays bucketed (all of them). |
+| `segments` | integer | Buckets per unit. |
+| `upper_bound` | number | 1. |
+| `rows` | array of RatioRow | Buckets with arrays, ascending. |
+
+### `ConstantArrays`
+
+`verne constant-arrays <dump> [<selectors>]`: primitive arrays of more than one element whose
+elements all hold one value (MAT's "Primitive Arrays With a Constant Value"), grouped by
+element type, length and value. Floating-point values compare by their bits. MAT 1.17's query
+compares the elements with an object id instead of the first element and so finds none in
+practice; this one does what its description says.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `format` | string ("verne-constant-arrays/1") | Version of this structure. |
+| `dump` | string | The dump's path. |
+| `stage` | string ("graph", "full") | The index stage used. |
+| `set` | SetSummary or null | The set, when selectors were given (its primitive arrays). |
+| `reachable_only` | boolean | Whether only reachable arrays were read (the full stage). |
+| `arrays` | integer | Primitive arrays read. |
+| `without_data` | integer | Arrays of more than one element the dump wrote without their elements (not judged). |
+| `candidates` | integer | Primitive arrays of more than one element. |
+| `rows` | array of ConstantRow | Most shallow bytes first. |
+
+### `ConstantRow`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `element` | string | The element type (`int`, `byte`, `char`, ...). |
+| `length` | integer | Elements. |
+| `value` | scalar | The one value: a number, a boolean, a one-character string for `char`, a string for floats that are not finite. |
+| `objects` | integer | Arrays in the group. |
+| `shallow_bytes` | integer | Their shallow sizes. |
+
+## Strings
+
+The string commands read the text of every `java.lang.String` of the heap or of a set (its
+strings) in two passes over records: the strings, then the arrays holding their characters.
+They know the three layouts of `String`: `byte[] value` with `coder` (JDK 9 and later),
+`char[] value` (JDK 7u6 to 8), and `char[] value` with `offset` and `count` (older JDKs). With
+the graph stage only, every string in the dump is read, unreachable ones included; with the
+full stage, the reachable ones.
+
+### `DuplicateStrings`
+
+`verne duplicate-strings <dump> [--min-count N] [--limit N] [--chars N] [<selectors>]`: texts
+held by several strings, the most wasteful first (MAT's "Group By Value" on strings, whose
+rows are the groups of at least one string). Texts are grouped by a 64-bit hash of their
+characters and length: two different texts merge only if their hashes collide (about once
+in 10^6 dumps of six million strings).
+
+| Field | Type | Meaning |
+|---|---|---|
+| `format` | string ("verne-duplicate-strings/1") | Version of this structure. |
+| `dump` | string | The dump's path. |
+| `stage` | string ("graph", "full") | The index stage used. |
+| `set` | SetSummary or null | The set, when selectors were given. |
+| `reachable_only` | boolean | Whether only reachable strings were read (the full stage). |
+| `layout` | string ("compact", "chars", "char_slices") | How the dump's strings hold their text (see above). |
+| `strings` | integer | Strings read. |
+| `unreadable` | integer | Strings whose characters could not be read (no array, or none in the dump). |
+| `min_count` | integer | `--min-count` (default and least 2). |
+| `groups` | integer | Texts held by at least `min_count` strings. |
+| `duplicated_strings` | integer | Their strings. |
+| `wasted_bytes` | integer | What one copy of each would save, added up. |
+| `rows` | array of DuplicateRow | The first `--limit` (default 25) texts, most waste first. |
+
+### `DuplicateRow`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `text` | string | The text, at most `--chars` characters (default 100). |
+| `length` | integer | Its length in UTF-16 units. |
+| `complete` | boolean | Whether `text` is all of it. |
+| `strings` | integer | Strings with this text. |
+| `shallow_bytes` | integer | Their shallow sizes (the `String` objects, as MAT's Shallow Heap). |
+| `value_arrays` | integer | Distinct character arrays they use. |
+| `wasted_bytes` | integer | Every string but one, and every distinct array but one. |
+| `example` | integer | The id of one of the strings (the lowest). |
+
+### `FindStrings`
+
+`verne find-strings <dump> <regex> [--whole] [--offset N] [--limit N] [--chars N]
+[<selectors>]`: strings whose text matches a regular expression (MAT's "Find Strings"), by
+ascending object id, paged. The expression is matched against a string's first 1,024
+characters, anywhere in them, or against all of them with `--whole` (MAT's way: Java's
+`Matcher.matches` on the string's label, which is cut at 1,024 characters). A pattern with no
+special characters is searched for as plain text.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `format` | string ("verne-find-strings/1") | Version of this structure. |
+| `dump` | string | The dump's path. |
+| `stage` | string ("graph", "full") | The index stage used. |
+| `set` | SetSummary or null | The set, when selectors were given. |
+| `reachable_only` | boolean | Whether only reachable strings were read (the full stage). |
+| `pattern` | string | The expression as given. |
+| `whole` | boolean | `--whole`. |
+| `strings` | integer | Strings read. |
+| `unreadable` | integer | Strings whose characters could not be read. |
+| `matches` | integer | Strings that match. |
+| `offset` | integer | Matches skipped (`--offset`). |
+| `page` | array of Brief | At most `--limit` (default 25) matches, texts cut at `--chars` (default 200). |
+
+### `CharArrayWaste`
+
+`verne char-array-waste <dump> [--min-waste N] [--limit N] [<selectors>]`: `char[]`s that
+strings use only part of (MAT's "Waste in Char Arrays"). Only strings of the oldest layout
+(`char_slices`: `char[] value` with `offset` and `count`, JDK 6 to 7u5) share arrays and use
+slices of them; for any other layout `applies` is false and nothing else is filled in. An
+array is listed when it has at least `min_waste` characters, at least `min_waste` of them
+in no string's slice, and (with the full stage) only strings refer to it, as MAT requires.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `format` | string ("verne-char-array-waste/1") | Version of this structure. |
+| `dump` | string | The dump's path. |
+| `stage` | string ("graph", "full") | The index stage used. |
+| `set` | SetSummary or null | The set, when selectors were given (its strings are read). |
+| `reachable_only` | boolean | Whether only reachable strings were read (the full stage). |
+| `layout` | string ("compact", "chars", "char_slices") | How the dump's strings hold their text. |
+| `applies` | boolean | Whether that layout can waste characters (`char_slices` only). |
+| `min_waste` | integer | `--min-waste` (default 50, MAT's). |
+| `referrers_checked` | boolean | Whether every referrer of a listed array was checked to be a string (the full stage); with the graph stage, referrers other than strings are not seen. |
+| `arrays` | integer | Arrays listed. |
+| `unused_chars` | integer | Their unused characters. |
+| `wasted_bytes` | integer | The same in bytes (two a character). |
+| `rows` | array of WastingArray | The first `--limit` (default 25) arrays, most waste first. |
+
+### `WastingArray`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `array` | integer | The array's object id. |
+| `length` | integer | Its length in characters. |
+| `unused_chars` | integer | Characters in no string's slice. |
+| `wasted_bytes` | integer | The same in bytes. |
+| `strings` | integer | Strings that use it. |
+
+### `SystemProperties`
+
+`verne system-properties <dump>`: the JVM's system properties by key (MAT's "System
+Properties"): the entries of the `Properties` in `java.lang.System`'s static `props` (or
+`systemProperties` in old JDKs), read through the collection layouts (a `ConcurrentHashMap`
+inside it from JDK 9, the `Hashtable` it extends before). Exit code 1 when there is none to
+read.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `format` | string ("verne-system-properties/1") | Version of this structure. |
+| `dump` | string | The dump's path. |
+| `stage` | string ("graph", "full") | The index stage used. |
+| `properties` | Brief | The `Properties` object. |
+| `field` | string ("props", "systemProperties") | The static field of `java.lang.System` that holds it. |
+| `layout` | string | The collection layout that read it. |
+| `size` | integer or null | Its size as the collection records it. |
+| `entries` | array of Property | Its entries by key; entries whose key is no string last. |
+
+### `Property`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `key` | string or null | The key's text; null when the key is no string. |
+| `value` | string or null | The value's text; null when it is null or no string. |
+| `complete` | boolean | Whether both texts are whole (1,024 characters of each are read). |
+| `key_address` | integer | The key's address (0: null). |
+| `value_address` | integer | The value's address (0: null). |
+
 ## Index and settings
 
 ### `Index`
@@ -578,6 +960,7 @@ content as `docs/sql-schema.md` (which `--format table` prints).
 | `size_bytes` | integer | The dump's size. |
 | `header` | InfoHeader | The dump's header. |
 | `index` | InfoIndex | The index's state. |
+| `jvm` | InfoJvm or null | What the heap says of the JVM, when there is a usable index (added after `verne-info/1` was first written; readers that do not know it can ignore it). |
 | `counts` | InfoCounts or null | Counts, when there is a usable index. |
 
 ### `InfoHeader`
@@ -597,6 +980,19 @@ content as `docs/sql-schema.md` (which `--format table` prints).
 | `unusable_because` | string or null | For `unusable`, why. |
 | `dir` | string | The index folder. |
 | `bytes` | integer or null | Its size. |
+
+### `InfoJvm`
+
+From the system properties (see `SystemProperties`) and the management classes.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `java_version` | string or null | `java.version`. |
+| `vm_name` | string or null | `java.vm.name`. |
+| `vm_version` | string or null | `java.vm.version`. |
+| `vendor` | string or null | `java.vendor`. |
+| `command` | string or null | `sun.java.command`: the main class or jar and the program's arguments. |
+| `arguments` | array of string or null | The JVM's own arguments (`-Xmx...`), as `RuntimeMXBean.getInputArguments` returns them; null when the heap does not hold them: JDKs that keep them (`sun.management.VMManagementImpl.vmArgs`) do so only once something asked, and JDK 21 does not keep them at all. |
 
 ### `InfoCounts`
 

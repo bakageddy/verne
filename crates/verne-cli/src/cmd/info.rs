@@ -3,6 +3,7 @@
 use std::path::Path;
 
 use serde_json::json;
+use verne_engine::{DumpReader, JvmInfo, Objects, jvm_info};
 use verne_index::IndexError;
 use verne_index::disk::StoredIndex;
 use verne_store::DumpSource;
@@ -25,6 +26,13 @@ pub(crate) fn run(ctx: &Context, path: &Path, no_mmap: bool) -> anyhow::Result<(
         Err(e) => ("unusable", Some(format!("{e:#}")), None),
     };
     let meta = idx.as_ref().map(StoredIndex::meta);
+    // What the heap says of the JVM, when the index can be read: a few dozen objects. Left
+    // out (null) rather than failing `info`, which reports on a dump whatever its state.
+    let jvm = idx.as_ref().and_then(|i| {
+        let view = i.view().ok()?;
+        let reader = DumpReader::new(&view, &dump.src);
+        jvm_info(&Objects::new(&view, &reader)).ok()
+    });
     let index_bytes = idx.as_ref().map(|i| i.files().meta().array_bytes());
     match ctx.format {
         Format::Json => output::json(&json!({
@@ -43,6 +51,7 @@ pub(crate) fn run(ctx: &Context, path: &Path, no_mmap: bool) -> anyhow::Result<(
                 "dir": dump.dir.display().to_string(),
                 "bytes": index_bytes,
             },
+            "jvm": jvm,
             "counts": meta.map(|m| json!({
                 "objects": m.graph.objects,
                 "classes": m.graph.classes,
@@ -102,7 +111,33 @@ pub(crate) fn run(ctx: &Context, path: &Path, no_mmap: bool) -> anyhow::Result<(
             } else {
                 rows.push(("", "run `verne index` to build the index".to_owned()));
             }
+            if let Some(j) = &jvm {
+                jvm_rows(j, &mut rows);
+            }
             output::text(&output::fields(&rows))
         }
     }
+}
+
+fn jvm_rows(j: &JvmInfo, rows: &mut Vec<(&'static str, String)>) {
+    let version = [j.java_version.as_deref(), j.vm_name.as_deref()]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(", ");
+    if !version.is_empty() {
+        rows.push(("java", version));
+    }
+    if let Some(v) = &j.vm_version {
+        rows.push(("vm version", v.clone()));
+    }
+    if let Some(c) = &j.command {
+        rows.push(("command", c.clone()));
+    }
+    rows.push((
+        "jvm arguments",
+        j.arguments
+            .as_ref()
+            .map_or_else(|| "not in the heap".to_owned(), |a| a.join(" ")),
+    ));
 }

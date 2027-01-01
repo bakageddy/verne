@@ -8,6 +8,7 @@ dominator tree and retained-set results against these files.
 just fixtures                      # all variants, then check every dump
 just fixtures --variants=g1,zgc    # a subset
 just fixtures --no-check           # skip the Java-side check
+just fixtures --scenarios=collections  # only the collections scenario
 ```
 
 The recipe runs `java fixtures/Generate.java` from the repo root (single-file launcher, no
@@ -46,26 +47,52 @@ Every structure hangs off its own static field of `fixture.Roots`.
 
 | # | Root(s) | Content |
 |---|---|---|
-| 1 | `ITEMS` | `java.util.LinkedList` of 10,000 `fixture.Item` (id = index, `byte[64]` filled with `(byte) id`) |
-| 2 | `DLIST` | `fixture.DList` id 1 with `head` and `tail` of 100,000 `fixture.DNode` (ids 0..99999, prev/next). Every DNode's idom is the DList |
-| 3 | `MAP` | `HashMap<String, fixture.Value>`, 50,000 entries, key `"key-<i>"`, Value id i, payload i*31; table length 131,072 |
-| 4 | `SHARED_OWNER` | DomNode 101 -> 102 -> 103 -> 105 and 101 -> 104 -> 105: 105 is shared by two holders, idom 101 |
-| 4 | `DIAMOND_TOP` | 201 -> 202, 203 -> 204 -> 205 |
-| 4 | `CHAIN_HEAD` | 10,000 `fixture.ChainNode`, ids 0..9999; idom(i) = i - 1 |
-| 4 | `CYCLE1_ENTRY` | 301 -> 302 -> 303 -> 301 entered only at 301 |
-| 4 | `CYCLE2_ENTRY` | 401 -> 402 -> 403 -> 401; 401 held by this static, 402 by a local variable of worker 1, so 401 and 402 are dominated by the virtual root |
-| 5 | `WEAK_STRONG`, `SOFT_STRONG`, `PHANTOM_STRONG` | references to RefTarget 1, 3, 5, which `REF_STRONG_HOLDER` (Object[3]) also holds |
-| 5 | `WEAK_ONLY`, `SOFT_ONLY`, `PHANTOM_ONLY` | references to RefTarget 2, 4, 6, held only through the reference |
-| 6 | (threads) | `fixture-worker-1..3` (`fixture.WorkerThread`, daemon) parked on `RELEASE` (CountDownLatch). Locals: worker 1 `outer1` [Local 11], `inner1` [Local 12, 13, DomNode 402]; worker 2 `outer2` [Local 21, 22, Monitor 1, inside `synchronized (monitor)`]; worker 3 `outer3` [Local 31, 32, 33] |
-| 7 | `LONGS` | `long[1_000_000]`, element i = i |
-| 7 | `SPARSE` | `Object[100_000]`, even slot i holds `fixture.ArrayElem` id i, odd slots null |
-| 7 | `EMPTY_INTS`, `EMPTY_OBJECTS`, `GRID` | `int[0]`, `Object[0]`, `int[3][5]` (value r*10+c) |
-| 7 | `BOOLEANS` .. `DOUBLES` | one array per primitive type, lengths 3, 5, 7, 11, 13, 17, 19, 23; element i = i (booleans: i odd; chars: 'A'+i) |
-| 8 | `SAME_STRINGS` | `String[1000]`, 1,000 distinct String objects with 1,000 distinct value arrays, all `"verne-same-content"` |
-| 8 | `LATIN1`, `UTF16`, `SUPPLEMENTARY`, `EMPTY_STRING` | `"Grüße aus Köln, ½ café"` (LATIN1 coder), Tamil + Japanese (UTF16 coder), a string with U+1F600, `""` |
-| 9 | `BASE`, `MIDDLE`, `LEAF` | `Base` <- `Middle` <- `Leaf`: each level declares all eight primitive types, an Object field and `int shadow` (shadowed at every level). `Leaf` has static fields of every type; interface `fixture.Constants` has `ANSWER`, `BIG`, `NAME` and a non-constant `MARKER` |
-| 10 | `DUP_APP`, `PLUGIN` | `fixture.plugin.PluginObject` id 1 from URLClassLoader `"fixture-plugin"` (parent: platform loader). **Two classes named `fixture.DupName`**: app loader (id 1, fields `id`) and plugin loader (id 2, fields `id`, `pluginOnly`) |
-| 11 | (none) | 1,000 `fixture.Garbage` in an unreachable ring (ids 0..999) and 1,000 single ones (ids 1000..1999) |
+| 2 | `ITEMS` | `java.util.LinkedList` of 10,000 `fixture.Item` (id = index, `byte[64]` filled with `(byte) id`) |
+| 3 | `DLIST` | `fixture.DList` id 1 with `head` and `tail` of 100,000 `fixture.DNode` (ids 0..99999, prev/next). Every DNode's idom is the DList |
+| 4 | `MAP` | `HashMap<String, fixture.Value>`, 50,000 entries, key `"key-<i>"`, Value id i, payload i*31; table length 131,072 |
+| 5 | `SHARED_OWNER` | DomNode 101 -> 102 -> 103 -> 105 and 101 -> 104 -> 105: 105 is shared by two holders, idom 101 |
+| 5 | `DIAMOND_TOP` | 201 -> 202, 203 -> 204 -> 205 |
+| 5 | `CHAIN_HEAD` | 10,000 `fixture.ChainNode`, ids 0..9999; idom(i) = i - 1 |
+| 5 | `CYCLE1_ENTRY` | 301 -> 302 -> 303 -> 301 entered only at 301 |
+| 5 | `CYCLE2_ENTRY` | 401 -> 402 -> 403 -> 401; 401 held by this static, 402 by a local variable of worker 1, so 401 and 402 are dominated by the virtual root |
+| 6 | `WEAK_STRONG`, `SOFT_STRONG`, `PHANTOM_STRONG` | references to RefTarget 1, 3, 5, which `REF_STRONG_HOLDER` (Object[3]) also holds |
+| 6 | `WEAK_ONLY`, `SOFT_ONLY`, `PHANTOM_ONLY` | references to RefTarget 2, 4, 6, held only through the reference |
+| 7 | (threads) | `fixture-worker-1..3` (`fixture.WorkerThread`, daemon) parked on `RELEASE` (CountDownLatch). Locals: worker 1 `outer1` [Local 11], `inner1` [Local 12, 13, DomNode 402]; worker 2 `outer2` [Local 21, 22, Monitor 1, inside `synchronized (monitor)`]; worker 3 `outer3` [Local 31, 32, 33] |
+| 8 | `LONGS` | `long[1_000_000]`, element i = i |
+| 8 | `SPARSE` | `Object[100_000]`, even slot i holds `fixture.ArrayElem` id i, odd slots null |
+| 8 | `EMPTY_INTS`, `EMPTY_OBJECTS`, `GRID` | `int[0]`, `Object[0]`, `int[3][5]` (value r*10+c) |
+| 8 | `BOOLEANS` .. `DOUBLES` | one array per primitive type, lengths 3, 5, 7, 11, 13, 17, 19, 23; element i = i (booleans: i odd; chars: 'A'+i) |
+| 9 | `SAME_STRINGS` | `String[1000]`, 1,000 distinct String objects with 1,000 distinct value arrays, all `"verne-same-content"` |
+| 9 | `LATIN1`, `UTF16`, `SUPPLEMENTARY`, `EMPTY_STRING` | `"Grüße aus Köln, ½ café"` (LATIN1 coder), Tamil + Japanese (UTF16 coder), a string with U+1F600, `""` |
+| 10 | `BASE`, `MIDDLE`, `LEAF` | `Base` <- `Middle` <- `Leaf`: each level declares all eight primitive types, an Object field and `int shadow` (shadowed at every level). `Leaf` has static fields of every type; interface `fixture.Constants` has `ANSWER`, `BIG`, `NAME` and a non-constant `MARKER` |
+| 11 | `DUP_APP`, `PLUGIN` | `fixture.plugin.PluginObject` id 1 from URLClassLoader `"fixture-plugin"` (parent: platform loader). **Two classes named `fixture.DupName`**: app loader (id 1, fields `id`) and plugin loader (id 2, fields `id`, `pluginOnly`) |
+| 12 | (none) | 1,000 `fixture.Garbage` in an unreachable ring (ids 0..999) and 1,000 single ones (ids 1000..1999) |
+
+## Scenario `collections`
+
+`collfixture.Main` builds 108 structures, each in one slot of the static `Object[]
+collfixture.Roots.ALL`, dumps its heap (live), then writes
+`collections-<variant>.expected.json` (format `verne-fixture-collections/1`), reading every
+structure back by reflection (so sizes, capacities and table slots are the JVM's, not
+assumed). It runs on `g1` and `nocoops` only: nothing in it depends on the collector. It has
+no separate checker.
+
+| Slots | Content |
+|---|---|
+| 0-20 | lists and queues: `ArrayList` (empty with default and zero capacity, 1, 10, 11, 100, 100 trimmed, with nulls), `LinkedList` with nulls, `Vector`, `Stack`, `LinkedList` (empty, 3, 50), `ArrayDeque` (empty, 5, wrapped), `PriorityQueue`, `CopyOnWriteArrayList` (empty, 4), `Arrays.asList` |
+| 21-40 | maps: `HashMap` (empty with no table yet, capacity 64, cleared, 1, 12 and 13 around the resize, a null key, 20 keys in 4 buckets, 100 in 10 tree bins), `LinkedHashMap` (insertion and access order), `Hashtable`, `Properties` (over a `ConcurrentHashMap`), `ConcurrentHashMap` (empty, 20, 100 in 10 tree bins), `TreeMap` (empty, 25), `IdentityHashMap`, `WeakHashMap` |
+| 41-46 | sets: `HashSet`, `LinkedHashSet`, `TreeSet`, `CopyOnWriteArraySet`, `ConcurrentHashMap.newKeySet()` |
+| 47-57 | immutables: `List.of` and `Set.of` of 0, 1, 2 and 5 elements, `Map.of` of 0, 1 and 3 entries |
+| 58-62 | `Collections.unmodifiable*`, `synchronized*` and `checked*` wrappers |
+| 63-68 | object arrays of known length and non-null slots |
+| 69-78 | primitive arrays, some with one value throughout |
+| 79-83 | strings: 20 sharing one value array, 30 equal texts with their own arrays, UTF-16 ones, 3 of 300 characters, 12 for a regular expression search |
+| 84-106 | objects with a class-specific label: `StringBuilder`, `StringBuffer`, boxed primitives, atomics, an enum constant, a `Class`, a `Thread`, a `ThreadGroup`, a `URL`, a `File`, `StackTraceElement`s, `char[]` and `byte[]` |
+| 107 | a `ConcurrentHashMap` that 8 threads fill with 40,000 keys and empty down to 800 at once, so that part of its count is likely in counter cells (`counter_cells` in `expected.json` says whether it is) |
+
+`Colliding` keys (`collfixture.Colliding`, an `id` and a chosen hash) make the collisions
+exact. The system property `verne.fixture.property` is set before the dump; `expected.json`
+lists every system property (`system_properties`).
 
 ## Variants
 

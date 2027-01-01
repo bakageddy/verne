@@ -75,14 +75,21 @@
 #![allow(clippy::many_single_char_names)]
 
 mod analyze;
+mod arrays;
 mod big_drops;
+mod collquery;
+mod colls;
 mod compare;
+mod contents;
 mod domtree;
+mod fields;
 mod gc_roots;
 mod histogram;
 mod immediate;
 mod inspect;
 mod instances;
+mod labels;
+mod layouts;
 mod loaders;
 mod objects;
 mod par;
@@ -93,6 +100,9 @@ mod report;
 mod retained_set;
 mod session;
 mod sets;
+mod strings;
+mod strquery;
+mod sysprops;
 mod text;
 mod top;
 mod totals;
@@ -107,12 +117,23 @@ pub use analyze::{
     accumulation, analyze, analyze_with, kept_alive_by, path_to_gc_root, thread, thread_frame,
     thread_objects, threads, threshold_bytes,
 };
+pub use arrays::{
+    ArrayCounts, ArraySizeRow, ArraysBySize, ConstantArrays, ConstantRow, array_fill_ratio,
+    arrays_by_size, constant_arrays,
+};
 pub use big_drops::{BigDrop, BigDrops, big_drops};
+pub use collquery::{
+    CollectionCounts, CollectionScope, CollectionsBySize, RatioRow, Ratios, SizeRow,
+    collection_fill_ratio, collections_by_size, map_collision_ratio, ratio_bucket,
+};
 pub use compare::{
     Comparison, ComparisonOptions, ComparisonText, DiffOptions, DiffRow, DiffSide, DiffSort,
     DiffTotals, DomDiff, DomDiffNode, DomDiffOptions, DomSide, GrownNode, HistogramDiff, Presence,
     SignedBytes, ThreadDiff, ThreadDiffRow, ThreadSide, compare_suspects, dominator_diff,
     histogram_diff, thread_diff,
+};
+pub use contents::{
+    CollectionContents, ContentEntry, ContentItem, NotACollection, collection_contents,
 };
 pub use domtree::{
     CHILD_CHECKPOINT, DomChildren, DomGroup, DomOptions, DomRow, DomTree, Grouping,
@@ -133,6 +154,8 @@ pub use instances::{
     ClassCount, InstanceOptions, InstanceOrder, InstancePage, classes_named, instances,
     instances_of, sort_instances,
 };
+pub use labels::{LABEL_CHARS, Labeler};
+pub use layouts::{CollectionKind, known_collections};
 pub use loaders::{ClassDefinition, DuplicateClass, LoaderRow, class_loaders, duplicate_classes};
 pub use objects::{
     ArrayRange, Body, DumpReader, Field, Fields, JavaString, Object, ObjectReader, Objects,
@@ -156,6 +179,14 @@ pub use report::{
 pub use retained_set::{RetainedSet, retained_set_of};
 pub use session::{LOCATOR_POOL, Query, Session};
 pub use sets::{Iter as SetIter, ObjectSet, SetBuilder};
+pub use strings::StringKind;
+pub use strquery::{
+    CharArrayWaste, DuplicateRow, DuplicateStrings, FIND_CHARS, FoundStrings, StringsIn,
+    WastingArray, char_array_waste, duplicate_strings, find_strings,
+};
+pub use sysprops::{
+    JvmInfo, PROPERTY_CHARS, Property, SystemProperties, jvm_info, system_properties,
+};
 pub use text::{At, Bytes, Count, TextReport, Verdict};
 pub use top::{TopConsumers, TopGroup, TopObject, TopPackage, top_consumers};
 pub use view::{Children, ClassLookup, HeapView, Stacks, Strings};

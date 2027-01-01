@@ -52,3 +52,21 @@ where
         }
     }
 }
+
+/// Sorts `v` by `key`, possibly in parallel (unstable).
+pub(crate) fn sort_unstable_by_key<T, K, F>(v: &mut [T], key: F)
+where
+    T: Send,
+    K: Ord,
+    F: Fn(&T) -> K + Sync,
+{
+    #[cfg(feature = "parallel")]
+    {
+        use rayon::prelude::*;
+        v.par_sort_unstable_by_key(key);
+    }
+    #[cfg(not(feature = "parallel"))]
+    {
+        v.sort_unstable_by_key(key);
+    }
+}

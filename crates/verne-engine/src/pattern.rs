@@ -10,20 +10,21 @@ use crate::objects::QueryError;
 pub struct Pattern {
     re: regex_lite::Regex,
     source: String,
+    whole: bool,
 }
 
 impl Pattern {
     /// Matches when the pattern occurs anywhere in the text.
     pub fn find(source: &str) -> Result<Self, QueryError> {
-        Self::compile(source, source)
+        Self::compile(source, source, false)
     }
 
     /// Matches when the pattern matches the whole text.
     pub fn whole(source: &str) -> Result<Self, QueryError> {
-        Self::compile(source, &format!("^(?:{source})$"))
+        Self::compile(source, &format!("^(?:{source})$"), true)
     }
 
-    fn compile(source: &str, re: &str) -> Result<Self, QueryError> {
+    fn compile(source: &str, re: &str, whole: bool) -> Result<Self, QueryError> {
         let re = regex_lite::Regex::new(re).map_err(|e| QueryError::BadPattern {
             pattern: source.to_owned(),
             reason: e.to_string(),
@@ -31,7 +32,16 @@ impl Pattern {
         Ok(Self {
             re,
             source: source.to_owned(),
+            whole,
         })
+    }
+
+    /// The text the pattern stands for when it has no special characters, and whether it
+    /// must be the whole text: such a pattern can be searched for without the regular
+    /// expression.
+    pub fn literal(&self) -> Option<(&str, bool)> {
+        let special = |c: char| "\\.+*?()|[]{}^$".contains(c);
+        (!self.source.chars().any(special)).then_some((self.source.as_str(), self.whole))
     }
 
     pub fn is_match(&self, text: &str) -> bool {
@@ -67,5 +77,9 @@ mod tests {
         assert!(!jdk.is_match("com.example.java.Thing"));
         assert!(Pattern::find("(").is_err());
         assert_eq!(jdk.as_str(), JDK_CLASSES);
+        assert_eq!(jdk.literal(), None);
+        assert_eq!(f.literal(), Some(("Map", false)));
+        assert_eq!(w.literal(), Some(("Map", true)));
+        assert_eq!(Pattern::find("a.b").unwrap().literal(), None);
     }
 }

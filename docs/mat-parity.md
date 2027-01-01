@@ -8,7 +8,7 @@ annotations of each query class and the names in the `annotations.properties` fi
 definitions, the name resolvers and heap dump providers, the UI plugin's views, menus and
 preferences, and the bundled help. Descriptions are verne's own summaries, not MAT's text.
 
-Summary: 154 MAT features listed; 31 done, 42 partly, 68 not yet, 13 out of scope.
+Summary: 154 MAT features listed; 49 done, 45 partly, 47 not yet, 13 out of scope.
 
 Every query in MAT's registry (63: 60 in the `api` plugin, 2 in `report`, 1 in `hprof`) appears
 exactly once, in the section of its query browser category. Queries MAT hides from the query
@@ -31,7 +31,9 @@ verne's commands referred to below: `index`, `info`, `cache`, `config`, `histogr
 `inspect`, `refs`, `path`, `dominators`, `instances`, `threads`, `sql`, `schema`, and the set
 and listing commands `retained`, `immediate-dominators`, `roots`, `loaders`,
 `duplicate-classes`, `big-drops`, `top` (sets of objects are chosen with `--object`, `--class`,
-`--loader` and `--ids-from`). The desktop app (`verne-app`)
+`--loader` and `--ids-from`), the collection commands `collection`, `collections-by-size`,
+`collection-fill`, `map-collisions`, `arrays-by-size`, `array-fill`, `constant-arrays`, and the
+string commands `duplicate-strings`, `find-strings`, `char-array-waste`, `system-properties`. The desktop app (`verne-app`)
 has an overview tab, the class histogram, the dominator tree and the leak report. `verne sql`
 answers SQL (Apache DataFusion's dialect) over the index's tables, in place of OQL; see the OQL
 section.
@@ -43,19 +45,19 @@ section.
 | Class Loader Explorer `[classloaderexplorerquery]` | Java Basics | Which class loaders exist, their parents, the classes each defined and how many instances those have. | graph stage, class loader names | done | `loaders`: each loader with its parent and name fields, classes defined, their objects and shallow bytes, and the loader's retained size. |
 | Customized Retained Set `customized_retained_set` | Java Basics | What a set of objects keeps alive when references through chosen fields or objects are ignored. | full stage, exclude lists, retained set of sets | not yet | |
 | Duplicate Classes `duplicate_classes` | Java Basics | Which class names are loaded by more than one class loader, and by which. | graph stage, class loader names | done | `duplicate-classes`: each name with every definition's loader and object count. |
-| Find Strings `find_strings` | Java Basics | Which `String` objects have text matching a regular expression, optionally within a set. | object fields, string contents index | not yet | `inspect` shows one string's text. |
+| Find Strings `find_strings` | Java Basics | Which `String` objects have text matching a regular expression, optionally within a set. | object fields, string contents index | done | `find-strings`: a regular expression anywhere in a string's first 1,024 characters, or (`--whole`) MAT's way, the whole text; over the heap or a set; paged by object id. |
 | GC Roots `gc_roots` | Java Basics | All GC roots grouped by root kind and then by class, with the objects. | graph stage | done | `roots`: by kind then class with records, objects, shallow and retained sizes; `--kind` lists one kind's objects. |
-| Group By Value `group_by_value` | Java Basics | Objects of a set grouped by their text label or a field value, with counts and sizes (finds duplicate strings). | object fields, name resolvers | not yet | |
+| Group By Value `group_by_value` | Java Basics | Objects of a set grouped by their text label or a field value, with counts and sizes (finds duplicate strings). | object fields, name resolvers | partly | `duplicate-strings`: strings grouped by text with counts, shallow sizes and the bytes one copy would save, largest waste first; over the heap or a set. Other classes and field values: not yet. |
 | Show As Histogram `histogram` | Java Basics | Class histogram of any object set, grouped by class, superclass, class loader or package. | graph stage, full stage for retained | done | `histogram` with the set selectors (`--object`, `--class`, `--loader`, `--ids-from`) and `--group-by class|superclass|loader|package`; the app's histogram is whole heap by class. |
 | OQL `oql` | Java Basics | Results of an Object Query Language statement. | OQL engine | partly | `verne sql`: SQL instead of OQL syntax, over index columns (no field values yet). See the OQL section. |
 | Open In Dominator Tree `show_dominator_tree` | Java Basics | The dominator subtree of chosen objects, optionally grouped by class, loader or package. | full stage | partly | `dominators <object>` for one object; no object sets. |
 | Select Objects by Field `select_objects_by_field` | Java Basics | The distinct objects reached from a set through a (nested) field path. | object fields | not yet | |
 | Simple Comparison `[simplecomparison]` | Java Basics | The difference between one query's results on this dump and on a baseline dump. | two dumps | partly | `verne diff` compares the histogram (by class, superclass, loader or package), the class-grouped dominator tree (`--dominators`) and the threads (`--threads`); any other query can be compared in SQL over both dumps (`verne sql --attach`), joined by name. No generic "run this query on both and diff" command. |
-| System Properties `system_properties` | Java Basics | The JVM system properties at dump time, read from the properties object. | object fields | not yet | |
+| System Properties `system_properties` | Java Basics | The JVM system properties at dump time, read from the properties object. | object fields | done | `system-properties`, by key; `info` shows the JVM version, command and arguments. |
 | Thread Details `thread_details` | Java Basics | A report per chosen thread: attributes, stack and thread-specific extras from resolvers. | graph stage, object fields | partly | `threads <thread>`; no state, priority, daemon or context loader, no resolver extras. |
 | Thread Overview and Stacks `thread_overview` | Java Basics | Every thread with name, class, retained size, attributes, and expandable stack with frame locals. | graph stage, full stage | partly | `threads` lists name, class, retained; `threads <thread>` shows frames and locals. Missing columns: state, priority, daemon, context class loader, max locals retained. |
 | Unreachable Objects Histogram `unreachable_objects` | Java Basics | Per-class counts and sizes of the objects no GC root keeps alive. | full stage | done | `histogram --unreachable`. |
-| Waste in Char Arrays `waste_in_char_arrays` | Java Basics | Strings whose backing char array is much longer than the text they use. | object fields | not yet | |
+| Waste in Char Arrays `waste_in_char_arrays` | Java Basics | Strings whose backing char array is much longer than the text they use. | object fields | done | `char-array-waste`: only strings with `offset` and `count` (JDK 6 to 7u5) can waste; for other layouts it says so. |
 | Finalizer Overview `finalizer_overview` | Java Basics | Objects waiting for finalization, the one being finalized, and the finalizer thread with its locals. | object fields, full stage | not yet | |
 
 ## Queries: Java Basics > References
@@ -72,15 +74,15 @@ section.
 
 | MAT name | Category | What it answers | Needs | verne today | Notes |
 |---|---|---|---|---|---|
-| Array Fill Ratio `array_fill_ratio` | Java Collections | Distribution of how full object arrays are (share of non-null slots). | object fields | not yet | |
-| Arrays Grouped By Size `arrays_grouped_by_size` | Java Collections | Distribution of arrays by length, with counts and sizes per bucket. | graph stage | not yet | `inspect` shows one array's length. |
-| Collection Fill Ratio `collection_fill_ratio` | Java Collections | Distribution of how full known collections are (size versus capacity). | object fields, collection layouts | not yet | |
-| Collections Grouped By Size `collections_grouped_by_size` | Java Collections | Distribution of known collections by element count. | object fields, collection layouts | not yet | |
-| Extract List Values `extract_list_values` | Java Collections | The elements of one `ArrayList`, `LinkedList` or `Vector`. | object fields, collection layouts | not yet | `refs --out` shows the backing array's slots. |
-| Hash Entries `hash_entries` | Java Collections | The key and value pairs of hash maps and hash tables. | object fields, collection layouts | not yet | |
-| Extract Hash Set Values `hash_set_values` | Java Collections | The elements of one hash set. | object fields, collection layouts | not yet | |
-| Map Collision Ratio `map_collision_ratio` | Java Collections | Distribution of hash collision ratios of map-like collections. | object fields, collection layouts | not yet | |
-| Primitive Arrays With a Constant Value `primitive_arrays_with_a_constant_value` | Java Collections | Primitive arrays whose elements all have the same value (wasted space). | object fields | not yet | |
+| Array Fill Ratio `array_fill_ratio` | Java Collections | Distribution of how full object arrays are (share of non-null slots). | object fields | done | `array-fill`: object arrays, as MAT's query given `.*\[\]`. |
+| Arrays Grouped By Size `arrays_grouped_by_size` | Java Collections | Distribution of arrays by length, with counts and sizes per bucket. | graph stage | done | `arrays-by-size`. |
+| Collection Fill Ratio `collection_fill_ratio` | Java Collections | Distribution of how full known collections are (size versus capacity). | object fields, collection layouts | done | `collection-fill`, with the bytes the empty slots take. |
+| Collections Grouped By Size `collections_grouped_by_size` | Java Collections | Distribution of known collections by element count. | object fields, collection layouts | done | `collections-by-size`, empty collections called out. |
+| Extract List Values `extract_list_values` | Java Collections | The elements of one `ArrayList`, `LinkedList` or `Vector`. | object fields, collection layouts | done | `collection <object>`, paged, for any list layout verne knows. |
+| Hash Entries `hash_entries` | Java Collections | The key and value pairs of hash maps and hash tables. | object fields, collection layouts | done | `collection <object>`, paged, for any map layout verne knows. |
+| Extract Hash Set Values `hash_set_values` | Java Collections | The elements of one hash set. | object fields, collection layouts | done | `collection <object>`, paged, for any set layout verne knows. |
+| Map Collision Ratio `map_collision_ratio` | Java Collections | Distribution of hash collision ratios of map-like collections. | object fields, collection layouts | done | `map-collisions`. |
+| Primitive Arrays With a Constant Value `primitive_arrays_with_a_constant_value` | Java Collections | Primitive arrays whose elements all have the same value (wasted space). | object fields | done | `constant-arrays`. MAT 1.17 finds none (it compares the elements with an object id); verne lists the arrays whose elements are all equal, grouped by type, length and value. |
 
 ## Queries: Leak Identification
 
@@ -123,7 +125,7 @@ MAT runs these from its views, context menus, toolbar and reports.
 | Dominator Tree `dominator_tree` | Toolbar, Overview pane | The whole dominator tree, biggest first, optionally grouped by class, class loader or package. | full stage | done | `dominators` (depth, grouping) and the app's dominator tree. |
 | List Objects `list_objects` | Context menu > List objects > with outgoing / incoming references | A set of objects as a tree expandable along outgoing or incoming references. | graph stage, full stage for incoming | partly | `refs <object> --out / --in` for one object, one level, paged; no multi-object tree. |
 | Show objects by class `class_references` | Context menu > Show objects by class > by outgoing / incoming references | Like List Objects, but referenced objects grouped by class per level. | graph stage, full stage for incoming | not yet | |
-| Heap Dump Overview `heap_dump_overview` | Overview pane, overview report | Dump facts: size, object/class/loader/root counts, format, identifier size, date, JVM info. | graph stage, object fields | partly | `info` and the app's overview tab; no JVM version or JVM arguments (needs system properties). |
+| Heap Dump Overview `heap_dump_overview` | Overview pane, overview report | Dump facts: size, object/class/loader/root counts, format, identifier size, date, JVM info. | graph stage, object fields | partly | `info` (with the JVM version, command and arguments when the heap holds them) and the app's overview tab, which has no JVM facts yet. |
 | Top Consumers `top_consumers` | Overview pane | Text-table version of Top Consumers. | full stage | done | `top`. |
 | Biggest Objects Pie Chart `pie_biggest_objects` | Overview pane | A pie chart of the largest top-level dominators. | full stage | partly | Data from `dominators`; no chart in the app. |
 | Find Leaks `find_leaks` | Leak suspects internals | The suspect search behind the leak report, as a table. | full stage | done | Part of `report`. |
@@ -202,15 +204,15 @@ Value, Find Strings and the reports. Resolvers registered in the `api` plugin un
 | MAT name | Category | What it answers | Needs | verne today | Notes |
 |---|---|---|---|---|---|
 | String label | Name resolver | The text of a `String`. | object fields | done | `inspect` and labels of strings. |
-| StringBuilder / StringBuffer label | Name resolver | The text held by a string builder. | object fields | not yet | |
+| StringBuilder / StringBuffer label | Name resolver | The text held by a string builder. | object fields | done | Labels (`Labeler`), shown in `collection`; not yet in the other commands' briefs. |
 | Thread label | Name resolver | A thread's name. | object fields | done | `threads`, `inspect`. |
-| ThreadGroup label | Name resolver | A thread group's name. | object fields | not yet | |
-| Boxed values, LongAdder, DoubleAdder | Name resolver | The numeric value. | object fields | not yet | |
-| char[] and byte[] label | Name resolver | The array's contents as text. | object fields | not yet | `inspect` shows first elements. |
-| URL / URI label | Name resolver | The URL or URI text. | object fields | not yet | |
+| ThreadGroup label | Name resolver | A thread group's name. | object fields | done | Labels, shown in `collection`. |
+| Boxed values, LongAdder, DoubleAdder | Name resolver | The numeric value. | object fields | partly | Labels of the boxed types, `AtomicInteger`, `AtomicLong`, `AtomicBoolean`; not `LongAdder` or `DoubleAdder`. |
+| char[] and byte[] label | Name resolver | The array's contents as text. | object fields | done | Labels, shown in `collection`; `inspect` shows first elements. |
+| URL / URI label | Name resolver | The URL or URI text. | object fields | partly | Labels of `URL`; not `URI`. |
 | Reflection labels (Field, Method, Constructor, MemberName, Module) | Name resolver | The member or module being described. | object fields | not yet | |
-| Class type and StackTraceElement labels | Name resolver | Type name; class, method, file and line. | object fields | not yet | |
-| Enum label | Name resolver | The constant's name. | object fields | not yet | |
+| Class type and StackTraceElement labels | Name resolver | Type name; class, method, file and line. | object fields | done | Labels, shown in `collection`. |
+| Enum label | Name resolver | The constant's name. | object fields | done | Labels, shown in `collection`. |
 | Locale labels (JDK, sun, ICU) | Name resolver | The locale tag. | object fields | not yet | |
 | BigInteger / BigDecimal labels | Name resolver | The number. | object fields | not yet | |
 | Network labels (InetAddress, Inet6Address, InetSocketAddress, their holders, SocketChannel) | Name resolver | Host, address and port. | object fields | not yet | |
@@ -221,7 +223,7 @@ Value, Find Strings and the reports. Resolvers registered in the `api` plugin un
 | Eclipse / Equinox class loader and SWT labels | Name resolver | Bundle name of a loader; RGB, Point, Rectangle values; OSGi version. | object fields | out of scope | Eclipse specific. |
 | JRuby script and stack resolvers (`jruby.resolver` plugin) | Request resolver | The Ruby script and Ruby-level stack of a JRuby thread. | object fields | out of scope | JRuby specific. |
 | DTFJ thread details resolver (`dtfj` plugin) | Thread resolver | Native thread details from IBM system dumps. | DTFJ | out of scope | IBM dumps only. |
-| Collection extractors | Collection extractor provider | How to read size, capacity and entries of JDK collections; used by the collection queries. | object fields, collection layouts | not yet | Prerequisite for the Java Collections section. |
+| Collection extractors | Collection extractor provider | How to read size, capacity and entries of JDK collections; used by the collection queries. | object fields, collection layouts | done | The JDK's collections (`verne_engine::known_collections`), in MAT's order; IBM, MAT-internal, Eclipse and SAP extractors: not yet. MAT's quirks are kept: a size field of type `long` is cut to 32 bits, and an `ArrayDeque` whose tail is 0 reads as empty. Three deliberate differences: `ImmutableCollections$Map1` is a one-entry map (MAT: no content, so it is missing from MAT's collection queries), and a `ConcurrentHashMap`'s size is `baseCount` plus its counter cells, at least 0, as `size()` gives it (MAT reads `baseCount` alone, which is wrong once threads contended on the map: a map emptied that way can show 95 entries and a collision ratio of 1 with an empty table); and a `LinkedList`'s null elements are members (address 0), as the array-backed lists' null slots are, so it lists exactly `size` members (MAT's list leaves them out; the concurrent linked queues still skip null items, which their unlinked nodes hold). |
 
 ## OQL
 
