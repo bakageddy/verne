@@ -44,15 +44,18 @@ Early, and moving. What exists today:
   (Apache DataFusion; the tables, functions and example queries are in `docs/sql-schema.md`).
   `--attach base=<older.hprof>` adds another dump's tables as `base.objects`, `base.classes`,
   ... and its functions as `base_class_name(id)`, `base_dominated(id)`, ..., for comparisons
-  `verne diff` does not make.
+  `verne diff` does not make. SQL also reads what objects hold: the tables `strings`,
+  `collections` and `system_properties`, and functions for an object's fields, an array's
+  elements, a collection's entries, a string's text and an object's label.
 - Developer commands that run the pipeline and print timings and counts as JSON.
-- A first desktop app (GPUI): open a dump, watch it index, browse the class histogram, the
-  dominator tree and the leak report.
+- A desktop app (GPUI): open a dump, watch it index, and browse it through a sidebar of views
+  that open as tabs (described at the end of "Build and try").
 - Results identical to Eclipse MAT 1.17 on a 46-million-object dump: the same immediate
   dominator, retained size and class for every reachable object.
 
-Not built yet: SQL and the browser build. `docs/mat-parity.md` compares the features with
-Eclipse MAT's.
+Not built yet: the browser build (a feasibility spike is on the `web-spike` branch), a
+file-backed mode for dumps much larger than memory, and packaging. `docs/mat-parity.md`
+compares the features with Eclipse MAT's.
 
 ## Speed
 
@@ -263,12 +266,14 @@ CI runs `just ci` on Ubuntu, Fedora, Windows and macOS.
 
 ## Roadmap
 
-1. On-disk staged index, so reopening a dump is instant.
-2. Stable commands: index, histogram, dominators, references, paths to GC roots, and a leak
-   report by object and by thread.
-3. SQL over the index (Apache DataFusion), for agents.
-4. Desktop app (GPUI).
-5. Browser build, served by a small axum server.
+Done: the on-disk staged index, the commands, SQL over the index and the desktop app's first
+two rounds of views. Next:
+
+1. Desktop app: a SQL console, "copy as SQL", settings, and less memory held after the
+   collection and string views.
+2. Browser build, served by a small axum server.
+3. A file-backed mode for dumps much larger than memory.
+4. Packaging for Linux, macOS and Windows.
 
 ## License
 
