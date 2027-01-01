@@ -8,7 +8,7 @@ annotations of each query class and the names in the `annotations.properties` fi
 definitions, the name resolvers and heap dump providers, the UI plugin's views, menus and
 preferences, and the bundled help. Descriptions are verne's own summaries, not MAT's text.
 
-Summary: 154 MAT features listed; 16 done, 28 partly, 97 not yet, 13 out of scope.
+Summary: 154 MAT features listed; 15 done, 29 partly, 97 not yet, 13 out of scope.
 
 Every query in MAT's registry (63: 60 in the `api` plugin, 2 in `report`, 1 in `hprof`) appears
 exactly once, in the section of its query browser category. Queries MAT hides from the query
@@ -156,7 +156,7 @@ The queries behind these views are listed above; these rows are the view-level f
 |---|---|---|---|---|---|
 | Overview pane | Heap editor tab | First page of a dump: details, biggest objects chart, links to the main actions and reports. | graph stage, full stage | partly | The app's overview tab; `info`. |
 | Histogram: group by class loader / superclass / package | Histogram toolbar | The histogram regrouped by loader, superclass or package. | graph stage, class loader names | not yet | `dominators` groups by loader and package, the histogram does not. |
-| Histogram: retained size column | Histogram toolbar > Calculate retained size | Retained size per class (the objects all its instances keep alive together). | full stage | done | `histogram` with the full stage, and the app's histogram. |
+| Histogram: retained size column | Histogram toolbar > Calculate retained size | Retained size per class (the objects all its instances keep alive together), as a quick lower bound or precisely. | full stage | partly | `histogram` with the full stage, and the app's histogram, show the lower bound (MAT's minimum retained size, its default `>=` figure); the precise size is not computed. |
 | Histogram: list instances of a row | Histogram context menu > List objects | The instances of a class, expandable. | graph stage | done | `instances <class>` (with subclasses, largest first, paged). |
 | Filter row (regex and numeric ranges) | All tables and trees | Only rows whose columns match a regex or a numeric condition. | none | not yet | No `--filter` on `histogram`, `dominators`, `instances`. |
 | Quick search on typing | All tables and trees | Highlights rows matching the typed text. | none | not yet | App only. |
@@ -239,8 +239,8 @@ over the index (another branch) would cover part of it with different syntax.
 | MAT name | Category | What it answers | Needs | verne today | Notes |
 |---|---|---|---|---|---|
 | Retained size per object | Concept, every result | Bytes freed if the object were gone. | full stage | done | Matches MAT 1.17 exactly on a 46M-object dump. |
-| Calculate Precise Retained Size (rows, groups, object sets) | Result context menu | Exact combined retained size of all objects in a row or group. | full stage, retained set of sets | partly | Exact for histogram class rows; not for package, loader or arbitrary groups. |
-| Calculate Minimum Retained Size (quick approx.) | Result context menu | A fast lower bound of a group's retained size. | full stage | not yet | |
+| Calculate Precise Retained Size (rows, groups, object sets) | Result context menu | Exact combined retained size of all objects in a row or group. | full stage, retained set of sets | not yet | Needs the retained set of a set of objects (what stays alive only through the set as a whole). |
+| Calculate Minimum Retained Size (quick approx.) | Result context menu | A fast lower bound of a group's retained size. | full stage | partly | Stored per class in the full stage (the sum over instances no other instance of the class dominates) and shown by `histogram`; not for package, loader or arbitrary groups. |
 | Retained object count | Concept | How many objects an object keeps alive. | full stage | done | Stored per object in the full stage. |
 
 ## Preferences and parse options that change results

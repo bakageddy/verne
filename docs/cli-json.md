@@ -286,7 +286,7 @@ the object (at most `--limit` roots).
 | `class` | string | Its name. |
 | `objects` | integer | Its objects counted, as `verne histogram` counts them. |
 | `shallow_bytes` | integer | Their shallow sizes. |
-| `retained_bytes` | integer or null | The class's retained size as the index stores it, as `verne histogram --sort retained` shows it (full stage). |
+| `retained_bytes` | integer or null | The class's retained size as the index stores it, as `verne histogram --sort retained` shows it (full stage): a lower bound, the sum over instances that no other instance of the class dominates (Eclipse MAT's minimum retained size). |
 
 ### `Threads`
 
@@ -421,7 +421,7 @@ the object (at most `--limit` roots).
 | `class` | string | The class. |
 | `objects` | integer | Its objects counted. |
 | `shallow_bytes` | integer | Their shallow sizes. |
-| `retained_bytes` | integer or null | The class's retained size (full stage). |
+| `retained_bytes` | integer or null | The class's retained size (full stage): a lower bound, the sum over instances that no other instance of the class dominates (Eclipse MAT's minimum retained size). |
 
 ### `CacheList`
 

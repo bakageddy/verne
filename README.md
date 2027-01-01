@@ -59,12 +59,13 @@ cargo build --release
 
 `verne index` builds what is missing of the dump's index and reuses what exists, so a second
 run does nothing. `verne histogram` counts every object with the graph stage only, and reachable
-objects with their classes' retained sizes once the full stage exists (as Eclipse MAT). `verne
-info` shows the header, counts and index state without building anything; `verne cache ls|rm|gc`
-manages the stored indexes and `verne config path|show` the settings. Results are a table on a
-terminal and JSON otherwise (`--format`); `verne --help` lists the exit codes. Indexes go under
-`--index-dir`, else `VERNE_INDEX_DIR`, else `index_dir` in the config file, else the OS cache
-directory, never next to the dump. Every command's JSON is documented in `docs/cli-json.md`.
+objects with their classes' retained sizes once the full stage exists (a lower bound per class,
+Eclipse MAT's minimum retained size). `verne info` shows the header, counts and index state
+without building anything; `verne cache ls|rm|gc` manages the stored indexes and `verne config
+path|show` the settings. Results are a table on a terminal and JSON otherwise (`--format`);
+`verne --help` lists the exit codes. Indexes go under `--index-dir`, else `VERNE_INDEX_DIR`,
+else `index_dir` in the config file, else the OS cache directory, never next to the dump. Every
+command's JSON is documented in `docs/cli-json.md`.
 
 ```
 ./target/release/verne debug index /path/to/dump.hprof
