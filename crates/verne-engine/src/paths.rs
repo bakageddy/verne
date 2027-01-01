@@ -560,7 +560,10 @@ impl MergedSearch {
 /// Path search settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PathOptions {
-    /// Objects the search may visit.
+    /// Objects the search may visit. The default, 2^24, bounds the search's memory to 128 MiB
+    /// of queue (8 bytes per visited object; up to 192 MiB while the queue grows) plus a bit
+    /// per object, and its time to a few hundred milliseconds on a 46-million-object heap,
+    /// where the longest searches of reachable objects visit about 8.5 million objects.
     pub search_limit: usize,
     /// For the merged tree: GC roots (paths) collected.
     pub max_paths: usize,
@@ -571,7 +574,7 @@ pub struct PathOptions {
 impl Default for PathOptions {
     fn default() -> Self {
         Self {
-            search_limit: 1 << 22,
+            search_limit: 1 << 24,
             max_paths: 100,
             string_chars: 80,
         }
