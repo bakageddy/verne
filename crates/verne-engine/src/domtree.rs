@@ -1,0 +1,234 @@
+//! The dominator tree: its top, or what one object dominates, largest retained size first, a
+//! few levels deep; and the same grouped by class, class loader or package, as Eclipse MAT's
+//! dominator tree offers.
+//!
+//! Cost: the children of a node are a walk of its slice of the dominator-tree order that skips
+//! each child's subtree, so listing them costs one step per child; grouping visits every child
+//! of every expanded node once.
+
+use std::collections::HashMap;
+
+use serde::Serialize;
+use verne_graph::NONE;
+
+use crate::analyze::{Ctx, thread_objects};
+use crate::objects::QueryError;
+use crate::paths::AllReferences;
+use crate::report::ObjectRef;
+use crate::view::HeapView;
+
+/// How the rows are grouped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Grouping {
+    /// One row per object.
+    None,
+    /// By the object's class.
+    Class,
+    /// By the loader of the object's class.
+    ClassLoader,
+    /// By the package of the object's class (of the element class for arrays).
+    Package,
+}
+
+/// What to list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DomOptions {
+    /// Levels below the starting point listed (1: its children only).
+    pub depth: u32,
+    /// Rows listed per parent, largest first.
+    pub limit: usize,
+    pub grouping: Grouping,
+}
+
+impl Default for DomOptions {
+    fn default() -> Self {
+        Self {
+            depth: 1,
+            limit: 25,
+            grouping: Grouping::None,
+        }
+    }
+}
+
+/// One object of the tree.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct DomRow<'a> {
+    /// Position of the parent row (`None` at the first level).
+    pub parent: Option<u64>,
+    /// 1 for the first level.
+    pub depth: u32,
+    pub object: ObjectRef<'a>,
+    /// Objects it dominates immediately (its children, listed or not).
+    pub children: u64,
+}
+
+/// A group of sibling objects.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct DomGroup<'a> {
+    pub parent: Option<u64>,
+    pub depth: u32,
+    /// The class, the package (`""` for none), or the class of the loader object `key_id`.
+    pub label: &'a str,
+    /// The class or loader object id (for packages, `None`).
+    pub key_id: Option<u32>,
+    pub objects: u64,
+    pub shallow_bytes: u64,
+    /// The objects' retained sizes added up (they are siblings, so their retained sets are
+    /// disjoint).
+    pub retained_bytes: u64,
+    pub retained_percent: f64,
+}
+
+/// The listing.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct DomTree<'a> {
+    /// The object whose subtree is listed, or `None` for the top of the tree.
+    pub root: Option<ObjectRef<'a>>,
+    pub grouping: Grouping,
+    /// Children of the starting point (objects, before grouping).
+    pub children: u64,
+    /// With no grouping, the rows in preorder.
+    pub rows: Vec<DomRow<'a>>,
+    /// With a grouping, the groups in preorder (a group's rows are the groups of its members'
+    /// children).
+    pub groups: Vec<DomGroup<'a>>,
+}
+
+fn children_of<'a>(view: &HeapView<'a>, id: Option<u32>) -> crate::Children<'a> {
+    match id {
+        Some(v) => view.children(v),
+        None => view.top_level(),
+    }
+}
+
+/// The package of a class name: up to its last `.`, after taking off array brackets.
+fn package(name: &str) -> &str {
+    let base = name.trim_end_matches("[]");
+    base.rfind('.').map_or("", |i| base.get(..i).unwrap_or(""))
+}
+
+/// The dominator tree below `root` (the top of the tree when `None`).
+pub fn dominators<'a>(
+    view: &HeapView<'a>,
+    root: Option<u32>,
+    opts: &DomOptions,
+) -> Result<DomTree<'a>, QueryError> {
+    if let Some(r) = root
+        && r >= view.objects()
+    {
+        return Err(QueryError::NoObject(r));
+    }
+    let threads = thread_objects(view);
+    let ctx = Ctx::new(view, &threads, None, None, &AllReferences);
+    let children = children_of(view, root).count() as u64;
+    let mut tree = DomTree {
+        root: root.map(|r| ctx.object(r)),
+        grouping: opts.grouping,
+        children,
+        rows: Vec::new(),
+        groups: Vec::new(),
+    };
+    if opts.grouping == Grouping::None {
+        // Preorder with an explicit stack: (object, parent row, depth).
+        let mut stack: Vec<(Option<u32>, Option<u64>, u32)> = vec![(root, None, 0)];
+        while let Some((id, parent, depth)) = stack.pop() {
+            if depth > 0 {
+                let Some(v) = id else { continue };
+                tree.rows.push(DomRow {
+                    parent,
+                    depth,
+                    object: ctx.object(v),
+                    children: view.children(v).count() as u64,
+                });
+            }
+            if depth >= opts.depth {
+                continue;
+            }
+            let at = (depth > 0).then(|| tree.rows.len() as u64 - 1);
+            let kids: Vec<u32> = children_of(view, id).take(opts.limit).collect();
+            for &c in kids.iter().rev() {
+                stack.push((Some(c), at, depth + 1));
+            }
+        }
+        return Ok(tree);
+    }
+    // Groups, in preorder: a group's children are the groups of its members' children.
+    let members: Vec<u32> = children_of(view, root).collect();
+    let mut stack = group(&ctx, &members, None, 1, opts);
+    stack.reverse();
+    while let Some((g, members)) = stack.pop() {
+        let depth = g.depth;
+        let at = tree.groups.len() as u64;
+        tree.groups.push(g);
+        if depth >= opts.depth {
+            continue;
+        }
+        let kids: Vec<u32> = members.iter().flat_map(|&m| view.children(m)).collect();
+        let mut next = group(&ctx, &kids, Some(at), depth + 1, opts);
+        next.reverse();
+        stack.extend(next);
+    }
+    Ok(tree)
+}
+
+/// `members` grouped, largest retained first, at most `opts.limit` groups, each with its
+/// members (kept only when the groups are expanded further).
+fn group<'a>(
+    ctx: &Ctx<'_, 'a>,
+    members: &[u32],
+    parent: Option<u64>,
+    depth: u32,
+    opts: &DomOptions,
+) -> Vec<(DomGroup<'a>, Vec<u32>)> {
+    let view = ctx.view;
+    let keep = depth < opts.depth;
+    let mut groups: HashMap<(u32, &'a str), (DomGroup<'a>, Vec<u32>)> = HashMap::new();
+    for &m in members {
+        let class = view.class_of(m).unwrap_or(NONE);
+        let name: &'a str = view.classes.name(class).unwrap_or("?");
+        let key = match opts.grouping {
+            Grouping::Class => (class, ""),
+            Grouping::ClassLoader => (view.loader_of(class).unwrap_or(NONE), ""),
+            Grouping::Package | Grouping::None => (NONE, package(name)),
+        };
+        let e = groups.entry(key).or_insert_with(|| {
+            let (label, key_id) = match opts.grouping {
+                Grouping::Class => (name, Some(class)),
+                Grouping::ClassLoader => (ctx.object(key.0).class, Some(key.0)),
+                Grouping::Package | Grouping::None => (key.1, None),
+            };
+            (
+                DomGroup {
+                    parent,
+                    depth,
+                    label,
+                    key_id,
+                    objects: 0,
+                    shallow_bytes: 0,
+                    retained_bytes: 0,
+                    retained_percent: 0.0,
+                },
+                Vec::new(),
+            )
+        });
+        e.0.objects += 1;
+        e.0.shallow_bytes += view.shallow_of(m);
+        e.0.retained_bytes += view.retained_of(m);
+        if keep {
+            e.1.push(m);
+        }
+    }
+    let mut list: Vec<(DomGroup<'a>, Vec<u32>)> = groups.into_values().collect();
+    for (g, _) in &mut list {
+        g.retained_percent = crate::analyze::percent(g.retained_bytes, view.reachable_bytes);
+    }
+    list.sort_by(|a, b| {
+        b.0.retained_bytes
+            .cmp(&a.0.retained_bytes)
+            .then_with(|| a.0.label.cmp(b.0.label))
+            .then_with(|| a.0.key_id.cmp(&b.0.key_id))
+    });
+    list.truncate(opts.limit);
+    list
+}
