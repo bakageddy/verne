@@ -143,7 +143,10 @@ pub use domtree::{
     CHILD_CHECKPOINT, DomChildren, DomGroup, DomOptions, DomRow, DomTree, Grouping,
     dominator_chain, dominators,
 };
-pub use gc_roots::{GcRoots, RootClassRow, RootKindRow, gc_roots, root_objects};
+pub use gc_roots::{
+    GcRoots, RootClassRow, RootKindRow, ThreadRoot, gc_roots, root_kind, root_objects,
+    thread_roots, thread_scoped,
+};
 pub use histogram::{
     Histogram, HistogramGrouping, HistogramOptions, HistogramRow, HistogramScope, HistogramSort,
     histogram,

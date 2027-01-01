@@ -8,7 +8,9 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use serde_json::json;
-use verne_engine::{ObjectBrief, Query, brief, gc_roots, root_objects};
+use verne_engine::{
+    At, ObjectBrief, Query, brief, gc_roots, root_kind, root_objects, thread_roots, thread_scoped,
+};
 
 use super::{Context, Needs, Opened, limit};
 use crate::output::{self, Align, Format, Table};
@@ -39,11 +41,19 @@ fn one_kind(
 ) -> anyhow::Result<()> {
     let view = q.index;
     let set = root_objects(view, kind)?;
-    let page: Vec<ObjectBrief<'_>> = set
-        .page(view, a.offset, limit(a.limit))
-        .into_iter()
-        .map(|id| brief(&q.objects, id, 0))
+    let ids = set.page(view, a.offset, limit(a.limit));
+    let page: Vec<ObjectBrief<'_>> = ids
+        .iter()
+        .map(|&id| brief(&q.objects, id, 0))
         .collect::<Result<_, _>>()?;
+    let k = root_kind(kind)?;
+    // The threads' names only for the kinds that have threads (a read of each thread's name).
+    let names = if thread_scoped(k) && !ids.is_empty() {
+        Some(o.session.thread_names()?)
+    } else {
+        None
+    };
+    let held = thread_roots(view, Some(q.stacks), names, k, &ids);
     match ctx.format {
         Format::Json => ctx.list_json(
             &json!({
@@ -55,6 +65,8 @@ fn one_kind(
                 "offset": a.offset,
                 "objects": page,
                 "more": a.offset.saturating_add(page.len() as u64) < set.len(),
+                "thread_scoped": thread_scoped(k),
+                "thread_roots": held,
             }),
             &["objects"],
         ),
@@ -73,6 +85,26 @@ fn one_kind(
                 }
                 row.push(super::brief(b));
                 t.row(row);
+                for h in held.iter().filter(|h| h.object == b.id) {
+                    let mut line = match h.thread {
+                        Some(th) => {
+                            format!("  thread {:?} (id {th})", h.thread_name.unwrap_or("?"))
+                        }
+                        None => "  thread not in the dump".to_owned(),
+                    };
+                    match (&h.frame, h.frame_depth) {
+                        (Some(f), _) => {
+                            let _ = write!(line, ", frame {} at {}", f.depth, At(f));
+                        }
+                        (None, Some(d)) => {
+                            let _ = write!(line, ", frame {d}");
+                        }
+                        (None, None) => {}
+                    }
+                    let mut cells = vec![String::new(); cols.len() - 1];
+                    cells.push(line);
+                    t.row(cells);
+                }
             }
             let mut s = t.render();
             let _ = writeln!(

@@ -15,8 +15,11 @@ use serde::Serialize;
 use verne_hprof::GcRootKind;
 use verne_index::HeapView as IndexView;
 
+use crate::analyze::SerialFrames;
 use crate::objects::QueryError;
+use crate::report::{Frame, ThreadNames};
 use crate::sets::ObjectSet;
+use crate::view::Stacks;
 
 /// The roots of one class within a kind.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -33,6 +36,8 @@ pub struct RootClassRow<'v> {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RootKindRow<'v> {
     pub kind: &'static str,
+    /// Whether a root of this kind belongs to a thread ([`thread_scoped`]).
+    pub thread_scoped: bool,
     /// Root records of this kind.
     pub records: u64,
     /// Distinct objects they hold.
@@ -116,6 +121,7 @@ pub fn gc_roots<'v>(view: &IndexView<'v>) -> GcRoots<'v> {
             });
             RootKindRow {
                 kind: kind.name(),
+                thread_scoped: thread_scoped(kind),
                 records,
                 objects: objects.len() as u64,
                 shallow_bytes: classes.iter().map(|c| c.shallow_bytes).sum(),
@@ -138,9 +144,89 @@ pub fn gc_roots<'v>(view: &IndexView<'v>) -> GcRoots<'v> {
     }
 }
 
-/// The distinct objects roots of `kind` hold (by its name, as [`GcRootKind::name`]).
-pub fn root_objects(view: &IndexView<'_>, kind: &str) -> Result<ObjectSet, QueryError> {
-    let kind = GcRootKind::ALL
+/// Whether roots of `kind` belong to a thread: a Java frame's local, a JNI local, a native
+/// stack's or a thread block's object, or the thread object itself.
+pub const fn thread_scoped(kind: GcRootKind) -> bool {
+    matches!(
+        kind,
+        GcRootKind::JavaFrame
+            | GcRootKind::JniLocal
+            | GcRootKind::NativeStack
+            | GcRootKind::ThreadBlock
+            | GcRootKind::ThreadObject
+    )
+}
+
+/// A root record of a thread-scoped kind: the object it holds, its thread and frame.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ThreadRoot<'a> {
+    /// The object held.
+    pub object: u32,
+    /// The thread object (the object itself for a thread-object root); `None` when the
+    /// record's thread serial names no thread object of the dump.
+    pub thread: Option<u32>,
+    /// The thread's name, when it could be read.
+    pub thread_name: Option<&'a str>,
+    /// The frame number in the thread's stack (0 = innermost), for the kinds that have one.
+    pub frame_depth: Option<u32>,
+    /// That frame, when the dump has the thread's stack trace.
+    pub frame: Option<Frame<'a>>,
+}
+
+/// A record: (object, thread, thread serial, frame depth).
+type Held = (u32, Option<u32>, Option<u32>, Option<u32>);
+
+/// The records of thread-scoped `kind` holding each of `objects`, in the order of `objects`,
+/// then of the file; identical records once. Empty for kinds that are not thread-scoped.
+/// Cost: one pass over the root records.
+pub fn thread_roots<'a>(
+    view: &IndexView<'_>,
+    stacks: Option<Stacks<'a>>,
+    names: Option<&'a ThreadNames>,
+    kind: GcRootKind,
+    objects: &[u32],
+) -> Vec<ThreadRoot<'a>> {
+    if !thread_scoped(kind) || objects.is_empty() {
+        return Vec::new();
+    }
+    let frames = stacks.map(SerialFrames::new);
+    let roots = view.roots;
+    let wanted: std::collections::HashSet<u32> = objects.iter().copied().collect();
+    // Every record of the kind on one of `objects`.
+    let mut found: Vec<Held> = Vec::new();
+    for r in &roots.thread_locals {
+        if r.kind == kind && wanted.contains(&r.object) {
+            found.push((r.object, Some(r.thread), Some(r.thread_serial), r.frame));
+        }
+    }
+    for r in &roots.entries {
+        if r.kind == kind && wanted.contains(&r.object) {
+            let thread = (kind == GcRootKind::ThreadObject).then_some(r.object);
+            found.push((r.object, thread, r.thread_serial, r.frame));
+        }
+    }
+    let position: HashMap<u32, usize> = objects.iter().enumerate().map(|(i, &o)| (o, i)).collect();
+    // Stable: records of one object stay in file order (thread locals first).
+    found.sort_by_key(|f| position.get(&f.0).copied().unwrap_or(usize::MAX));
+    found.dedup();
+    found
+        .into_iter()
+        .map(|(object, thread, serial, frame_depth)| ThreadRoot {
+            object,
+            thread,
+            thread_name: thread.and_then(|t| names.and_then(|n| n.get(t))),
+            frame_depth,
+            frame: match (&frames, serial, frame_depth) {
+                (Some(f), Some(s), Some(d)) => f.frame(s, d),
+                _ => None,
+            },
+        })
+        .collect()
+}
+
+/// The kind named `kind` ([`GcRootKind::name`]).
+pub fn root_kind(kind: &str) -> Result<GcRootKind, QueryError> {
+    GcRootKind::ALL
         .into_iter()
         .find(|k| k.name() == kind)
         .ok_or_else(|| QueryError::BadPattern {
@@ -149,7 +235,12 @@ pub fn root_objects(view: &IndexView<'_>, kind: &str) -> Result<ObjectSet, Query
                 "not a GC root kind; one of {}",
                 GcRootKind::ALL.map(GcRootKind::name).join(", ")
             ),
-        })?;
+        })
+}
+
+/// The distinct objects roots of `kind` hold (by its name, as [`GcRootKind::name`]).
+pub fn root_objects(view: &IndexView<'_>, kind: &str) -> Result<ObjectSet, QueryError> {
+    let kind = root_kind(kind)?;
     let objects = by_kind(view).remove(&kind).map_or_default(|e| e.1);
     ObjectSet::from_ids(view.objects, objects)
 }
@@ -160,7 +251,7 @@ mod tests {
 
     use verne_hprof::GcRootKind;
 
-    use super::{gc_roots, root_objects};
+    use super::{gc_roots, root_objects, thread_roots};
     use crate::testheap::{C_OBJECT, TestHeap};
 
     #[test]
@@ -197,6 +288,22 @@ mod tests {
             [ib]
         );
         assert!(root_objects(&v, "nope").is_err());
+        assert!(!jni.thread_scoped && frame.thread_scoped);
+        let held = thread_roots(&v, None, None, GcRootKind::JavaFrame, &[ib, ia]);
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0].object, ib);
+        let t = held[0].thread.unwrap();
+        assert!(
+            r.kinds
+                .iter()
+                .any(|k| k.kind == "thread_object" && k.thread_scoped)
+        );
+        let own = thread_roots(&v, None, None, GcRootKind::ThreadObject, &[t]);
+        assert_eq!(own[0].thread, Some(t));
+        assert_eq!(
+            thread_roots(&v, None, None, GcRootKind::JniGlobal, &[ia]),
+            []
+        );
         let g = gc_roots(&built.graph_view());
         assert!(g.kinds.iter().all(|k| k.retained_bytes.is_none()));
         assert_eq!(g.objects, r.objects);

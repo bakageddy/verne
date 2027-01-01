@@ -169,6 +169,22 @@ impl<'v, 'a> Ctx<'v, 'a> {
     }
 }
 
+/// The frames of threads by their serial and the frame's depth, over the stack metadata alone
+/// (no dominators needed).
+pub(crate) struct SerialFrames<'a>(StackIndex<'a>);
+
+impl<'a> SerialFrames<'a> {
+    pub(crate) fn new(stacks: Stacks<'a>) -> Self {
+        Self(StackIndex::new(stacks))
+    }
+
+    /// Frame `depth` (0 = innermost) of the trace of the thread with serial `thread_serial`.
+    pub(crate) fn frame(&self, thread_serial: u32, depth: u32) -> Option<Frame<'a>> {
+        let id = *self.0.trace(thread_serial)?.get(depth as usize)?;
+        self.0.frame(id, depth)
+    }
+}
+
 /// Stack metadata with lookups by id.
 struct StackIndex<'a> {
     stacks: Stacks<'a>,

@@ -974,6 +974,27 @@ fn roots_by_kind_and_of_one_kind() {
     let objs = e.checked(&["roots", d, "--kind", "java_frame"]);
     assert_eq!(objs["total"], frame["objects"]);
     assert_eq!(objs["objects"][0]["address"], LOCAL);
+    // The local's thread and frame.
+    assert_eq!(frame["thread_scoped"], true);
+    assert_eq!(objs["thread_scoped"], true);
+    let held = &objs["thread_roots"][0];
+    assert_eq!(held["object"], objs["objects"][0]["id"]);
+    assert_eq!(held["thread_name"], "worker");
+    assert_eq!(held["frame_depth"], 0);
+    assert_eq!(held["frame"]["method"], "run");
+    let threads = e.checked(&["roots", d, "--kind", "thread_object"]);
+    assert_eq!(
+        threads["thread_roots"][0]["thread"],
+        threads["objects"][0]["id"]
+    );
+    let sticky = e.checked(&["roots", d, "--kind", "sticky_class"]);
+    assert_eq!(sticky["thread_scoped"], false);
+    assert_eq!(sticky["thread_roots"], serde_json::json!([]));
+    assert!(
+        kinds
+            .iter()
+            .any(|k| k["kind"] == "sticky_class" && k["thread_scoped"] == false)
+    );
     assert_eq!(e.code(&["roots", d, "--kind", "nope"]), Some(2));
     for cmd in ["roots", "loaders", "duplicate-classes"] {
         assert_eq!(e.code(&[cmd, d, "--no-mmap"]), Some(0), "{cmd}");

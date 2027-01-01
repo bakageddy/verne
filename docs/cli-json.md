@@ -1184,6 +1184,7 @@ roots (Java frames, JNI locals, native stacks, thread blocks) count under their 
 | Field | Type | Meaning |
 |---|---|---|
 | `kind` | string | The root kind (`sticky_class`, `jni_global`, `java_frame`, `thread_object`, ...). |
+| `thread_scoped` | boolean | Whether its roots belong to a thread: `java_frame`, `jni_local`, `native_stack`, `thread_block` (a thread's frames and locals) and `thread_object` (the thread itself). `verne roots --kind` names each one's thread and frame. |
 | `records` | integer | Root records of this kind. |
 | `objects` | integer | Distinct objects they hold. |
 | `shallow_bytes` | integer | Their shallow sizes. |
@@ -1214,6 +1215,18 @@ roots (Java frames, JNI locals, native stacks, thread blocks) count under their 
 | `offset` | integer | `--offset`. |
 | `objects` | array of Brief | Largest retained size first with the full stage, ascending id otherwise. |
 | `more` | boolean | Whether rows follow the ones shown (`--limit`, `--offset`). |
+| `thread_scoped` | boolean | As in `RootKind`. |
+| `thread_roots` | array of ThreadRoot | For a thread-scoped kind, the root records holding the objects of the page, in the order of `objects`, then of the dump; empty for other kinds. |
+
+### `ThreadRoot`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `object` | integer | The object held (one of `objects`). |
+| `thread` | integer or null | The thread object (for `thread_object`, the object itself); `null` when the record names a thread that is not in the dump. |
+| `thread_name` | string or null | The thread's name. |
+| `frame_depth` | integer or null | The frame number in the thread's stack (0 = innermost), for the records that have one (`java_frame`, `jni_local`). |
+| `frame` | Frame or null | That frame, when the dump has the thread's stack trace. |
 
 ### `Loaders`
 
