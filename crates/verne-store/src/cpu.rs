@@ -68,11 +68,14 @@ mod os {
         let mut cores = BTreeSet::new();
         for cpu in cpus {
             let dir = format!("/sys/devices/system/cpu/cpu{cpu}/topology");
-            let siblings = std::fs::read_to_string(format!("{dir}/core_cpus_list"))
+            let mut siblings = std::fs::read_to_string(format!("{dir}/core_cpus_list"))
                 .or_else(|_| std::fs::read_to_string(format!("{dir}/thread_siblings_list")))
                 .ok()?;
-            // The sibling list names the core: every hardware thread of a core has the same one.
-            cores.insert(super::parse_cpu_list(&siblings)?);
+            // The sibling list names the core: the kernel prints the same list for every
+            // hardware thread of a core. The string read is kept (moved) as the key.
+            super::parse_cpu_list(&siblings)?;
+            siblings.truncate(siblings.trim_end().len());
+            cores.insert(siblings);
         }
         (!cores.is_empty()).then_some(cores.len())
     }
@@ -146,14 +149,23 @@ mod os {
         if ok == 0 {
             return None;
         }
-        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_ne_bytes()).collect();
-        let bytes = bytes.get(..usize::try_from(got).ok()?)?;
+        let got = usize::try_from(got).ok()?;
         // Each record starts with `Relationship: u32` and `Size: u32` (its length in bytes).
+        // Read in place from the u64 words (records are 4-byte aligned, Windows is
+        // little-endian), so the buffer is not copied into bytes.
+        let u32_at = |off: usize| -> Option<u32> {
+            let w = *words.get(off / 8)?;
+            match off % 8 {
+                0 => u32::try_from(w & 0xffff_ffff).ok(),
+                4 => u32::try_from(w >> 32).ok(),
+                _ => None,
+            }
+        };
         let mut cores = 0usize;
         let mut off = 0usize;
-        while let Some(head) = bytes.get(off..off + 8) {
-            let relationship = u32::from_ne_bytes(head.get(..4)?.try_into().ok()?);
-            let size = u32::from_ne_bytes(head.get(4..8)?.try_into().ok()?);
+        while off + 8 <= got {
+            let relationship = u32_at(off)?;
+            let size = u32_at(off + 4)?;
             if size < 8 {
                 return None;
             }
