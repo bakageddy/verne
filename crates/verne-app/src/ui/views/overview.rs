@@ -12,7 +12,7 @@ use gpui_kit::{
     InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
 };
-use verne_engine::DomChildren;
+use verne_engine::{DomChildren, JvmInfo};
 
 use crate::adapter::Heap;
 use crate::format::{bytes, group_digits, seconds};
@@ -103,7 +103,10 @@ fn biggest(heap: &Heap) -> Biggest {
 pub(crate) struct OverviewView {
     state: Entity<DumpState>,
     biggest: Option<Biggest>,
+    /// What the heap tells of the JVM (read once, in the background).
+    pub jvm: Option<JvmInfo>,
     show_times: bool,
+    show_args: bool,
     _subs: Vec<Subscription>,
 }
 
@@ -120,14 +123,34 @@ pub(crate) fn open(
             _subs: vec![cx.observe(&state, |_, _, cx| cx.notify())],
             state,
             biggest: None,
+            jvm: None,
             show_times: false,
+            show_args: false,
         };
+        OverviewView::load_jvm(heap.clone(), cx);
         OverviewView::load(heap, cx);
         v
     }))
 }
 
 impl OverviewView {
+    /// The JVM's version and arguments: a read of the system properties (a few hundred
+    /// entries) and of the management classes' argument list.
+    fn load_jvm(heap: Arc<Heap>, cx: &mut Context<Self>) {
+        let work = platform::background(cx, move || {
+            heap.with(|q| verne_engine::jvm_info(&q.objects).unwrap_or_default())
+                .unwrap_or_default()
+        });
+        cx.spawn(async move |this, cx| {
+            let j = work.await;
+            let _ = this.update(cx, |this: &mut Self, cx| {
+                this.jvm = Some(j);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn load(heap: Arc<Heap>, cx: &mut Context<Self>) {
         if !heap.has_full() {
             return;
@@ -447,6 +470,89 @@ impl Render for OverviewView {
                 ),
                 cx,
             ));
+        let unknown = || "not in the dump".to_owned();
+        let jvm = self.jvm.clone();
+        let args_open = self.show_args;
+        let jvm_section = v_flex()
+            .gap(px(sp::XS))
+            .child(heading("JVM", p).mb(px(sp::XS)))
+            .when_some(jvm.clone(), |d, j| {
+                let vm = match (&j.vm_name, &j.vm_version) {
+                    (Some(n), Some(v)) => format!("{n} {v}"),
+                    (Some(n), None) => n.clone(),
+                    (None, Some(v)) => v.clone(),
+                    (None, None) => unknown(),
+                };
+                d.child(fact(
+                    "j-version",
+                    "Java version",
+                    j.java_version.clone().unwrap_or_else(unknown),
+                    cx,
+                ))
+                .child(fact("j-vm", "VM", vm, cx))
+                .child(fact(
+                    "j-vendor",
+                    "Vendor",
+                    j.vendor.clone().unwrap_or_else(unknown),
+                    cx,
+                ))
+            })
+            .when(jvm.is_none(), |d| {
+                d.child(
+                    div()
+                        .text_size(px(TEXT_SM))
+                        .text_color(p.text_faint)
+                        .child("Reading the system properties\u{2026}"),
+                )
+            })
+            .when_some(jvm.map(|j| j.arguments), |d, args| match args {
+                None => d.child(fact(
+                    "j-args",
+                    "JVM arguments",
+                    "not in the dump (nothing asked for them before it was written)".into(),
+                    cx,
+                )),
+                Some(args) => d
+                    .child(
+                        h_flex()
+                            .id("jvm-args")
+                            .h(px(22.))
+                            .gap(px(sp::S))
+                            .cursor_pointer()
+                            .text_size(px(TEXT_MD))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.show_args = !this.show_args;
+                                cx.notify();
+                            }))
+                            .child(
+                                Icon::new(if args_open {
+                                    IconName::ChevronDown
+                                } else {
+                                    IconName::ChevronRight
+                                })
+                                .size(px(14.))
+                                .text_color(p.text_faint),
+                            )
+                            .child(
+                                div()
+                                    .text_color(p.text_muted)
+                                    .child(format!("{} JVM arguments", args.len())),
+                            ),
+                    )
+                    .when(args_open, |d| {
+                        d.children(args.into_iter().enumerate().map(|(i, a)| {
+                            div()
+                                .id(("jvm-arg", i))
+                                .pl(px(sp::XL + sp::S))
+                                .text_size(px(TEXT_SM))
+                                .font_family(mono.clone())
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .child(a)
+                        }))
+                    }),
+            });
         let times: Vec<(String, f64)> = heap
             .run
             .graph_times
@@ -529,6 +635,7 @@ impl Render for OverviewView {
                 )
                 .child(figures)
                 .child(lists)
+                .child(jvm_section)
                 .child(details)
                 .child(timings),
         )
