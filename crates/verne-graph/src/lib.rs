@@ -22,8 +22,7 @@
 //! # Pipeline
 //!
 //! [`dfs`] → [`predecessors`] → [`dominators`] → [`retained_sizes`] → [`renumber`] →
-//! [`outbound_final`] and [`inbound_final`]. [`pipeline::run`] chains them with owned memory
-//! ([`pipeline::columns`] and [`pipeline::Renumbered::finish`] are its two halves);
+//! [`outbound_final`] and [`inbound_final`]. [`pipeline::run`] chains them with owned memory;
 //! each kernel can also be called on caller-owned slices. [`dominance::dominance`] is the
 //! variant that keeps node ids: per-node dominator columns, the dominator-tree order as a
 //! side permutation, and the inbound graph from reached sources ([`transpose_from`]).
