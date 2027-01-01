@@ -1,7 +1,7 @@
 # Every project task lives here. No shell scripts.
 
 # Crates that must build for the browser (no threads, no mmap, 32-bit usize).
-wasm_crates := "-p verne-hprof -p verne-store -p verne-graph"
+wasm_crates := "-p verne-hprof -p verne-store -p verne-graph -p verne-index"
 
 # List the available recipes.
 default:

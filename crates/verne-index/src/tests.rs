@@ -1,0 +1,1444 @@
+//! Tests over builder-made dumps: scan, pass 1, address index, class table, roots, pass 2.
+
+use verne_hprof::testkit::{ClassDumpSpec, HprofBuilder};
+use verne_hprof::{
+    BasicType, GcRoot, GcRootKind, IdSize, LoadClass, StackFrame, StartThread, Value, tag,
+};
+use verne_store::MemorySource;
+
+use crate::address::{FragmentBuilder, FragmentMerger};
+use crate::*;
+
+// ---------------------------------------------------------------------------------------------
+// Scan and pass 1.
+
+const FIELDS: &[(u64, BasicType)] = &[(0x201, BasicType::Object), (0x202, BasicType::Int)];
+
+/// Strings big enough to cross the scan's 8 MiB read chunks, segments between metadata records.
+fn metadata_dump(id_size: IdSize) -> Vec<u8> {
+    let mut b = HprofBuilder::new(id_size);
+    let filler = "x".repeat(1000);
+    for i in 0..10_000u64 {
+        b.utf8(0x1_0000 + i, &filler);
+    }
+    b.utf8(0x10, "Foo").utf8(0x11, "main");
+    b.load_class(&LoadClass {
+        class_serial: 1,
+        class_id: 0x1000,
+        stack_trace_serial: 1,
+        name_id: 0x10,
+    });
+    b.stack_frame(&StackFrame {
+        frame_id: 0x20,
+        method_name_id: 0x11,
+        method_signature_id: 0x11,
+        source_file_id: 0,
+        class_serial: 1,
+        line: 7,
+    });
+    b.stack_trace(1, 1, &[0x20]);
+    b.start_thread(&StartThread {
+        thread_serial: 1,
+        thread_id: 0x5000,
+        stack_trace_serial: 1,
+        name_id: 0x11,
+        group_name_id: 0,
+        parent_group_name_id: 0,
+    });
+    b.begin_segment()
+        .class_dump(&ClassDumpSpec {
+            class_id: 0x1000,
+            instance_size: 12,
+            instance_fields: FIELDS,
+            static_fields: &[(0x201, Value::Int(1))],
+            ..ClassDumpSpec::default()
+        })
+        .simple_root(GcRootKind::StickyClass, 0x1000);
+    b.begin_segment();
+    for k in 0..100u64 {
+        b.instance(
+            0x10_0000 + k * 16,
+            1,
+            0x1000,
+            &[Value::Object(0), Value::Int(3)],
+        );
+    }
+    b.object_array(0x20_0000, 1, 0x1001, &[0x10_0000, 0]);
+    // Metadata between segments exercises the probe-read path.
+    b.utf8(0x12, "late");
+    b.begin_segment()
+        .primitive_array(
+            0x30_0000,
+            0,
+            BasicType::Char,
+            &[Value::Char(1), Value::Char(2)],
+        )
+        .primitive_array(0x30_0040, 0, BasicType::Long, &[Value::Long(1)])
+        .primitive_array(0x18_0000, 0, BasicType::Byte, &[Value::Byte(1)]);
+    b.end_segment().end_thread(1).heap_dump_end();
+    b.finish()
+}
+
+fn units_of(src: &MemorySource, s: &Scan) -> Vec<Unit> {
+    plan_units(src, s.header.id_size, &s.segments, &UnitOptions::default()).unwrap()
+}
+
+#[test]
+fn scan_collects_metadata_and_segments() {
+    for id in [IdSize::U4, IdSize::U8] {
+        let data = metadata_dump(id);
+        let src = MemorySource::new(data.clone());
+        let s = scan(&src).unwrap();
+        assert_eq!(s.header.id_size, id);
+        assert_eq!(s.file_len, u64::try_from(data.len()).unwrap());
+        assert_eq!(s.strings.len(), 10_003);
+        assert_eq!(s.strings.get(0x10), Some(&b"Foo"[..]));
+        assert_eq!(s.strings.get_str(0x12).as_deref(), Some("late"));
+        assert_eq!(s.strings.get(0x1_0000 + 9_999).map(<[u8]>::len), Some(1000));
+        assert_eq!(s.strings.get(0x9), None);
+        assert_eq!(s.classes.len(), 1);
+        assert_eq!(s.frames.len(), 1);
+        assert_eq!(s.traces.get(1).unwrap().frame_ids, [0x20]);
+        assert_eq!(s.threads.len(), 1);
+        assert_eq!(s.ended_threads.len(), 1);
+        assert_eq!(s.segments.len(), 3);
+        assert!(s.heap_dump_end_seen);
+        assert_eq!(s.truncated_at, None);
+        assert_eq!(s.tags.count(tag::UTF8), 10_003);
+        assert_eq!(s.tags.count(tag::HEAP_DUMP_SEGMENT), 3);
+        assert!(s.read_calls >= 2);
+        for seg in &s.segments {
+            let at = usize::try_from(seg.record_offset).unwrap();
+            assert_eq!(data[at], tag::HEAP_DUMP_SEGMENT);
+        }
+    }
+}
+
+#[test]
+fn scan_reports_truncation_and_bad_records() {
+    let data = metadata_dump(IdSize::U8);
+    // END_THREAD (13 bytes) and HEAP_DUMP_END (9) follow the last segment; cut into it.
+    let cut = data.len() - 30;
+    let s = scan(&MemorySource::new(data[..cut].to_vec())).unwrap();
+    assert!(s.truncated_at.is_some());
+    assert_eq!(s.segments.len(), 2);
+
+    // A LOAD_CLASS with a short body is a parse error with an absolute offset.
+    let mut b = HprofBuilder::new(IdSize::U8);
+    b.utf8(1, "a").record(tag::LOAD_CLASS, &[0; 5]);
+    let bad = b.finish();
+    let err = scan(&MemorySource::new(bad.clone())).unwrap_err();
+    let IndexError::Hprof(e) = err else {
+        panic!("{err}")
+    };
+    assert!(e.offset > 31 && e.offset < u64::try_from(bad.len()).unwrap());
+
+    assert!(scan(&MemorySource::new(b"not a dump".to_vec())).is_err());
+    assert!(scan(&MemorySource::new(Vec::new())).is_err());
+}
+
+#[test]
+fn pass1_counts_layout_and_addresses() {
+    for id in [IdSize::U4, IdSize::U8] {
+        let src = MemorySource::new(metadata_dump(id));
+        let s = scan(&src).unwrap();
+        let p = pass1(&src, id, units_of(&src, &s), &Pass1Options::default()).unwrap();
+        let c = &p.counts;
+        assert_eq!(
+            (
+                c.instances,
+                c.object_arrays,
+                c.primitive_arrays,
+                c.class_dumps
+            ),
+            (100, 1, 3, 1)
+        );
+        assert_eq!(c.objects(), 105);
+        assert_eq!(c.non_class_objects(), 104);
+        assert_eq!(c.gc_roots_of(GcRootKind::StickyClass), 1);
+        assert_eq!(c.gc_roots_total(), 1);
+        assert_eq!(c.instance_field_bytes, 100 * (id.bytes() + 4));
+        assert_eq!(c.object_array_elements, 2);
+        assert_eq!(c.primitive_elements_of(BasicType::Char), 2);
+        assert_eq!(c.primitive_elements_of(BasicType::Long), 1);
+        assert_eq!(c.primitive_elements_of(BasicType::Byte), 1);
+        assert_eq!(c.sub_records, 106);
+        assert_eq!(p.class_dumps.len(), 1);
+        let cd = &p.class_dumps[0];
+        assert_eq!((cd.class_id, cd.instance_size), (0x1000, 12));
+        assert_eq!(cd.fields.len(), 2);
+        assert_eq!(cd.statics.len(), 1);
+        assert_eq!(p.unit_objects, [0, 101, 3]);
+        assert_eq!(p.instance_classes, [0x1000]);
+        assert_eq!(p.array_classes, [0x1001]);
+
+        let l = &p.layout;
+        assert_eq!(
+            (l.min_address, l.max_address),
+            (Some(0x1000), Some(0x30_0040))
+        );
+        assert_eq!(l.address_gcd, 16);
+        assert_eq!(l.object_alignment, 16);
+        // The third segment's last array lies below the second one's addresses.
+        assert!(!l.non_class_ascending);
+        assert!(!l.compressed_refs);
+        assert_eq!(u64::from(l.ref_size), id.bytes());
+        assert_eq!(p.bitmap.len(), 104);
+        // Chunks 0x1 (instances, byte[]), 0x2 (array), 0x3 (char[], long[]).
+        assert_eq!(p.bitmap.chunks(), 3);
+        assert!(p.bitmap.contains(0x18_0000));
+        assert!(!p.bitmap.contains(0x1000), "classes are not in the bitmap");
+    }
+}
+
+#[test]
+fn pass1_is_deterministic_across_thread_counts() {
+    let src = MemorySource::new(metadata_dump(IdSize::U8));
+    let s = scan(&src).unwrap();
+    let run = |threads| {
+        pass1(
+            &src,
+            IdSize::U8,
+            units_of(&src, &s),
+            &Pass1Options {
+                threads,
+                ..Pass1Options::default()
+            },
+        )
+        .unwrap()
+    };
+    let one = run(1);
+    for threads in [2, 4] {
+        let many = run(threads);
+        assert_eq!(one.counts, many.counts);
+        assert_eq!(one.class_dumps, many.class_dumps);
+        assert_eq!(one.unit_objects, many.unit_objects);
+        assert_eq!(one.layout, many.layout);
+        assert!(one.bitmap.iter().eq(many.bitmap.iter()));
+    }
+}
+
+#[test]
+fn pass1_reports_bad_bodies_with_absolute_offsets() {
+    let data = metadata_dump(IdSize::U8);
+    let src = MemorySource::new(data.clone());
+    let s = scan(&src).unwrap();
+    // Corrupt the first sub-record tag of the second segment.
+    let mut bad = data;
+    let at = usize::try_from(s.segments[1].body_offset).unwrap();
+    bad[at] = 0x42;
+    let src = MemorySource::new(bad);
+    let err = pass1(
+        &src,
+        IdSize::U8,
+        units_of(&src, &s),
+        &Pass1Options::default(),
+    )
+    .unwrap_err();
+    let IndexError::Hprof(e) = err else {
+        panic!("{err}")
+    };
+    assert_eq!(e.offset, s.segments[1].body_offset);
+}
+
+#[test]
+fn pass1_rejects_duplicate_addresses() {
+    for second_segment in [false, true] {
+        let mut b = HprofBuilder::new(IdSize::U8);
+        b.begin_segment();
+        b.primitive_array(0x10_0000, 0, BasicType::Int, &[]);
+        b.primitive_array(0x10_0010, 0, BasicType::Int, &[]);
+        if second_segment {
+            b.begin_segment();
+        }
+        b.primitive_array(0x10_0000, 0, BasicType::Int, &[]);
+        let src = MemorySource::new(b.finish());
+        let s = scan(&src).unwrap();
+        let err = pass1(
+            &src,
+            IdSize::U8,
+            units_of(&src, &s),
+            &Pass1Options::default(),
+        );
+        assert!(
+            matches!(err, Err(IndexError::DuplicateAddresses { count: 1 })),
+            "{err:?}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Address bitmap and index.
+
+fn bitmap_of(addrs: &[u64], split: usize) -> AddressBitmap {
+    let mut merger = FragmentMerger::default();
+    for part in addrs.chunks(split.max(1)) {
+        let mut f = FragmentBuilder::new(3);
+        for &a in part {
+            f.insert(a);
+        }
+        assert_eq!(f.duplicates, 0);
+        merger.add(f.take());
+    }
+    assert_eq!(merger.duplicates, 0);
+    AddressBitmap::build(merger, 3).unwrap()
+}
+
+/// Deterministic pseudo-random numbers (xorshift).
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+}
+
+fn check_bitmap(sorted: &[u64], bm: &AddressBitmap) {
+    assert_eq!(bm.len() as usize, sorted.len());
+    assert!(bm.iter().eq(sorted.iter().copied()));
+    for (i, &a) in sorted.iter().enumerate() {
+        let r = u32::try_from(i).unwrap();
+        assert_eq!(bm.rank(a), Some(r), "rank of {a:#x}");
+        assert_eq!(bm.select(r), Some(a));
+        assert!(bm.contains(a));
+        // Neighbours that are not in the set.
+        for probe in [a + 8, a.wrapping_sub(8), a + 4, a + 1] {
+            if sorted.binary_search(&probe).is_err() {
+                assert_eq!(bm.rank(probe), None, "{probe:#x}");
+            }
+        }
+    }
+    assert_eq!(bm.select(bm.len()), None);
+    assert_eq!(bm.rank(0), None);
+    assert_eq!(bm.rank(u64::MAX - 7), None);
+}
+
+#[test]
+fn address_bitmap_rank_select_dense_and_sparse() {
+    let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+    // Dense: most granules of a few chunks, crossing every word and block boundary.
+    let mut dense: Vec<u64> = (0..(3u64 << 17))
+        .filter(|_| !rng.next().is_multiple_of(4))
+        .map(|g| 0x7_0000_0000 + g * 8)
+        .collect();
+    dense.sort_unstable();
+    check_bitmap(&dense, &bitmap_of(&dense, 10_000));
+    // Fragments of one chunk from several units, in any order, are merged.
+    let mut rev: Vec<u64> = dense.clone();
+    rev.reverse();
+    check_bitmap(&dense, &bitmap_of(&rev, 777));
+
+    // Sparse: chunks terabytes apart (the sorted-keys directory), a few addresses each.
+    let mut sparse = Vec::new();
+    for base in [
+        0x1000_0000u64,
+        0x10_0000_0000,
+        0x7f00_0000_0000,
+        0x7fff_fff0_0000,
+    ] {
+        for _ in 0..50 {
+            sparse.push(base + (rng.next() % (1 << 17)) * 8);
+        }
+    }
+    sparse.sort_unstable();
+    sparse.dedup();
+    check_bitmap(&sparse, &bitmap_of(&sparse, 33));
+
+    // A full chunk: every granule set.
+    let full: Vec<u64> = (0..(1u64 << 17)).map(|g| 0x30_0000 + g * 8).collect();
+    check_bitmap(&full, &bitmap_of(&full, 1 << 20));
+
+    let empty = bitmap_of(&[], 1);
+    assert!(empty.is_empty());
+    assert_eq!(empty.rank(0x1000), None);
+    assert_eq!(empty.select(0), None);
+}
+
+#[test]
+fn address_bitmap_reports_duplicates() {
+    let mut f = FragmentBuilder::new(3);
+    f.insert(0x1000);
+    f.insert(0x1000);
+    assert_eq!(f.duplicates, 1);
+    let mut m = FragmentMerger::default();
+    m.add(f.take());
+    let mut g = FragmentBuilder::new(3);
+    g.insert(0x1000);
+    g.insert(0x2000);
+    m.add(g.take());
+    assert_eq!(m.duplicates, 1);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Graph fixtures.
+
+const S_OBJECT: u64 = 1;
+const S_CLASS: u64 = 2;
+const S_LOADER: u64 = 3;
+const S_FOO: u64 = 4;
+const S_THREAD: u64 = 5;
+const S_OBJ_ARR: u64 = 6;
+const S_INT_ARR: u64 = 7;
+const S_FIELD: u64 = 8;
+
+const C_OBJECT: u64 = 0x1000;
+const C_CLASS: u64 = 0x1100;
+const C_LOADER: u64 = 0x1200;
+const C_FOO: u64 = 0x1300;
+const C_THREAD: u64 = 0x1400;
+const C_OBJ_ARR: u64 = 0x1500;
+const C_INT_ARR: u64 = 0x1600;
+
+const LOADER: u64 = 0x9000;
+const FOO0: u64 = 0x2_0000;
+const FOO1: u64 = 0x2_0040;
+const FOO2: u64 = 0x2_0080;
+const THREAD: u64 = 0x2_00d0;
+const OBJ_ARR: u64 = 0x2_0100;
+const INT_ARR: u64 = 0x2_0180;
+
+const UNRESOLVED_A: u64 = 0x7777_0000;
+const UNRESOLVED_B: u64 = 0x8888_0000;
+
+fn names(b: &mut HprofBuilder) {
+    for (s, c, n) in [
+        (S_OBJECT, C_OBJECT, "java/lang/Object"),
+        (S_CLASS, C_CLASS, "java/lang/Class"),
+        (S_LOADER, C_LOADER, "java/lang/ClassLoader"),
+        (S_FOO, C_FOO, "Foo"),
+        (S_THREAD, C_THREAD, "java/lang/Thread"),
+        (S_OBJ_ARR, C_OBJ_ARR, "[Ljava/lang/Object;"),
+        (S_INT_ARR, C_INT_ARR, "[I"),
+    ] {
+        b.utf8(s, n);
+        b.load_class(&LoadClass {
+            class_serial: u32::try_from(s).unwrap(),
+            class_id: c,
+            stack_trace_serial: 0,
+            name_id: s,
+        });
+    }
+    b.utf8(S_FIELD, "f");
+}
+
+fn plain_class(b: &mut HprofBuilder, id: u64, sup: u64) {
+    b.class_dump(&ClassDumpSpec {
+        class_id: id,
+        super_class_id: sup,
+        ..ClassDumpSpec::default()
+    });
+}
+
+fn thread_root(kind: GcRootKind, object_id: u64, serial: u32, frame: u32) -> GcRoot {
+    GcRoot {
+        kind,
+        object_id,
+        thread_serial: Some(serial),
+        frame: Some(frame),
+        jni_global_ref_id: Some(0),
+        stack_trace_serial: Some(0),
+    }
+}
+
+const FOO_FIELDS: &[(u64, BasicType)] = &[
+    (S_FIELD, BasicType::Object),
+    (S_FIELD, BasicType::Int),
+    (S_FIELD, BasicType::Object),
+];
+
+/// Classes in segment 1, objects in segment 2, roots in segment 3.
+fn graph_dump(id: IdSize) -> Vec<u8> {
+    let mut b = HprofBuilder::new(id);
+    names(&mut b);
+    let statics = [
+        (S_FIELD, Value::Object(FOO1)),
+        (S_FIELD, Value::Object(UNRESOLVED_A)),
+        (S_FIELD, Value::Int(5)),
+        (S_FIELD, Value::Object(0)),
+    ];
+    b.begin_segment();
+    plain_class(&mut b, C_OBJECT, 0);
+    plain_class(&mut b, C_CLASS, C_OBJECT);
+    plain_class(&mut b, C_LOADER, C_OBJECT);
+    b.class_dump(&ClassDumpSpec {
+        class_id: C_FOO,
+        super_class_id: C_OBJECT,
+        class_loader_id: LOADER,
+        instance_size: 20,
+        static_fields: &statics,
+        instance_fields: FOO_FIELDS,
+        ..ClassDumpSpec::default()
+    });
+    b.class_dump(&ClassDumpSpec {
+        class_id: C_THREAD,
+        super_class_id: C_OBJECT,
+        // Not an object: the class points at the synthetic system loader.
+        class_loader_id: 0xdead_0000,
+        instance_fields: &[(S_FIELD, BasicType::Object)],
+        ..ClassDumpSpec::default()
+    });
+    plain_class(&mut b, C_OBJ_ARR, C_OBJECT);
+    plain_class(&mut b, C_INT_ARR, C_OBJECT);
+
+    b.begin_segment();
+    b.instance(LOADER, 0, C_LOADER, &[]);
+    b.instance(
+        FOO0,
+        0,
+        C_FOO,
+        &[Value::Object(FOO1), Value::Int(7), Value::Object(0)],
+    );
+    b.instance(
+        FOO1,
+        0,
+        C_FOO,
+        &[Value::Object(FOO0), Value::Int(1), Value::Object(FOO0)],
+    );
+    b.instance(
+        FOO2,
+        0,
+        C_FOO,
+        &[
+            Value::Object(UNRESOLVED_A),
+            Value::Int(0),
+            Value::Object(C_FOO),
+        ],
+    );
+    b.instance(THREAD, 0, C_THREAD, &[Value::Object(FOO0)]);
+    b.object_array(OBJ_ARR, 0, C_OBJ_ARR, &[FOO0, 0, C_OBJECT, UNRESOLVED_B]);
+    b.primitive_array(
+        INT_ARR,
+        0,
+        BasicType::Int,
+        &[Value::Int(1), Value::Int(2), Value::Int(3)],
+    );
+
+    b.begin_segment();
+    b.simple_root(GcRootKind::StickyClass, C_OBJECT);
+    // A frame root before its thread's THREAD_OBJECT: an ordinary root.
+    b.root(&thread_root(GcRootKind::JavaFrame, FOO1, 1, 0));
+    b.root(&thread_root(GcRootKind::ThreadObject, THREAD, 1, 0));
+    b.root(&thread_root(GcRootKind::JavaFrame, FOO2, 1, 0));
+    b.root(&thread_root(GcRootKind::JavaFrame, FOO2, 1, 1));
+    b.root(&thread_root(GcRootKind::JniLocal, INT_ARR, 1, 2));
+    // Thread serial 2's thread object is not in the dump: its locals are lost.
+    b.root(&thread_root(GcRootKind::ThreadObject, 0x6666_0000, 2, 0));
+    b.root(&thread_root(GcRootKind::JavaFrame, FOO1, 2, 0));
+    b.simple_root(GcRootKind::JniGlobal, FOO0);
+    b.simple_root(GcRootKind::JniGlobal, 0x5555_0000);
+    b.end_segment().heap_dump_end();
+    b.finish()
+}
+
+fn build(data: Vec<u8>, opts: &FrontOptions) -> FrontEnd {
+    let src = MemorySource::new(data);
+    let s = scan(&src).unwrap();
+    build_raw_graph(&src, &s, opts).unwrap()
+}
+
+fn opts(threads: usize) -> FrontOptions {
+    FrontOptions {
+        threads,
+        ..FrontOptions::default()
+    }
+}
+
+fn id_of(fe: &FrontEnd, addr: u64) -> u32 {
+    fe.index
+        .raw_id(addr)
+        .unwrap_or_else(|| panic!("no object at {addr:#x}"))
+}
+
+fn class_named(fe: &FrontEnd, name: &str) -> u32 {
+    let found: Vec<u32> = fe.classes.by_name(name).collect();
+    assert_eq!(found.len(), 1, "{name}: {found:?}");
+    found[0]
+}
+
+fn edges(fe: &FrontEnd, id: u32) -> Vec<u32> {
+    fe.graph.outbound_slow(id).to_vec()
+}
+
+fn assert_same_graph(a: &FrontEnd, b: &FrontEnd) {
+    assert_eq!(a.graph.degree(), b.graph.degree());
+    assert_eq!(a.graph.targets(), b.graph.targets());
+    assert_eq!(a.graph.shallow(), b.graph.shallow());
+    assert_eq!(a.graph.shallow_overflow, b.graph.shallow_overflow);
+    assert_eq!(a.roots.entries, b.roots.entries);
+    assert_eq!(a.roots.thread_locals, b.roots.thread_locals);
+    assert_eq!(a.counts, b.counts);
+    assert!(a.index.addresses().eq(b.index.addresses()));
+}
+
+#[test]
+fn raw_ids_classes_first_then_file_order() {
+    for id in [IdSize::U4, IdSize::U8] {
+        let fe = build(graph_dump(id), &opts(1));
+        // Seven dumped classes, no placeholders (int[] and Object[] are dumped).
+        assert_eq!(fe.classes.len(), 7);
+        assert_eq!(fe.classes.placeholders, 0);
+        assert_eq!(fe.index.class_count(), 7);
+        assert_eq!(fe.index.non_class_count(), 7);
+        // Plus the synthetic system class loader.
+        assert_eq!(fe.index.len(), 15);
+        assert_eq!(fe.graph.node_count(), 15);
+        let order = [
+            C_OBJECT, C_CLASS, C_LOADER, C_FOO, C_THREAD, C_OBJ_ARR, C_INT_ARR, LOADER, FOO0, FOO1,
+            FOO2, THREAD, OBJ_ARR, INT_ARR,
+        ];
+        for (i, &a) in order.iter().enumerate() {
+            let i = u32::try_from(i).unwrap();
+            assert_eq!(fe.index.raw_id(a), Some(i), "{a:#x}");
+            assert_eq!(fe.index.address(i), Some(a));
+        }
+        assert_eq!(fe.index.system_loader(), 14);
+        assert_eq!(fe.index.address(14), Some(0));
+        assert_eq!(fe.index.address(15), None);
+        assert_eq!(fe.index.raw_id(0), None, "null is not an object");
+        assert_eq!(fe.index.raw_id(UNRESOLVED_A), None);
+        assert_eq!(fe.index.raw_id(FOO0 + 8), None);
+        assert!(
+            fe.index
+                .addresses()
+                .eq(order.iter().copied().chain(std::iter::once(0)))
+        );
+        assert!(fe.index.is_address_ordered());
+        assert_eq!(fe.classes.get(3).unwrap().name, "Foo");
+        assert_eq!(class_named(&fe, "int[]"), 6);
+        assert_eq!(fe.classes.primitive_array_class(BasicType::Int), Some(6));
+    }
+}
+
+#[test]
+fn edges_follow_mat_rules() {
+    for id in [IdSize::U4, IdSize::U8] {
+        let fe = build(graph_dump(id), &opts(1));
+        let class = class_named(&fe, "java.lang.Class");
+        let object = class_named(&fe, "java.lang.Object");
+        let loader_class = class_named(&fe, "java.lang.ClassLoader");
+        let foo = class_named(&fe, "Foo");
+        let system = fe.index.system_loader();
+        let (loader, foo0, foo1, foo2, thread, arr, ints) = (
+            id_of(&fe, LOADER),
+            id_of(&fe, FOO0),
+            id_of(&fe, FOO1),
+            id_of(&fe, FOO2),
+            id_of(&fe, THREAD),
+            id_of(&fe, OBJ_ARR),
+            id_of(&fe, INT_ARR),
+        );
+        // Class objects: java.lang.Class, super (if any), loader, non-null resolvable statics.
+        assert_eq!(edges(&fe, object), [class, system]);
+        assert_eq!(edges(&fe, loader_class), [class, object, system]);
+        assert_eq!(edges(&fe, foo), [class, object, loader, foo1]);
+        // Thread's loader is not an object: the synthetic loader stands in.
+        assert_eq!(
+            edges(&fe, class_named(&fe, "java.lang.Thread")),
+            [class, object, system]
+        );
+        // Instances: class first, then reference fields in declaration order; nulls and
+        // unresolved references dropped, duplicates kept.
+        assert_eq!(edges(&fe, loader), [loader_class]);
+        assert_eq!(edges(&fe, foo0), [foo, foo1]);
+        assert_eq!(edges(&fe, foo1), [foo, foo0, foo0]);
+        assert_eq!(edges(&fe, foo2), [foo, foo]);
+        // A thread object: own edges, then its distinct thread-local objects.
+        assert_eq!(
+            edges(&fe, thread),
+            [class_named(&fe, "java.lang.Thread"), foo0, foo2, ints]
+        );
+        assert_eq!(fe.roots.locals_of(thread), [foo2, ints]);
+        // Object arrays: class, then non-null resolvable elements.
+        assert_eq!(
+            edges(&fe, arr),
+            [class_named(&fe, "java.lang.Object[]"), foo0, object]
+        );
+        // Primitive arrays: the class only, found by name.
+        assert_eq!(edges(&fe, ints), [class_named(&fe, "int[]")]);
+        // The synthetic system class loader is a java.lang.ClassLoader.
+        assert_eq!(edges(&fe, system), [loader_class]);
+
+        let st = &fe.graph.stats;
+        assert_eq!(st.null_fields, 1);
+        assert_eq!(st.null_elements, 1);
+        assert_eq!(st.unresolved_refs, 2);
+        assert_eq!(st.unresolved_statics, 1);
+        assert_eq!(st.unresolved_loaders, 1);
+        assert_eq!(st.thread_local_edges, 2);
+        assert_eq!(
+            fe.graph.edge_count(),
+            u64::from(fe.graph.degree().iter().sum::<u32>())
+        );
+        assert_eq!(
+            fe.graph.offsets().last().copied(),
+            Some(fe.graph.edge_count())
+        );
+    }
+}
+
+#[test]
+fn roots_follow_mat_rules() {
+    let fe = build(graph_dump(IdSize::U8), &opts(1));
+    let r = &fe.roots;
+    let kinds: Vec<(u32, GcRootKind, Option<u32>)> = r
+        .entries
+        .iter()
+        .map(|e| (e.object, e.kind, e.thread_serial))
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            (id_of(&fe, C_OBJECT), GcRootKind::StickyClass, None),
+            // Seen before the THREAD_OBJECT of serial 1: stays an ordinary root.
+            (id_of(&fe, FOO1), GcRootKind::JavaFrame, Some(1)),
+            (id_of(&fe, THREAD), GcRootKind::ThreadObject, Some(1)),
+            (id_of(&fe, FOO0), GcRootKind::JniGlobal, None),
+        ]
+    );
+    // The thread object of serial 2 is missing, so is the JNI global's object.
+    assert_eq!(r.missing_objects, 2);
+    assert_eq!(r.lost_thread_locals, 1);
+    assert_eq!(r.synthesized_sticky_classes, 0);
+    let locals: Vec<(u32, u32, GcRootKind, Option<u32>)> = r
+        .thread_locals
+        .iter()
+        .map(|t| (t.thread, t.object, t.kind, t.frame))
+        .collect();
+    let thread = id_of(&fe, THREAD);
+    assert_eq!(
+        locals,
+        [
+            (thread, id_of(&fe, FOO2), GcRootKind::JavaFrame, Some(0)),
+            (thread, id_of(&fe, FOO2), GcRootKind::JavaFrame, Some(1)),
+            (thread, id_of(&fe, INT_ARR), GcRootKind::JniLocal, Some(2)),
+        ]
+    );
+}
+
+#[test]
+fn sticky_class_roots_are_synthesized_when_absent() {
+    let mut b = HprofBuilder::new(IdSize::U8);
+    names(&mut b);
+    b.begin_segment();
+    plain_class(&mut b, C_OBJECT, 0);
+    plain_class(&mut b, C_CLASS, C_OBJECT);
+    plain_class(&mut b, C_LOADER, C_OBJECT);
+    b.class_dump(&ClassDumpSpec {
+        class_id: C_FOO,
+        super_class_id: C_OBJECT,
+        class_loader_id: LOADER,
+        ..ClassDumpSpec::default()
+    });
+    plain_class(&mut b, C_OBJ_ARR, C_OBJECT);
+    b.instance(LOADER, 0, C_LOADER, &[]);
+    let fe = build(b.finish(), &opts(1));
+    let rooted: Vec<u32> = fe.roots.entries.iter().map(|e| e.object).collect();
+    // Bootstrap-loaded, non-array classes only: not Foo (own loader), not Object[].
+    assert_eq!(rooted, [0, 1, 2]);
+    assert_eq!(fe.roots.synthesized_sticky_classes, 3);
+    assert!(
+        fe.roots
+            .entries
+            .iter()
+            .all(|e| e.kind == GcRootKind::StickyClass)
+    );
+}
+
+#[test]
+fn shallow_sizes_uncompressed() {
+    // 8-byte ids, no overlapping arrays: 8-byte references; addresses give alignment 16.
+    let fe = build(graph_dump(IdSize::U8), &opts(1));
+    let l = &fe.layout;
+    assert_eq!(
+        (
+            l.pointer_size,
+            l.ref_size,
+            l.compressed_refs,
+            l.object_alignment
+        ),
+        (8, 8, false, 16)
+    );
+    let sh = |a: u64| fe.graph.shallow_of(id_of(&fe, a)).unwrap();
+    // Object header 16; Foo: align(16 + 8 + 4 + 8, 8) = 40, aligned to 16.
+    assert_eq!(sh(LOADER), 16);
+    assert_eq!(sh(FOO0), 48);
+    // Thread: align(16 + 8, 8) = 24 -> 32.
+    assert_eq!(sh(THREAD), 32);
+    // Object[4]: 8 + 8 + 4 + 4 * 8 = 52 -> 64.
+    assert_eq!(sh(OBJ_ARR), 64);
+    // int[3]: align(8 + 8 + 4, 8) + 12 = 36 -> 48.
+    assert_eq!(sh(INT_ARR), 48);
+    // Class objects: their static fields (Foo: 8 + 8 + 4 + 8 = 28 -> 32), others 0.
+    assert_eq!(sh(C_FOO), 32);
+    assert_eq!(sh(C_OBJECT), 0);
+    // The synthetic loader: a ClassLoader instance.
+    assert_eq!(fe.graph.shallow_of(fe.index.system_loader()), Some(16));
+    assert_eq!(
+        fe.classes
+            .get(class_named(&fe, "Foo"))
+            .unwrap()
+            .instance_shallow,
+        48
+    );
+    // Array classes' instance size is the reference size.
+    assert_eq!(
+        fe.classes
+            .get(class_named(&fe, "int[]"))
+            .unwrap()
+            .instance_shallow,
+        8
+    );
+}
+
+#[test]
+fn shallow_sizes_with_four_byte_ids() {
+    let fe = build(graph_dump(IdSize::U4), &opts(1));
+    let l = &fe.layout;
+    assert_eq!(
+        (
+            l.pointer_size,
+            l.ref_size,
+            l.compressed_refs,
+            l.object_alignment
+        ),
+        (4, 4, false, 16)
+    );
+    let sh = |a: u64| fe.graph.shallow_of(id_of(&fe, a)).unwrap();
+    // Object 8 -> 16; Foo align(8 + 12, 4) = 20 -> 32; Thread 12 -> 16.
+    assert_eq!(sh(LOADER), 16);
+    assert_eq!(sh(FOO0), 32);
+    assert_eq!(sh(THREAD), 16);
+    // Object[4]: 4 + 4 + 4 + 16 = 28 -> 32; int[3]: align(12, 4) + 12 = 24 -> 32.
+    assert_eq!(sh(OBJ_ARR), 32);
+    assert_eq!(sh(INT_ARR), 32);
+    // Foo statics: 4 + 4 + 4 + 4 = 16.
+    assert_eq!(sh(C_FOO), 16);
+}
+
+#[test]
+fn shallow_sizes_compressed() {
+    // An object array starting inside the previous one's 8-byte-element extent means 4-byte
+    // references (MAT's probe); 8-byte-granular addresses give alignment 8.
+    let mut b = HprofBuilder::new(IdSize::U8);
+    names(&mut b);
+    b.begin_segment();
+    plain_class(&mut b, C_OBJECT, 0);
+    plain_class(&mut b, C_CLASS, C_OBJECT);
+    plain_class(&mut b, C_LOADER, C_OBJECT);
+    b.class_dump(&ClassDumpSpec {
+        class_id: C_FOO,
+        super_class_id: C_OBJECT,
+        instance_fields: FOO_FIELDS,
+        static_fields: &[(S_FIELD, Value::Object(0)), (S_FIELD, Value::Long(1))],
+        ..ClassDumpSpec::default()
+    });
+    plain_class(&mut b, C_OBJ_ARR, C_OBJECT);
+    b.object_array(0x3_0000, 0, C_OBJ_ARR, &[0, 0, 0, 0]);
+    // 8 + 4 + 4 + 4 * 4 = 32 bytes with compressed references; 48 with 8-byte ones.
+    b.object_array(0x3_0020, 0, C_OBJ_ARR, &[0x3_0000]);
+    b.instance(
+        0x3_0038,
+        0,
+        C_FOO,
+        &[Value::Object(0), Value::Int(0), Value::Object(0)],
+    );
+    b.primitive_array(0x3_0050, 0, BasicType::Int, &[Value::Int(1); 3]);
+    let fe = build(b.finish(), &opts(1));
+    let l = &fe.layout;
+    assert_eq!(
+        (
+            l.pointer_size,
+            l.ref_size,
+            l.compressed_refs,
+            l.object_alignment
+        ),
+        (8, 4, true, 8)
+    );
+    let sh = |a: u64| fe.graph.shallow_of(id_of(&fe, a)).unwrap();
+    assert_eq!(sh(0x3_0000), 32);
+    // 8 + 4 + 4 + 4 = 20 -> 24.
+    assert_eq!(sh(0x3_0020), 24);
+    // Foo: align(12 + 4 + 4 + 4, 4) = 24.
+    assert_eq!(sh(0x3_0038), 24);
+    // int[3]: align(16, 4) + 12 = 28 -> 32.
+    assert_eq!(sh(0x3_0050), 32);
+    // Statics 4 + 8 = 12 -> 16.
+    assert_eq!(sh(C_FOO), 16);
+    // Compressed-reference arrays still hold 8-byte ids in the dump: edges resolve.
+    assert_eq!(
+        edges(&fe, id_of(&fe, 0x3_0020)),
+        [class_named(&fe, "java.lang.Object[]"), id_of(&fe, 0x3_0000)]
+    );
+}
+
+#[test]
+fn placeholder_classes_follow_mat_order() {
+    // No java.lang.Class/ClassLoader dumps, an array class id and an instance class id with
+    // no CLASS_DUMP, and a primitive array type without its class.
+    let mut b = HprofBuilder::new(IdSize::U8);
+    b.utf8(S_OBJECT, "java/lang/Object");
+    b.load_class(&LoadClass {
+        class_serial: 1,
+        class_id: C_OBJECT,
+        stack_trace_serial: 0,
+        name_id: S_OBJECT,
+    });
+    b.begin_segment();
+    plain_class(&mut b, C_OBJECT, 0);
+    // Its superclass 0x1700 is not dumped either: a placeholder sized from this class.
+    b.class_dump(&ClassDumpSpec {
+        class_id: C_FOO,
+        super_class_id: 0x1700,
+        instance_size: 14,
+        instance_fields: &[(S_FIELD, BasicType::Int)],
+        ..ClassDumpSpec::default()
+    });
+    b.instance(0x4_0000, 0, 0x1800, &[Value::Int(1), Value::Long(2)]);
+    b.instance(
+        0x4_0020,
+        0,
+        0x1800,
+        &[Value::Int(1), Value::Int(2), Value::Byte(3)],
+    );
+    b.object_array(0x4_0040, 0, 0x1900, &[0x4_0000]);
+    b.primitive_array(0x4_0080, 0, BasicType::Char, &[Value::Char(1)]);
+    b.instance(
+        0x4_00c0,
+        0,
+        C_FOO,
+        &[Value::Int(1), Value::Long(2), Value::Short(1)],
+    );
+    let fe = build(b.finish(), &opts(1));
+    let names: Vec<(&str, bool)> = fe
+        .classes
+        .classes
+        .iter()
+        .map(|c| (c.name.as_str(), c.placeholder))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            ("java.lang.Object", false),
+            ("unknown-name@0x1300", false),
+            ("java.lang.Class", true),
+            ("java.lang.ClassLoader", true),
+            ("unknown-class-0[]", true),
+            ("char[]", true),
+            ("unknown-class-1", true),
+            ("unknown-class-2", true),
+        ]
+    );
+    assert_eq!(fe.classes.placeholders, 6);
+    let c = |i: usize| &fe.classes.classes[i];
+    // Invented addresses: lowest free multiples of the alignment.
+    assert_eq!(c(2).address, 32);
+    assert_eq!(c(3).address, 64);
+    assert_eq!(c(5).address, 96);
+    assert_eq!(
+        (c(4).address, c(6).address, c(7).address),
+        (0x1900, 0x1800, 0x1700)
+    );
+    // unknown-class-1 sized from its last instance (9 bytes: int, int, byte).
+    let tys = |i: usize| c(i).fields.iter().map(|f| f.ty).collect::<Vec<_>>();
+    assert_eq!(tys(6), [BasicType::Int, BasicType::Int, BasicType::Byte]);
+    // unknown-class-2 sized from its subclass: 14 - 4 = 10 bytes (int, int, short).
+    assert_eq!(tys(7), [BasicType::Int, BasicType::Int, BasicType::Short]);
+    assert!(
+        (2..8).all(|i| c(i).super_address == C_OBJECT && c(i).loader_address == 0),
+        "placeholders extend java.lang.Object, bootstrap loader"
+    );
+    assert_eq!(c(1).super_index, Some(7));
+    // Instances point at their placeholder classes.
+    assert_eq!(edges(&fe, id_of(&fe, 0x4_0000)), [6]);
+    assert_eq!(edges(&fe, id_of(&fe, 0x4_0040)), [4, id_of(&fe, 0x4_0000)]);
+    assert_eq!(edges(&fe, id_of(&fe, 0x4_0080)), [5]);
+    // Placeholder class objects: java.lang.Class, java.lang.Object, the system loader.
+    assert_eq!(edges(&fe, 6), [2, 0, fe.index.system_loader()]);
+    assert_eq!(edges(&fe, fe.index.system_loader()), [3]);
+}
+
+#[test]
+fn class_id_that_is_an_object_is_an_error() {
+    let mut b = HprofBuilder::new(IdSize::U8);
+    b.begin_segment();
+    b.primitive_array(0x4_0000, 0, BasicType::Int, &[]);
+    b.instance(0x4_0010, 0, 0x4_0000, &[]);
+    let src = MemorySource::new(b.finish());
+    let s = scan(&src).unwrap();
+    let err = build_raw_graph(&src, &s, &opts(1)).unwrap_err();
+    assert!(
+        matches!(err, IndexError::ClassIdIsNotAClass { address: 0x4_0000 }),
+        "{err}"
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Address order, windows, units and threads.
+
+/// Many segments; with `descending`, each segment's objects lie below the previous one's.
+fn multi_segment_dump(descending: bool, segments: u64, per_segment: u64) -> Vec<u8> {
+    let mut b = HprofBuilder::new(IdSize::U8);
+    names(&mut b);
+    b.begin_segment();
+    plain_class(&mut b, C_OBJECT, 0);
+    plain_class(&mut b, C_CLASS, C_OBJECT);
+    plain_class(&mut b, C_LOADER, C_OBJECT);
+    b.class_dump(&ClassDumpSpec {
+        class_id: C_FOO,
+        super_class_id: C_OBJECT,
+        instance_fields: FOO_FIELDS,
+        ..ClassDumpSpec::default()
+    });
+    plain_class(&mut b, C_OBJ_ARR, C_OBJECT);
+    plain_class(&mut b, C_INT_ARR, C_OBJECT);
+    let base = |s: u64| {
+        let k = if descending { segments - 1 - s } else { s };
+        0x100_0000 + k * 0x10_0000
+    };
+    for s in 0..segments {
+        b.begin_segment();
+        let a0 = base(s);
+        for i in 0..per_segment {
+            let a = a0 + i * 0x40;
+            // Point at the previous segment's first object and at the next object.
+            let prev = if s == 0 { 0 } else { base(s - 1) };
+            match i % 3 {
+                0 => b.instance(
+                    a,
+                    0,
+                    C_FOO,
+                    &[Value::Object(prev), Value::Int(1), Value::Object(a + 0x40)],
+                ),
+                1 => b.object_array(a, 0, C_OBJ_ARR, &[a0, prev, 0, a + 0x40]),
+                _ => b.primitive_array(a, 0, BasicType::Int, &[Value::Int(1)]),
+            };
+        }
+        if s == segments / 2 {
+            b.root(&thread_root(GcRootKind::ThreadObject, a0, 1, 0));
+            b.root(&thread_root(GcRootKind::JavaFrame, base(0), 1, 0));
+        }
+    }
+    b.end_segment();
+    b.finish()
+}
+
+#[test]
+fn unsorted_addresses_use_a_permutation() {
+    for descending in [false, true] {
+        let data = multi_segment_dump(descending, 6, 40);
+        let fe = build(data.clone(), &opts(1));
+        assert_eq!(fe.index.is_address_ordered(), !descending);
+        assert_eq!(fe.layout.non_class_ascending, !descending);
+        // Raw ids follow file order either way.
+        let mut file_order = Vec::new();
+        let src = MemorySource::new(data);
+        let s = scan(&src).unwrap();
+        let p = pass1(
+            &src,
+            IdSize::U8,
+            units_of(&src, &s),
+            &Pass1Options::default(),
+        )
+        .unwrap();
+        assert_eq!(p.bitmap.len(), 240);
+        for seg in 0..6u64 {
+            let k = if descending { 5 - seg } else { seg };
+            for i in 0..40u64 {
+                file_order.push(0x100_0000 + k * 0x10_0000 + i * 0x40);
+            }
+        }
+        let c = fe.index.class_count();
+        for (i, &a) in file_order.iter().enumerate() {
+            let id = c + u32::try_from(i).unwrap();
+            assert_eq!(fe.index.raw_id(a), Some(id));
+            assert_eq!(fe.index.address(id), Some(a));
+        }
+        let all: Vec<u64> = fe.index.addresses().collect();
+        assert_eq!(
+            &all[usize::try_from(c).unwrap()..all.len() - 1],
+            &file_order[..]
+        );
+        // First object of the first segment: class, no prev (null), next object.
+        let first = id_of(&fe, file_order[0]);
+        assert_eq!(
+            edges(&fe, first),
+            [class_named(&fe, "Foo"), id_of(&fe, file_order[1])]
+        );
+        let mut addrs = vec![0u64; 3];
+        let mut out = vec![0u32; 3];
+        addrs.copy_from_slice(&[file_order[5], 0x1234_5678, file_order[7]]);
+        assert_eq!(fe.index.resolve(&addrs, &mut out), 1);
+        assert_eq!(
+            out,
+            [
+                id_of(&fe, file_order[5]),
+                u32::MAX,
+                id_of(&fe, file_order[7])
+            ]
+        );
+    }
+}
+
+#[test]
+fn graph_is_identical_across_threads_windows_and_units() {
+    for descending in [false, true] {
+        let data = multi_segment_dump(descending, 12, 300);
+        let base = build(data.clone(), &opts(1));
+        for threads in [2, 3, 8] {
+            for window in [DEFAULT_WINDOW, MIN_WINDOW, 1000] {
+                for pending_limit in [DEFAULT_PENDING_LIMIT, 0] {
+                    let fe = build(
+                        data.clone(),
+                        &FrontOptions {
+                            threads,
+                            window,
+                            pending_limit,
+                            ..FrontOptions::default()
+                        },
+                    );
+                    assert_same_graph(&base, &fe);
+                }
+            }
+        }
+        // Thread locals across units: the thread object sits in segment 6.
+        let t = id_of(
+            &base,
+            0x100_0000 + if descending { 5 } else { 6 } * 0x10_0000,
+        );
+        assert_eq!(base.roots.locals_of(t).len(), 1);
+    }
+}
+
+/// Objects larger than any small window: a big byte[], a big Object[], a wide instance.
+fn large_objects_dump(legacy: bool) -> Vec<u8> {
+    let mut b = HprofBuilder::new(IdSize::U8);
+    names(&mut b);
+    b.utf8(0x99, "[B");
+    b.load_class(&LoadClass {
+        class_serial: 99,
+        class_id: 0x1a00,
+        stack_trace_serial: 0,
+        name_id: 0x99,
+    });
+    if legacy {
+        b.begin_heap_dump();
+    } else {
+        b.begin_segment();
+    }
+    plain_class(&mut b, C_OBJECT, 0);
+    plain_class(&mut b, C_CLASS, C_OBJECT);
+    plain_class(&mut b, C_LOADER, C_OBJECT);
+    // Foo -> 0x1310 -> 0x1320 -> Object, 40 fields each: every class dump fits a 512-byte
+    // window, the 960-byte instance does not.
+    let wide: Vec<(u64, BasicType)> = (0..40)
+        .map(|i| {
+            (
+                S_FIELD,
+                if i % 2 == 0 {
+                    BasicType::Object
+                } else {
+                    BasicType::Long
+                },
+            )
+        })
+        .collect();
+    for (id, sup) in [(0x1320, C_OBJECT), (0x1310, 0x1320), (C_FOO, 0x1310)] {
+        b.class_dump(&ClassDumpSpec {
+            class_id: id,
+            super_class_id: sup,
+            instance_fields: &wide,
+            ..ClassDumpSpec::default()
+        });
+    }
+    plain_class(&mut b, C_OBJ_ARR, C_OBJECT);
+    if !legacy {
+        b.begin_segment();
+    }
+    plain_class(&mut b, 0x1a00, C_OBJECT);
+    let mut next = 0x50_0000u64;
+    let mut objects = Vec::new();
+    for round in 0..4u64 {
+        let bytes = vec![Value::Byte(7); 5000 + usize::try_from(round).unwrap()];
+        b.primitive_array(next, 0, BasicType::Byte, &bytes);
+        objects.push(next);
+        next += 0x2000;
+        let elems: Vec<u64> = (0..3000u64)
+            .map(|i| match i % 4 {
+                0 => 0,
+                1 => objects[0],
+                2 => 0xbad_0000,
+                _ => objects[usize::try_from(i).unwrap() % objects.len()],
+            })
+            .collect();
+        b.object_array(next, 0, C_OBJ_ARR, &elems);
+        objects.push(next);
+        next += 0x10000;
+        let fields: Vec<Value> = (0..120u64)
+            .map(|i| {
+                if i % 2 == 0 {
+                    Value::Object(if i % 4 == 0 { objects[0] } else { 0 })
+                } else {
+                    Value::Long(-1)
+                }
+            })
+            .collect();
+        b.instance(next, 0, C_FOO, &fields);
+        objects.push(next);
+        next += 0x400;
+        for i in 0..50 {
+            b.primitive_array(next, 0, BasicType::Byte, &[Value::Byte(i)]);
+            next += 0x20;
+        }
+        if !legacy {
+            b.begin_segment();
+        }
+    }
+    b.end_segment();
+    b.finish()
+}
+
+#[test]
+fn large_objects_and_legacy_heap_dump() {
+    let reference = build(large_objects_dump(false), &opts(1));
+    assert_eq!(reference.counts.primitive_arrays, 4 * 51);
+    assert_eq!(reference.counts.object_array_elements, 4 * 3000);
+    assert_eq!(reference.graph.stats.unresolved_refs, 4 * 750);
+    assert_eq!(reference.graph.stats.null_elements, 4 * 750);
+    for legacy in [false, true] {
+        let data = large_objects_dump(legacy);
+        for (window, split_above, unit_target) in [
+            (DEFAULT_WINDOW, DEFAULT_SPLIT_ABOVE, DEFAULT_UNIT_TARGET),
+            (512, DEFAULT_SPLIT_ABOVE, DEFAULT_UNIT_TARGET),
+            (512, 1000, 700),
+            (4096, 1000, 20_000),
+        ] {
+            for threads in [1, 4] {
+                let fe = build(
+                    data.clone(),
+                    &FrontOptions {
+                        threads,
+                        window,
+                        split_above,
+                        unit_target,
+                        ..FrontOptions::default()
+                    },
+                );
+                let cfg = (
+                    legacy,
+                    window,
+                    split_above,
+                    unit_target,
+                    threads,
+                    fe.units.len(),
+                );
+                assert_eq!(
+                    fe.counts.objects(),
+                    reference.counts.objects(),
+                    "{cfg:?} {:?}",
+                    fe.units
+                );
+                assert_eq!(fe.graph.degree(), reference.graph.degree());
+                assert_eq!(fe.graph.targets(), reference.graph.targets());
+                assert_eq!(fe.graph.shallow(), reference.graph.shallow());
+                if legacy && split_above == 1000 {
+                    assert!(fe.units.len() > 4, "{} units", fe.units.len());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn walker_rejects_sub_records_longer_than_the_window() {
+    // A GC root or class dump never straddles; a class dump longer than the window is an error
+    // rather than a silent skip.
+    let mut b = HprofBuilder::new(IdSize::U8);
+    b.begin_segment();
+    let statics: Vec<(u64, Value)> = (0..100).map(|_| (1, Value::Long(0))).collect();
+    b.class_dump(&ClassDumpSpec {
+        class_id: 0x1000,
+        static_fields: &statics,
+        ..ClassDumpSpec::default()
+    });
+    let src = MemorySource::new(b.finish());
+    let s = scan(&src).unwrap();
+    let opts = Pass1Options {
+        window: MIN_WINDOW,
+        ..Pass1Options::default()
+    };
+    let err = pass1(&src, IdSize::U8, units_of(&src, &s), &opts).unwrap_err();
+    assert!(matches!(err, IndexError::SubRecordTooLarge { .. }), "{err}");
+}
+
+#[test]
+fn class_table_handles_duplicates_and_layouts() {
+    let fe = build(graph_dump(IdSize::U8), &opts(1));
+    let foo = fe.classes.get(class_named(&fe, "Foo")).unwrap();
+    // Reference offsets within the HPROF field bytes: fields 0 and 2 (after an int).
+    assert_eq!(fe.classes.ref_offsets(class_named(&fe, "Foo")), [0, 12]);
+    assert_eq!(foo.field_bytes, 20);
+    assert_eq!(foo.loader_address, LOADER);
+    assert_eq!(foo.super_index, Some(class_named(&fe, "java.lang.Object")));
+    assert_eq!(foo.statics.len(), 4);
+    assert_eq!(fe.classes.duplicate_class_dumps, 0);
+    assert_eq!(
+        display_name(b"[[Ljava/lang/String;"),
+        "java.lang.String[][]"
+    );
+    assert_eq!(display_name(b"[J"), "long[]");
+    assert_eq!(
+        display_name(b"java/util/HashMap$Node"),
+        "java.util.HashMap$Node"
+    );
+    assert_eq!(primitive_array_name(BasicType::Boolean), "boolean[]");
+}
+
+#[test]
+fn pass1_cuts_fine_units() {
+    let src = MemorySource::new(multi_segment_dump(false, 3, 300));
+    let s = scan(&src).unwrap();
+    let coarse = units_of(&src, &s);
+    for (window, fine_unit) in [
+        (DEFAULT_WINDOW, 1000),
+        (4096, 4096),
+        (4096, 1000),
+        (1000, 4096),
+    ] {
+        let p = pass1(
+            &src,
+            IdSize::U8,
+            coarse.clone(),
+            &Pass1Options {
+                window,
+                fine_unit,
+                ..Pass1Options::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            p.units.len() > 2 * coarse.len(),
+            "{window} {fine_unit}: {} units",
+            p.units.len()
+        );
+        assert_eq!(p.units.len(), p.unit_objects.len());
+        for w in p.units.windows(2) {
+            assert!(w[0].end == w[1].start || w[0].segment != w[1].segment);
+        }
+        assert_eq!(
+            p.unit_objects.iter().map(|&n| u64::from(n)).sum::<u64>(),
+            p.counts.non_class_objects()
+        );
+    }
+}
+
+/// Everything a visitor sees, for comparing the walker with the parser.
+#[derive(Debug, Default, PartialEq)]
+struct Log(Vec<String>);
+
+impl crate::walk::Visitor for Log {
+    fn class_dump(&mut self, cd: &verne_hprof::ClassDump<'_>) -> Result<(), IndexError> {
+        self.0.push(format!("class {:#x}", cd.class_id));
+        Ok(())
+    }
+    fn root(&mut self, r: &GcRoot) {
+        self.0.push(format!("root {:?} {:#x}", r.kind, r.object_id));
+    }
+    fn instance(&mut self, id: u64, c: u64, f: &[u8], n: u32) -> Result<(), IndexError> {
+        self.0.push(format!("inst {id:#x} {c:#x} {n} {f:?}"));
+        Ok(())
+    }
+    fn object_array(&mut self, id: u64, c: u64, n: u32) -> Result<(), IndexError> {
+        self.0.push(format!("oarr {id:#x} {c:#x} {n}"));
+        Ok(())
+    }
+    fn object_array_elements(&mut self, e: verne_hprof::IdSlice<'_>) -> Result<(), IndexError> {
+        // Element chunking depends on the window; log one entry per element.
+        for x in &e {
+            self.0.push(format!("elem {x:#x}"));
+        }
+        Ok(())
+    }
+    fn primitive_array(&mut self, id: u64, ty: BasicType, n: u32) -> Result<(), IndexError> {
+        self.0.push(format!("parr {id:#x} {ty:?} {n}"));
+        Ok(())
+    }
+}
+
+fn parser_log(data: &[u8]) -> Log {
+    use crate::walk::Visitor as _;
+    use verne_hprof::SubRecord;
+    let src = MemorySource::new(data.to_vec());
+    let s = scan(&src).unwrap();
+    let id_size = s.header.id_size;
+    let mut log = Log::default();
+    for seg in &s.segments {
+        let start = usize::try_from(seg.body_offset).unwrap();
+        let end = start + usize::try_from(seg.body_len).unwrap();
+        for rec in verne_hprof::SubRecords::new(&data[start..end], id_size) {
+            let (_, rec) = rec.unwrap();
+            match rec {
+                SubRecord::ClassDump(cd) => log.class_dump(&cd).unwrap(),
+                SubRecord::GcRoot(r) => log.root(&r),
+                SubRecord::Instance(i) => {
+                    let n = u32::try_from(i.field_bytes.len()).unwrap();
+                    log.instance(i.object_id, i.class_id, i.field_bytes, n)
+                        .unwrap();
+                }
+                SubRecord::ObjectArray(o) => {
+                    let n = u32::try_from(o.elements.len_u64()).unwrap();
+                    log.object_array(o.array_id, o.array_class_id, n).unwrap();
+                    log.object_array_elements(o.elements).unwrap();
+                }
+                SubRecord::PrimitiveArray(p) => {
+                    log.primitive_array(p.array_id, p.element_type, p.length)
+                        .unwrap();
+                }
+                SubRecord::PrimitiveArrayNoData {
+                    array_id,
+                    element_type,
+                    length,
+                    ..
+                } => log.primitive_array(array_id, element_type, length).unwrap(),
+                SubRecord::HeapDumpInfo { .. } => {}
+            }
+        }
+    }
+    log
+}
+
+#[test]
+fn walker_matches_parser() {
+    let mut dumps = vec![
+        metadata_dump(IdSize::U4),
+        metadata_dump(IdSize::U8),
+        graph_dump(IdSize::U4),
+        graph_dump(IdSize::U8),
+        large_objects_dump(false),
+        large_objects_dump(true),
+        multi_segment_dump(true, 4, 100),
+    ];
+    // Android extensions go through the parser path of the walker.
+    let mut b = HprofBuilder::new(IdSize::U4);
+    b.begin_segment()
+        .heap_dump_info(1, 0)
+        .primitive_array_nodata(0x100, 0, BasicType::Int, 7)
+        .primitive_array(0x200, 0, BasicType::Short, &[Value::Short(1)]);
+    dumps.push(b.finish());
+    for data in dumps {
+        let want = parser_log(&data);
+        let src = MemorySource::new(data.clone());
+        let s = scan(&src).unwrap();
+        for window in [DEFAULT_WINDOW, 4096, 1024] {
+            let mut w = crate::walk::Walker::with_splits(window, 700);
+            let mut got = Log::default();
+            for seg in &s.segments {
+                let end = seg.body_offset + seg.body_len;
+                w.walk(&src, s.header.id_size, seg.body_offset, end, &mut got)
+                    .unwrap();
+            }
+            assert_eq!(got, want, "window {window}");
+        }
+    }
+}

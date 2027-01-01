@@ -1,0 +1,36 @@
+//! Indexing errors.
+
+use verne_store::StoreError;
+
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum IndexError {
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    /// Malformed dump. The error's offset is absolute within the file.
+    #[error("malformed dump: {0}")]
+    Hprof(#[from] verne_hprof::Error),
+    /// A sub-record other than an instance or array that does not fit in the read window.
+    #[error("sub-record at offset {offset} does not fit in the {window}-byte read window")]
+    SubRecordTooLarge { offset: u64, window: u64 },
+    /// Two objects with the same address.
+    #[error("{count} object addresses occur more than once")]
+    DuplicateAddresses { count: u64 },
+    /// An instance or array names a class id that is another kind of object (MAT refuses these
+    /// dumps too).
+    #[error("class id 0x{address:x} is an object, not a class")]
+    ClassIdIsNotAClass { address: u64 },
+    #[error("class hierarchy of class 0x{address:x} has a cycle")]
+    ClassCycle { address: u64 },
+    /// More objects (or classes) than 32-bit object ids can number.
+    #[error("too many objects for 32-bit object ids")]
+    TooManyObjects,
+    /// A later pass saw different objects than pass 1: the file changed while indexing.
+    #[error("the dump changed while it was being indexed")]
+    DumpChanged,
+    #[error("cannot start thread pool: {0}")]
+    ThreadPool(String),
+    /// A broken internal invariant.
+    #[error("internal error: {0}")]
+    Internal(&'static str),
+}

@@ -1,0 +1,25 @@
+[package]
+name = "verne-index"
+description = "Indexing pipeline for verne: scan, passes over the heap segments, graph, dominators."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[features]
+default = ["parallel"]
+# Use rayon across heap segments. Off for wasm32, where the pipeline runs on one thread.
+parallel = ["dep:rayon"]
+
+[dependencies]
+verne-hprof.workspace = true
+verne-store.workspace = true
+thiserror.workspace = true
+rayon = { workspace = true, optional = true }
+
+[dev-dependencies]
+verne-hprof = { workspace = true, features = ["testkit"] }
+serde_json.workspace = true
+
+[lints]
+workspace = true
