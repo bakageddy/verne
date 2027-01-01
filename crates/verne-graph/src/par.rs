@@ -159,6 +159,45 @@ pub(crate) fn put64(a: &[AtomicU64], i: usize, v: u64) {
     a[i].store(v, Ordering::Relaxed);
 }
 
+/// Worker threads for `requested` threads: `0` means one per physical core
+/// ([`verne_store::cpu::physical_cores`]; the kernels are bound by memory bandwidth, so a second
+/// hardware thread per core does not help). Always 1 without the `parallel` feature.
+pub fn worker_threads(requested: usize) -> usize {
+    if cfg!(feature = "parallel") {
+        if requested == 0 {
+            verne_store::cpu::physical_cores()
+        } else {
+            requested
+        }
+    } else {
+        1
+    }
+}
+
+/// Runs `f` on a new pool of [`worker_threads`]`(threads)` threads, so every kernel `f` calls
+/// uses that many (the kernels otherwise use the current rayon pool, whose default size is the
+/// logical CPU count). Without the `parallel` feature `f` runs on the calling thread.
+pub fn with_threads<R, F>(threads: usize, f: F) -> Result<R, crate::GraphError>
+where
+    R: Send,
+    F: FnOnce() -> R + Send,
+{
+    #[cfg(feature = "parallel")]
+    {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(worker_threads(threads))
+            .thread_name(|i| format!("verne-graph-{i}"))
+            .build()
+            .map_err(|e| crate::GraphError::ThreadPool(e.to_string()))?;
+        Ok(pool.install(f))
+    }
+    #[cfg(not(feature = "parallel"))]
+    {
+        let _ = threads;
+        Ok(f())
+    }
+}
+
 /// Number of worker threads the kernels will use.
 pub fn threads() -> usize {
     #[cfg(feature = "parallel")]

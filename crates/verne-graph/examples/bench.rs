@@ -337,11 +337,10 @@ fn dfs_only(a: &Args, input: &Input) -> Res<()> {
 
 fn main() -> Res<()> {
     let a = parse_args()?;
-    if let Some(t) = a.threads {
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(t)
-            .build_global()?;
-    }
+    // Default: one thread per physical core, as the indexer uses.
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(verne_graph::worker_threads(a.threads.unwrap_or(0)))
+        .build_global()?;
     let load_before = loadavg();
     if let Some(dir) = &a.write_graph {
         let n = a.synthetic.ok_or("--write-graph needs --synthetic")?;
