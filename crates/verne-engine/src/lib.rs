@@ -178,8 +178,8 @@ pub use session::{LOCATOR_POOL, Query, Session};
 pub use sets::{Iter as SetIter, ObjectSet, SetBuilder};
 pub use strings::StringKind;
 pub use strquery::{
-    DuplicateRow, DuplicateStrings, FIND_CHARS, FoundStrings, StringsIn, duplicate_strings,
-    find_strings,
+    CharArrayWaste, DuplicateRow, DuplicateStrings, FIND_CHARS, FoundStrings, StringsIn,
+    WastingArray, char_array_waste, duplicate_strings, find_strings,
 };
 pub use text::{At, Bytes, Count, TextReport, Verdict};
 pub use top::{TopConsumers, TopGroup, TopObject, TopPackage, top_consumers};

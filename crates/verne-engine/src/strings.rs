@@ -47,6 +47,17 @@ pub enum StringKind {
     CharSlices,
 }
 
+impl StringKind {
+    /// The name in JSON.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Compact => "compact",
+            Self::Chars => "chars",
+            Self::CharSlices => "char_slices",
+        }
+    }
+}
+
 impl StringLayout {
     /// The layout of `java.lang.String` in this dump; `None` when the class or its `value`
     /// field is missing, or its fields match no known layout.
@@ -68,6 +79,12 @@ impl StringLayout {
             offset,
             count,
         })
+    }
+
+    /// The fields a string's characters are read through: `value`, then `offset` and
+    /// `count` for the sliced layout.
+    pub(crate) fn slice_fields(&self) -> (FieldAt, Option<(FieldAt, FieldAt)>) {
+        (self.value, self.offset.zip(self.count))
     }
 
     pub(crate) fn kind(&self) -> StringKind {
@@ -134,7 +151,7 @@ impl StrText<'_> {
 }
 
 /// A reference field's address.
-fn address(f: FieldAt, data: &[u8], id_size: IdSize) -> Option<u64> {
+pub(crate) fn address(f: FieldAt, data: &[u8], id_size: IdSize) -> Option<u64> {
     match f.value(data, id_size)? {
         Value::Object(a) => Some(a),
         _ => None,
@@ -142,7 +159,7 @@ fn address(f: FieldAt, data: &[u8], id_size: IdSize) -> Option<u64> {
 }
 
 /// An `int` or `byte` field's value.
-fn integer(f: FieldAt, data: &[u8], id_size: IdSize) -> Option<i64> {
+pub(crate) fn integer(f: FieldAt, data: &[u8], id_size: IdSize) -> Option<i64> {
     match f.value(data, id_size)? {
         Value::Int(v) => Some(i64::from(v)),
         Value::Byte(v) => Some(i64::from(v)),

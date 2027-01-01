@@ -285,6 +285,162 @@ pub fn find_strings<'v>(
     })
 }
 
+/// A `char[]` that strings of the oldest layout use only part of.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct WastingArray {
+    pub array: u32,
+    /// Its length in characters.
+    pub length: u64,
+    /// Characters no string uses (the array less the union of its strings' slices).
+    pub unused_chars: u64,
+    /// `unused_chars` in bytes (two a character).
+    pub wasted_bytes: u64,
+    /// Strings that use it.
+    pub strings: u64,
+}
+
+/// What `char[]`s strings leave unused (MAT's `waste_in_char_arrays`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CharArrayWaste {
+    pub layout: StringKind,
+    /// Whether strings of this layout can waste characters: only `char_slices` strings (JDK 6
+    /// to 7u5) share arrays and use parts of them. Nothing else is filled in otherwise.
+    pub applies: bool,
+    /// Arrays of at least `min_waste` unused characters are listed.
+    pub min_waste: u64,
+    /// Whether every referrer of a listed array was checked to be a string, as MAT does (the
+    /// full stage's incoming references); with the graph stage, referrers other than strings
+    /// are not seen.
+    pub referrers_checked: bool,
+    /// Arrays listed.
+    pub arrays: u64,
+    pub unused_chars: u64,
+    pub wasted_bytes: u64,
+    /// The first `limit` arrays, most waste first.
+    pub rows: Vec<WastingArray>,
+}
+
+/// The characters of an array of `length` that no slice `(_, offset, count)` covers; the
+/// slices are sorted by offset.
+fn unused_chars(length: u64, slices: &[(u32, u32, u32)]) -> u64 {
+    let (mut used, mut end) = (0u64, 0u64);
+    for &(_, o, c) in slices {
+        let hi = (u64::from(o) + u64::from(c)).min(length);
+        let lo = u64::from(o).min(length).max(end);
+        if hi > lo {
+            used += hi - lo;
+            end = hi;
+        }
+    }
+    length - used
+}
+
+/// The `char[]`s of at least `min_waste` characters that strings of the sliced layout leave
+/// at least `min_waste` characters of unused, all of whose referrers are strings.
+pub fn char_array_waste(
+    objects: &Objects<'_, '_>,
+    scope: StringsIn<'_>,
+    min_waste: u64,
+    limit: usize,
+    threads: usize,
+) -> Result<CharArrayWaste, QueryError> {
+    let view = objects.view;
+    let id_size = view.layout.id_size;
+    let layout = layout_of(objects)?;
+    let mut out = CharArrayWaste {
+        layout: layout.kind(),
+        applies: false,
+        min_waste,
+        referrers_checked: view.full.is_some(),
+        arrays: 0,
+        unused_chars: 0,
+        wasted_bytes: 0,
+        rows: Vec::new(),
+    };
+    let (value, Some((offset, count))) = layout.slice_fields() else {
+        return Ok(out);
+    };
+    out.applies = true;
+    let mut flags = vec![false; view.classes.len()];
+    if let Some(f) = flags.get_mut(layout.class as usize) {
+        *f = true;
+    }
+    let full = view.full.as_ref();
+    let scope = StringScope::from(scope);
+    // Each string's array and slice.
+    let parts = objects.for_each_record(
+        Some(&flags),
+        threads,
+        Vec::new,
+        |v: &mut Vec<(u32, u32, u32)>, rec| {
+            let wanted = match scope {
+                StringScope::Heap => full.is_none_or(|f| f.is_reachable(rec.id)),
+                StringScope::Set(s) => s.contains(rec.id),
+            };
+            if !wanted {
+                return Ok(());
+            }
+            let Some(data) = crate::fields::instance_data(rec.bytes, id_size) else {
+                return Ok(());
+            };
+            let int =
+                |f| crate::strings::integer(f, data, id_size).and_then(|x| u32::try_from(x).ok());
+            if let Some(a) = crate::strings::address(value, data, id_size)
+                .and_then(|a| view.address_index.raw_id(a))
+            {
+                v.push((a, int(offset).unwrap_or(0), int(count).unwrap_or(0)));
+            }
+            Ok(())
+        },
+    )?;
+    let mut slices: Vec<(u32, u32, u32)> = parts.into_iter().flatten().collect();
+    crate::par::sort_unstable_by_key(&mut slices, |&x| x);
+    let mut rows = Vec::new();
+    let mut buf = Vec::new();
+    for g in slices.chunk_by(|a, b| a.0 == b.0) {
+        let Some(&(array, _, _)) = g.first() else {
+            continue;
+        };
+        let Some(range) = objects.array_range(array, 0, 0, &mut buf)? else {
+            continue;
+        };
+        let length = range.length;
+        if range.element != verne_hprof::BasicType::Char || length < min_waste {
+            continue;
+        }
+        if let Some(f) = full
+            && !f
+                .inbound_of(array)
+                .iter()
+                .all(|&r| view.class_of(r) == Some(layout.class))
+        {
+            continue;
+        }
+        let unused = unused_chars(length, g);
+        if unused < min_waste {
+            continue;
+        }
+        rows.push(WastingArray {
+            array,
+            length,
+            unused_chars: unused,
+            wasted_bytes: 2 * unused,
+            strings: g.len() as u64,
+        });
+    }
+    out.arrays = rows.len() as u64;
+    out.unused_chars = rows.iter().map(|r| r.unused_chars).sum();
+    out.wasted_bytes = 2 * out.unused_chars;
+    rows.sort_unstable_by(|a, b| {
+        b.unused_chars
+            .cmp(&a.unused_chars)
+            .then(a.array.cmp(&b.array))
+    });
+    rows.truncate(limit);
+    out.rows = rows;
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
@@ -341,6 +497,63 @@ mod tests {
         assert_eq!(d.wasted_bytes, hello.wasted_bytes + d.rows[1].wasted_bytes);
         let only = duplicate_strings(&objects, StringsIn::Heap, 3, 10, 10, 1).unwrap();
         assert_eq!(only.groups, 1);
+    }
+
+    #[test]
+    fn char_arrays_wasted_by_slices() {
+        let mut h = TestHeap::new();
+        h.set_fields(
+            C_STRING,
+            &[
+                ("value", BasicType::Object),
+                ("offset", BasicType::Int),
+                ("count", BasicType::Int),
+            ],
+        );
+        // 100 characters: two strings use 0..10 and 5..20, 80 are left.
+        let big = h.chars(&"x".repeat(100));
+        h.typed_object(
+            C_STRING,
+            &[Value::Object(big), Value::Int(0), Value::Int(10)],
+        );
+        h.typed_object(
+            C_STRING,
+            &[Value::Object(big), Value::Int(5), Value::Int(15)],
+        );
+        // Used whole: no waste.
+        let whole = h.chars(&"y".repeat(60));
+        h.typed_object(
+            C_STRING,
+            &[Value::Object(whole), Value::Int(0), Value::Int(60)],
+        );
+        // Short arrays are not looked at.
+        let short = h.chars("zz");
+        h.typed_object(
+            C_STRING,
+            &[Value::Object(short), Value::Int(0), Value::Int(1)],
+        );
+        let built = h.build();
+        let v = built.graph_view();
+        let reader = DumpReader::new(&v, &built.src);
+        let objects = Objects::new(&v, &reader);
+        let w = super::char_array_waste(&objects, StringsIn::Heap, 50, 10, 2).unwrap();
+        assert!(w.applies);
+        assert!(!w.referrers_checked);
+        assert_eq!((w.arrays, w.unused_chars, w.wasted_bytes), (1, 80, 160));
+        assert_eq!(w.rows[0].array, built.id(big));
+        assert_eq!(w.rows[0].strings, 2);
+        let none = super::char_array_waste(&objects, StringsIn::Heap, 81, 10, 2).unwrap();
+        assert_eq!(none.arrays, 0);
+        // Compact strings cannot waste this way.
+        let mut h = TestHeap::new();
+        compact(&mut h);
+        let built = h.build();
+        let v = built.graph_view();
+        let reader = DumpReader::new(&v, &built.src);
+        let objects = Objects::new(&v, &reader);
+        let w = super::char_array_waste(&objects, StringsIn::Heap, 50, 10, 2).unwrap();
+        assert!(!w.applies);
+        assert_eq!(w.layout, crate::strings::StringKind::Compact);
     }
 
     #[test]
