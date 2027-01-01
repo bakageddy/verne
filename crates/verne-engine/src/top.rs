@@ -87,64 +87,76 @@ pub fn top_consumers<'v>(
     };
     let threshold = u64::from(percent).saturating_mul(total) / 100;
 
-    let mut biggest: Vec<TopObject> = top
-        .iter()
-        .filter(|&&v| retained(v) > threshold)
-        .map(|&v| TopObject {
-            id: v,
-            retained_bytes: retained(v),
-        })
-        .collect();
-    biggest.sort_by(|x, y| {
-        y.retained_bytes
-            .cmp(&x.retained_bytes)
-            .then(x.id.cmp(&y.id))
-    });
-
+    let biggest = biggest_of(&top, threshold, retained);
     let name = |c: u32| view.classes.get(c).map_or("?", |i| i.name.as_str());
     let class_count = view.address_index.class_count();
-    let loader_classes = crate::instances::classes_named(view, "java.lang.ClassLoader", true);
-    let mut is_loader_class = vec![false; view.classes.len()];
-    for c in loader_classes {
-        if let Some(x) = is_loader_class.get_mut(c as usize) {
-            *x = true;
+    let is_loader_class = loader_class_mask(view);
+    // Sums per class first (no hashing per object): by the object's class, by the class whose
+    // name places it in the package tree, and by loader key, a class id for objects whose
+    // loader is their class's (or the class object's own) and the object for loaders.
+    let nc = view.classes.len();
+    let mut by_class = vec![[0u64; 3]; nc];
+    let mut by_name = vec![[0u64; 2]; nc];
+    let mut by_loader_of = vec![[0u64; 3]; nc];
+    let mut loader_objects: HashMap<u32, [u64; 3]> = HashMap::new();
+    for &v in &top {
+        let Some(c) = view.class_of(v) else { continue };
+        let x = [1, view.shallow_of(v).unwrap_or(0), retained(v)];
+        let add = |s: &mut [u64; 3]| {
+            for k in 0..3 {
+                s[k] += x[k];
+            }
+        };
+        if let Some(s) = by_class.get_mut(c as usize) {
+            add(s);
+        }
+        let own = if v < class_count { v } else { c };
+        if let Some(s) = by_name.get_mut(own as usize) {
+            s[0] += 1;
+            s[1] += x[2];
+        }
+        if v >= class_count && is_loader_class.get(c as usize).copied().unwrap_or(false) {
+            add(loader_objects.entry(v).or_default());
+        } else if let Some(s) = by_loader_of.get_mut(own as usize) {
+            add(s);
         }
     }
+    let group = |key_id: Option<u32>, label: &'v str, s: [u64; 3]| TopGroup {
+        key_id,
+        label,
+        objects: s[0],
+        shallow_bytes: s[1],
+        retained_bytes: s[2],
+    };
     let mut classes: HashMap<u32, TopGroup<'v>> = HashMap::new();
     let mut loaders: HashMap<u32, TopGroup<'v>> = HashMap::new();
     let mut packages = PackageTree::default();
-    for &v in &top {
-        let Some(c) = view.class_of(v) else { continue };
-        let shallow = view.shallow_of(v).unwrap_or(0);
-        let r = retained(v);
-        let add = |g: &mut TopGroup<'_>| {
-            g.objects += 1;
-            g.shallow_bytes += shallow;
-            g.retained_bytes += r;
-        };
-        add(classes.entry(c).or_insert_with(|| TopGroup {
-            key_id: Some(c),
-            label: name(c),
-            objects: 0,
-            shallow_bytes: 0,
-            retained_bytes: 0,
-        }));
-        let loader = if v < class_count {
-            class_loader(view, v)
-        } else if is_loader_class.get(c as usize).copied().unwrap_or(false) {
-            Some(v)
-        } else {
-            class_loader(view, c)
-        };
-        let l = loader.unwrap_or(NONE);
-        add(loaders.entry(l).or_insert_with(|| TopGroup {
-            key_id: loader,
-            label: loader.and_then(|l| view.class_of(l)).map_or("?", name),
-            objects: 0,
-            shallow_bytes: 0,
-            retained_bytes: 0,
-        }));
-        packages.add(if v < class_count { name(v) } else { name(c) }, r);
+    let loader_group = |loaders: &mut HashMap<u32, TopGroup<'v>>, l: Option<u32>, s: [u64; 3]| {
+        let g = loaders.entry(l.unwrap_or(NONE)).or_insert_with(|| {
+            group(
+                l,
+                l.and_then(|l| view.class_of(l)).map_or("?", name),
+                [0; 3],
+            )
+        });
+        g.objects += s[0];
+        g.shallow_bytes += s[1];
+        g.retained_bytes += s[2];
+    };
+    for c in 0..u32::try_from(nc).unwrap_or(u32::MAX) {
+        let i = c as usize;
+        if let Some(&s) = by_class.get(i).filter(|s| s[0] > 0) {
+            classes.insert(c, group(Some(c), name(c), s));
+        }
+        if let Some(&s) = by_loader_of.get(i).filter(|s| s[0] > 0) {
+            loader_group(&mut loaders, class_loader(view, c), s);
+        }
+        if let Some(&[n, r]) = by_name.get(i).filter(|s| s[0] > 0) {
+            packages.add(name(c), n, r);
+        }
+    }
+    for (l, s) in loader_objects {
+        loader_group(&mut loaders, Some(l), s);
     }
     let keep = |m: HashMap<u32, TopGroup<'v>>| {
         let mut v: Vec<TopGroup<'v>> = m
@@ -168,6 +180,36 @@ pub fn top_consumers<'v>(
         class_loaders: keep(loaders),
         packages: packages.listed(threshold),
     })
+}
+
+/// Whether each class is `java.lang.ClassLoader` or a subclass.
+fn loader_class_mask(view: &IndexView<'_>) -> Vec<bool> {
+    let mut mask = vec![false; view.classes.len()];
+    for c in crate::instances::classes_named(view, "java.lang.ClassLoader", true) {
+        if let Some(x) = mask.get_mut(c as usize) {
+            *x = true;
+        }
+    }
+    mask
+}
+
+/// The objects retaining more than `threshold`, largest first.
+fn biggest_of(top: &[u32], threshold: u64, retained: impl Fn(u32) -> u64) -> Vec<TopObject> {
+    let mut biggest: Vec<TopObject> = top
+        .iter()
+        .filter(|&&v| retained(v) > threshold)
+        .map(|&v| TopObject {
+            id: v,
+            retained_bytes: retained(v),
+        })
+        .collect();
+    biggest.sort_by(|x, y| {
+        y.retained_bytes
+            .cmp(&x.retained_bytes)
+            .then(x.id.cmp(&y.id))
+    });
+
+    biggest
 }
 
 /// The top objects: the top level, or the set's members no other member dominates.
@@ -215,7 +257,7 @@ struct PackageTree<'v> {
 }
 
 impl<'v> PackageTree<'v> {
-    fn add(&mut self, class: &'v str, retained: u64) {
+    fn add(&mut self, class: &'v str, objects: u64, retained: u64) {
         let mut parent = None;
         for part in class.split('.') {
             let n = self.nodes.len();
@@ -224,7 +266,7 @@ impl<'v> PackageTree<'v> {
                 self.nodes.push((part, parent, 0, 0));
             }
             if let Some(node) = self.nodes.get_mut(i) {
-                node.2 += 1;
+                node.2 += objects;
                 node.3 += retained;
             }
             parent = Some(i);
