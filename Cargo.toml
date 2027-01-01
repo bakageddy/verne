@@ -15,7 +15,9 @@ publish = false
 [workspace.dependencies]
 verne-hprof = { path = "crates/verne-hprof" }
 verne-store = { path = "crates/verne-store" }
-verne-index = { path = "crates/verne-index" }
+# Without default features, so crates that must build for wasm32 can depend on it without
+# rayon; the CLI turns `parallel` on.
+verne-index = { path = "crates/verne-index", default-features = false }
 verne-graph = { path = "crates/verne-graph", default-features = false }
 anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive"] }
