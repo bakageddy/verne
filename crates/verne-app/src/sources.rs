@@ -6,7 +6,7 @@ use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
 use gpui_kit::SharedString;
-use verne_engine::{DomChildren, Query};
+use verne_engine::{DomChildren, HistogramOptions, HistogramScope, HistogramSort, Query};
 use verne_index::HeapView as IndexView;
 
 use crate::adapter::{DOM_ROOT, DomNode, Heap};
@@ -102,32 +102,42 @@ fn class_name<'v>(v: &IndexView<'v>, class: u32) -> &'v str {
 
 impl Histogram {
     /// Runs `q` (on the background executor: it sorts up to a class count of entries).
+    /// The rows through [`verne_engine::histogram`] (by class, over the heap: every object with
+    /// the graph stage, the reachable ones with the full stage), then the name filter and the
+    /// orders the engine does not give (by name, smallest first). One u32 per class listed.
     pub(crate) fn build(heap: Arc<Heap>, q: &HistQuery) -> Self {
+        let sort = match q.sort {
+            HistCol::Objects => HistogramSort::Count,
+            HistCol::Retained => HistogramSort::Retained,
+            HistCol::Name | HistCol::Shallow | HistCol::Share => HistogramSort::Shallow,
+        };
+        let opts = HistogramOptions {
+            sort,
+            retained: true,
+            min_objects: 1,
+            ..HistogramOptions::default()
+        };
         let (order, total) = heap.session.index().map_or_else(
             |_| (Vec::new(), 0),
             |v| {
-                let classes = u32::try_from(v.classes.len()).unwrap_or(u32::MAX);
-                let mut order: Vec<u32> = (0..classes)
-                    .filter(|&c| class_values(&v, c).0 > 0)
-                    .filter(|&c| contains_ignore_ascii_case(class_name(&v, c), &q.filter))
+                let Ok(h) = verne_engine::histogram(&v, HistogramScope::Heap, &opts) else {
+                    return (Vec::new(), 0);
+                };
+                let mut order: Vec<u32> = h
+                    .rows
+                    .iter()
+                    .filter(|r| contains_ignore_ascii_case(r.label, &q.filter))
+                    .filter_map(|r| r.key_id)
                     .collect();
-                let val = |c: u32| class_values(&v, c);
-                match q.sort {
-                    HistCol::Name => {
-                        order.sort_by(|&a, &b| class_name(&v, a).cmp(class_name(&v, b)));
+                if q.sort == HistCol::Name {
+                    order.sort_by(|&a, &b| class_name(&v, a).cmp(class_name(&v, b)));
+                    if q.descending {
+                        order.reverse();
                     }
-                    HistCol::Objects => order.sort_by_key(|&c| val(c).0),
-                    HistCol::Shallow | HistCol::Share => order.sort_by_key(|&c| val(c).1),
-                    HistCol::Retained => order.sort_by_key(|&c| val(c).2),
-                }
-                if q.descending {
+                } else if !q.descending {
                     order.reverse();
                 }
-                let total = match v.full.as_ref() {
-                    Some(f) => f.reachable_bytes,
-                    None => (0..classes).map(|c| v.histogram.shallow_bytes(c)).sum(),
-                };
-                (order, total)
+                (order, h.shallow_bytes)
             },
         );
         Self { heap, order, total }
