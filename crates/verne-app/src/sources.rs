@@ -604,24 +604,24 @@ impl Dominators {
         let Ok(v) = self.heap.session.index() else {
             return;
         };
-        let key = |id: u32| (v.shallow_of(id).unwrap_or(0), id);
-        sort_by_key_par(ids, desc, key);
+        sort_by_key_par(ids, desc, |&id| (v.shallow_of(id).unwrap_or(0), id));
     }
 }
 
-/// Sorts `ids` by `key` (largest first when `desc`), on several threads when long.
-pub(crate) fn sort_by_key_par<K: Ord + Send>(
-    ids: &mut [u32],
+/// Sorts `items` by `key` (largest first when `desc`), on several threads when long. The key
+/// must be unique (end it with the id) for the order not to depend on the threads.
+pub(crate) fn sort_by_key_par<T: Send, K: Ord + Send>(
+    items: &mut [T],
     desc: bool,
-    key: impl Fn(u32) -> K + Sync,
+    key: impl Fn(&T) -> K + Sync,
 ) {
     use rayon::slice::ParallelSliceMut as _;
     use std::cmp::Reverse;
-    match (ids.len() >= 1 << 15, desc) {
-        (true, false) => ids.par_sort_unstable_by_key(|&id| key(id)),
-        (true, true) => ids.par_sort_unstable_by_key(|&id| Reverse(key(id))),
-        (false, false) => ids.sort_unstable_by_key(|&id| key(id)),
-        (false, true) => ids.sort_unstable_by_key(|&id| Reverse(key(id))),
+    match (items.len() >= 1 << 15, desc) {
+        (true, false) => items.par_sort_unstable_by_key(|x| key(x)),
+        (true, true) => items.par_sort_unstable_by_key(|x| Reverse(key(x))),
+        (false, false) => items.sort_unstable_by_key(|x| key(x)),
+        (false, true) => items.sort_unstable_by_key(|x| Reverse(key(x))),
     }
 }
 

@@ -9,9 +9,10 @@ use std::sync::{Arc, Mutex};
 
 use gpui_kit::SharedString;
 use verne_engine::{
-    AllReferences, Excludes, InstanceOrder, MergedPaths, ObjectBrief, Options, PathFilter,
-    PathOptions, PathStatus, Query, RefCursor, Referrers, brief, dominator_chain, instances_of,
-    merged_paths, path_to_root, root_kinds, sort_instances, thread_frame, threads, vias_to,
+    AllReferences, Excludes, InstanceOrder, MergedPaths, ObjectBrief, ObjectKind, Options,
+    PathFilter, PathOptions, PathStatus, Query, RefCursor, Referrers, brief, dominator_chain,
+    instances_of, merged_paths, path_to_root, root_kinds, sort_instances, thread_frame, threads,
+    vias_to,
 };
 use verne_index::verne_graph::NONE;
 
@@ -144,6 +145,9 @@ pub(crate) struct RefKids {
     len: u64,
     referrers: Option<Referrers>,
     window: Mutex<Window>,
+    /// Sorted by a column: `(id, slot)` of each child in display order (8 bytes a child);
+    /// `None` keeps the index's order, read through the window.
+    sorted: Option<Vec<(u32, u32)>>,
 }
 
 impl RefKids {
@@ -177,6 +181,14 @@ impl ChildList<RefNode> for RefKids {
     }
 
     fn at(&self, i: u32) -> Option<RefNode> {
+        if let Some(v) = &self.sorted {
+            let &(id, slot) = v.get(i as usize)?;
+            return Some(RefNode {
+                id,
+                from: self.of,
+                slot,
+            });
+        }
         let id = Window::get(&self.window, u64::from(i), self.len, |s, n| self.fill(s, n))?;
         Some(RefNode {
             id,
@@ -186,7 +198,9 @@ impl ChildList<RefNode> for RefKids {
     }
 
     fn stored(&self) -> u64 {
-        Window::len(&self.window)
+        self.sorted
+            .as_ref()
+            .map_or_else(|| Window::len(&self.window), |v| v.len() as u64)
     }
 }
 
@@ -204,6 +218,21 @@ pub(crate) struct RefTree {
     pub dir: Dir,
     base: u64,
     cursors: Mutex<Vec<RefCursor>>,
+    /// The order of each level: `(column, descending)`; `None` is the index's order
+    /// (field order outgoing, referrer ids ascending incoming).
+    sort: Option<(usize, bool)>,
+}
+
+/// Columns of a reference tree.
+const REF_NAME: usize = 0;
+const REF_HOW: usize = 1;
+
+/// How an outgoing reference is held, as a sort key: an array's elements by index (their
+/// order in the index), any other reference by its text.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum HowKey {
+    Element(u64),
+    Text(Box<str>),
 }
 
 impl RefTree {
@@ -215,7 +244,34 @@ impl RefTree {
             dir,
             base,
             cursors: Mutex::default(),
+            sort: None,
         }
+    }
+
+    /// How each outgoing reference of `from` is held (one walk of its references; an array's
+    /// elements are in index order already, so only its class is told apart).
+    fn how_keys(&self, q: &Query<'_, '_>, from: u32, len: usize) -> Vec<HowKey> {
+        let array = brief(&q.objects, from, 0).is_ok_and(|b| b.kind == ObjectKind::Array);
+        if array {
+            return (0..len as u64)
+                .map(|s| {
+                    if s == 0 {
+                        HowKey::Text("<class>".into())
+                    } else {
+                        HowKey::Element(s)
+                    }
+                })
+                .collect();
+        }
+        let mut keys = vec![HowKey::Text("".into()); len];
+        let mut cursor = RefCursor::new(q.index, from);
+        let _ = cursor.visit(&q.objects, 0, |k, via, _| {
+            if let Some(x) = usize::try_from(k).ok().and_then(|k| keys.get_mut(k)) {
+                *x = HowKey::Text(via.to_string().into());
+            }
+            true
+        });
+        keys
     }
 
     /// References (outgoing) or referrer entries (incoming) of `id` in the index.
@@ -317,6 +373,53 @@ impl RefTree {
         }
         how
     }
+
+    /// The children of `of`, `(id, slot)`, sorted by column `col` (ties by slot).
+    fn sorted_kids(&self, of: u32, col: usize, desc: bool) -> Vec<(u32, u32)> {
+        let heap = &self.heap;
+        let Ok(view) = heap.session.index() else {
+            return Vec::new();
+        };
+        let ids: Vec<u32> = match (self.dir, view.full.as_ref()) {
+            (Dir::Outgoing, _) => view.outbound_of(of).to_vec(),
+            // The distinct referrers, ascending (the inbound list is sorted).
+            (Dir::Incoming, Some(f)) => {
+                let mut v = f.inbound_of(of).to_vec();
+                v.dedup();
+                v
+            }
+            (Dir::Incoming, None) => Vec::new(),
+        };
+        let mut v: Vec<(u32, u32)> = ids.into_iter().zip(0u32..).collect();
+        match col {
+            REF_HOW => {
+                let keys = heap
+                    .with(|q| self.how_keys(q, of, v.len()))
+                    .unwrap_or_default();
+                let key = |slot: u32| keys.get(slot as usize);
+                v.sort_by(|a, b| {
+                    let o = key(a.1).cmp(&key(b.1));
+                    (if desc { o.reverse() } else { o }).then(a.1.cmp(&b.1))
+                });
+            }
+            REF_NAME => {
+                let ranks = heap.class_ranks();
+                crate::sources::sort_by_key_par(&mut v, desc, |&(id, s)| {
+                    (Heap::name_key(&view, ranks, id), s)
+                });
+            }
+            2 => crate::sources::sort_by_key_par(&mut v, desc, |&(id, s)| {
+                (view.shallow_of(id).unwrap_or(0), s)
+            }),
+            _ => {
+                let retained = view.full.as_ref().map_or(&[][..], |f| f.retained);
+                crate::sources::sort_by_key_par(&mut v, desc, |&(id, s)| {
+                    (retained.get(id as usize).copied().unwrap_or(0), s)
+                });
+            }
+        }
+        v
+    }
 }
 
 impl TreeSource for RefTree {
@@ -351,10 +454,14 @@ impl TreeSource for RefTree {
     }
 
     /// Outgoing: a window is read when asked for. Incoming: one pass over the referrer entries.
+    /// Sorted: every child is read, and sorted.
     fn cost(&self, node: RefNode) -> u64 {
-        match self.dir {
-            Dir::Outgoing => 1,
-            Dir::Incoming => self.degree(node.id),
+        match (self.dir, self.sort) {
+            (_, Some(_)) => self
+                .degree(node.id)
+                .saturating_mul(crate::sources::SORT_COST),
+            (Dir::Outgoing, None) => 1,
+            (Dir::Incoming, None) => self.degree(node.id),
         }
     }
 
@@ -371,14 +478,19 @@ impl TreeSource for RefTree {
                 (r.as_ref().map_or(0, Referrers::len), r)
             }
         };
-        RefKids {
+        let mut kids = RefKids {
             heap: self.heap.clone(),
             of: node.id,
             dir: self.dir,
             len,
             referrers,
             window: Mutex::default(),
+            sorted: None,
+        };
+        if let Some((col, desc)) = self.sort {
+            kids.sorted = Some(self.sorted_kids(node.id, col, desc));
         }
+        kids
     }
 
     fn slow_cells(&self) -> bool {
@@ -410,6 +522,49 @@ impl TreeSource for RefTree {
 
     fn target(&self, node: RefNode) -> Option<Target> {
         self.heap.with(|q| target_in(q, node.id)).ok()
+    }
+
+    /// Every column; how a referrer holds the object ("Through") would read every
+    /// referrer of a level from the dump, so that one keeps the index's order.
+    fn sortable(&self, col: usize) -> bool {
+        col < 5 && (col != REF_HOW || self.dir == Dir::Outgoing)
+    }
+
+    fn sort_order(&self) -> Option<(usize, bool)> {
+        self.sort
+    }
+
+    fn sort_key(&self, node: RefNode, col: usize) -> Option<SortKey> {
+        match col {
+            REF_HOW => {
+                if node.from == NONE {
+                    return None;
+                }
+                let keys = self
+                    .heap
+                    .with(|q| {
+                        let n = q.index.outbound_of(node.from).len();
+                        self.how_keys(q, node.from, n)
+                    })
+                    .ok()?;
+                Some(match keys.get(node.slot as usize)? {
+                    HowKey::Element(i) => SortKey::Num(i128::from(*i)),
+                    HowKey::Text(t) => SortKey::Text(t.to_string()),
+                })
+            }
+            c => object_key(&self.heap, node.id, c.saturating_sub(1)),
+        }
+    }
+
+    fn sorted_by(&self, col: usize, descending: bool) -> Option<Self> {
+        Some(Self {
+            heap: self.heap.clone(),
+            subject: self.subject,
+            dir: self.dir,
+            base: self.base,
+            cursors: Mutex::default(),
+            sort: Some((col, descending)),
+        })
     }
 }
 
@@ -693,21 +848,15 @@ pub(crate) struct Instances {
 /// Sorts objects by column `col` of an object list (name, shallow, retained, share of
 /// retained), ties by id: the name by class rank then address, in parallel when long.
 pub(crate) fn sort_objects(heap: &Heap, ids: &mut [u32], col: usize, descending: bool) {
-    use rayon::slice::ParallelSliceMut as _;
     let Ok(v) = heap.session.index() else {
         return;
     };
-    let par = ids.len() >= PAR_SORT;
     match col {
         0 => {
             let ranks = heap.class_ranks();
-            let key = |id: u32| (Heap::name_key(&v, ranks, id), id);
-            match (par, descending) {
-                (true, false) => ids.par_sort_unstable_by_key(|&id| key(id)),
-                (true, true) => ids.par_sort_unstable_by_key(|&id| std::cmp::Reverse(key(id))),
-                (false, false) => ids.sort_unstable_by_key(|&id| key(id)),
-                (false, true) => ids.sort_unstable_by_key(|&id| std::cmp::Reverse(key(id))),
-            }
+            crate::sources::sort_by_key_par(ids, descending, |&id| {
+                (Heap::name_key(&v, ranks, id), id)
+            });
         }
         _ => {
             let order = if col == 1 {
@@ -719,9 +868,6 @@ pub(crate) fn sort_objects(heap: &Heap, ids: &mut [u32], col: usize, descending:
         }
     }
 }
-
-/// Lists at least this long are sorted on several threads.
-const PAR_SORT: usize = 1 << 15;
 
 /// The key of object `id` in column `col` of an object list (name, shallow, retained, share).
 pub(crate) fn object_key(heap: &Heap, id: u32, col: usize) -> Option<SortKey> {
@@ -952,7 +1098,15 @@ pub(crate) struct ThreadTree {
     pub heap: Arc<Heap>,
     pub threads: Arc<Threads>,
     base: u64,
+    /// The order of the threads and of the objects each frame holds: `(column, descending)`.
+    /// Frames keep their stack order.
+    sort: (usize, bool),
 }
+
+/// Columns of the threads tree.
+const TH_NAME: usize = 0;
+const TH_CLASS: usize = 1;
+const TH_SHALLOW: usize = 2;
 
 impl ThreadTree {
     pub(crate) fn new(heap: Arc<Heap>, threads: Arc<Threads>) -> Self {
@@ -961,7 +1115,70 @@ impl ThreadTree {
             heap,
             threads,
             base,
+            // The engine's order: largest retained first.
+            sort: (3, true),
         }
+    }
+
+    /// Shallow (column 2) or retained (3, 4) bytes of `id`.
+    fn size_of(v: &verne_index::HeapView<'_>, id: u32, col: usize) -> u64 {
+        if col == TH_SHALLOW {
+            v.shallow_of(id).unwrap_or(0)
+        } else {
+            v.full
+                .as_ref()
+                .and_then(|f| f.retained.get(id as usize).copied())
+                .unwrap_or(0)
+        }
+    }
+
+    /// Thread indices in the tree's order (ties by index).
+    fn sorted_threads(&self) -> Vec<u32> {
+        let rows = &self.threads.rows;
+        let mut v: Vec<u32> = (0..count_u32(rows.len())).collect();
+        let (col, desc) = self.sort;
+        let row = |i: u32| rows.get(i as usize);
+        let view = self.heap.session.index().ok();
+        v.sort_by(|&a, &b| {
+            let o = match (col, row(a), row(b)) {
+                (TH_NAME, Some(x), Some(y)) => x.name.cmp(&y.name),
+                (TH_CLASS, Some(x), Some(y)) => x.class.cmp(&y.class),
+                (c, Some(x), Some(y)) => view.as_ref().map_or(std::cmp::Ordering::Equal, |v| {
+                    Self::size_of(v, x.id, c).cmp(&Self::size_of(v, y.id, c))
+                }),
+                _ => std::cmp::Ordering::Equal,
+            };
+            (if desc { o.reverse() } else { o }).then(a.cmp(&b))
+        });
+        v
+    }
+
+    /// The objects frame `f` of thread `t` holds, in the tree's order (ties by index).
+    fn sorted_held(&self, t: u32, f: u32) -> Vec<u32> {
+        let held = self.frame(t, f).map_or(&[][..], |x| x.held.as_slice());
+        let mut v: Vec<u32> = (0..count_u32(held.len())).collect();
+        let Ok(view) = self.heap.session.index() else {
+            return v;
+        };
+        let (col, desc) = self.sort;
+        let ranks = self.heap.class_ranks();
+        let h = |i: u32| held.get(i as usize);
+        v.sort_by(|&a, &b| {
+            let o = match (col, h(a), h(b)) {
+                (TH_NAME, Some(x), Some(y)) => {
+                    Heap::name_key(&view, ranks, x.id).cmp(&Heap::name_key(&view, ranks, y.id))
+                }
+                (TH_CLASS, Some(x), Some(y)) => {
+                    (x.root_kind, x.retained_by_thread).cmp(&(y.root_kind, y.retained_by_thread))
+                }
+                (c, Some(x), Some(y)) => {
+                    Self::size_of(&view, x.id, c).cmp(&Self::size_of(&view, y.id, c))
+                }
+                _ => std::cmp::Ordering::Equal,
+            };
+            (if desc { o.reverse() } else { o }).then(a.cmp(&b))
+        });
+        v
     }
 
     fn thread(&self, t: u32) -> Option<&ThreadRow> {
@@ -1071,13 +1288,17 @@ impl TreeSource for ThreadTree {
 
     fn children(&self, node: ThreadNode) -> Vec<ThreadNode> {
         match node {
-            ThreadNode::Root => (0..count_u32(self.threads.rows.len()))
+            ThreadNode::Root => self
+                .sorted_threads()
+                .into_iter()
                 .map(ThreadNode::Thread)
                 .collect(),
             ThreadNode::Thread(t) => (0..count_u32(self.thread(t).map_or(0, |x| x.frames.len())))
                 .map(|f| ThreadNode::Frame(t, f))
                 .collect(),
-            ThreadNode::Frame(t, f) => (0..count_u32(self.frame(t, f).map_or(0, |x| x.held.len())))
+            ThreadNode::Frame(t, f) => self
+                .sorted_held(t, f)
+                .into_iter()
                 .map(|k| ThreadNode::Held(t, f, k))
                 .collect(),
             ThreadNode::Held(..) => Vec::new(),
@@ -1103,6 +1324,52 @@ impl TreeSource for ThreadTree {
             ThreadNode::Root | ThreadNode::Frame(..) => return None,
         };
         self.heap.with(|q| target_in(q, id)).ok()
+    }
+
+    fn sortable(&self, col: usize) -> bool {
+        col < 5
+    }
+
+    fn sort_order(&self) -> Option<(usize, bool)> {
+        Some(self.sort)
+    }
+
+    /// Frames keep their stack order: they have no key.
+    fn sort_key(&self, node: ThreadNode, col: usize) -> Option<SortKey> {
+        match node {
+            ThreadNode::Thread(t) => {
+                let r = self.thread(t)?;
+                match col {
+                    TH_NAME => Some(SortKey::Text(r.name.to_string())),
+                    TH_CLASS => Some(SortKey::Text(r.class.to_string())),
+                    c => {
+                        let v = self.heap.session.index().ok()?;
+                        Some(SortKey::Num(i128::from(Self::size_of(&v, r.id, c))))
+                    }
+                }
+            }
+            ThreadNode::Held(t, f, k) => {
+                let h = self.held(t, f, k)?;
+                match col {
+                    TH_CLASS => Some(SortKey::Text(format!(
+                        "{}{}",
+                        h.root_kind,
+                        u8::from(h.retained_by_thread)
+                    ))),
+                    c => object_key(&self.heap, h.id, c.saturating_sub(1)),
+                }
+            }
+            ThreadNode::Root | ThreadNode::Frame(..) => None,
+        }
+    }
+
+    fn sorted_by(&self, col: usize, descending: bool) -> Option<Self> {
+        Some(Self {
+            heap: self.heap.clone(),
+            threads: self.threads.clone(),
+            base: self.base,
+            sort: (col, descending),
+        })
     }
 }
 
