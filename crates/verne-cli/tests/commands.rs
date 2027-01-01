@@ -929,6 +929,9 @@ fn roots_by_kind_and_of_one_kind() {
     assert_eq!(objs["total"], frame["objects"]);
     assert_eq!(objs["objects"][0]["address"], LOCAL);
     assert_eq!(e.code(&["roots", d, "--kind", "nope"]), Some(2));
+    for cmd in ["roots", "loaders", "duplicate-classes"] {
+        assert_eq!(e.code(&[cmd, d, "--no-mmap"]), Some(0), "{cmd}");
+    }
     let out = e.run(&["roots", d, "--format", "table"]);
     let text = String::from_utf8(out.stdout).unwrap();
     assert!(text.contains("java_frame"), "{text}");

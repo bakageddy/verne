@@ -331,6 +331,8 @@ enum Command {
         #[arg(long)]
         threads: Option<usize>,
         #[command(flatten)]
+        read: ReadArgs,
+        #[command(flatten)]
         common: CommonArgs,
     },
     /// The class loaders: each loader object, its parent and name, the classes it defined and
@@ -346,6 +348,8 @@ enum Command {
         #[arg(long)]
         threads: Option<usize>,
         #[command(flatten)]
+        read: ReadArgs,
+        #[command(flatten)]
         common: CommonArgs,
     },
     /// Class names defined by more than one class loader, with each definition's loader and
@@ -360,6 +364,8 @@ enum Command {
         /// Worker threads, if the index has to be built.
         #[arg(long)]
         threads: Option<usize>,
+        #[command(flatten)]
+        read: ReadArgs,
         #[command(flatten)]
         common: CommonArgs,
     },
@@ -820,7 +826,7 @@ fn main() -> ExitCode {
             no_skip,
             limit,
             query,
-        } => query.common.context().and_then(|ctx| {
+        } => query.context().and_then(|ctx| {
             cmd::immediate::run(
                 &ctx,
                 &cmd::immediate::Args {
@@ -840,8 +846,9 @@ fn main() -> ExitCode {
             offset,
             limit,
             threads,
+            read,
             common,
-        } => common.context().and_then(|ctx| {
+        } => read.context(&common).and_then(|ctx| {
             cmd::roots::run(
                 &ctx,
                 &cmd::roots::Args {
@@ -857,8 +864,9 @@ fn main() -> ExitCode {
             dump,
             limit,
             threads,
+            read,
             common,
-        } => common.context().and_then(|ctx| {
+        } => read.context(&common).and_then(|ctx| {
             cmd::loaders::loaders(
                 &ctx,
                 &cmd::loaders::Args {
@@ -872,8 +880,9 @@ fn main() -> ExitCode {
             dump,
             limit,
             threads,
+            read,
             common,
-        } => common.context().and_then(|ctx| {
+        } => read.context(&common).and_then(|ctx| {
             cmd::loaders::duplicates(
                 &ctx,
                 &cmd::loaders::Args {
@@ -889,7 +898,7 @@ fn main() -> ExitCode {
             skip,
             no_skip,
             query,
-        } => query.common.context().and_then(|ctx| {
+        } => query.context().and_then(|ctx| {
             cmd::big_drops::run(
                 &ctx,
                 &cmd::big_drops::Args {
