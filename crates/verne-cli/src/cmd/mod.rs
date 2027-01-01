@@ -28,7 +28,7 @@ use verne_index::disk::{BuildOptions, BuildReport, PlacementPolicy, StoredIndex,
 use verne_index::{FrontOptions, IndexOptions};
 use verne_store::config::Config;
 use verne_store::index::{IndexRoot, Stage};
-use verne_store::{FileSource, Fingerprint};
+use verne_store::{FileSource, Fingerprint, ReadMode};
 
 use crate::output::{self, Format};
 
@@ -42,7 +42,9 @@ pub(crate) mod exit {
     pub(crate) const FAILURE: u8 = 1;
     /// Wrong usage (unknown flag, missing argument); set by the argument parser.
     pub(crate) const USAGE: u8 = 2;
-    /// The dump changed while it was being indexed; the index was discarded.
+    /// The dump changed while it was being indexed; the index was discarded. Also the exit
+    /// code of the `SIGBUS` handler for a mapped dump truncated while read
+    /// (`verne_store::sigbus::DUMP_CHANGED_EXIT`).
     pub(crate) const DUMP_CHANGED: u8 = 3;
     /// The index is being written by another process.
     pub(crate) const LOCKED: u8 = 4;
@@ -50,20 +52,25 @@ pub(crate) mod exit {
     pub(crate) const NEEDS_FULL: u8 = 5;
 }
 
+// The truncation handler of a mapped dump exits with the same code.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const _: () = assert!(verne_store::sigbus::DUMP_CHANGED_EXIT == exit::DUMP_CHANGED as i32);
+
 /// The text for `--help`.
 pub(crate) const EXIT_CODES_HELP: &str = "\
 Exit codes:
   0  success
   1  failure (unreadable or malformed dump, I/O error, bad configuration)
   2  wrong usage
-  3  the dump changed while it was being indexed; the index was discarded
+  3  the dump changed (or was truncated) while it was being read; no index was kept
   4  the index is being written by another process
   5  the command needs the full stage (run `verne index --full <dump>`)
 
 Results go to stdout (--format table|json; table on a terminal, json otherwise),
 diagnostics to stderr. The index folder is --index-dir, else VERNE_INDEX_DIR, else
 index_dir in the config file (VERNE_CONFIG, else the OS config directory), else
-the OS cache directory.";
+the OS cache directory. Dumps are memory-mapped unless --no-mmap or mmap = false
+in the config file.";
 
 /// Failures with their own exit code.
 #[derive(Debug, thiserror::Error)]
@@ -79,7 +86,10 @@ pub(crate) fn exit_code(err: &anyhow::Error) -> u8 {
     for cause in err.chain() {
         if let Some(e) = cause.downcast_ref::<verne_index::IndexError>() {
             match e {
-                verne_index::IndexError::DumpModified { .. } => return exit::DUMP_CHANGED,
+                verne_index::IndexError::DumpModified { .. }
+                | verne_index::IndexError::DumpChanged => {
+                    return exit::DUMP_CHANGED;
+                }
                 verne_index::IndexError::Stored(verne_store::index::IndexError::Locked {
                     ..
                 }) => return exit::LOCKED,
@@ -117,6 +127,8 @@ pub(crate) struct Context {
     pub(crate) config_path: Option<PathBuf>,
     pub(crate) root: IndexRoot,
     pub(crate) format: Format,
+    /// `--no-mmap` of the commands that open their dump through [`Opened::open`].
+    pub(crate) no_mmap: bool,
 }
 
 impl Context {
@@ -132,7 +144,17 @@ impl Context {
             config_path,
             root,
             format: Format::resolve(common.format),
+            no_mmap: false,
         })
+    }
+
+    /// How to read dumps: positional with `--no-mmap` or `mmap = false`, else mapped.
+    pub(crate) fn read_mode(&self, no_mmap: bool) -> ReadMode {
+        if no_mmap {
+            ReadMode::Positional
+        } else {
+            self.config.read_mode()
+        }
     }
 
     /// Worker threads: the flag, else the config file, else one per physical core.
@@ -152,8 +174,9 @@ pub(crate) struct Dump {
 }
 
 impl Dump {
-    pub(crate) fn open(ctx: &Context, path: &Path) -> anyhow::Result<Self> {
-        let src = FileSource::open(path)?;
+    /// Opens the dump at `path`, mapped unless `no_mmap` or the configuration says otherwise.
+    pub(crate) fn open(ctx: &Context, path: &Path, no_mmap: bool) -> anyhow::Result<Self> {
+        let src = FileSource::open_with(path, ctx.read_mode(no_mmap))?;
         let fingerprint =
             Fingerprint::of_file(&src).with_context(|| format!("reading {}", path.display()))?;
         let dir = ctx.root.folder(&fingerprint);
@@ -236,7 +259,7 @@ impl Opened {
         needs: Needs,
         threads: Option<usize>,
     ) -> anyhow::Result<&'static Self> {
-        let dump = Dump::open(ctx, path)?;
+        let dump = Dump::open(ctx, path, ctx.no_mmap)?;
         let want = match needs {
             Needs::Full { build: true, .. } => Stage::Full,
             _ => Stage::Graph,

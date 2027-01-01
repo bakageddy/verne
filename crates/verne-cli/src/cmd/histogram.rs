@@ -30,6 +30,7 @@ pub(crate) struct Args<'a> {
     pub(crate) limit: Option<usize>,
     pub(crate) sort: Sort,
     pub(crate) threads: Option<usize>,
+    pub(crate) no_mmap: bool,
 }
 
 struct Row<'a> {
@@ -41,7 +42,7 @@ struct Row<'a> {
 }
 
 pub(crate) fn run(ctx: &Context, a: &Args<'_>) -> anyhow::Result<()> {
-    let dump = Dump::open(ctx, a.dump)?;
+    let dump = Dump::open(ctx, a.dump, a.no_mmap)?;
     // Builds the graph stage if there is no index; an existing index is used as it is.
     let report = dump.ensure(
         Stage::Graph,

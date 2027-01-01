@@ -4,7 +4,12 @@
 //! index_dir = "/data/verne-indexes"   # where indexes live (default: OS cache directory)
 //! memory_budget = "auto"              # "auto" (half of RAM), "unlimited", or a size: "2GiB"
 //! threads = 8                         # worker threads (default: one per physical core)
+//! mmap = false                        # read dumps without mapping them (default: true)
 //! ```
+//!
+//! `mmap = false` (or `--no-mmap` on a command) reads dumps with positional reads instead of
+//! mapping them: for dumps on network file systems, where page faults on a mapping are slow and
+//! a server that goes away can stall the process.
 //!
 //! Every key is optional and a missing file means all defaults. Unknown keys are an error, so a
 //! misspelt key is reported instead of silently ignored.
@@ -37,6 +42,8 @@ pub struct Config {
     pub memory_budget: MemoryBudget,
     /// Worker threads; `None` means one per physical core.
     pub threads: Option<NonZero<usize>>,
+    /// Whether to map dumps (`None`: yes). See [`Config::read_mode`].
+    pub mmap: Option<bool>,
 }
 
 /// Errors reading the configuration.
@@ -81,6 +88,15 @@ impl Config {
     /// Reads the file at [`config_path`]; defaults when there is no file or no config directory.
     pub fn load() -> Result<Self, ConfigError> {
         config_path().map_or_else(|| Ok(Self::default()), |p| Self::load_from(&p))
+    }
+
+    /// How to read dumps: mapped unless `mmap = false`.
+    pub fn read_mode(&self) -> crate::ReadMode {
+        if self.mmap == Some(false) {
+            crate::ReadMode::Positional
+        } else {
+            crate::ReadMode::Mapped
+        }
     }
 
     /// The configured thread count, or one per physical core.
@@ -345,6 +361,13 @@ mod tests {
         let c = parse("memory_budget = 1048576").unwrap();
         assert_eq!(c.memory_budget, MemoryBudget::Bytes(1 << 20));
         assert!(parse("").unwrap().threads() >= 1);
+        assert_eq!(parse("").unwrap().read_mode(), crate::ReadMode::Mapped);
+        assert_eq!(
+            parse("mmap = true").unwrap().read_mode(),
+            crate::ReadMode::Mapped
+        );
+        let c = parse("mmap = false").unwrap();
+        assert_eq!(c.read_mode(), crate::ReadMode::Positional);
     }
 
     #[test]
@@ -356,6 +379,7 @@ mod tests {
             "memory_budget = -5",
             "threads = 0",
             "threads = \"many\"",
+            "mmap = \"no\"",
             "index_dirr = \"/x\"",
             "this is not toml",
         ] {

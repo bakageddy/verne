@@ -499,3 +499,5 @@ the object (at most `--limit` roots).
 | `threads` | integer | Worker threads in effect. |
 | `threads_from` | string | Where that comes from. |
 | `memory_budget_bytes` | integer | The memory budget for building indexes. |
+| `mmap` | boolean | Whether dumps are memory-mapped (`false` with `mmap = false`; `--no-mmap` overrides it per command). |
+| `mmap_from` | string ("config file", "default") | Where that comes from. |

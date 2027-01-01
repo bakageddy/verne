@@ -15,10 +15,11 @@ pub(crate) struct Args<'a> {
     pub(crate) force: bool,
     pub(crate) threads: Option<usize>,
     pub(crate) placement: PlacementPolicy,
+    pub(crate) no_mmap: bool,
 }
 
 pub(crate) fn run(ctx: &Context, a: &Args<'_>) -> anyhow::Result<()> {
-    let dump = Dump::open(ctx, a.dump)?;
+    let dump = Dump::open(ctx, a.dump, a.no_mmap)?;
     let want = if a.full { Stage::Full } else { Stage::Graph };
     let report = dump.ensure(want, a.force, ctx.threads(a.threads), a.placement)?;
     match ctx.format {

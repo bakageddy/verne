@@ -1,6 +1,7 @@
 //! `verne config path|show`.
 
 use serde_json::json;
+use verne_store::ReadMode;
 use verne_store::config::MemoryBudget;
 use verne_store::index::RootSource;
 
@@ -50,6 +51,11 @@ pub(crate) fn show(ctx: &Context) -> anyhow::Result<()> {
     } else {
         "default"
     };
+    let mmap_from = if c.mmap.is_some() {
+        "config file"
+    } else {
+        "default"
+    };
     match ctx.format {
         Format::Json => output::json(&json!({
             "format": "verne-config-show/1",
@@ -59,6 +65,8 @@ pub(crate) fn show(ctx: &Context) -> anyhow::Result<()> {
             "threads": threads,
             "threads_from": threads_from,
             "memory_budget_bytes": c.memory_budget.resolve(),
+            "mmap": c.read_mode() == ReadMode::Mapped,
+            "mmap_from": mmap_from,
         })),
         Format::Table => output::text(&output::fields(&[
             (
@@ -77,6 +85,10 @@ pub(crate) fn show(ctx: &Context) -> anyhow::Result<()> {
             ),
             ("threads", format!("{threads} ({threads_from})")),
             ("memory budget", budget(c.memory_budget)),
+            (
+                "mmap",
+                format!("{} ({mmap_from})", c.read_mode() == ReadMode::Mapped),
+            ),
         ])),
     }
 }
