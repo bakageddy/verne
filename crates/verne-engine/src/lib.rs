@@ -153,9 +153,9 @@ pub use histogram::{
 };
 pub use immediate::{DominatorClassRow, ImmediateDominators, immediate_dominators};
 pub use inspect::{
-    ArrayContents, CharText, ClassDetails, Dominator, Element, FieldDecl, FieldValue,
-    InspectOptions, Inspection, ObjectBrief, ValueView, array_page, brief, inspect, kind_of,
-    root_kinds, static_value, thread_name,
+    ArrayContents, CharText, ClassDetails, ClassedRef, Dominator, Element, FieldDecl, FieldValue,
+    InspectOptions, Inspection, ObjectBrief, ThreadAttributes, ThreadState, ValueView, array_page,
+    brief, inspect, kind_of, root_kinds, static_value, thread_attributes, thread_name,
 };
 pub use instances::{
     ClassCount, InstanceOptions, InstanceOrder, InstancePage, classes_named, instances,

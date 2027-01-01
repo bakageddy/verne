@@ -781,6 +781,10 @@ fn queries_answer_about_objects() {
         Some(2)
     );
     let th = e.checked(&["threads", d, "worker"]);
+    // This thread class declares no fields: the attributes are there, null.
+    for f in ["tid", "daemon", "priority", "state", "context_class_loader"] {
+        assert!(th["thread"].get(f).is_some_and(Json::is_null), "{f}");
+    }
     assert_eq!(
         th["thread"]["frames"][0]["objects"]
             .as_array()

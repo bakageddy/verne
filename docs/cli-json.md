@@ -384,7 +384,7 @@ for it alone; where several roots are as near, the one with the lowest object id
 | `format` | string ("verne-threads/1") | Version of this structure. |
 | `dump` | string | The dump's path. |
 | `stage` | string ("full") | The index stage used. |
-| `threads` | array of Thread | Every thread object, largest retained size first, without frames (`detailed` false). |
+| `threads` | array of ThreadRow | Every thread object, largest retained size first, without frames (`detailed` false). |
 
 ### `OneThread`
 
@@ -395,7 +395,35 @@ for it alone; where several roots are as near, the one with the lowest object id
 | `format` | string ("verne-thread/1") | Version of this structure. |
 | `dump` | string | The dump's path. |
 | `stage` | string ("full") | The index stage used. |
-| `thread` | Thread | The thread, `detailed`: its frames and what each holds. |
+| `thread` | ThreadRow | The thread, `detailed`: its frames and what each holds. |
+
+### `ThreadRow`
+
+The report's `Thread` (docs/report-json.md), and what the thread object says of the thread.
+Each of these is `null` when the dump's `java.lang.Thread` has no such field; `daemon`,
+`priority` and `threadStatus` are read from the thread's `holder` (`Thread$FieldHolder`, JDK 19
+and later) or the thread itself (before).
+
+| Field | Type | Meaning |
+|---|---|---|
+| `object` | Object | As in `Thread`. |
+| `name` | string or null | As in `Thread`. |
+| `is_suspect` | boolean | As in `Thread`. |
+| `detailed` | boolean | As in `Thread`. |
+| `frames` | array of FrameLocals | As in `Thread`. |
+| `other_locals` | array of Local | As in `Thread`. |
+| `tid` | integer or null | `Thread.tid`, the id `Thread.getId()` returns. |
+| `daemon` | boolean or null | Whether it is a daemon thread. |
+| `priority` | integer or null | Its priority. |
+| `state` | string ("NEW", "RUNNABLE", "BLOCKED", "WAITING", "TIMED_WAITING", "TERMINATED") or null | Its state when the dump was written, from `threadStatus` as the JDK reads it. |
+| `context_class_loader` | ClassedRef or null | Its context class loader; `null` also when none is set. |
+
+### `ClassedRef`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `id` | integer | The object's id. |
+| `class` | string | Its class. |
 
 ## Two dumps
 
