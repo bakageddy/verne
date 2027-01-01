@@ -21,6 +21,59 @@ use verne_store::Borrowed;
 /// `[objects, shallow bytes]` of reachable objects per class, and retained bytes per class.
 pub type ClassSummary<'a> = (&'a [[u64; 2]], &'a [u64]);
 
+/// Declares the arrays the accessors read: `at::NAME` is the position of `names::NAME` in
+/// [`ARRAYS`]. Their names are looked up in the metadata once, at open, so the accessors
+/// (called for every view) index a table instead of comparing names. One list, so a position
+/// and its name cannot drift apart.
+macro_rules! arrays {
+    ($($name:ident),* $(,)?) => {
+        #[allow(non_camel_case_types, clippy::upper_case_acronyms)]
+        #[repr(usize)]
+        enum Slot {
+            $($name),*
+        }
+
+        mod at {
+            $(pub(super) const $name: usize = super::Slot::$name as usize;)*
+        }
+
+        const ARRAYS: [&str; [$(names::$name),*].len()] = [$(names::$name),*];
+    };
+}
+
+arrays!(
+    TABLES,
+    FULL_TABLES,
+    OUT_LOW,
+    OUT_BASE,
+    OUT_TARGETS,
+    SHALLOW,
+    HIST,
+    HIST_REACHABLE,
+    CLASS_RETAINED,
+    ADDR_KEYS,
+    ADDR_DIR,
+    ADDR_BITS,
+    ADDR_RANK,
+    ADDR_FILE_INDEX,
+    ADDR_RANK_OF_FILE,
+    CLASS_MAP_KEYS,
+    CLASS_MAP_VALUES,
+    CLASS_ADDR,
+    STR_SPANS,
+    STR_BYTES,
+    STR_IDS,
+    IN_LOW,
+    IN_BASE,
+    IN_SOURCES,
+    IDOM,
+    RETAINED,
+    SUBTREE,
+    DOM_POS,
+    DOM_ORDER,
+    OBJ_CHECKPOINTS,
+);
+
 /// An index folder, opened for reading.
 ///
 /// Opening reads `meta.json` and checks the size of every array file; nothing else is read or
@@ -34,6 +87,8 @@ pub struct StoredIndex {
     meta: IndexerMeta,
     tables: OnceLock<Tables>,
     full_tables: OnceLock<FullTables>,
+    /// Position in the metadata of each array of [`ARRAYS`] (`None`: not in this index).
+    positions: [Option<usize>; ARRAYS.len()],
 }
 
 impl StoredIndex {
@@ -41,11 +96,13 @@ impl StoredIndex {
     pub fn open(dir: &Path) -> Result<Self, IndexError> {
         let index = Index::open(dir)?;
         let meta: IndexerMeta = index.indexer()?;
+        let positions = ARRAYS.map(|name| index.position(name));
         Ok(Self {
             index,
             meta,
             tables: OnceLock::new(),
             full_tables: OnceLock::new(),
+            positions,
         })
     }
 
@@ -68,17 +125,26 @@ impl StoredIndex {
         &self.index
     }
 
-    fn array<T: Element>(&self, name: &str) -> Result<&[T], IndexError> {
-        Ok(self.index.array::<T>(name)?)
+    /// The array [`ARRAYS`]`[k]`.
+    fn array<T: Element>(&self, k: usize) -> Result<&[T], IndexError> {
+        match self.positions.get(k).copied().flatten() {
+            Some(p) => Ok(self.index.array_at::<T>(p)?),
+            // Not in the index: the error of a lookup by name.
+            None => Ok(self
+                .index
+                .array::<T>(ARRAYS.get(k).copied().unwrap_or("?"))?),
+        }
     }
 
     /// A `u64` array of `[a, b]` pairs, viewed as pairs in place.
-    fn pairs(&self, name: &'static str) -> Result<&[[u64; 2]], IndexError> {
-        let (pairs, rest) = self.array::<u64>(name)?.as_chunks::<2>();
+    fn pairs(&self, k: usize) -> Result<&[[u64; 2]], IndexError> {
+        let (pairs, rest) = self.array::<u64>(k)?.as_chunks::<2>();
         if rest.is_empty() {
             Ok(pairs)
         } else {
-            Err(IndexError::BadIndex(name))
+            Err(IndexError::BadIndex(
+                ARRAYS.get(k).copied().unwrap_or("pairs"),
+            ))
         }
     }
 
@@ -87,7 +153,7 @@ impl StoredIndex {
         if let Some(t) = self.tables.get() {
             return Ok(t);
         }
-        let t = decode_graph(self.array::<u8>(names::TABLES)?)?;
+        let t = decode_graph(self.array::<u8>(at::TABLES)?)?;
         // Another thread may have decoded them meanwhile; either copy is the same.
         let _ = self.tables.set(t);
         self.tables.get().ok_or(IndexError::Internal("tables"))
@@ -101,7 +167,7 @@ impl StoredIndex {
         if let Some(t) = self.full_tables.get() {
             return Ok(Some(t));
         }
-        let t = decode_full(self.array::<u8>(names::FULL_TABLES)?)?;
+        let t = decode_full(self.array::<u8>(at::FULL_TABLES)?)?;
         let _ = self.full_tables.set(t);
         self.full_tables
             .get()
@@ -109,7 +175,7 @@ impl StoredIndex {
             .ok_or(IndexError::Internal("full tables"))
     }
 
-    fn offsets(&self, low: &str, base: &str) -> Result<OffsetsRef<'_>, IndexError> {
+    fn offsets(&self, low: usize, base: usize) -> Result<OffsetsRef<'_>, IndexError> {
         Ok(Offsets::from_parts(
             self.array::<u32>(low)?,
             self.array::<u64>(base)?,
@@ -118,18 +184,18 @@ impl StoredIndex {
 
     /// The outbound graph.
     pub fn outbound(&self) -> Result<Csr<'_>, IndexError> {
-        let offsets = self.offsets(names::OUT_LOW, names::OUT_BASE)?;
-        Ok(Csr::new(offsets, self.array::<u32>(names::OUT_TARGETS)?)?)
+        let offsets = self.offsets(at::OUT_LOW, at::OUT_BASE)?;
+        Ok(Csr::new(offsets, self.array::<u32>(at::OUT_TARGETS)?)?)
     }
 
     /// Shallow sizes.
     pub fn shallow(&self) -> Result<&[u32], IndexError> {
-        self.array::<u32>(names::SHALLOW)
+        self.array::<u32>(at::SHALLOW)
     }
 
     /// Objects and shallow bytes per class, over all objects.
     pub fn histogram(&self) -> Result<ClassHistogram<Borrowed<'_>>, IndexError> {
-        Ok(ClassHistogram::from_parts(self.pairs(names::HIST)?))
+        Ok(ClassHistogram::from_parts(self.pairs(at::HIST)?))
     }
 
     /// Objects and shallow bytes per class over reachable objects, and retained bytes per
@@ -139,8 +205,8 @@ impl StoredIndex {
             return Ok(None);
         }
         Ok(Some((
-            self.pairs(names::HIST_REACHABLE)?,
-            self.array::<u64>(names::CLASS_RETAINED)?,
+            self.pairs(at::HIST_REACHABLE)?,
+            self.array::<u64>(at::CLASS_RETAINED)?,
         )))
     }
 
@@ -150,31 +216,31 @@ impl StoredIndex {
         AddressIndex::from_parts(AddressIndexParts {
             bitmap: AddressBitmapParts {
                 shift: s.shift,
-                keys: self.array(names::ADDR_KEYS)?,
+                keys: self.array(at::ADDR_KEYS)?,
                 dir_min_key: s.dir_min_key,
-                dir_table: self.array(names::ADDR_DIR)?,
-                bits: self.array(names::ADDR_BITS)?,
-                block_rank: self.pairs(names::ADDR_RANK)?,
+                dir_table: self.array(at::ADDR_DIR)?,
+                bits: self.array(at::ADDR_BITS)?,
+                block_rank: self.pairs(at::ADDR_RANK)?,
                 len: s.len,
             },
-            file_index: self.array(names::ADDR_FILE_INDEX)?,
-            rank: self.array(names::ADDR_RANK_OF_FILE)?,
-            class_keys: self.array(names::CLASS_MAP_KEYS)?,
-            class_values: self.array(names::CLASS_MAP_VALUES)?,
+            file_index: self.array(at::ADDR_FILE_INDEX)?,
+            rank: self.array(at::ADDR_RANK_OF_FILE)?,
+            class_keys: self.array(at::CLASS_MAP_KEYS)?,
+            class_values: self.array(at::CLASS_MAP_VALUES)?,
             class_zero: s.class_zero,
-            class_addresses: self.array(names::CLASS_ADDR)?,
+            class_addresses: self.array(at::CLASS_ADDR)?,
         })
     }
 
     /// The dump's string table.
     pub fn strings(&self) -> Result<StringTable<Borrowed<'_>>, IndexError> {
-        let (spans, rest) = self.array::<u64>(names::STR_SPANS)?.as_chunks::<2>();
+        let (spans, rest) = self.array::<u64>(at::STR_SPANS)?.as_chunks::<2>();
         if !rest.is_empty() {
             return Err(IndexError::BadIndex("string spans"));
         }
         StringTable::from_parts(
-            self.array(names::STR_BYTES)?,
-            self.array(names::STR_IDS)?,
+            self.array(at::STR_BYTES)?,
+            self.array(at::STR_IDS)?,
             spans,
             self.tables()?.string_duplicates,
         )
@@ -188,16 +254,16 @@ impl StoredIndex {
             return Ok(None);
         };
         let inbound = Csr::new(
-            self.offsets(names::IN_LOW, names::IN_BASE)?,
-            self.array::<u32>(names::IN_SOURCES)?,
+            self.offsets(at::IN_LOW, at::IN_BASE)?,
+            self.array::<u32>(at::IN_SOURCES)?,
         )?;
         Ok(Some(FullView {
             reachable: t.reachable,
-            idom: self.array(names::IDOM)?,
-            retained: self.array(names::RETAINED)?,
-            subtree: self.array(names::SUBTREE)?,
-            dom_pos: self.array(names::DOM_POS)?,
-            dom_order: self.array(names::DOM_ORDER)?,
+            idom: self.array(at::IDOM)?,
+            retained: self.array(at::RETAINED)?,
+            subtree: self.array(at::SUBTREE)?,
+            dom_pos: self.array(at::DOM_POS)?,
+            dom_order: self.array(at::DOM_ORDER)?,
             inbound,
             unreachable: &t.unreachable,
             unreachable_objects: t.unreachable_objects,
@@ -229,7 +295,7 @@ impl StoredIndex {
             layout: &t.layout,
             units: &t.units,
             unit_objects: &t.unit_objects,
-            checkpoints: self.array(names::OBJ_CHECKPOINTS)?,
+            checkpoints: self.array(at::OBJ_CHECKPOINTS)?,
             full: self.full()?,
         })
     }
@@ -249,7 +315,7 @@ impl StoredIndex {
         if root_ids.iter().any(|&r| r >= t.objects) {
             return Err(IndexError::BadIndex("root object"));
         }
-        let histogram = self.pairs(names::HIST)?;
+        let histogram = self.pairs(at::HIST)?;
         Ok(GraphInput {
             outbound,
             shallow,

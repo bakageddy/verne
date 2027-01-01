@@ -470,3 +470,38 @@ fn shared_arrays_outlive_the_index() {
         Err(IndexError::NoSuchArray { .. })
     ));
 }
+
+/// An array read by position is the one read by name, with the same errors.
+#[test]
+fn arrays_by_position_are_arrays_by_name() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = folder(&tmp);
+    let w = new_writer(&dir);
+    w.write_array("a", &[1u32, 2, 3]).unwrap();
+    w.write_array("b", &[4u64]).unwrap();
+    w.write_array::<u8>("empty", &[]).unwrap();
+    w.finish(Stage::Graph, &()).unwrap();
+    let idx = Index::open(&dir).unwrap();
+    for name in ["a", "b", "empty"] {
+        let p = idx.position(name).unwrap();
+        assert_eq!(idx.meta().arrays[p].name, name);
+    }
+    let a = idx.position("a").unwrap();
+    let b = idx.position("b").unwrap();
+    let empty = idx.position("empty").unwrap();
+    assert_eq!(
+        idx.array_at::<u32>(a).unwrap().as_ptr(),
+        idx.array::<u32>("a").unwrap().as_ptr()
+    );
+    assert_eq!(idx.array_at::<u64>(b).unwrap(), &[4]);
+    assert_eq!(idx.array_at::<u8>(empty).unwrap(), [0u8; 0]);
+    assert!(matches!(
+        idx.array_at::<u64>(a),
+        Err(IndexError::TypeMismatch { .. })
+    ));
+    assert!(matches!(
+        idx.array_at::<u32>(99),
+        Err(IndexError::NoSuchArray { .. })
+    ));
+    assert_eq!(idx.position("missing"), None);
+}

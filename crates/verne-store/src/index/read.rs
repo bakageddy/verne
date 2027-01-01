@@ -72,6 +72,30 @@ impl Index {
         cast(&self.dir, name, map.as_deref().map_or(&[][..], |m| &m[..]))
     }
 
+    /// The position of array `name` in the metadata's list, for [`array_at`](Self::array_at):
+    /// a caller that reads the same arrays often resolves their names once.
+    pub fn position(&self, name: &str) -> Option<usize> {
+        self.meta.arrays.iter().position(|a| a.name == name)
+    }
+
+    /// The array at `position` ([`position`](Self::position)), as [`array`](Self::array)
+    /// gives it, without looking its name up.
+    pub fn array_at<T: Element>(&self, position: usize) -> Result<&[T], IndexError> {
+        let entry = self
+            .meta
+            .arrays
+            .get(position)
+            .ok_or_else(|| IndexError::NoSuchArray {
+                name: format!("#{position}"),
+            })?;
+        let map = self.mapping_at(position, entry, T::TYPE)?;
+        cast(
+            &self.dir,
+            &entry.name,
+            map.as_deref().map_or(&[][..], |m| &m[..]),
+        )
+    }
+
     /// The array `name` as a reference-counted owner of its mapping: `'static`, `Send` and
     /// `Sync`, so it can back buffers that outlive this borrow (Arrow's, say). Mapped on first
     /// use like [`array`](Self::array), and the same mapping: nothing is copied or mapped twice.
@@ -96,25 +120,36 @@ impl Index {
     /// The mapping of `name` (mapped on first use), after checking its element type.
     fn mapping(&self, name: &str, ty: ElementType) -> Result<&Option<Arc<Mmap>>, IndexError> {
         let (i, entry) = self.entry(name)?;
+        self.mapping_at(i, entry, ty)
+    }
+
+    /// The mapping of the array at position `i`, whose entry is `entry`.
+    fn mapping_at(
+        &self,
+        i: usize,
+        entry: &ArrayEntry,
+        ty: ElementType,
+    ) -> Result<&Option<Arc<Mmap>>, IndexError> {
+        let name = &entry.name;
         if entry.ty != ty {
             return Err(IndexError::TypeMismatch {
-                name: name.to_owned(),
+                name: name.clone(),
                 stored: entry.ty,
                 requested: ty,
             });
         }
-        let slot = self.maps.get(i).ok_or_else(|| IndexError::NoSuchArray {
-            name: name.to_owned(),
-        })?;
+        let slot = self
+            .maps
+            .get(i)
+            .ok_or_else(|| IndexError::NoSuchArray { name: name.clone() })?;
         if let Some(m) = slot.get() {
             return Ok(m);
         }
         // Two threads may both map the array the first time; one mapping is kept and the
         // other unmapped. That is cheaper than a lock on every access.
         let _ = slot.set(self.map_array(entry)?.map(Arc::new));
-        slot.get().ok_or_else(|| IndexError::NoSuchArray {
-            name: name.to_owned(),
-        })
+        slot.get()
+            .ok_or_else(|| IndexError::NoSuchArray { name: name.clone() })
     }
 
     /// A blob written with [`IndexWriter::write_bytes`](super::IndexWriter::write_bytes).

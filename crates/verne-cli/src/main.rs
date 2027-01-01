@@ -8,6 +8,7 @@ mod cmd;
 mod debug_graph;
 mod debug_index;
 mod debug_objects;
+mod debug_queries;
 mod debug_scan;
 mod output;
 mod rss;
@@ -640,6 +641,31 @@ enum DebugCommand {
         #[command(flatten)]
         common: CommonArgs,
     },
+    /// Time every engine query in process on the dump's index (the full stage, built if
+    /// missing): several runs each, paths over a sample of objects, and the two-dump
+    /// comparisons with --baseline; print counts, digests and timings as JSON (never names
+    /// or values).
+    #[command(hide = true)]
+    Queries {
+        /// Path to the `.hprof` file (read only).
+        dump: PathBuf,
+        /// An older dump of the same program, for the comparisons.
+        #[arg(long)]
+        baseline: Option<PathBuf>,
+        /// Runs of each query.
+        #[arg(long, default_value_t = 5)]
+        repeat: usize,
+        /// Objects whose paths to GC roots are timed.
+        #[arg(long, default_value_t = 300)]
+        paths: u32,
+        /// Only the queries whose name contains this.
+        #[arg(long)]
+        only: Option<String>,
+        #[command(flatten)]
+        read: ReadArgs,
+        #[command(flatten)]
+        common: CommonArgs,
+    },
 }
 
 /// `--advise` of `verne debug objects`.
@@ -712,6 +738,26 @@ fn run_debug(command: DebugCommand) -> anyhow::Result<()> {
                         Advise::Random => verne_store::AccessPattern::Random,
                         Advise::Normal => verne_store::AccessPattern::Normal,
                     }),
+                },
+            )
+        }),
+        DebugCommand::Queries {
+            dump,
+            baseline,
+            repeat,
+            paths,
+            only,
+            read,
+            common,
+        } => read.context(&common).and_then(|ctx| {
+            debug_queries::run(
+                &ctx,
+                &debug_queries::Args {
+                    dump: &dump,
+                    baseline: baseline.as_deref(),
+                    repeat,
+                    paths,
+                    only: only.as_deref(),
                 },
             )
         }),

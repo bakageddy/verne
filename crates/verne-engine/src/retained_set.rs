@@ -80,14 +80,19 @@ fn each_bit(words: &[u64], mut f: impl FnMut(u32)) {
 }
 
 /// The retained positions of the members at `members` (positions, ascending): dominated
-/// objects and dead candidates, as bits over positions. `is_root` says which objects are GC
-/// roots.
-fn retained_positions(t: Tree<'_>, members: &[u64], is_root: impl Fn(u32) -> bool) -> Vec<u64> {
+/// objects and dead candidates, as bits over positions, and the top of the subtree that holds
+/// them all when there is one. `is_root` says which objects are GC roots.
+fn retained_positions(
+    t: Tree<'_>,
+    members: &[u64],
+    is_root: impl Fn(u32) -> bool,
+) -> (Vec<u64>, Option<u32>) {
     let words = members.len();
     // 1. The members' subtrees.
     let mut dominated = vec![0u64; words];
     let mut cover = 0u32;
     let mut subtrees = 0u64;
+    let mut top = None;
     each_bit(members, |p| {
         if p < cover {
             return;
@@ -98,12 +103,13 @@ fn retained_positions(t: Tree<'_>, members: &[u64], is_root: impl Fn(u32) -> boo
         cover = t.end(v, p);
         set_range(&mut dominated, p, cover);
         subtrees += 1;
+        top = Some(v);
     });
     // One subtree holds every member (a single object, or an object and things it dominates):
     // it is the whole answer. A path from a root to anything outside it avoids its top (which
     // does not dominate that object), so it never enters the subtree and meets no member.
     if subtrees <= 1 {
-        return dominated;
+        return (dominated, top);
     }
     // 2. What they reach outside.
     let mut candidate = vec![0u64; words];
@@ -117,11 +123,33 @@ fn retained_positions(t: Tree<'_>, members: &[u64], is_root: impl Fn(u32) -> boo
             }
         }
     };
-    each_bit(&dominated, |p| {
-        if let Some(&u) = t.dom_order.get(p as usize) {
-            reach(u, &mut candidate, &mut stack);
-        }
+    // The references out of the dominated objects, split across the workers: each task lists
+    // the referents outside the dominated part found from its positions (most references of
+    // a dominated object stay inside). Then in task order, as one walk would find them.
+    let leaving = crate::par::map_tasks(words.div_ceil(SWEEP_WORDS), |task| {
+        let lo = task * SWEEP_WORDS;
+        let part = dominated.get(lo..(lo + SWEEP_WORDS).min(words));
+        let base = u32::try_from(lo * 64).unwrap_or(u32::MAX);
+        let mut out = Vec::new();
+        each_bit(part.unwrap_or_default(), |k| {
+            if let Some(&u) = t.dom_order.get(base.saturating_add(k) as usize) {
+                for &w in t.outbound.targets_of(u) {
+                    let q = t.pos(w);
+                    if q != NONE && !get_bit(&dominated, q) {
+                        out.push(w);
+                    }
+                }
+            }
+        });
+        out
     });
+    for w in leaving.into_iter().flatten() {
+        let q = t.pos(w);
+        if !get_bit(&candidate, q) {
+            set_bit(&mut candidate, q);
+            stack.push(w);
+        }
+    }
     while let Some(u) = stack.pop() {
         reach(u, &mut candidate, &mut stack);
     }
@@ -157,7 +185,56 @@ fn retained_positions(t: Tree<'_>, members: &[u64], is_root: impl Fn(u32) -> boo
     for ((d, c), a) in dominated.iter_mut().zip(&candidate).zip(&alive) {
         *d |= c & !a;
     }
-    dominated
+    (dominated, None)
+}
+
+/// Words of the dominated positions per task of the sweep of their references.
+const SWEEP_WORDS: usize = if cfg!(test) { 1 } else { 1 << 12 };
+
+/// Words of the id bitmap per task of [`ids_of_positions`].
+const ID_WORDS_PER_TASK: usize = if cfg!(test) { 1 } else { 1 << 12 };
+
+/// The ids at the set bits of `positions` (bits over dominator-tree positions), as bits over
+/// `objects` ids, and their shallow bytes. One pass over ids, split across the workers: each
+/// task reads its ids' positions and shallow sizes in order and tests their bits (one bit per
+/// reachable object, a few megabytes), and writes only its own words.
+fn ids_of_positions(
+    view: &IndexView<'_>,
+    dom_pos: &[u32],
+    positions: &[u64],
+    shallow: bool,
+) -> (Vec<u64>, u64) {
+    let n = view.objects as usize;
+    let mut ids = vec![0u64; n.div_ceil(64)];
+    crate::par::for_chunks_mut(&mut ids, ID_WORDS_PER_TASK, |chunk, part| {
+        let base = chunk * ID_WORDS_PER_TASK * 64;
+        let hi = (base + part.len() * 64).min(n);
+        for (i, &p) in (base..hi).zip(dom_pos.get(base..hi).unwrap_or_default()) {
+            if p != NONE && get_bit(positions, p) {
+                let k = i - base;
+                if let Some(w) = part.get_mut(k / 64) {
+                    *w |= 1 << (k % 64);
+                }
+            }
+        }
+    });
+    if !shallow {
+        return (ids, 0);
+    }
+    let tasks = ids.len().div_ceil(ID_WORDS_PER_TASK);
+    let bytes = crate::par::map_tasks(tasks, |t| {
+        let lo = t * ID_WORDS_PER_TASK;
+        let words = ids.get(lo..(lo + ID_WORDS_PER_TASK).min(ids.len()));
+        let mut sum = 0u64;
+        each_bit(words.unwrap_or_default(), |k| {
+            let id = u32::try_from(lo * 64).unwrap_or(u32::MAX).saturating_add(k);
+            sum += view.shallow_of(id).unwrap_or(0);
+        });
+        sum
+    })
+    .into_iter()
+    .sum();
+    (ids, bytes)
 }
 
 /// The members' positions in the dominator-tree order as bits, and how many are reachable.
@@ -190,16 +267,11 @@ pub fn retained_set_of(view: &IndexView<'_>, set: &ObjectSet) -> Result<Retained
     // Roots: sorted ids of the root entries (one per root record, thousands).
     let mut roots = view.roots.object_ids();
     roots.sort_unstable();
-    let retained = retained_positions(t, &members, |x| roots.binary_search(&x).is_ok());
+    let (retained, top) = retained_positions(t, &members, |x| roots.binary_search(&x).is_ok());
     drop(members);
-    let mut ids = vec![0u64; (view.objects as usize).div_ceil(64)];
-    let mut bytes = 0u64;
-    each_bit(&retained, |p| {
-        if let Some(&id) = f.dom_order.get(p as usize) {
-            set_bit(&mut ids, id);
-            bytes += view.shallow_of(id).unwrap_or(0);
-        }
-    });
+    // One subtree: its shallow bytes are the top's stored retained size.
+    let (ids, summed) = ids_of_positions(view, f.dom_pos, &retained, top.is_none());
+    let bytes = top.map_or(summed, |v| f.retained.get(v as usize).copied().unwrap_or(0));
     drop(retained);
     Ok(RetainedSet {
         objects: ObjectSet::from_words(view.objects, ids),
@@ -298,6 +370,50 @@ mod tests {
             );
             assert_eq!(one.bytes, f.retained[x as usize]);
             assert_eq!(one.lower_bound_bytes, f.retained[x as usize]);
+        }
+    }
+
+    /// The ids and bytes of retained positions as the first version found them: one bit at a
+    /// time, in position order.
+    fn ids_by_positions(v: &HeapView<'_>, positions: &[u64]) -> (Vec<u64>, u64) {
+        let f = v.full.as_ref().unwrap();
+        let mut ids = vec![0u64; (v.objects as usize).div_ceil(64)];
+        let mut bytes = 0u64;
+        super::each_bit(positions, |p| {
+            if let Some(&id) = f.dom_order.get(p as usize) {
+                crate::sets::set_bit(&mut ids, id);
+                bytes += v.shallow_of(id).unwrap_or(0);
+            }
+        });
+        (ids, bytes)
+    }
+
+    #[test]
+    fn ids_of_positions_match_the_reference() {
+        let mut rng = Rng(0x0001_D50F_B175);
+        for case in 0..300 {
+            let n = 1 + rng.below(if case % 10 == 0 { 3000 } else { 90 });
+            let (h, _) = random_heap(&mut rng, n);
+            let built = h.build();
+            let v = built.view();
+            let f = v.full.as_ref().unwrap();
+            let k = 1 + rng.below(4);
+            let mut positions = vec![0u64; f.dom_order.len().div_ceil(64)];
+            for p in 0..u32::try_from(f.dom_order.len()).unwrap() {
+                if rng.below(k) == 0 {
+                    crate::sets::set_bit(&mut positions, p);
+                }
+            }
+            let want = ids_by_positions(&v, &positions);
+            assert_eq!(
+                super::ids_of_positions(&v, f.dom_pos, &positions, true),
+                want,
+                "case {case}"
+            );
+            assert_eq!(
+                super::ids_of_positions(&v, f.dom_pos, &positions, false).0,
+                want.0
+            );
         }
     }
 

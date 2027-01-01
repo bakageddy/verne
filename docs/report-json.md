@@ -50,7 +50,7 @@ The top level.
 | `holds_rows` | integer | Classes listed in `Accumulation.holds`. |
 | `chain_rows` | integer | Most objects in `Accumulation.chain`. |
 | `min_run` | integer | Same-class hops that make a linked run. |
-| `path_search_limit` | integer | Objects the search for a path to a GC root may visit. |
+| `path_search_limit` | integer | Objects the search for a path to a GC root may visit (by default what `verne path` allows). |
 | `max_suspects` | integer | Most suspects reported. |
 
 ### `Summary`
