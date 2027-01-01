@@ -25,7 +25,9 @@ use crate::ui::views::summary::SummaryView;
 pub(super) const BASELINE_ENV: &str = "VERNE_APP_SELFCHECK_BASELINE";
 
 pub(super) fn baseline() -> Option<PathBuf> {
-    std::env::var_os(BASELINE_ENV).map(PathBuf::from)
+    std::env::var_os(BASELINE_ENV)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
 }
 
 const VIEWS: [ViewKind; 3] = [
