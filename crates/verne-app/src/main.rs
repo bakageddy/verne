@@ -29,6 +29,7 @@
 #![allow(elided_lifetimes_in_paths)]
 
 mod adapter;
+mod contents;
 mod format;
 mod gpu;
 mod inspector;
