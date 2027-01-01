@@ -496,7 +496,7 @@ pub struct Ratios {
     pub rows: Vec<RatioRow>,
 }
 
-fn ratio_rows(states: Vec<BTreeMap<u64, RatioRow>>) -> Vec<RatioRow> {
+pub(crate) fn ratio_rows(states: Vec<BTreeMap<u64, RatioRow>>) -> Vec<RatioRow> {
     let mut all: BTreeMap<u64, RatioRow> = BTreeMap::new();
     for m in states {
         for (k, r) in m {
@@ -524,7 +524,12 @@ fn ref_size(objects: &Objects<'_, '_>) -> u64 {
     u64::from(objects.view.layout.ref_size)
 }
 
-fn add(m: &mut BTreeMap<u64, RatioRow>, key: f64, shallow: u64, wasted: Option<u64>) {
+pub(crate) fn add_ratio(
+    m: &mut BTreeMap<u64, RatioRow>,
+    key: f64,
+    shallow: u64,
+    wasted: Option<u64>,
+) {
     let e = m.entry(key.to_bits()).or_insert(RatioRow {
         upper: key,
         objects: 0,
@@ -539,7 +544,7 @@ fn add(m: &mut BTreeMap<u64, RatioRow>, key: f64, shallow: u64, wasted: Option<u
 }
 
 /// MAT's wasted bytes of a collection: its capacity in references times the unused share.
-fn wasted(f: &Facts, refs: u64) -> u64 {
+pub(crate) fn wasted(f: &Facts, refs: u64) -> u64 {
     let (Some(c), Some(fill)) = (f.capacity, f.fill) else {
         return 0;
     };
@@ -575,7 +580,7 @@ fn fill_query(
     let (states, counts) = for_each_facts(objects, scope, threads, BTreeMap::new, |m, id, f| {
         if let Some(fill) = f.fill {
             let key = ratio_bucket(fill, upper, segments);
-            add(
+            add_ratio(
                 m,
                 key,
                 view.shallow_of(id).unwrap_or(0),
@@ -605,7 +610,7 @@ pub fn map_collision_ratio(
     let (states, counts) = for_each_facts(objects, scope, threads, BTreeMap::new, |m, id, f| {
         if f.map {
             let key = ratio_bucket(f.collision.unwrap_or(0.0), 1.0, segments);
-            add(m, key, view.shallow_of(id).unwrap_or(0), None);
+            add_ratio(m, key, view.shallow_of(id).unwrap_or(0), None);
         }
     })?;
     let rows = ratio_rows(states);

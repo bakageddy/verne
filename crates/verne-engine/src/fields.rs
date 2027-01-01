@@ -106,7 +106,6 @@ pub(crate) fn instance_data(record: &[u8], id_size: IdSize) -> Option<&[u8]> {
 pub(crate) enum ArrayRecord<'b> {
     /// Element addresses, identifier-sized, big-endian.
     Objects { length: u32, data: &'b [u8] },
-    #[allow(dead_code)] // read by the array queries
     Primitive {
         element: BasicType,
         length: u32,

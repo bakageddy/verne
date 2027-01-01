@@ -75,6 +75,7 @@
 #![allow(clippy::many_single_char_names)]
 
 mod analyze;
+mod arrays;
 mod big_drops;
 mod collquery;
 mod colls;
@@ -110,6 +111,10 @@ mod tests;
 pub use analyze::{
     accumulation, analyze, analyze_with, kept_alive_by, path_to_gc_root, thread, thread_frame,
     thread_objects, threads, threshold_bytes,
+};
+pub use arrays::{
+    ArrayCounts, ArraySizeRow, ArraysBySize, ConstantArrays, ConstantRow, array_fill_ratio,
+    arrays_by_size, constant_arrays,
 };
 pub use big_drops::{BigDrop, BigDrops, big_drops};
 pub use collquery::{
