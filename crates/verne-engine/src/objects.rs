@@ -10,12 +10,14 @@
 //! The one exception is [`JavaString`], the text of a `java.lang.String`, which is built from two
 //! records (the string and its array) and so has to be its own value.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::ops::Range;
 
 use verne_hprof::{BasicType, IdSize, IdSlice, ObjectHeaderKind, Value, parse_object_header};
-use verne_index::{ClassInfo, ClassTable, HeapView as IndexView, IndexError, MAX_OBJECT_READ};
+use verne_index::{
+    ClassInfo, ClassTable, HeapView as IndexView, IndexError, MAX_OBJECT_READ, ObjectLocator,
+};
 use verne_store::DumpSource;
 
 use crate::report::Text;
@@ -60,12 +62,13 @@ pub trait ObjectReader {
     ) -> Result<Option<u64>, QueryError>;
 }
 
-/// An [`ObjectReader`] over the dump itself, through the index's units
-/// ([`IndexView::locate_object`]). Remembers the last record it found, so reading a large array
-/// in pieces finds it once.
+/// An [`ObjectReader`] over the dump itself, through the index's units (an
+/// [`ObjectLocator`], which remembers offsets inside the units it walked). Remembers the last
+/// record it found, so reading a large array in pieces finds it once.
 pub struct DumpReader<'v, 'a, S: ?Sized> {
     view: &'v IndexView<'a>,
     src: &'v S,
+    locator: RefCell<ObjectLocator>,
     /// `(id, file offset, length)` of the last record located.
     last: Cell<Option<(u32, u64, u64)>>,
 }
@@ -81,6 +84,7 @@ impl<'v, 'a, S: DumpSource + ?Sized> DumpReader<'v, 'a, S> {
         Self {
             view,
             src,
+            locator: RefCell::new(ObjectLocator::new()),
             last: Cell::new(None),
         }
     }
@@ -96,7 +100,8 @@ impl<S: DumpSource + ?Sized> ObjectReader for DumpReader<'_, '_, S> {
         let (pos, len) = match self.last.get() {
             Some((i, pos, len)) if i == id => (pos, len),
             _ => {
-                let Some((pos, len)) = self.view.locate_object(self.src, id)? else {
+                let found = self.locator.borrow_mut().locate(self.view, self.src, id)?;
+                let Some((pos, len)) = found else {
                     return Ok(None);
                 };
                 self.last.set(Some((id, pos, len)));
