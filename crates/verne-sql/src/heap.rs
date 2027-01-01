@@ -97,6 +97,8 @@ pub(crate) struct Heap {
     pub(crate) reachable: Option<u64>,
     /// Batches the scans of `objects` and `refs` tables made (tests watch queries stop).
     pub(crate) batches: std::sync::atomic::AtomicU64,
+    /// Producer threads running ([`crate::stream`]; tests watch dropped queries end them).
+    pub(crate) producers: std::sync::atomic::AtomicUsize,
     /// The dump, when the session was given it ([`crate::Options::dump`]).
     pub(crate) dump: Option<Arc<dyn verne_store::DumpSource>>,
 }
@@ -180,6 +182,7 @@ impl Heap {
             full,
             reachable,
             batches: std::sync::atomic::AtomicU64::new(0),
+            producers: std::sync::atomic::AtomicUsize::new(0),
             dump: None,
         })
     }

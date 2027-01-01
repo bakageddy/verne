@@ -16,10 +16,11 @@
 //! Tables: `objects` and `all_objects` (scans over the object arrays), `refs` and `all_refs`
 //! (over the outbound and inbound graphs), and small tables built once from the decoded
 //! tables (`classes`, `gc_roots`, `threads`, `stack_frames`, `frame_locals`,
-//! `unreachable_classes`, `static_fields`, `instance_fields`, `summary`). A `fields` table and
-//! a `field(id, name)` function, which decode object fields from the dump, are meant to join
-//! them as another scan over objects (the object ids, classes and `instance_fields` are what
-//! they need) and a scalar function registered next to the others.
+//! `unreachable_classes`, `static_fields`, `instance_fields`, `system_properties`, `summary`).
+//! What objects hold is read from the dump: `strings` and `collections` stream the rows of the
+//! engine's passes over the dump's records (`passes`, through a bounded channel: `stream`),
+//! and functions read one object at a time (`inside`: `string_value`, `label`, `field_*`;
+//! `members`: `fields`, `array_elements`, `collection_entries`, `duplicate_strings`).
 
 // Offsets, positions and counts of id ranges are short-lived locals.
 #![allow(clippy::many_single_char_names)]
@@ -29,11 +30,15 @@ pub mod format;
 mod functions;
 mod heap;
 mod hints;
+mod inside;
+mod members;
+mod passes;
 mod pushdown;
 mod scan;
 pub mod schema;
 mod session;
 mod small;
+mod stream;
 mod tables;
 
 use std::sync::Arc;
@@ -62,8 +67,13 @@ fn tables(heap: &Arc<Heap>) -> Vec<(&'static str, Arc<dyn TableProvider>)> {
         ("all_objects", Arc::new(ObjectsTable::table(h(), true))),
         ("refs", Arc::new(RefsTable::new(h(), false))),
         ("all_refs", Arc::new(RefsTable::new(h(), true))),
+        (
+            "strings",
+            Arc::new(passes::StringsTable::new(h(), passes::STRING_CHARS)),
+        ),
+        ("collections", Arc::new(passes::CollectionsTable::new(h()))),
     ];
-    let small: [(&'static str, tables::Builder); 9] = [
+    let small: [(&'static str, tables::Builder); 10] = [
         ("classes", small::classes),
         ("gc_roots", small::gc_roots),
         ("threads", small::threads),
@@ -72,6 +82,7 @@ fn tables(heap: &Arc<Heap>) -> Vec<(&'static str, Arc<dyn TableProvider>)> {
         ("unreachable_classes", small::unreachable_classes),
         ("static_fields", small::static_fields),
         ("instance_fields", small::instance_fields),
+        ("system_properties", small::system_properties),
         ("summary", small::summary),
     ];
     for (name, build) in small {

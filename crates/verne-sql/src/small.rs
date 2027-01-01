@@ -308,16 +308,25 @@ pub(crate) fn threads(h: &Heap, schema: &SchemaRef) -> Result<RecordBatch, Error
     for l in &locals {
         *per_thread.entry(l.0).or_default() += 1;
     }
+    let mut thread_names: Vec<Option<String>> = list
+        .iter()
+        .map(|e| names.get(&e.1).and_then(|&n| lossy(strings.get(n))))
+        .collect();
+    // HotSpot writes no names in START_THREAD: read the thread objects' name fields.
+    if h.dump.is_some() && thread_names.iter().any(Option::is_none) {
+        let _ = crate::inside::with_objects(h, "threads", |objects| {
+            for (name, e) in thread_names.iter_mut().zip(&list) {
+                if name.is_none() {
+                    *name = verne_engine::thread_name(objects, e.0).ok().flatten();
+                }
+            }
+            Ok(())
+        });
+    }
     let mut rows = Rows::new(list.len())
         .u32("thread_id", list.iter().map(|e| e.0).collect())
         .u32("serial", list.iter().map(|e| e.1).collect())
-        .strn(
-            "name",
-            &list
-                .iter()
-                .map(|e| names.get(&e.1).and_then(|&n| lossy(strings.get(n))))
-                .collect::<Vec<_>>(),
-        )
+        .strn("name", &thread_names)
         .u32(
             "frames",
             list.iter()
@@ -413,22 +422,15 @@ pub(crate) fn unreachable_classes(h: &Heap, schema: &SchemaRef) -> Result<Record
         .batch(schema)
 }
 
-/// A primitive static value (raw zero-extended big-endian bits) as text.
-#[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+/// A primitive static value (raw zero-extended big-endian bits) as text, as the functions
+/// that read fields write values ([`crate::inside::write_value`]).
 fn primitive(ty: BasicType, v: u64) -> Option<String> {
-    Some(match ty {
-        BasicType::Object => return None,
-        BasicType::Boolean => (v != 0).to_string(),
-        BasicType::Char => {
-            char::from_u32(v as u32 & 0xffff).map_or_else(|| format!("\\u{v:04x}"), String::from)
-        }
-        BasicType::Float => f32::from_bits(v as u32).to_string(),
-        BasicType::Double => f64::from_bits(v).to_string(),
-        BasicType::Byte => (v as u8 as i8).to_string(),
-        BasicType::Short => (v as u16 as i16).to_string(),
-        BasicType::Int => (v as u32 as i32).to_string(),
-        BasicType::Long => (v as i64).to_string(),
-    })
+    let value = match ty {
+        BasicType::Boolean => verne_hprof::Value::Boolean(v != 0),
+        _ => verne_engine::static_value(ty, v),
+    };
+    let mut s = String::new();
+    crate::inside::write_value(&mut s, value).then_some(s)
 }
 
 pub(crate) fn static_fields(h: &Heap, schema: &SchemaRef) -> Result<RecordBatch, Error> {
@@ -476,6 +478,29 @@ pub(crate) fn instance_fields(h: &Heap, schema: &SchemaRef) -> Result<RecordBatc
         .u32("position", pos)
         .str("name", &name)
         .str("type", &ty)
+        .batch(schema)
+}
+
+pub(crate) fn system_properties(h: &Heap, schema: &SchemaRef) -> Result<RecordBatch, Error> {
+    let entries = crate::inside::with_objects(h, "system_properties", |objects| {
+        Ok(
+            crate::inside::soft(verne_engine::system_properties(objects))?
+                .map_or_else(Vec::new, |p| p.entries),
+        )
+    })
+    .map_err(|e| Error::from_datafusion(&e, h.stage()))?;
+    Rows::new(entries.len())
+        .strn(
+            "key",
+            &entries.iter().map(|e| e.key.as_deref()).collect::<Vec<_>>(),
+        )
+        .strn(
+            "value",
+            &entries
+                .iter()
+                .map(|e| e.value.as_deref())
+                .collect::<Vec<_>>(),
+        )
         .batch(schema)
 }
 
