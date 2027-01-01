@@ -583,8 +583,10 @@ fn check_histogram(fe: &FrontEnd) {
         count[class] += 1;
         bytes[class] += g.shallow_of(id).unwrap();
     }
-    assert_eq!(g.histogram.instances, count);
-    assert_eq!(g.histogram.shallow_bytes, bytes);
+    assert_eq!(g.histogram.len(), n);
+    for (c, k, b) in g.histogram.iter() {
+        assert_eq!((k, b), (count[c as usize], bytes[c as usize]), "class {c}");
+    }
     assert_eq!(g.histogram.total_instances(), g.node_count());
 }
 
@@ -731,25 +733,25 @@ fn class_histogram_counts_every_object() {
             let class = fe.classes.java_lang_class;
             let loader = fe.classes.java_lang_class_loader;
             let shallow = |addr| fe.graph.shallow_of(id_of(&fe, addr)).unwrap();
-            assert_eq!(h.instances[foo as usize], 3);
+            assert_eq!(h.instances(foo), 3);
             assert_eq!(
-                h.shallow_bytes[foo as usize],
+                h.shallow_bytes(foo),
                 shallow(FOO0) + shallow(FOO1) + shallow(FOO2)
             );
-            assert_eq!(h.instances[class as usize], fe.classes.len() as u64);
+            assert_eq!(h.instances(class), fe.classes.len() as u64);
             // LOADER and the synthetic system class loader.
-            assert_eq!(h.instances[loader as usize], 2);
+            assert_eq!(h.instances(loader), 2);
             assert_eq!(
-                h.shallow_bytes[loader as usize],
+                h.shallow_bytes(loader),
                 shallow(LOADER) + fe.graph.shallow_of(fe.index.system_loader()).unwrap()
             );
             // Largest first; classes without instances are left out.
             let top = h.top_by_shallow(100);
             assert!(top.windows(2).all(|w| {
-                let (a, b) = (w[0] as usize, w[1] as usize);
-                (h.shallow_bytes[a], h.instances[a]) >= (h.shallow_bytes[b], h.instances[b])
+                let (a, b) = (w[0], w[1]);
+                (h.shallow_bytes(a), h.instances(a)) >= (h.shallow_bytes(b), h.instances(b))
             }));
-            assert_eq!(top.len(), h.instances.iter().filter(|&&k| k > 0).count());
+            assert_eq!(top.len(), h.classes_with_instances());
             assert_eq!(h.top_by_shallow(2), top[..2]);
         }
     }

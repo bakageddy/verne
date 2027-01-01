@@ -187,17 +187,18 @@ fn histogram_json(fe: &FrontEnd) -> Json {
         .top_by_shallow(HISTOGRAM_TOP)
         .into_iter()
         .map(|c| {
-            let i = c as usize;
+            // The name is borrowed from the class table; `json!` copies it into the output
+            // value here, at printing time.
             json!({
                 "class": fe.classes.get(c).map_or("?", |k| k.name.as_str()),
-                "instances": h.instances.get(i).copied().unwrap_or(0),
-                "shallow_bytes": h.shallow_bytes.get(i).copied().unwrap_or(0),
+                "instances": h.instances(c),
+                "shallow_bytes": h.shallow_bytes(c),
             })
         })
         .collect();
     json!({
         "note": "all objects in the dump, reachable or not (MAT's histogram counts reachable objects only)",
-        "classes_with_instances": h.instances.iter().filter(|&&n| n > 0).count(),
+        "classes_with_instances": h.classes_with_instances(),
         "instances": h.total_instances(),
         "shallow_bytes": h.total_shallow_bytes(),
         "top_by_shallow_bytes": top,
@@ -213,6 +214,7 @@ fn unresolved_json(fe: &FrontEnd) -> Json {
         .iter()
         .take(10)
         .map(|&(c, n)| {
+            // Borrowed from the class table; `json!` copies it into the output value.
             let name = fe.classes.get(c).map_or("?", |k| k.name.as_str());
             json!({ "class": name, "references": n })
         })

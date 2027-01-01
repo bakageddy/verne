@@ -170,46 +170,61 @@ pub struct RawGraph {
 /// reachable objects only; they match it on a dump without garbage.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ClassHistogram {
-    /// Objects per class.
-    pub instances: Vec<u64>,
-    /// Sum of the objects' shallow sizes per class, in bytes.
-    pub shallow_bytes: Vec<u64>,
+    /// `[objects, shallow bytes]` per class index: the merged per-worker arrays, kept as they
+    /// are.
+    per_class: Vec<[u64; 2]>,
 }
 
 impl ClassHistogram {
-    fn from_pairs(pairs: &[[u64; 2]]) -> Self {
-        Self {
-            instances: pairs.iter().map(|p| p[0]).collect(),
-            shallow_bytes: pairs.iter().map(|p| p[1]).collect(),
-        }
+    /// Number of classes (the class table's length).
+    pub fn len(&self) -> usize {
+        self.per_class.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.per_class.is_empty()
+    }
+
+    /// Objects of class `class` (0 for an unknown index).
+    pub fn instances(&self, class: u32) -> u64 {
+        self.per_class.get(class as usize).map_or(0, |e| e[0])
+    }
+
+    /// Sum of the shallow sizes of class `class`'s objects, in bytes.
+    pub fn shallow_bytes(&self, class: u32) -> u64 {
+        self.per_class.get(class as usize).map_or(0, |e| e[1])
+    }
+
+    /// `(class index, objects, shallow bytes)` for every class, in class index order.
+    pub fn iter(&self) -> impl Iterator<Item = (u32, u64, u64)> + '_ {
+        (0u32..).zip(&self.per_class).map(|(c, e)| (c, e[0], e[1]))
+    }
+
+    /// Classes with at least one object.
+    pub fn classes_with_instances(&self) -> usize {
+        self.per_class.iter().filter(|e| e[0] > 0).count()
     }
 
     /// The `n` classes with the most shallow bytes (then the most instances, then the lowest
     /// class index), skipping classes without instances.
     pub fn top_by_shallow(&self, n: usize) -> Vec<u32> {
-        let mut classes: Vec<u32> = (0u32..)
-            .zip(&self.instances)
-            .filter(|&(_, &k)| k > 0)
-            .map(|(c, _)| c)
+        let mut classes: Vec<u32> = self
+            .iter()
+            .filter(|&(_, k, _)| k > 0)
+            .map(|(c, ..)| c)
             .collect();
-        let key = |c: u32| {
-            let i = c as usize;
-            (
-                self.shallow_bytes.get(i).copied().unwrap_or(0),
-                self.instances.get(i).copied().unwrap_or(0),
-            )
-        };
+        let key = |c: u32| (self.shallow_bytes(c), self.instances(c));
         classes.sort_unstable_by(|&a, &b| key(b).cmp(&key(a)).then(a.cmp(&b)));
         classes.truncate(n);
         classes
     }
 
     pub fn total_instances(&self) -> u64 {
-        self.instances.iter().sum()
+        self.per_class.iter().map(|e| e[0]).sum()
     }
 
     pub fn total_shallow_bytes(&self) -> u64 {
-        self.shallow_bytes.iter().sum()
+        self.per_class.iter().map(|e| e[1]).sum()
     }
 }
 
@@ -1111,14 +1126,17 @@ pub fn pass2<S: DumpSource + ?Sized>(
         .map_or(0, |c| c.instance_shallow);
 
     let threads = workers.len();
-    let mut hist = vec![[0u64; 2]; class_count];
-    for (_, _, h) in &workers {
-        for (a, b) in hist.iter_mut().zip(h) {
+    // The first worker's array becomes the result; the others are added into it.
+    let mut per_worker = workers.into_iter().map(|(_, _, h)| h);
+    let mut hist = per_worker
+        .next()
+        .unwrap_or_else(|| vec![[0u64; 2]; class_count]);
+    for h in per_worker {
+        for (a, b) in hist.iter_mut().zip(&h) {
             a[0] += b[0];
             a[1] += b[1];
         }
     }
-    drop(workers);
     if let Some(h) = hist.get_mut(classes.java_lang_class as usize) {
         h[0] += class_count as u64;
         h[1] += classes
@@ -1153,6 +1171,6 @@ pub fn pass2<S: DumpSource + ?Sized>(
         shallow_overflow,
         stats,
         unresolved_by_class,
-        histogram: ClassHistogram::from_pairs(&hist),
+        histogram: ClassHistogram { per_class: hist },
     })
 }
