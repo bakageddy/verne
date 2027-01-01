@@ -1,11 +1,13 @@
 //! The views a tab shows, one module each, and the parts they share (the toolbar, the states
 //! of a view computing in the background).
 
+pub(crate) mod collections;
 pub(crate) mod dominators;
 pub(crate) mod histogram;
 pub(crate) mod instances;
 pub(crate) mod leaks;
 pub(crate) mod overview;
+pub(crate) mod strings;
 pub(crate) mod summaries;
 pub(crate) mod summary;
 pub(crate) mod threads;

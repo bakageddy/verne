@@ -208,13 +208,17 @@ pub(crate) enum ObjectAction {
     RetainedSet,
     ImmediateDominators,
     PathsFromRoots,
+    /// The collection (or array) statistics of the class's instances.
+    Collections,
+    /// The strings with the same text as this one.
+    StringsWithText,
     CopyAddress,
     CopyClassName,
 }
 
 impl ObjectAction {
     /// The actions a row's menu offers, in order, with their labels and keys.
-    pub(crate) const MENU: [(Self, &'static str, Option<&'static str>); 8] = [
+    pub(crate) const MENU: [(Self, &'static str, Option<&'static str>); 10] = [
         (Self::Inspect, "Open in the object panel", Some("Enter")),
         (
             Self::ListInstances,
@@ -229,6 +233,12 @@ impl ObjectAction {
             Some("Ctrl+D"),
         ),
         (Self::PathsFromRoots, "Paths from GC roots", None),
+        (
+            Self::Collections,
+            "Collections or arrays of the class",
+            None,
+        ),
+        (Self::StringsWithText, "Strings with the same text", None),
         (Self::CopyAddress, "Copy address", None),
         (Self::CopyClassName, "Copy class name", None),
     ];

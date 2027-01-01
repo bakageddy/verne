@@ -511,7 +511,7 @@ fn build_big_drops(heap: &Arc<Heap>, _: Arg, _: usize) -> Result<Built, String> 
 // ---- views of a class's instances or of one object ----
 
 /// The objects `arg` stands for: a class's reachable instances, or one object.
-fn members(v: &IndexView<'_>, arg: Arg) -> Result<ObjectSet, String> {
+pub(crate) fn members(v: &IndexView<'_>, arg: Arg) -> Result<ObjectSet, String> {
     match arg {
         Arg::Class(c) => Ok(ObjectSet::instances_of(v, &[c], true)),
         Arg::Object(id) => ObjectSet::from_ids(v.objects, [id]).map_err(|e| e.to_string()),

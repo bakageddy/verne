@@ -208,6 +208,12 @@ pub(crate) struct MainView {
 }
 
 fn title_of(spec: &ViewSpec, arg: Arg, heap: &Heap) -> SharedString {
+    if let (ViewKind::FindStrings, Arg::Object(id)) = (spec.kind, arg) {
+        let label = heap
+            .with(|q| crate::objects::object_label(q, id, 40))
+            .unwrap_or_else(|_| format!("object {id}"));
+        return format!("Strings like {label}").into();
+    }
     match arg {
         Arg::None => spec.title.into(),
         Arg::Class(c) => format!("{} of {}", spec.title, heap.class_name(c)).into(),
@@ -687,6 +693,34 @@ impl MainView {
                 Some(c) => self.list_instances(c, window, cx),
                 None => self.note = "That object has no class".into(),
             },
+            ObjectAction::Collections => match target.class {
+                Some(c) => {
+                    // Array classes go to the arrays view, the others to the collections view.
+                    let kind = if self.heap(cx).class_name(c).ends_with("[]") {
+                        ViewKind::Arrays
+                    } else {
+                        ViewKind::Collections
+                    };
+                    self.open_view(kind, Arg::Class(c), window, cx);
+                }
+                None => self.note = "That object has no class".into(),
+            },
+            ObjectAction::StringsWithText => {
+                let heap = self.heap(cx);
+                let is_string = heap
+                    .class_of(target.object)
+                    .is_some_and(|c| heap.class_name(c) == "java.lang.String");
+                if is_string {
+                    self.open_view(
+                        ViewKind::FindStrings,
+                        Arg::Object(target.object),
+                        window,
+                        cx,
+                    );
+                } else {
+                    self.note = "That object is not a string".into();
+                }
+            }
             ObjectAction::PathsFromRoots => {
                 self.inspect(target.object, cx);
                 self.panel_tab(PanelTab::Path, window, cx);

@@ -184,6 +184,13 @@ fn open_source(req: &Request) -> anyhow::Result<Opened> {
     })
 }
 
+/// Worker threads for the engine's queries over the whole heap (collections, strings): the
+/// config file's `threads`, else one per physical core. Read once.
+pub(crate) fn query_threads() -> usize {
+    static THREADS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *THREADS.get_or_init(|| Config::load().unwrap_or_default().threads().max(1))
+}
+
 /// Worker threads for building: the config file's `threads`, else one per physical core (so
 /// the second hardware thread of each core stays free for the UI).
 fn build_options() -> BuildOptions {

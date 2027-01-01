@@ -61,7 +61,10 @@ impl SelfCheck {
 
     /// The argument a view is opened for here.
     fn arg_for(&mut self, takes: Takes, m: &Entity<MainView>, cx: &App) -> Arg {
-        if takes == Takes::Nothing {
+        if matches!(
+            takes,
+            Takes::Nothing | Takes::OptionalClass | Takes::OptionalObject
+        ) {
             return Arg::None;
         }
         if self.rs.class.is_none() {

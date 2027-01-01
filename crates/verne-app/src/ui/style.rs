@@ -868,7 +868,17 @@ gpui_kit::assets::icon_assets!(
         Layers,
         ListTree,
         Package,
-        Ghost
+        Ghost,
+        Braces,
+        Brackets,
+        CopyPlus,
+        TextSearch,
+        Scissors,
+        SlidersHorizontal,
+        Diff,
+        GitCompare,
+        ArrowLeftRight,
+        Files
     ]
 );
 

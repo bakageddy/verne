@@ -123,6 +123,6 @@ mod tests {
         assert_eq!(signed_count(0), "0");
         assert_eq!(signed_count(-1234), "-1,234");
         assert_eq!(signed_count(5), "+5");
-        assert_eq!(signed_size(i64::MIN).len(), 27);
+        assert_eq!(signed_size(i64::MIN), "-9,223,372,036,854,775,808");
     }
 }

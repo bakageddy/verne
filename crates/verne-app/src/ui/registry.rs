@@ -12,7 +12,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::{App, Entity, Window};
 
 use crate::ui::body::{AnyBody, DumpState};
-use crate::ui::views::summaries;
+use crate::ui::views::{collections, strings, summaries};
 
 /// Every view the app has.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -31,6 +31,12 @@ pub(crate) enum ViewKind {
     DuplicateClasses,
     RetainedSet,
     ImmediateDominators,
+    Collections,
+    Arrays,
+    DuplicateStrings,
+    FindStrings,
+    CharArrayWaste,
+    SystemProperties,
 }
 
 /// The sidebar's groups, in order.
@@ -38,17 +44,25 @@ pub(crate) enum ViewKind {
 pub(crate) enum Group {
     Summary,
     Memory,
+    Collections,
     Threads,
     Classes,
 }
 
 impl Group {
-    pub(crate) const ALL: [Self; 4] = [Self::Summary, Self::Memory, Self::Threads, Self::Classes];
+    pub(crate) const ALL: [Self; 5] = [
+        Self::Summary,
+        Self::Memory,
+        Self::Collections,
+        Self::Threads,
+        Self::Classes,
+    ];
 
     pub(crate) fn title(self) -> &'static str {
         match self {
             Self::Summary => "Summary",
             Self::Memory => "Memory",
+            Self::Collections => "Collections and strings",
             Self::Threads => "Threads",
             Self::Classes => "Roots and classes",
         }
@@ -78,6 +92,10 @@ pub(crate) enum Arg {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Takes {
     Nothing,
+    /// Nothing from the sidebar (the whole heap), or a class (its instances) from a row.
+    OptionalClass,
+    /// Nothing from the sidebar, or one object from a row.
+    OptionalObject,
     Class,
     /// A class (its instances) or one object.
     ClassOrObject,
@@ -102,7 +120,7 @@ pub(crate) struct ViewSpec {
     pub open: Open,
 }
 
-pub(crate) static VIEWS: [ViewSpec; 14] = [
+pub(crate) static VIEWS: [ViewSpec; 20] = [
     ViewSpec {
         kind: ViewKind::Overview,
         title: "Overview",
@@ -243,6 +261,66 @@ pub(crate) static VIEWS: [ViewSpec; 14] = [
         panel: true,
         open: summaries::open_immediate_dominators,
     },
+    ViewSpec {
+        kind: ViewKind::Collections,
+        title: "Collections",
+        group: Some(Group::Collections),
+        icon: IconName::Braces,
+        needs: Stage::Graph,
+        takes: Takes::OptionalClass,
+        panel: false,
+        open: collections::open_collections,
+    },
+    ViewSpec {
+        kind: ViewKind::Arrays,
+        title: "Arrays",
+        group: Some(Group::Collections),
+        icon: IconName::Brackets,
+        needs: Stage::Graph,
+        takes: Takes::OptionalClass,
+        panel: false,
+        open: collections::open_arrays,
+    },
+    ViewSpec {
+        kind: ViewKind::DuplicateStrings,
+        title: "Duplicate strings",
+        group: Some(Group::Collections),
+        icon: IconName::CopyPlus,
+        needs: Stage::Graph,
+        takes: Takes::Nothing,
+        panel: true,
+        open: strings::open_duplicates,
+    },
+    ViewSpec {
+        kind: ViewKind::FindStrings,
+        title: "Find strings",
+        group: Some(Group::Collections),
+        icon: IconName::TextSearch,
+        needs: Stage::Graph,
+        takes: Takes::OptionalObject,
+        panel: true,
+        open: strings::open_find,
+    },
+    ViewSpec {
+        kind: ViewKind::CharArrayWaste,
+        title: "Waste in char arrays",
+        group: Some(Group::Collections),
+        icon: IconName::Scissors,
+        needs: Stage::Graph,
+        takes: Takes::Nothing,
+        panel: true,
+        open: strings::open_char_waste,
+    },
+    ViewSpec {
+        kind: ViewKind::SystemProperties,
+        title: "System properties",
+        group: Some(Group::Summary),
+        icon: IconName::SlidersHorizontal,
+        needs: Stage::Graph,
+        takes: Takes::Nothing,
+        panel: true,
+        open: strings::open_props,
+    },
 ];
 
 /// The spec of `kind`.
@@ -276,7 +354,11 @@ mod tests {
     #[test]
     fn views_opened_for_an_argument_are_not_in_the_sidebar() {
         for s in &VIEWS {
-            assert_eq!(s.group.is_none(), s.takes != Takes::Nothing, "{:?}", s.kind);
+            let sidebar = matches!(
+                s.takes,
+                Takes::Nothing | Takes::OptionalClass | Takes::OptionalObject
+            );
+            assert_eq!(s.group.is_some(), sidebar, "{:?}", s.kind);
         }
     }
 }
