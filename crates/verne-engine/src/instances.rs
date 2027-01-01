@@ -3,6 +3,9 @@
 //! and largest retained size first; with the graph stage, every object in id (file) order.
 //!
 //! Memory: a flag per class and, per worker, the best `offset + limit` objects.
+//!
+//! [`instances_of`] and [`sort_instances`] are the building blocks of a list a view pages
+//! through: every instance's id (one `u32` each), in the order asked for.
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -13,6 +16,66 @@ use verne_index::HeapView as IndexView;
 
 use crate::inspect::{ObjectBrief, brief};
 use crate::objects::{Objects, QueryError};
+
+/// Objects per task of the instance scan.
+const SCAN_CHUNK: u32 = 1 << 20;
+
+/// The objects whose class is `class`, ascending ids (class objects are instances of
+/// `java.lang.Class`). With `reachable_only` and the full stage, reachable ones only. One pass
+/// over every object's first outbound edge, split across the workers; no per-class index is
+/// built. The result holds one `u32` per instance.
+pub fn instances_of(view: &IndexView<'_>, class: u32, reachable_only: bool) -> Vec<u32> {
+    let n = view.objects;
+    let full = view.full.as_ref().filter(|_| reachable_only);
+    let tasks = n.div_ceil(SCAN_CHUNK) as usize;
+    let parts = crate::par::map_tasks(tasks, |t| {
+        let lo = u32::try_from(t)
+            .unwrap_or(u32::MAX)
+            .saturating_mul(SCAN_CHUNK);
+        let hi = lo.saturating_add(SCAN_CHUNK).min(n);
+        (lo..hi)
+            .filter(|&id| view.class_of(id) == Some(class))
+            .filter(|&id| full.is_none_or(|f| f.is_reachable(id)))
+            .collect::<Vec<u32>>()
+    });
+    parts.concat()
+}
+
+/// The order of an instance list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InstanceOrder {
+    /// Object id (file order).
+    Id,
+    Shallow,
+    /// Retained size (0 for every object without the full stage).
+    Retained,
+}
+
+/// Sorts `ids` by `order`, ties by id ascending.
+pub fn sort_instances(
+    view: &IndexView<'_>,
+    ids: &mut [u32],
+    order: InstanceOrder,
+    descending: bool,
+) {
+    let retained = view.full.as_ref().map_or(&[][..], |f| f.retained);
+    let key = |id: u32| match order {
+        InstanceOrder::Id => u64::from(id),
+        InstanceOrder::Shallow => view.shallow_of(id).unwrap_or(0),
+        InstanceOrder::Retained => retained.get(id as usize).copied().unwrap_or(0),
+    };
+    if order == InstanceOrder::Id {
+        ids.sort_unstable();
+        if descending {
+            ids.reverse();
+        }
+    } else if descending {
+        ids.sort_unstable_by_key(|&id| (Reverse(key(id)), id));
+    } else {
+        ids.sort_unstable_by_key(|&id| (key(id), id));
+    }
+}
 
 /// What to list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

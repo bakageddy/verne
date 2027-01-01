@@ -1,6 +1,11 @@
-//! The main window once a dump is indexed: tabs for the overview, the class histogram, the
-//! dominator tree, the instances of a class, the threads and the leak report, with the object
-//! panel under the tabs that list objects.
+//! The main window once a dump's graph stage is open: tabs for the overview, the class
+//! histogram, the dominator tree, the instances of a class, the threads and the leak report,
+//! with the object panel under the tabs that list objects.
+//!
+//! The window opens on the graph stage (objects, references, classes, roots) and the full stage
+//! (dominators, retained sizes, inbound references) is built meanwhile. Views that need it say
+//! "computing dominators and retained sizes" with the step running, and fill in when
+//! [`MainView::set_full`] brings it, keeping the tab, scroll and selection.
 //!
 //! "An object" is the unit of navigation: every table reports the object of its rows
 //! ([`Target`]), and [`MainView::on_object`] turns an action on it (select, inspect, show in
@@ -10,8 +15,21 @@
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
+use crate::ui::object_panel::NEEDS_FULL;
+
+use crate::adapter::Heap;
+use crate::format::{bytes, group_digits, seconds};
+use crate::metrics;
+use crate::objects::{InstCol, Instances, Lines, ThreadTree, Threads, dominators_of, leak_report};
+use crate::platform;
+use crate::sources::{Dominators, HistCol, HistQuery, Histogram};
+use crate::ui::object_panel::{ObjectPanel, PanelTab};
+use crate::ui::paged::PagedModel;
+use crate::ui::style::{LABEL_W, PANEL_H};
+use crate::ui::tree_table::TreeModel;
+use crate::ui::vtable::{Anchor, ObjectAction, TableEvent, Target, VTable};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, ElementExt as _,
     button::{Button, ButtonVariants as _},
@@ -27,19 +45,6 @@ use gpui_kit::{
     IntoElement, KeyBinding, ParentElement as _, Pixels, Render, SharedString, Styled as _,
     Subscription, Window, actions, div, px,
 };
-use verne_engine::{Options, TextReport, ThreadNames};
-
-use crate::adapter::Heap;
-use crate::format::{bytes, group_digits, seconds};
-use crate::metrics;
-use crate::objects::{InstCol, Instances, Lines, ThreadTree, Threads, dominators_of};
-use crate::platform;
-use crate::sources::{Dominators, HistCol, HistQuery, Histogram};
-use crate::ui::object_panel::{ObjectPanel, PanelTab};
-use crate::ui::paged::PagedModel;
-use crate::ui::style::{LABEL_W, PANEL_H};
-use crate::ui::tree_table::TreeModel;
-use crate::ui::vtable::{Anchor, ObjectAction, TableEvent, Target, VTable};
 
 pub(crate) type HistTable = VTable<PagedModel<Histogram>>;
 pub(crate) type DomTable = VTable<TreeModel<Dominators>>;
@@ -63,6 +68,16 @@ const TAB_NAMES: [&str; 6] = [
 ];
 /// Selections remembered for Back.
 const HISTORY: usize = 1000;
+/// How often the overview reads the process's memory.
+const MEMORY_EVERY: Duration = Duration::from_secs(2);
+
+/// Resident memory: allocated, of mapped files, and the peak.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Memory {
+    anon: Option<u64>,
+    file: Option<u64>,
+    peak: Option<u64>,
+}
 
 actions!(
     main_view,
@@ -114,31 +129,30 @@ enum From {
     Panel,
 }
 
-/// The leak report's outputs, taken out of the report in one background run.
-struct ReportOut {
-    lines: Vec<SharedString>,
-    threads: Threads,
-    names: ThreadNames,
-}
-
 pub(crate) struct MainView {
     pub heap: Arc<Heap>,
     pub tab: usize,
     pub hist: Entity<HistTable>,
-    pub dom: Entity<DomTable>,
+    /// The dominator tree, once the full stage is there.
+    pub dom: Option<Entity<DomTable>>,
     pub filter: Entity<InputState>,
     pub query: HistQuery,
     /// Bumped per query; results of older queries are dropped.
     query_gen: u64,
     /// Queries sent and not back yet.
     pub queries_pending: usize,
-    retained: Option<Arc<[u64]>>,
-    pub retained_seconds: Option<f64>,
+    /// The full stage's step running now, while it builds.
+    pub full_step: Option<SharedString>,
+    /// Why the full stage could not be built.
+    pub full_error: Option<SharedString>,
     /// The leak report once built, or why it failed.
     pub leak: Option<Result<Entity<LeakTable>, SharedString>>,
     pub leak_lines: usize,
     pub leak_seconds: Option<f64>,
-    pub threads: Option<Entity<ThreadTable>>,
+    /// The process's memory, last read (see `watch_memory`).
+    memory: Option<Memory>,
+    pub threads: Option<Result<Entity<ThreadTable>, SharedString>>,
+    pub threads_seconds: Option<f64>,
     pub instances: Option<Entity<InstTable>>,
     /// The class whose instances are being listed (or re-sorted) in the background.
     pub instances_pending: Option<u32>,
@@ -158,17 +172,11 @@ pub(crate) struct MainView {
 impl MainView {
     pub(crate) fn new(heap: Arc<Heap>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let query = HistQuery::default();
-        let first = Arc::new(Histogram::build(heap.clone(), None, &query));
+        let first = Arc::new(Histogram::build(heap.clone(), &query));
         let hist = cx.new(|cx| {
             let mut t = VTable::new(PagedModel::new(first), cx);
             t.sort = Some((2, true));
             t
-        });
-        let dom = cx.new(|cx| {
-            VTable::new(
-                TreeModel::new(Arc::new(Dominators { heap: heap.clone() })),
-                cx,
-            )
         });
         let panel = cx.new(|_| ObjectPanel::new(heap.clone()));
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter class names"));
@@ -183,15 +191,6 @@ impl MainView {
                         this.requery(Anchor::Top, cx);
                     }
                     TableEvent::Object { action, target } => {
-                        this.on_object(From::Main, action, target, window, cx);
-                    }
-                },
-            ),
-            cx.subscribe_in(
-                &dom,
-                window,
-                |this: &mut Self, _, e: &TableEvent, window, cx| {
-                    if let TableEvent::Object { action, target } = *e {
                         this.on_object(From::Main, action, target, window, cx);
                     }
                 },
@@ -223,17 +222,19 @@ impl MainView {
             heap,
             tab: TAB_OVERVIEW,
             hist,
-            dom,
+            dom: None,
             filter,
             query,
             query_gen: 0,
             queries_pending: 0,
-            retained: None,
-            retained_seconds: None,
+            full_step: None,
+            full_error: None,
             leak: None,
             leak_lines: 0,
             leak_seconds: None,
+            memory: None,
             threads: None,
+            threads_seconds: None,
             instances: None,
             instances_pending: None,
             inst_gen: 0,
@@ -245,9 +246,126 @@ impl MainView {
             subs,
             inst_subs: Vec::new(),
         };
-        this.compute_retained(cx);
-        this.compute_leak_report(window, cx);
+        if this.heap.has_full() {
+            this.start_full_views(window, cx);
+        }
+        Self::watch_memory(window, cx);
         this
+    }
+
+    /// Reads the process's memory every two seconds while the overview shows, off the UI
+    /// thread: `/proc/self/smaps_rollup` walks every mapping, tens of milliseconds with a large
+    /// index mapped, too slow for a frame.
+    fn watch_memory(window: &mut Window, cx: &mut Context<Self>) {
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                let Ok(overview) = this.update(cx, |this, _| this.tab == TAB_OVERVIEW) else {
+                    return;
+                };
+                if overview {
+                    let read = cx
+                        .background_executor()
+                        .spawn(async { (metrics::rss_split(), metrics::peak_rss_bytes()) });
+                    let (split, peak) = read.await;
+                    if this
+                        .update(cx, |this, cx| {
+                            this.memory = Some(Memory {
+                                anon: split.map(|s| s.0),
+                                file: split.map(|s| s.1),
+                                peak,
+                            });
+                            cx.notify();
+                        })
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+                cx.background_executor().timer(MEMORY_EVERY).await;
+            }
+        })
+        .detach();
+    }
+
+    /// Swaps in the full stage: the histogram gains its retained column and reachable counts
+    /// (same scroll, same selection), the instance list is listed again keeping its
+    /// selection, the panel fills in, and the dominator tree, threads and leak report start.
+    pub(crate) fn set_full(
+        &mut self,
+        heap: Arc<Heap>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.heap = heap.clone();
+        self.full_step = None;
+        self.requery(Anchor::Keep, cx);
+        self.panel.update(cx, |p, cx| p.set_heap(heap.clone(), cx));
+        if let Some(t) = &self.instances {
+            let class = t.read(cx).model.source().class;
+            self.inst_gen += 1;
+            let generation = self.inst_gen;
+            self.instances_pending = Some(class);
+            let work = platform::background(cx, move || Instances::build(heap, class));
+            cx.spawn_in(window, async move |this, cx| {
+                let list = Arc::new(work.await);
+                let _ = this.update_in(cx, |this, window, cx| {
+                    if generation != this.inst_gen {
+                        return;
+                    }
+                    this.instances_pending = None;
+                    this.set_instances(list, Anchor::Keep, window, cx);
+                });
+            })
+            .detach();
+        }
+        self.start_full_views(window, cx);
+        cx.notify();
+    }
+
+    /// The step of the full stage running now (shown where views wait for it).
+    pub(crate) fn set_full_step(&mut self, step: Option<SharedString>, cx: &mut Context<Self>) {
+        if self.full_step != step {
+            self.panel.update(cx, |p, cx| {
+                p.full_step.clone_from(&step);
+                cx.notify();
+            });
+            self.full_step = step;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn set_full_error(&mut self, e: SharedString, cx: &mut Context<Self>) {
+        self.full_error = Some(e);
+        self.full_step = None;
+        cx.notify();
+    }
+
+    /// Creates the views that need the full stage.
+    fn start_full_views(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let vh = self.hist.read(cx).scroll.viewport_h;
+        let dom = cx.new(|cx| {
+            let mut t = VTable::new(
+                TreeModel::new(Arc::new(Dominators::new(self.heap.clone()))),
+                cx,
+            );
+            t.scroll.viewport_h = vh;
+            t
+        });
+        self.subs.push(cx.subscribe_in(
+            &dom,
+            window,
+            |this: &mut Self, _, e: &TableEvent, window, cx| {
+                if let TableEvent::Object { action, target } = *e {
+                    this.on_object(From::Main, action, target, window, cx);
+                }
+            },
+        ));
+        if self.tab == TAB_DOMINATORS {
+            dom.read(cx).focus.clone().focus(window, cx);
+        }
+        self.dom = Some(dom);
+        self.compute_threads(window, cx);
+        self.compute_leak_report(window, cx);
     }
 
     // ---- objects and navigation ----
@@ -322,12 +440,19 @@ impl MainView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.heap.has_full() {
+            self.set_tab(TAB_DOMINATORS, window, cx);
+            self.note = format!("{NEEDS_FULL}\u{2026}").into();
+            return;
+        }
         let Some(chain) = dominators_of(&self.heap, id) else {
             self.note = "Not in the dominator tree: the object is unreachable".into();
             return;
         };
         self.set_tab(TAB_DOMINATORS, window, cx);
-        self.dom.update(cx, |t, cx| t.reveal(chain, cx));
+        if let Some(dom) = &self.dom {
+            dom.update(cx, |t, cx| t.reveal(chain, cx));
+        }
     }
 
     /// Lists the instances of `class` in the Instances tab (computed in the background).
@@ -357,21 +482,28 @@ impl MainView {
                     return;
                 }
                 this.instances_pending = None;
-                this.set_instances(list, window, cx);
+                this.set_instances(list, Anchor::Top, window, cx);
             });
         })
         .detach();
     }
 
-    fn set_instances(&mut self, list: Arc<Instances>, window: &mut Window, cx: &mut Context<Self>) {
+    fn set_instances(
+        &mut self,
+        list: Arc<Instances>,
+        anchor: Anchor,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let (col, desc) = list.sort;
-        let sort_col = match col {
-            InstCol::Object => 0,
-            InstCol::Shallow => 1,
-            InstCol::Retained => 2,
+        let sort_col = col.index();
+        let which = if list.full {
+            "reachable instances"
+        } else {
+            "instances (reachable or not; retained sizes follow)"
         };
         let status: SharedString = format!(
-            "{} instances of {}, listed in {}",
+            "{} {which} of {}, listed in {}",
             group_digits(list.ids.len() as u64),
             list.class_name(),
             seconds(list.seconds)
@@ -383,7 +515,7 @@ impl MainView {
             t.update(cx, |t, cx| {
                 t.sort = Some((sort_col, desc));
                 t.status = status;
-                t.mutate(Anchor::Top, cx, |m, _| m.set_source(list));
+                t.mutate(anchor, cx, |m, _| m.set_source(list));
             });
             cx.notify();
             return;
@@ -436,7 +568,7 @@ impl MainView {
                     return;
                 }
                 this.instances_pending = None;
-                this.set_instances(list, window, cx);
+                this.set_instances(list, Anchor::Top, window, cx);
             });
         })
         .detach();
@@ -444,92 +576,43 @@ impl MainView {
 
     // ---- background work ----
 
-    /// Computes the histogram's retained column in the background, then shows it.
-    fn compute_retained(&mut self, cx: &mut Context<Self>) {
+    /// Reads every thread with its frames in the background (needs the full stage).
+    fn compute_threads(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let heap = self.heap.clone();
         let work = platform::background(cx, move || {
             let t = Instant::now();
-            let r: Arc<[u64]> = heap.min_retained_by_class().into();
+            let r = Threads::build(&heap);
             (r, t.elapsed().as_secs_f64())
         });
-        cx.spawn(async move |this, cx| {
-            let (r, s) = work.await;
-            let _ = this.update(cx, |this, cx| {
-                this.retained = Some(r);
-                this.retained_seconds = Some(s);
-                this.requery(Anchor::Keep, cx);
-            });
-        })
-        .detach();
-    }
-
-    /// Builds the leak report in the background, once, with every thread's frames: the
-    /// Threads tab shows them all, the text keeps the report's usual detail.
-    fn compute_leak_report(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let heap = self.heap.clone();
-        let work = platform::background(cx, move || {
-            let t = Instant::now();
-            let all = Options {
-                thread_details: usize::MAX,
-                ..Options::default()
-            };
-            let out = heap
-                .with_report(&all, |report, _, names| {
-                    let threads = Threads::from_report(report);
-                    // The text's thread section as `Options::default()` details it.
-                    let keep = Options::default().thread_details;
-                    report.options.thread_details = keep;
-                    for (i, t) in report.threads.iter_mut().enumerate() {
-                        if i >= keep && !t.is_suspect {
-                            t.detailed = false;
-                            t.frames.clear();
-                            t.other_locals.clear();
-                        }
-                    }
-                    let text = TextReport::new(report).to_string();
-                    ReportOut {
-                        lines: text
-                            .lines()
-                            .map(|l| SharedString::from(l.to_owned()))
-                            .collect(),
-                        threads,
-                        names: names.clone(),
-                    }
-                })
-                .map_err(|e| SharedString::from(format!("The leak report failed: {e:#}")));
-            (out, t.elapsed().as_secs_f64())
-        });
         cx.spawn_in(window, async move |this, cx| {
-            let (out, s) = work.await;
+            let (r, s) = work.await;
             let _ = this.update_in(cx, |this, window, cx| {
-                this.leak_seconds = Some(s);
-                this.leak = Some(out.map(|o| this.report_arrived(o, window, cx)));
+                this.threads_seconds = Some(s);
+                this.threads = Some(match r {
+                    Ok(threads) => Ok(this.threads_arrived(threads, window, cx)),
+                    Err(e) => Err(format!("The threads cannot be read: {e}").into()),
+                });
                 cx.notify();
             });
         })
         .detach();
     }
 
-    fn report_arrived(
+    fn threads_arrived(
         &mut self,
-        out: ReportOut,
+        threads: Threads,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Entity<LeakTable> {
-        let names = Arc::new(out.names);
-        self.panel.update(cx, |p, _| p.set_names(names));
+    ) -> Entity<ThreadTable> {
         let vh = self.hist.read(cx).scroll.viewport_h;
-        let src = Arc::new(ThreadTree {
-            heap: self.heap.clone(),
-            threads: Arc::new(out.threads),
-        });
-        let threads = cx.new(|cx| {
+        let src = Arc::new(ThreadTree::new(self.heap.clone(), Arc::new(threads)));
+        let table = cx.new(|cx| {
             let mut t = VTable::new(TreeModel::new(src), cx);
             t.scroll.viewport_h = vh;
             t
         });
         self.subs.push(cx.subscribe_in(
-            &threads,
+            &table,
             window,
             |this: &mut Self, _, e: &TableEvent, window, cx| {
                 if let TableEvent::Object { action, target } = *e {
@@ -537,13 +620,37 @@ impl MainView {
                 }
             },
         ));
-        self.threads = Some(threads);
-        self.leak_lines = out.lines.len();
-        cx.new(|cx| {
-            let mut t = VTable::new(Lines { lines: out.lines }, cx);
-            t.scroll.viewport_h = vh;
-            t
+        table
+    }
+
+    /// Builds the leak report in the background (needs the full stage).
+    fn compute_leak_report(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let heap = self.heap.clone();
+        let work = platform::background(cx, move || {
+            let t = Instant::now();
+            let r = leak_report(&heap);
+            (r, t.elapsed().as_secs_f64())
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let (r, s) = work.await;
+            let _ = this.update_in(cx, |this, _, cx| {
+                this.leak_seconds = Some(s);
+                this.leak = Some(match r {
+                    Ok(lines) => {
+                        this.leak_lines = lines.len();
+                        let vh = this.hist.read(cx).scroll.viewport_h;
+                        Ok(cx.new(|cx| {
+                            let mut t = VTable::new(Lines { lines }, cx);
+                            t.scroll.viewport_h = vh;
+                            t
+                        }))
+                    }
+                    Err(e) => Err(format!("The leak report failed: {e}").into()),
+                });
+                cx.notify();
+            });
         })
+        .detach();
     }
 
     /// Rebuilds the histogram's rows for the current query in the background.
@@ -551,8 +658,8 @@ impl MainView {
         self.query_gen += 1;
         self.queries_pending += 1;
         let generation = self.query_gen;
-        let (heap, retained, q) = (self.heap.clone(), self.retained.clone(), self.query.clone());
-        let work = platform::background(cx, move || Histogram::build(heap, retained, &q));
+        let (heap, q) = (self.heap.clone(), self.query.clone());
+        let work = platform::background(cx, move || Histogram::build(heap, &q));
         cx.spawn(async move |this, cx| {
             let h = Arc::new(work.await);
             let _ = this.update(cx, |this, cx| {
@@ -578,9 +685,12 @@ impl MainView {
     fn tab_focus(&self, ix: usize, cx: &App) -> Option<gpui_kit::FocusHandle> {
         match ix {
             TAB_HISTOGRAM => Some(self.hist.read(cx).focus.clone()),
-            TAB_DOMINATORS => Some(self.dom.read(cx).focus.clone()),
+            TAB_DOMINATORS => self.dom.as_ref().map(|t| t.read(cx).focus.clone()),
             TAB_INSTANCES => self.instances.as_ref().map(|t| t.read(cx).focus.clone()),
-            TAB_THREADS => self.threads.as_ref().map(|t| t.read(cx).focus.clone()),
+            TAB_THREADS => match &self.threads {
+                Some(Ok(t)) => Some(t.read(cx).focus.clone()),
+                _ => None,
+            },
             TAB_LEAKS => match &self.leak {
                 Some(Ok(t)) => Some(t.read(cx).focus.clone()),
                 _ => None,
@@ -594,14 +704,24 @@ impl MainView {
         self.note = SharedString::default();
         // A table's body height is known after layout; give the new tab the height of the
         // tallest table laid out so far so its first frame lays out the right number of rows.
-        let vh = self
-            .hist
-            .read(cx)
-            .scroll
-            .viewport_h
-            .max(self.dom.read(cx).scroll.viewport_h);
-        self.hist.update(cx, |t, _| t.scroll.viewport_h = vh);
-        self.dom.update(cx, |t, _| t.scroll.viewport_h = vh);
+        let dom_vh = self
+            .dom
+            .as_ref()
+            .map_or(0.0, |d| d.read(cx).scroll.viewport_h);
+        let vh = self.hist.read(cx).scroll.viewport_h.max(dom_vh);
+        // Only a table not laid out yet takes it: one laid out knows its own body's height.
+        self.hist.update(cx, |t, _| {
+            if t.scroll.viewport_h <= 0.0 {
+                t.scroll.viewport_h = vh;
+            }
+        });
+        if let Some(d) = &self.dom {
+            d.update(cx, |t, _| {
+                if t.scroll.viewport_h <= 0.0 {
+                    t.scroll.viewport_h = vh;
+                }
+            });
+        }
         if let Some(f) = self.tab_focus(ix, cx) {
             f.focus(window, cx);
         }
@@ -647,8 +767,34 @@ impl MainView {
             .into_any_element()
     }
 
+    /// What a view waiting for the full stage says.
+    fn waiting(&self, what: &str, cx: &App) -> AnyElement {
+        if let Some(e) = &self.full_error {
+            return Self::render_placeholder(
+                format!("{what} need the full stage, which failed: {e}"),
+                cx,
+            );
+        }
+        let step = self
+            .full_step
+            .as_ref()
+            .map_or_else(String::new, |s| format!(" ({s})"));
+        Self::render_placeholder(
+            format!("{NEEDS_FULL}{step}\u{2026} {what} appear when they are ready."),
+            cx,
+        )
+    }
+
+    fn render_dominators(&self, cx: &mut Context<Self>) -> AnyElement {
+        match &self.dom {
+            Some(t) => t.clone().into_any_element(),
+            None => self.waiting("The dominator tree and retained sizes", cx),
+        }
+    }
+
     fn render_leaks(&self, cx: &mut Context<Self>) -> AnyElement {
         match &self.leak {
+            None if !self.heap.has_full() => self.waiting("The leak report and its suspects", cx),
             None => Self::render_placeholder("Building the leak report\u{2026}", cx),
             Some(Err(e)) => div()
                 .p_4()
@@ -678,10 +824,13 @@ impl MainView {
     }
 
     fn render_threads(&self, cx: &mut Context<Self>) -> AnyElement {
-        match (&self.threads, &self.leak) {
-            (Some(t), _) => t.clone().into_any_element(),
-            (None, Some(Err(e))) => Self::render_placeholder(e.clone(), cx),
-            _ => Self::render_placeholder("Reading the threads and their stacks\u{2026}", cx),
+        match &self.threads {
+            Some(Ok(t)) => t.clone().into_any_element(),
+            Some(Err(e)) => Self::render_placeholder(e.clone(), cx),
+            None if !self.heap.has_full() => {
+                self.waiting("The threads and what their frames hold", cx)
+            }
+            None => Self::render_placeholder("Reading the threads and their stacks\u{2026}", cx),
         }
     }
 
@@ -699,10 +848,22 @@ impl MainView {
                             .child(Input::new(&self.filter).cleanable(true)),
                     )
                     .child(div().text_xs().text_color(theme.muted_foreground).child(
-                        SharedString::from(
-                            "Objects and bytes include unreachable objects. Retained (min): \
-                             objects of a class not dominated by another of the same class.",
-                        ),
+                        if self.heap.has_full() {
+                            SharedString::from(
+                                "Reachable objects only (as MAT). Retained (min): objects of a \
+                                 class not dominated by another of the same class.",
+                            )
+                        } else {
+                            let step = self
+                                .full_step
+                                .as_ref()
+                                .map_or_else(String::new, |s| format!(" ({s})"));
+                            format!(
+                                "All objects, reachable or not. {NEEDS_FULL}{step}\u{2026}: \
+                                 reachable counts and retained sizes follow."
+                            )
+                            .into()
+                        },
                     )),
             )
             .child(div().flex_1().min_h_0().child(self.hist.clone()))
@@ -732,6 +893,22 @@ impl MainView {
                 .font_weight(gpui_kit::FontWeight::BOLD)
                 .child(title.to_owned())
         };
+        let pending = || {
+            self.full_step
+                .as_ref()
+                .map_or_else(|| "computing".to_owned(), |s| format!("computing ({s})"))
+        };
+        let full_count = |v: Option<u64>| v.map_or_else(pending, group_digits);
+        let full_bytes = |v: Option<u64>| {
+            v.map_or_else(pending, |b| format!("{} ({})", group_digits(b), bytes(b)))
+        };
+        let stage = if h.has_full() {
+            "full (graph, dominators, retained sizes, inbound references)".to_owned()
+        } else if let Some(e) = &self.full_error {
+            format!("graph; the full stage failed: {e}")
+        } else {
+            format!("graph; {}", pending())
+        };
         let mut col = v_flex()
             .p_4()
             .gap_1()
@@ -746,70 +923,78 @@ impl MainView {
                     group_digits(h.run.file_bytes)
                 ),
             ))
+            .child(section("Index"))
+            .child(line(
+                "Location",
+                h.run
+                    .index_dir
+                    .as_ref()
+                    .map_or_else(|| "in memory".into(), |d| d.display().to_string()),
+            ))
+            .child(line(
+                "Size",
+                h.run.index_bytes.map_or_else(
+                    || "n/a".into(),
+                    |b| format!("{} ({} bytes)", bytes(b), group_digits(b)),
+                ),
+            ))
+            .child(line("Stage", stage))
             .child(section("Counts"))
             .child(line("Objects", group_digits(c.objects)))
             .child(line("Classes", group_digits(c.classes)))
+            .child(line("Threads", group_digits(c.threads)))
+            .child(line("GC roots", group_digits(c.gc_roots)))
             .child(line(
                 "References (outbound)",
                 group_digits(c.outbound_edges),
             ))
             .child(line(
                 "References (inbound, reachable)",
-                group_digits(c.inbound_edges),
+                full_count(c.inbound_edges),
             ))
-            .child(line("GC roots", group_digits(c.gc_roots)))
-            .child(line("Reachable objects", group_digits(c.reachable_objects)))
-            .child(line(
-                "Reachable bytes",
-                format!(
-                    "{} ({})",
-                    group_digits(c.reachable_bytes),
-                    bytes(c.reachable_bytes)
-                ),
-            ))
+            .child(line("All bytes", full_bytes(Some(c.total_bytes))))
+            .child(line("Reachable objects", full_count(c.reachable_objects)))
+            .child(line("Reachable bytes", full_bytes(c.reachable_bytes)))
             .child(line(
                 "Unreachable objects",
-                group_digits(c.unreachable_objects),
+                full_count(c.unreachable_objects),
             ))
-            .child(line(
-                "Unreachable bytes",
-                format!(
-                    "{} ({})",
-                    group_digits(c.unreachable_bytes),
-                    bytes(c.unreachable_bytes)
-                ),
-            ))
-            .child(section("Indexing"));
+            .child(line("Unreachable bytes", full_bytes(c.unreachable_bytes)))
+            .child(section(if h.run.built_graph || h.run.built_full {
+                "Indexing (this run)"
+            } else {
+                "Indexing (when the index was built)"
+            }));
         let mut total = 0.0;
-        for (stage, s) in h.stage_times() {
+        for (stage, s) in h.run.graph_times.iter().chain(&h.run.full_times) {
             total += s;
-            col = col.child(line(stage, seconds(s)));
+            col = col.child(line(&stage.replace('_', " "), seconds(*s)));
         }
+        let m = self.memory.unwrap_or_default();
+        let (anon, file) = (m.anon, m.file);
         col = col
             .child(line("total", seconds(total)))
-            .child(line("threads", c.threads.to_string()))
+            .child(line("opened in", seconds(h.run.open_seconds)))
             .child(line(
-                "leak report",
-                self.leak_seconds
-                    .map_or_else(|| "computing".into(), seconds),
+                "threads",
+                self.threads_seconds.map_or_else(pending, seconds),
             ))
             .child(line(
-                "histogram retained column",
-                self.retained_seconds
-                    .map_or_else(|| "computing".into(), seconds),
+                "leak report",
+                self.leak_seconds.map_or_else(pending, seconds),
             ))
             .child(section("Memory"))
             .child(line(
-                "Peak while indexing",
-                h.run.peak_rss.map_or_else(|| "n/a".into(), bytes),
+                "Resident, allocated",
+                anon.map_or_else(|| "n/a".into(), bytes),
             ))
             .child(line(
-                "Now",
-                metrics::rss_bytes().map_or_else(|| "n/a".into(), bytes),
+                "Resident, mapped files",
+                file.map_or_else(|| "n/a".into(), bytes),
             ))
             .child(line(
-                "Index arrays (estimate)",
-                bytes(h.index_bytes_estimate()),
+                "Peak resident",
+                m.peak.map_or_else(|| "n/a".into(), bytes),
             ));
         div()
             .size_full()
@@ -839,13 +1024,19 @@ impl MainView {
                 h_flex()
                     .gap_2()
                     .items_center()
-                    .child(div().text_xs().text_color(theme.muted_foreground).child(
-                        if self.dom.read(cx).model.revealing() {
-                            "Finding the object in the dominator tree\u{2026}".into()
-                        } else {
-                            self.note.clone()
-                        },
-                    ))
+                    .child(
+                        div().text_xs().text_color(theme.muted_foreground).child(
+                            if self
+                                .dom
+                                .as_ref()
+                                .is_some_and(|d| d.read(cx).model.revealing())
+                            {
+                                "Finding the object in the dominator tree\u{2026}".into()
+                            } else {
+                                self.note.clone()
+                            },
+                        ),
+                    )
                     .child(
                         Button::new("back")
                             .ghost()
@@ -886,7 +1077,7 @@ impl Render for MainView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let content: AnyElement = match self.tab {
             TAB_HISTOGRAM => self.render_histogram(cx),
-            TAB_DOMINATORS => self.dom.clone().into_any_element(),
+            TAB_DOMINATORS => self.render_dominators(cx),
             TAB_INSTANCES => self.render_instances(cx),
             TAB_THREADS => self.render_threads(cx),
             TAB_LEAKS => self.render_leaks(cx),

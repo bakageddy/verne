@@ -8517,6 +8517,7 @@ dependencies = [
  "rayon",
  "serde_json",
  "verne-engine",
+ "verne-hprof",
  "verne-index",
  "verne-store",
 ]

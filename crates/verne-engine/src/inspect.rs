@@ -5,6 +5,7 @@ use serde::ser::SerializeStruct;
 use serde::{Serialize, Serializer};
 use verne_graph::{NONE, VIRTUAL_ROOT};
 use verne_hprof::{BasicType, GcRootKind, Value};
+use verne_index::GcRootEntry;
 
 use crate::objects::{Body, JavaString, Objects, QueryError, primitive_element};
 use crate::report::{ObjectKind, Text};
@@ -353,12 +354,7 @@ pub fn inspect<'v>(
         }
         None => (None, None),
     };
-    let mut gc_roots: Vec<&'static str> = Vec::new();
-    for r in view.roots.entries.iter().filter(|r| r.object == id) {
-        if !gc_roots.contains(&r.kind.name()) {
-            gc_roots.push(r.kind.name());
-        }
-    }
+    let gc_roots = root_kinds(&view.roots.entries, id);
     let thread_name = if object.kind == ObjectKind::Thread {
         thread_name(objects, id)?
     } else {
@@ -470,6 +466,64 @@ pub fn inspect<'v>(
         array,
         class,
     })
+}
+
+/// Elements `offset..offset + limit` of array `id` (references resolved and described, strings
+/// cut at `string_chars`), reading only those elements. `None` when `id` is not an array.
+pub fn array_page<'v>(
+    objects: &Objects<'v, '_>,
+    id: u32,
+    offset: u64,
+    limit: usize,
+    string_chars: usize,
+) -> Result<Option<ArrayContents<'v>>, QueryError> {
+    let id_size = objects.view.layout.id_size;
+    let mut buf = Vec::new();
+    let Some(range) = objects.array_range(id, offset, limit as u64, &mut buf)? else {
+        return Ok(None);
+    };
+    let (ty, length, data) = (range.element, range.length, range.data);
+    let mut elements = Vec::with_capacity(limit.min(4096));
+    if ty == BasicType::Object {
+        let ids = verne_hprof::IdSlice::new(data, id_size);
+        for (i, a) in (offset..).zip(ids.iter()) {
+            elements.push(Element {
+                index: i,
+                value: ValueView::of(objects, Value::Object(a), string_chars)?,
+            });
+        }
+    } else {
+        let n = data.len() / usize::from(ty.size(id_size)).max(1);
+        for (k, i) in (0..n).zip(offset..) {
+            if let Some(v) = primitive_element(ty, data, k) {
+                elements.push(Element {
+                    index: i,
+                    value: ValueView::Primitive(v),
+                });
+            }
+        }
+    }
+    Ok(Some(ArrayContents {
+        element_type: if ty == BasicType::Object {
+            "object"
+        } else {
+            ty.name()
+        },
+        length,
+        elements,
+    }))
+}
+
+/// Kinds of the GC root records of `id` among `roots` (empty when it is not a root), each
+/// once, in record order.
+pub fn root_kinds(roots: &[GcRootEntry], id: u32) -> Vec<&'static str> {
+    let mut kinds: Vec<&'static str> = Vec::new();
+    for r in roots.iter().filter(|r| r.object == id) {
+        if !kinds.contains(&r.kind.name()) {
+            kinds.push(r.kind.name());
+        }
+    }
+    kinds
 }
 
 /// A static field's stored value (the class table keeps each as `u64` bits).

@@ -52,8 +52,8 @@ pub(crate) fn pick_ui_font(cx: &mut App) {
 const SAMPLE: &str =
     "Aa0 %,.()[]@x \u{2026}\u{2190}\u{2192}\u{201c}\u{201d}\u{25B2}\u{25BC}\u{25B8}\u{25BE}";
 
-/// Lays out [`SAMPLE`] in the font variants the app draws besides the first frame's, on a
-/// helper thread while the index is being built. cosmic-text matches each new variant (family,
+/// Lays out [`SAMPLE`] in the font variants the app draws besides the first frame's, in the
+/// background (through the platform seam) while the index is being built. cosmic-text matches each new variant (family,
 /// weight) and each fallback against every installed face, opening the variable ones; with
 /// thousands of fonts installed that is 50 to 110 ms each (more under load), which would
 /// otherwise land on the frame that first shows it (the main window's first frame, a first
@@ -64,7 +64,7 @@ pub(crate) fn warm_fonts(cx: &App) {
 }
 
 /// Lays out [`SAMPLE`] in the interface font and the monospace one at normal weight (the
-/// indexing screen's) on a helper thread while the window and the GPU are set up, so the first
+/// indexing screen's) in the background while the window and the GPU are set up, so the first
 /// frame finds them matched.
 pub(crate) fn warm_first_font(cx: &App) {
     warm(cx, true);
@@ -74,45 +74,41 @@ fn warm(cx: &App, first: bool) {
     let theme = cx.theme();
     let (sans, mono) = (theme.font_family.clone(), theme.mono_font_family.clone());
     let text = cx.text_system().clone();
-    let spawned = std::thread::Builder::new()
-        .name("font-warmup".into())
-        .spawn(move || {
-            let variant = |family: &SharedString, weight| Font {
-                weight,
-                ..font(family.clone())
+    crate::platform::background(cx, move || {
+        let variant = |family: &SharedString, weight| Font {
+            weight,
+            ..font(family.clone())
+        };
+        let fonts: Vec<Font> = if first {
+            vec![
+                variant(&sans, FontWeight::NORMAL),
+                variant(&mono, FontWeight::NORMAL),
+            ]
+        } else {
+            vec![
+                variant(&sans, FontWeight::MEDIUM),
+                variant(&sans, FontWeight::SEMIBOLD),
+                variant(&sans, FontWeight::BOLD),
+            ]
+        };
+        // A window's text system of its own: it shares the fonts and their caches.
+        let layout = WindowTextSystem::new(text);
+        for f in fonts {
+            let run = TextRun {
+                len: SAMPLE.len(),
+                font: f,
+                color: Hsla::default(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
             };
-            let fonts: Vec<Font> = if first {
-                vec![
-                    variant(&sans, FontWeight::NORMAL),
-                    variant(&mono, FontWeight::NORMAL),
-                ]
-            } else {
-                vec![
-                    variant(&sans, FontWeight::MEDIUM),
-                    variant(&sans, FontWeight::SEMIBOLD),
-                    variant(&sans, FontWeight::BOLD),
-                ]
-            };
-            // A window's text system of its own: it shares the fonts and their caches.
-            let layout = WindowTextSystem::new(text);
-            for f in fonts {
-                let run = TextRun {
-                    len: SAMPLE.len(),
-                    font: f,
-                    color: Hsla::default(),
-                    background_color: None,
-                    underline: None,
-                    strikethrough: None,
-                };
-                let _ = layout.layout_line(SAMPLE, px(14.), &[run], None);
-            }
-            crate::metrics::mark(if first {
-                "first_fonts_warmed"
-            } else {
-                "fonts_warmed"
-            });
+            let _ = layout.layout_line(SAMPLE, px(14.), &[run], None);
+        }
+        crate::metrics::mark(if first {
+            "first_fonts_warmed"
+        } else {
+            "fonts_warmed"
         });
-    if let Err(e) = spawned {
-        crate::out::err(&format!("verne-app: cannot warm the fonts: {e}"));
-    }
+    })
+    .detach();
 }

@@ -6,7 +6,7 @@
 
 use std::ffi::OsString;
 use std::process::Command;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::metrics::FIRST_FRAME;
@@ -27,6 +27,10 @@ fn timeout() -> Duration {
 pub(crate) const RETRY_ENV: &str = "VERNE_APP_GPU_RETRY";
 const ICD_ENV: &str = "VK_ICD_FILENAMES";
 pub(crate) const EXIT_NO_GPU: i32 = 3;
+
+/// Set once this process has started the restart: from then on the restarted process speaks
+/// for the run, so this one prints no result and keeps its exit for the child's status.
+pub(crate) static RESTARTING: AtomicBool = AtomicBool::new(false);
 
 /// Whether this process is the restart without `VK_ICD_FILENAMES`.
 pub(crate) fn is_retry() -> bool {
@@ -94,6 +98,7 @@ fn no_frame(limit: Duration, started: Instant) -> ! {
 fn restart_without_icd(started: Instant) -> ! {
     let exe = std::env::current_exe();
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    RESTARTING.store(true, Ordering::Release);
     let status = exe.and_then(|exe| {
         Command::new(exe)
             .args(args)

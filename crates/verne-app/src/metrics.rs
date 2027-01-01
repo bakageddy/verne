@@ -76,6 +76,25 @@ pub(crate) fn peak_rss_bytes() -> Option<u64> {
     status_kib("VmHWM:")?.checked_mul(1024)
 }
 
+/// `(anonymous, file-backed)` resident bytes, from `/proc/self/smaps_rollup`: the heap the
+/// app allocated, and the mapped index and binary pages the kernel can drop and read again.
+#[cfg(target_os = "linux")]
+pub(crate) fn rss_split() -> Option<(u64, u64)> {
+    let s = std::fs::read_to_string("/proc/self/smaps_rollup").ok()?;
+    let kib = |key: &str| -> Option<u64> {
+        let line = s.lines().find(|l| l.starts_with(key))?;
+        line.split_whitespace().nth(1)?.parse::<u64>().ok()
+    };
+    let rss = kib("Rss:")?;
+    let anon = kib("Anonymous:")?;
+    Some((anon * 1024, rss.saturating_sub(anon) * 1024))
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn rss_split() -> Option<(u64, u64)> {
+    None
+}
+
 /// The 1, 5 and 15 minute load averages.
 #[cfg(target_os = "linux")]
 pub(crate) fn load_average() -> Option<[f64; 3]> {

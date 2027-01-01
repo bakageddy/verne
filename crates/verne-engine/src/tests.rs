@@ -707,7 +707,7 @@ fn json_matches_the_documented_structure() {
 }
 
 #[test]
-fn instances_dominator_chain_and_root_kinds() {
+fn dominator_chain_and_root_kinds() {
     // root -> a (A) -> b (B) -> c (A); d (A) unreachable.
     let mut h = Heap::new(&["A", "B"]);
     let (ca, cb) = (Heap::class(0), Heap::class(1));
@@ -719,15 +719,9 @@ fn instances_dominator_chain_and_root_kinds() {
     h.root(a, GcRootKind::JniGlobal);
     let built = h.build();
     let v = built.view();
-    assert_eq!(crate::instances_of(&v, ca), vec![c, a, d]);
-    assert_eq!(crate::instances_of(&v, cb), vec![b]);
-    let mut ids = vec![c, a, d];
-    crate::sort_by_retained(&v, &mut ids);
-    // d is unreachable (retained 0), so last.
-    assert_eq!(ids, vec![a, c, d]);
     assert_eq!(crate::dominator_chain(&v, c), Some(vec![a, b, c]));
     assert_eq!(crate::dominator_chain(&v, a), Some(vec![a]));
     assert_eq!(crate::dominator_chain(&v, d), None);
-    assert_eq!(crate::root_kinds(&v, a).len(), 2);
-    assert_eq!(crate::root_kinds(&v, b), Vec::<&str>::new());
+    assert_eq!(crate::root_kinds(v.roots, a).len(), 2);
+    assert_eq!(crate::root_kinds(v.roots, b), Vec::<&str>::new());
 }

@@ -64,9 +64,33 @@ app-check:
 app-selfcheck dump:
     cargo run --release -p verne-app -- --selfcheck "{{ dump }}"
 
-# The same for the object views (instances, object panel, path, navigation, threads).
+# The same for the object views (instances, object panel, path, fields, navigation, threads).
 app-selfcheck-views dump:
     cargo run --release -p verne-app -- --selfcheck-views "{{ dump }}"
+
+# The error screens on a fixture (locked index, truncated copy, dump changed while indexed).
+# Writes scratch indexes under VERNE_INDEX_DIR (default target/selfcheck-index) and removes them.
+app-selfcheck-errors fixture:
+    VERNE_INDEX_DIR="${VERNE_INDEX_DIR:-{{ justfile_directory() }}/target/selfcheck-index}" cargo run --release -p verne-app -- --selfcheck-errors "{{ fixture }}"
+
+# The self-check on a private X display (Xvfb, software Vulkan): never on the desktop, never
+# the real clipboard. Frame timings there are not representative of a GPU. `limit` raises the
+# 19 s limit (seconds), honoured only without Wayland. Extra flags (e.g. --in-memory) after.
+app-selfcheck-private dump limit="19" *flags:
+    cargo build --release -p verne-app
+    env -u WAYLAND_DISPLAY VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json VERNE_APP_FIRST_FRAME_TIMEOUT_MS=15000 VERNE_APP_SELFCHECK_LIMIT_S={{ limit }} xvfb-run -a -s "-screen 0 1600x1000x24" ./target/release/verne-app --selfcheck "{{ dump }}" {{ flags }}
+
+# The object views' self-check on the private X display.
+app-selfcheck-private-views dump limit="19" *flags:
+    cargo build --release -p verne-app
+    env -u WAYLAND_DISPLAY VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json VERNE_APP_FIRST_FRAME_TIMEOUT_MS=15000 VERNE_APP_SELFCHECK_LIMIT_S={{ limit }} xvfb-run -a -s "-screen 0 1600x1000x24" ./target/release/verne-app --selfcheck-views "{{ dump }}" {{ flags }}
+
+# Screenshots of every view and state, both themes, on fixture g1 on the private X display:
+# one PNG per stop in target/shots/. The app prints `SHOT <name> <x> <y> <w> <h>` at each stop
+# and waits for a line on stdin before going on; this script captures the window then.
+app-shots fixture=(env("VERNE_FIXTURES", justfile_directory() / "target/fixtures") / "graph-g1.hprof"):
+    cargo build --release -p verne-app
+    env -u WAYLAND_DISPLAY VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json VERNE_APP_FIRST_FRAME_TIMEOUT_MS=15000 VERNE_APP_SELFCHECK_LIMIT_S=120 VERNE_INDEX_DIR="${VERNE_INDEX_DIR:-{{ justfile_directory() }}/target/shots-index}" xvfb-run -a -s "-screen 0 1600x1000x24" bash tools/app-shots.sh "{{ fixture }}" target/shots
 
 # Build the fixture heap dumps (JDK 21) into target/fixtures and check them.
 fixtures *args:

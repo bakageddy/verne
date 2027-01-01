@@ -1,35 +1,40 @@
 //! The object panel: what one object is (class, address, id, sizes, GC root), what it refers
-//! to and what refers to it (two lazy trees read in place from the index), and the shortest
-//! path to it from a GC root. Any view that lists objects fills it by reporting
-//! [`ObjectAction::Inspect`] or a selection; rows inside the panel report their own actions,
-//! which the owner ([`crate::ui::main_view::MainView`]) turns into navigation.
+//! to and what refers to it (two lazy trees labelled with fields and array indexes), the
+//! shortest paths to it from GC roots, and its fields (the inspector). Any view that lists
+//! objects fills it by reporting [`ObjectAction::Inspect`] or a selection; rows inside the
+//! panel report their own actions, which the owner ([`crate::ui::main_view::MainView`]) turns
+//! into navigation.
 //!
-//! The field values of the object (an inspector) come later, from the object-decoding API
-//! being reworked elsewhere: [`PanelTab::Fields`] is their place.
+//! Incoming references and paths need the full stage; until it is there their tabs say so,
+//! and they fill in when [`ObjectPanel::set_heap`] brings it. The outgoing tree keeps its
+//! expansions and scroll then (only its sizes fill in).
 
 use std::sync::Arc;
 
 use gpui_kit::component::{
-    ActiveTheme as _, h_flex,
+    ActiveTheme as _, ElementExt as _,
+    checkbox::Checkbox,
+    h_flex,
     tab::{Tab, TabBar},
     v_flex,
 };
 use gpui_kit::{
-    AnyElement, AppContext as _, Context, Entity, EventEmitter, IntoElement, ParentElement as _,
-    Render, SharedString, Styled as _, Subscription, Window, div,
+    AnyElement, AppContext as _, Bounds, Context, Entity, EventEmitter, IntoElement,
+    ParentElement as _, Pixels, Render, SharedString, Styled as _, Subscription, Window, div,
 };
-use verne_engine::ThreadNames;
 
 use crate::adapter::Heap;
 use crate::format::{bytes, group_digits, percent};
-use crate::objects::{Dir, GcPath, PathQuery, RefTree, object_name, root_kinds_of};
+use crate::inspector::Fields;
+use crate::objects::{Dir, PathTree, RefTree, object_label, root_kinds_of};
 use crate::platform;
 use crate::ui::paged::PagedModel;
 use crate::ui::tree_table::TreeModel;
 use crate::ui::vtable::{Anchor, LayoutProbe, TableEvent, VTable};
 
 pub(crate) type RefTable = VTable<TreeModel<RefTree>>;
-pub(crate) type PathTable = VTable<PagedModel<GcPath>>;
+pub(crate) type PathTable = VTable<TreeModel<PathTree>>;
+pub(crate) type FieldTable = VTable<PagedModel<Fields>>;
 
 /// The panel's tabs, in display order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,7 +42,6 @@ pub(crate) enum PanelTab {
     Outgoing,
     Incoming,
     Path,
-    /// Field values: not built yet (see the module docs).
     Fields,
 }
 
@@ -48,7 +52,7 @@ impl PanelTab {
         match self {
             Self::Outgoing => "Outgoing references",
             Self::Incoming => "Incoming references",
-            Self::Path => "Path to GC roots",
+            Self::Path => "Paths from GC roots",
             Self::Fields => "Fields",
         }
     }
@@ -57,19 +61,30 @@ impl PanelTab {
 /// What the panel reports: an action on an object in one of its tables.
 pub(crate) type PanelEvent = TableEvent;
 
+/// Said where a view waits for the full stage.
+pub(crate) const NEEDS_FULL: &str = "Computing dominators and retained sizes";
+
 pub(crate) struct ObjectPanel {
     heap: Arc<Heap>,
-    /// Thread names for the path view (`none` until the leak report has read them).
-    names: Arc<ThreadNames>,
     pub subject: Option<u32>,
     pub tab: PanelTab,
     pub outgoing: Option<Entity<RefTable>>,
     pub incoming: Option<Entity<RefTable>>,
     pub path: Option<Entity<PathTable>>,
-    /// The path search in flight, for the subject it was started for.
-    pub path_pending: Option<u32>,
+    pub fields: Option<Entity<FieldTable>>,
+    /// Follow weak, soft and phantom references in the path search.
+    pub include_weak: bool,
+    /// The path search in flight: `(subject, include_weak)`.
+    pub path_pending: Option<(u32, bool)>,
+    pub fields_pending: Option<u32>,
+    /// The current step of the full stage, while it builds.
+    pub full_step: Option<SharedString>,
     pub probe_out: Option<std::rc::Rc<std::cell::RefCell<LayoutProbe>>>,
+    /// Where the weak-references toggle was last painted (the self-check clicks it).
+    pub weak_toggle: std::rc::Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
     subs: Vec<Subscription>,
+    path_sub: Option<Subscription>,
+    fields_sub: Option<Subscription>,
 }
 
 impl EventEmitter<PanelEvent> for ObjectPanel {}
@@ -78,60 +93,99 @@ impl ObjectPanel {
     pub(crate) fn new(heap: Arc<Heap>) -> Self {
         Self {
             heap,
-            names: Arc::new(ThreadNames::none()),
             subject: None,
             tab: PanelTab::Outgoing,
             outgoing: None,
             incoming: None,
             path: None,
+            fields: None,
+            include_weak: false,
             path_pending: None,
+            fields_pending: None,
+            full_step: None,
             probe_out: None,
+            weak_toggle: std::rc::Rc::default(),
             subs: Vec::new(),
+            path_sub: None,
+            fields_sub: None,
         }
     }
 
-    pub(crate) fn set_names(&mut self, names: Arc<ThreadNames>) {
-        self.names = names;
+    /// Swaps in the full stage: the outgoing tree keeps its place, the rest is read again.
+    pub(crate) fn set_heap(&mut self, heap: Arc<Heap>, cx: &mut Context<Self>) {
+        self.heap = heap;
+        self.full_step = None;
+        let Some(id) = self.subject else { return };
+        if let Some(out) = &self.outgoing {
+            let src = Arc::new(RefTree::new(self.heap.clone(), id, Dir::Outgoing));
+            out.update(cx, |t, cx| {
+                t.mutate(Anchor::Keep, cx, |m, _| m.set_source(src));
+            });
+        }
+        let inc = self.ref_table(id, Dir::Incoming, cx);
+        self.incoming = Some(inc);
+        self.path = None;
+        self.path_pending = None;
+        self.fields = None;
+        self.fields_pending = None;
+        self.load_tab(cx);
+        cx.notify();
+    }
+
+    fn ref_table(&mut self, id: u32, dir: Dir, cx: &mut Context<Self>) -> Entity<RefTable> {
+        let src = Arc::new(RefTree::new(self.heap.clone(), id, dir));
+        let t = cx.new(|cx| VTable::new(TreeModel::new(src), cx));
+        self.subs
+            .push(cx.subscribe(&t, |_, _, e: &TableEvent, cx| cx.emit(*e)));
+        t
     }
 
     /// Shows `id`: new reference trees (their first level is read in place, so this is cheap
-    /// for any object) and, when the path tab is open, a new path search.
+    /// for any object) and whatever the open tab needs.
     pub(crate) fn show(&mut self, id: u32, cx: &mut Context<Self>) {
         if self.subject == Some(id) {
             return;
         }
         self.subject = Some(id);
         self.subs.clear();
-        let mk = |dir: Dir, cx: &mut Context<Self>| {
-            let src = Arc::new(RefTree {
-                heap: self.heap.clone(),
-                subject: id,
-                dir,
-            });
-            cx.new(|cx| VTable::new(TreeModel::new(src), cx))
-        };
-        let out = mk(Dir::Outgoing, cx);
-        let inc = mk(Dir::Incoming, cx);
+        let out = self.ref_table(id, Dir::Outgoing, cx);
+        let inc = self.ref_table(id, Dir::Incoming, cx);
         if let Some(p) = &self.probe_out {
             out.update(cx, |t, _| t.probe = Some(p.clone()));
         }
-        self.subs
-            .push(cx.subscribe(&out, |_, _, e: &TableEvent, cx| cx.emit(*e)));
-        self.subs
-            .push(cx.subscribe(&inc, |_, _, e: &TableEvent, cx| cx.emit(*e)));
         self.outgoing = Some(out);
         self.incoming = Some(inc);
         self.path = None;
         self.path_pending = None;
-        if self.tab == PanelTab::Path {
-            self.find_path(cx);
-        }
+        self.fields = None;
+        self.fields_pending = None;
+        self.load_tab(cx);
         cx.notify();
     }
 
     pub(crate) fn set_tab(&mut self, tab: PanelTab, cx: &mut Context<Self>) {
         self.tab = tab;
-        if tab == PanelTab::Path && self.path.is_none() {
+        self.load_tab(cx);
+        cx.notify();
+    }
+
+    /// Starts what the open tab shows, if it is not there.
+    fn load_tab(&mut self, cx: &mut Context<Self>) {
+        match self.tab {
+            PanelTab::Path if self.path.is_none() => self.find_path(cx),
+            PanelTab::Fields if self.fields.is_none() => self.inspect(cx),
+            _ => {}
+        }
+    }
+
+    pub(crate) fn set_include_weak(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.include_weak == on {
+            return;
+        }
+        self.include_weak = on;
+        self.path = None;
+        self.path_pending = None;
+        if self.tab == PanelTab::Path {
             self.find_path(cx);
         }
         cx.notify();
@@ -143,37 +197,82 @@ impl ObjectPanel {
             PanelTab::Outgoing => self.outgoing.as_ref().map(|t| t.read(cx).focus.clone()),
             PanelTab::Incoming => self.incoming.as_ref().map(|t| t.read(cx).focus.clone()),
             PanelTab::Path => self.path.as_ref().map(|t| t.read(cx).focus.clone()),
-            PanelTab::Fields => None,
+            PanelTab::Fields => self.fields.as_ref().map(|t| t.read(cx).focus.clone()),
         };
         if let Some(f) = focus {
             f.focus(window, cx);
         }
     }
 
-    /// Searches the shortest path from a GC root to the subject in the background.
+    /// Searches the paths from GC roots to the subject in the background.
     fn find_path(&mut self, cx: &mut Context<Self>) {
         let Some(id) = self.subject else { return };
-        if self.path_pending == Some(id) {
+        if !self.heap.has_full() {
             return;
         }
-        self.path_pending = Some(id);
-        let (heap, names) = (self.heap.clone(), self.names.clone());
-        let work = platform::background(cx, move || GcPath::find(heap, &names, PathQuery::new(id)));
+        let key = (id, self.include_weak);
+        if self.path_pending == Some(key) {
+            return;
+        }
+        self.path_pending = Some(key);
+        let heap = self.heap.clone();
+        let work = platform::background(cx, move || PathTree::find(&heap, key.0, key.1));
         cx.spawn(async move |this, cx| {
             let path = Arc::new(work.await);
             let _ = this.update(cx, |this, cx| {
-                if this.subject != Some(path.query.object) {
-                    return; // the subject changed while searching
+                if this.path_pending != Some((path.object, path.include_weak)) {
+                    return; // the subject or the toggle changed while searching
                 }
                 this.path_pending = None;
-                let table = cx.new(|cx| VTable::new(PagedModel::new(path.clone()), cx));
-                this.subs
-                    .push(cx.subscribe(&table, |_, _, e: &TableEvent, cx| cx.emit(*e)));
+                let mut chain = path.first_path();
+                chain.truncate(crate::objects::REVEAL_LEVELS);
+                let status: SharedString = path.status_text().into();
+                let table = cx.new(|cx| VTable::new(TreeModel::new(path), cx));
+                this.path_sub = Some(cx.subscribe(&table, |_, _, e: &TableEvent, cx| cx.emit(*e)));
                 table.update(cx, |t, cx| {
-                    t.mutate(Anchor::Top, cx, |_, _| ());
-                    t.status = path.status_text().into();
+                    t.status = status;
+                    if !chain.is_empty() {
+                        t.reveal(chain, cx);
+                    }
                 });
                 this.path = Some(table);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Reads the subject's fields in the background.
+    fn inspect(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.subject else { return };
+        if self.fields_pending == Some(id) {
+            return;
+        }
+        self.fields_pending = Some(id);
+        let heap = self.heap.clone();
+        let work = platform::background(cx, move || Fields::build(heap, id));
+        cx.spawn(async move |this, cx| {
+            let fields = Arc::new(work.await);
+            let _ = this.update(cx, |this, cx| {
+                if this.fields_pending != Some(fields.object) {
+                    return;
+                }
+                this.fields_pending = None;
+                let status: SharedString = match (&fields.error, fields.length) {
+                    (Some(e), _) => format!("Cannot read the object: {e}").into(),
+                    (None, 0) => SharedString::default(),
+                    (None, n) => format!(
+                        "{} elements of type {}",
+                        group_digits(n),
+                        fields.element_type
+                    )
+                    .into(),
+                };
+                let table = cx.new(|cx| VTable::new(PagedModel::new(fields), cx));
+                this.fields_sub =
+                    Some(cx.subscribe(&table, |_, _, e: &TableEvent, cx| cx.emit(*e)));
+                table.update(cx, |t, _| t.status = status);
+                this.fields = Some(table);
                 cx.notify();
             });
         })
@@ -183,8 +282,16 @@ impl ObjectPanel {
     fn render_summary(&self, id: u32, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let h = &self.heap;
-        let retained = h.retained(id);
+        let retained = h.has_full().then(|| h.retained(id));
         let roots = root_kinds_of(h, id);
+        let (label, address) = h
+            .with(|q| {
+                (
+                    object_label(q, id, crate::objects::ROW_STRING_CHARS),
+                    q.index.address_of(id).unwrap_or(0),
+                )
+            })
+            .unwrap_or_else(|_| (format!("object {id}"), 0));
         let fact = |k: &'static str, v: String| {
             h_flex()
                 .gap_2()
@@ -202,25 +309,80 @@ impl ObjectPanel {
                     .overflow_hidden()
                     .text_ellipsis()
                     .whitespace_nowrap()
-                    .child(object_name(h, id)),
+                    .child(label),
             )
             .child(
                 h_flex()
                     .gap_6()
                     .flex_wrap()
                     .child(fact("id", id.to_string()))
-                    .child(fact("address", format!("{:#x}", h.address(id))))
+                    .child(fact("address", format!("{address:#x}")))
                     .child(fact("shallow", group_digits(h.shallow(id))))
                     .child(fact(
                         "retained",
-                        format!("{} ({})", group_digits(retained), bytes(retained)),
+                        retained.map_or_else(
+                            || "\u{2026}".to_owned(),
+                            |r| format!("{} ({})", group_digits(r), bytes(r)),
+                        ),
                     ))
-                    .child(fact("of reachable", percent(retained, h.reachable_bytes())))
+                    .child(fact(
+                        "of reachable",
+                        retained.map_or_else(String::new, |r| percent(r, h.reachable_bytes())),
+                    ))
                     .child(fact(
                         "GC root",
                         if roots.is_empty() { "no".into() } else { roots },
                     )),
             )
+            .into_any_element()
+    }
+
+    fn waiting(&self, what: &str, cx: &mut Context<Self>) -> AnyElement {
+        let step = self
+            .full_step
+            .as_ref()
+            .map_or_else(String::new, |s| format!(" ({s})"));
+        div()
+            .p_4()
+            .text_sm()
+            .text_color(cx.theme().muted_foreground)
+            .child(format!(
+                "{NEEDS_FULL}{step}\u{2026} {what} appear when they are ready."
+            ))
+            .into_any_element()
+    }
+
+    fn render_path(&self, cx: &mut Context<Self>) -> AnyElement {
+        if !self.heap.has_full() {
+            return self.waiting("Paths from GC roots", cx);
+        }
+        let toggle = self.weak_toggle.clone();
+        let body = match &self.path {
+            Some(t) => t.clone().into_any_element(),
+            None => div()
+                .p_4()
+                .text_sm()
+                .text_color(cx.theme().muted_foreground)
+                .child("Searching the shortest paths from GC roots\u{2026}")
+                .into_any_element(),
+        };
+        v_flex()
+            .size_full()
+            .child(
+                div()
+                    .px_2()
+                    .py_1()
+                    .on_prepaint(move |b, _, _| toggle.set(Some(b)))
+                    .child(
+                        Checkbox::new("include-weak")
+                            .label("Include weak, soft and phantom references")
+                            .checked(self.include_weak)
+                            .on_click(cx.listener(|this, on: &bool, _, cx| {
+                                this.set_include_weak(*on, cx);
+                            })),
+                    ),
+            )
+            .child(div().flex_1().min_h_0().child(body))
             .into_any_element()
     }
 }
@@ -234,7 +396,7 @@ impl Render for ObjectPanel {
                 .p_4()
                 .text_sm()
                 .text_color(theme.muted_foreground)
-                .child("Select an object to see its references and its path to a GC root.")
+                .child("Select an object to see its references, its fields and its paths from GC roots.")
                 .into_any_element();
         };
         let ix = PanelTab::ALL
@@ -246,27 +408,21 @@ impl Render for ObjectPanel {
                 .outgoing
                 .clone()
                 .map_or_else(|| div().into_any_element(), IntoElement::into_any_element),
+            PanelTab::Incoming if !self.heap.has_full() => self.waiting("Incoming references", cx),
             PanelTab::Incoming => self
                 .incoming
                 .clone()
                 .map_or_else(|| div().into_any_element(), IntoElement::into_any_element),
-            PanelTab::Path => match &self.path {
+            PanelTab::Path => self.render_path(cx),
+            PanelTab::Fields => match &self.fields {
                 Some(t) => t.clone().into_any_element(),
                 None => div()
                     .p_4()
                     .text_sm()
                     .text_color(theme.muted_foreground)
-                    .child("Searching the shortest path from a GC root\u{2026}")
+                    .child("Reading the object\u{2026}")
                     .into_any_element(),
             },
-            PanelTab::Fields => div()
-                .p_4()
-                .text_sm()
-                .text_color(theme.muted_foreground)
-                .child(SharedString::from(
-                    "Field values will appear here once the object-decoding API is ready.",
-                ))
-                .into_any_element(),
         };
         v_flex()
             .size_full()

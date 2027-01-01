@@ -30,6 +30,9 @@
 //!
 //! Queries return data (ids, borrowed names, decoded values); they never print.
 //!
+//! A [`Session`] owns an opened index (on disk or in memory) with its dump and hands each
+//! query its borrowed views ([`Query`]).
+//!
 //! Rules for this crate:
 //! - The input is a [`HeapView`]: borrowed slices of an index, whoever owns them (a
 //!   [`verne_index::HeapIndex`] in memory, a memory-mapped index later). Nothing is copied out
@@ -78,7 +81,6 @@ mod immediate;
 mod inspect;
 mod instances;
 mod loaders;
-mod navigate;
 mod objects;
 mod par;
 mod paths;
@@ -86,6 +88,7 @@ mod pattern;
 mod refs;
 mod report;
 mod retained_set;
+mod session;
 mod sets;
 mod text;
 mod top;
@@ -102,7 +105,10 @@ pub use analyze::{
     thread_objects, threads, threshold_bytes,
 };
 pub use big_drops::{BigDrop, BigDrops, big_drops};
-pub use domtree::{DomGroup, DomOptions, DomRow, DomTree, Grouping, dominators};
+pub use domtree::{
+    CHILD_CHECKPOINT, DomChildren, DomGroup, DomOptions, DomRow, DomTree, Grouping,
+    dominator_chain, dominators,
+};
 pub use gc_roots::{GcRoots, RootClassRow, RootKindRow, gc_roots, root_objects};
 pub use histogram::{
     Histogram, HistogramGrouping, HistogramOptions, HistogramRow, HistogramScope, HistogramSort,
@@ -111,15 +117,17 @@ pub use histogram::{
 pub use immediate::{DominatorClassRow, ImmediateDominators, immediate_dominators};
 pub use inspect::{
     ArrayContents, CharText, ClassDetails, Dominator, Element, FieldDecl, FieldValue,
-    InspectOptions, Inspection, ObjectBrief, ValueView, brief, inspect, kind_of, static_value,
-    thread_name,
+    InspectOptions, Inspection, ObjectBrief, ValueView, array_page, brief, inspect, kind_of,
+    root_kinds, static_value, thread_name,
 };
-pub use instances::{ClassCount, InstanceOptions, InstancePage, classes_named, instances};
+pub use instances::{
+    ClassCount, InstanceOptions, InstanceOrder, InstancePage, classes_named, instances,
+    instances_of, sort_instances,
+};
 pub use loaders::{ClassDefinition, DuplicateClass, LoaderRow, class_loaders, duplicate_classes};
-pub use navigate::{dominator_chain, instances_of, root_kinds, sort_by_retained};
 pub use objects::{
-    Body, DumpReader, Field, Fields, JavaString, Object, ObjectReader, Objects, QueryError,
-    RecordBytes, primitive_element,
+    ArrayRange, Body, DumpReader, Field, Fields, JavaString, Object, ObjectReader, Objects,
+    QueryError, RecordBytes, primitive_element,
 };
 pub use paths::{
     AllReferences, Excludes, FrameLookup, GcRootPath, LEAK_EXCLUDES, MatExcludes, MergedPaths,
@@ -127,13 +135,17 @@ pub use paths::{
     path_to_root,
 };
 pub use pattern::{JDK_CLASSES, Pattern};
-pub use refs::{RefPage, Reference, Via, for_each_outgoing, incoming, outgoing};
+pub use refs::{
+    REF_CHECKPOINT, REFERRER_CHECKPOINT, RefCursor, RefPage, Reference, Referrers, Via,
+    for_each_outgoing, incoming, outgoing, outgoing_page, vias_to,
+};
 pub use report::{
     Accumulation, ChainLink, ClassRetained, ClassShare, FORMAT, Frame, FrameLocals, Group, JvmName,
     KeptAlive, LinkedRun, Local, ObjectKind, ObjectRef, Options, PathStatus, Report, Rest,
     RootCount, Summary, Suspect, SuspectKind, Text, Thread, ThreadHold, ThreadNames,
 };
 pub use retained_set::{RetainedSet, retained_set_of};
+pub use session::{LOCATOR_POOL, Query, Session};
 pub use sets::{Iter as SetIter, ObjectSet, SetBuilder};
 pub use text::{At, Bytes, Count, TextReport, Verdict};
 pub use top::{TopConsumers, TopGroup, TopObject, TopPackage, top_consumers};

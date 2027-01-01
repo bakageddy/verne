@@ -1,15 +1,27 @@
 //! `verne-app --selfcheck <dump>`: drives the real app for a few seconds without anyone
-//! watching. It opens the dump from the start screen, waits for the index, scrolls, sorts,
-//! filters, resizes and copies from the histogram, switches the theme, expands the largest
-//! dominator a few levels, and checks every frame that the rows laid out are the right ones at
-//! the right pixels (from the rows' own layout bounds, as the spike's bench did).
-//! `--selfcheck-views` drives the object views instead ([`views`]). Either prints one JSON
-//! object and exits 0 when every check passed, 1 when one failed.
+//! watching. It opens the dump from the start screen and, while the full stage is held back,
+//! checks the graph stage's histogram and the views that wait; then lets the full stage in and
+//! checks that they fill in where they were. It scrolls, sorts, filters, resizes and copies
+//! from the histogram, switches the theme, expands the largest dominator a few levels, and
+//! checks every frame that the rows laid out are the right ones at the right pixels (from the
+//! rows' own layout bounds). It ends by opening the dump again: no indexing screen, data at
+//! once. `--selfcheck-views` drives the object views instead ([`views`]), `--selfcheck-errors`
+//! the error screens ([`errors`]). Each prints one JSON object and exits 0 when every check
+//! passed, 1 when one failed.
+//!
+//! With `VERNE_APP_FRESH_INDEX=1` and `VERNE_INDEX_DIR` set, the run indexes into a new folder
+//! under `VERNE_INDEX_DIR` and deletes it at the end, so the staged opening is checked every
+//! time. On a display without Wayland (the private X display), `VERNE_APP_SELFCHECK_LIMIT_S`
+//! raises the time limit.
 
+mod errors;
+mod shots;
 mod views;
 
 use std::cell::RefCell;
+use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
@@ -21,7 +33,9 @@ use serde_json::{Map, Value, json};
 
 use crate::adapter::{DOM_ROOT, DomNode};
 use crate::metrics::{self, quantile};
+use crate::open::Gate;
 use crate::out;
+use crate::platform::Scripted;
 use crate::scroll::{Scroll, f64_of};
 use crate::ui::main_view::{
     DomTable, HistTable, MainView, TAB_DOMINATORS, TAB_HISTOGRAM, TAB_INSTANCES, TAB_LEAKS,
@@ -39,16 +53,83 @@ pub(crate) enum Mode {
     /// The object views: instances, the object panel, the path to GC roots, dominator tree
     /// navigation, the history and the threads.
     Views,
+    /// The error screens: a locked index, a truncated dump, a dump that changes while it is
+    /// indexed (needs `VERNE_INDEX_DIR`: it writes scratch indexes and a truncated copy there).
+    Errors,
+    /// The screenshot tour ([`shots`]).
+    Shots,
 }
 
 /// Exit status of the process, set by [`SelfCheck::finish`].
 pub(crate) static EXIT_CODE: AtomicI32 = AtomicI32::new(0);
-/// The whole run stops here, finished or not.
+/// The whole run stops here, finished or not (on someone's desktop, always).
 pub(crate) const HARD_LIMIT: Duration = Duration::from_secs(19);
+/// Raises [`HARD_LIMIT`] (seconds), honoured only without a Wayland display.
+const LIMIT_ENV: &str = "VERNE_APP_SELFCHECK_LIMIT_S";
+/// Indexes into a new folder under `VERNE_INDEX_DIR`, deleted at the end.
+const FRESH_ENV: &str = "VERNE_APP_FRESH_INDEX";
 /// Levels of the largest dominator expanded.
 const EXPAND_LEVELS: usize = 4;
-/// Longest a phase may wait for data before it fails.
+/// Longest a phase may wait for data before it fails (scaled with a raised limit).
 const PHASE_TIMEOUT: Duration = Duration::from_secs(6);
+
+/// The run's time limit: [`HARD_LIMIT`], or more from [`LIMIT_ENV`] on a private display.
+pub(crate) fn hard_limit() -> Duration {
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        return HARD_LIMIT;
+    }
+    std::env::var(LIMIT_ENV)
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .map_or(HARD_LIMIT, |s| Duration::from_secs(s).max(HARD_LIMIT))
+}
+
+fn phase_timeout() -> Duration {
+    PHASE_TIMEOUT.mul_f64(hard_limit().as_secs_f64() / HARD_LIMIT.as_secs_f64())
+}
+
+/// Whether the frames are drawn by a software Vulkan driver (their timings say little about a
+/// GPU's).
+fn software_rendering() -> bool {
+    std::env::var("VK_ICD_FILENAMES").is_ok_and(|v| v.contains("lvp") || v.contains("swiftshader"))
+}
+
+/// The folders the run created and deletes at the end (a handful: one per kind of scratch).
+static SCRATCH: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// Creates a new folder under `VERNE_INDEX_DIR` for this run (deleted by [`remove_scratch`]).
+pub(crate) fn scratch_dir(tag: &str) -> Option<PathBuf> {
+    let base = std::env::var_os(verne_store::index::INDEX_DIR_ENV).filter(|v| !v.is_empty())?;
+    let dir = PathBuf::from(base).join(format!("selfcheck-{tag}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).ok()?;
+    if let Ok(mut g) = SCRATCH.lock() {
+        g.push(dir.clone());
+    }
+    Some(dir)
+}
+
+fn remove_scratch() {
+    let dirs = SCRATCH
+        .lock()
+        .map_or_else(|_| Vec::new(), |mut g| std::mem::take(&mut *g));
+    for d in dirs {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
+/// The seams the self-check runs the app through: the file dialog answers `dump`, the full
+/// stage waits for the script, and a fresh index root when asked for.
+pub(crate) fn scripted(dump: Option<PathBuf>, mode: Mode) -> Scripted {
+    let fresh = (mode == Mode::Tables && std::env::var_os(FRESH_ENV).is_some_and(|v| v == "1"))
+        || mode == Mode::Shots;
+    Scripted {
+        dialog_answer: dump,
+        gate: Some(Arc::new(Gate::default())),
+        hold_graph: (mode == Mode::Shots).then(|| Arc::new(Gate::default())),
+        index_root: if fresh { scratch_dir("fresh") } else { None },
+        ..Scripted::default()
+    }
+}
 /// A class-name part every JVM heap has.
 const FILTER: &str = "java.";
 
@@ -56,6 +137,12 @@ const FILTER: &str = "java.";
 enum Phase {
     Open,
     Indexing,
+    /// The graph stage on screen, the full stage held back.
+    Staged,
+    /// The full stage let in: the views fill in where they were.
+    StagedFill,
+    /// Waits for the full stage (the views run).
+    WaitFull,
     Settle,
     HistSweep,
     HistPaging,
@@ -72,15 +159,23 @@ enum Phase {
     Instances,
     Panel,
     Reveal,
+    Fields,
     Threads,
     Leaks,
+    /// Opens the dump again: its index is there now.
+    Reopen,
+    ErrLocked,
+    ErrTruncated,
+    ErrChanged,
+    Tour,
     Done,
 }
 
 impl Phase {
     fn group(self) -> &'static str {
         match self {
-            Self::Open | Self::Indexing => "indexing",
+            Self::Open | Self::Indexing | Self::Reopen => "indexing",
+            Self::Staged | Self::StagedFill | Self::WaitFull => "full_stage_building",
             Self::Settle => "idle",
             Self::HistSweep | Self::HistPaging | Self::HistInput | Self::DomSweep => "scrolling",
             _ => "other",
@@ -115,6 +210,9 @@ struct Vis {
 /// Checks the rows laid out last frame against the scroll position they were built for and the
 /// body's laid-out height: the rows must be contiguous, one row height apart, at the right
 /// sub-row offset, and exactly fill the body.
+/// What [`verify`] says of a table with no rows.
+const EMPTY: &str = "empty table";
+
 fn verify(p: &LayoutProbe) -> Result<Vis, String> {
     let body = p.body.ok_or("no body bounds")?;
     let mut s = Scroll::new(ROW_H, f64::from(body.size.height));
@@ -158,6 +256,10 @@ fn verify(p: &LayoutProbe) -> Result<Vis, String> {
         }
     }
     let (Some(first), Some(last)) = (p.rows.first(), p.rows.last()) else {
+        // An empty table (still loading, or filtered to nothing) has no row layout to check.
+        if p.row_count == 0 {
+            return Err(EMPTY.into());
+        }
         return Err("no rows".into());
     };
     let last_y = f64::from(last.1.origin.y - body.origin.y);
@@ -217,6 +319,12 @@ pub(crate) struct SelfCheck {
     expand_ms: Vec<f64>,
     pending: Option<Expansion>,
     saved: (u64, f64, Option<u64>),
+    /// What the staged check remembered: (histogram selected row's class, first visible
+    /// row's class, gate released at).
+    staged: Option<(Option<u32>, Option<u32>, Instant)>,
+    reopen_asked: Option<Instant>,
+    es: errors::State,
+    tour: shots::Tour,
     unfiltered: u64,
     anchor_node: Option<(DomNode, u64, DomNode)>,
     power: PowerSeen,
@@ -373,10 +481,19 @@ impl SelfCheck {
             json!(before_main.map(round3)),
         );
         fields.insert("mode".into(), json!(format!("{mode:?}")));
+        if mode == Mode::Shots {
+            shots::listen();
+        }
+        fields.insert("time_limit_s".into(), json!(hard_limit().as_secs()));
+        fields.insert("software_rendering".into(), json!(software_rendering()));
         Self {
             mode,
             started,
-            phase: Phase::Open,
+            phase: match mode {
+                Mode::Shots => Phase::Tour,
+                Mode::Errors => Phase::ErrLocked,
+                Mode::Tables | Mode::Views => Phase::Open,
+            },
             n: 0,
             phase_start: Instant::now(),
             last_group: None,
@@ -405,6 +522,10 @@ impl SelfCheck {
             expand_ms: Vec::new(),
             pending: None,
             saved: (0, 0.0, None),
+            staged: None,
+            reopen_asked: None,
+            es: errors::State::default(),
+            tour: shots::Tour::default(),
             unfiltered: 0,
             anchor_node: None,
             power: PowerSeen::default(),
@@ -425,7 +546,10 @@ impl SelfCheck {
         // from the dominator tree to the leak report.
         self.phase = match (self.mode, p) {
             (Mode::Views, Phase::HistSweep) => Phase::Instances,
+            (Mode::Views, Phase::Staged) => Phase::WaitFull,
             (Mode::Tables, Phase::Instances) => Phase::Leaks,
+            (Mode::Views, Phase::Reopen) => Phase::Done,
+            (Mode::Errors, Phase::Indexing) => Phase::ErrLocked,
             _ => p,
         };
         self.n = 0;
@@ -434,8 +558,9 @@ impl SelfCheck {
     }
 
     fn timed_out(&mut self, what: &str) -> bool {
-        if self.phase_start.elapsed() > PHASE_TIMEOUT {
-            self.check(what, false, format!("not ready after {PHASE_TIMEOUT:?}"));
+        let limit = phase_timeout();
+        if self.phase_start.elapsed() > limit {
+            self.check(what, false, format!("not ready after {limit:?}"));
             return true;
         }
         false
@@ -481,6 +606,11 @@ impl SelfCheck {
         match (self.phase, main) {
             (Phase::Open, _) => self.open(shell, window, cx),
             (Phase::Indexing, main) => self.indexing(shell, main.as_ref(), window, cx),
+            (Phase::Reopen, main) => self.reopen(shell, main.as_ref(), n, window, cx),
+            (Phase::ErrLocked, _) => self.err_locked(shell, window, cx),
+            (Phase::ErrTruncated, _) => self.err_truncated(shell, window, cx),
+            (Phase::ErrChanged, _) => self.err_changed(shell, window, cx),
+            (Phase::Tour, _) => self.tour(shell, window, cx),
             (_, None) => {
                 self.check(
                     "main_window_shown",
@@ -489,6 +619,9 @@ impl SelfCheck {
                 );
                 self.next(Phase::Done);
             }
+            (Phase::Staged, Some(m)) => self.staged(shell, &m, n, window, cx),
+            (Phase::StagedFill, Some(m)) => self.staged_fill(shell, &m, window, cx),
+            (Phase::WaitFull, Some(m)) => self.wait_full(shell, &m, cx),
             (Phase::Settle, Some(m)) => self.settle(&m, n, cx),
             (Phase::HistSweep, Some(m)) => self.hist_sweep(&m, t, vis, cx),
             (Phase::HistPaging, Some(m)) => self.hist_paging(&m, n, vis, cx),
@@ -504,6 +637,7 @@ impl SelfCheck {
             (Phase::DomAnchor, Some(m)) => self.dom_anchor(&m, n, cx),
             (Phase::Instances, Some(m)) => self.instances(&m, window, cx),
             (Phase::Panel, Some(m)) => self.panel(&m, window, cx),
+            (Phase::Fields, Some(m)) => self.fields_tab(&m, window, cx),
             (Phase::Reveal, Some(m)) => self.reveal(&m, window, cx),
             (Phase::Threads, Some(m)) => self.threads(&m, window, cx),
             (Phase::Leaks, Some(m)) => self.leaks(&m, n, window, cx),
@@ -533,7 +667,7 @@ impl SelfCheck {
         let mv = m.read(cx);
         let res = match tab {
             TAB_HISTOGRAM if mv.tab == tab => verify(&self.probe_hist.borrow()),
-            TAB_DOMINATORS if mv.tab == tab => verify(&self.probe_dom.borrow()),
+            TAB_DOMINATORS if mv.tab == tab && mv.dom.is_some() => verify(&self.probe_dom.borrow()),
             TAB_INSTANCES if mv.tab == tab && mv.instances.is_some() => {
                 verify(&self.probe_inst.borrow())
             }
@@ -542,11 +676,23 @@ impl SelfCheck {
             }
             _ => return None,
         };
+        // A table whose probe was never painted (created, not drawn yet) has no layout to check.
+        if matches!(&res, Err(e) if e.as_str() == "no body bounds" || e.as_str() == EMPTY) {
+            return None;
+        }
         self.frames_checked += 1;
         match res {
             Ok(v) => Some(v),
             // The first frames of a tab lay out before its height is known.
-            Err(_) if self.n < 3 && matches!(self.phase, Phase::Settle | Phase::DomLoad) => None,
+            Err(_)
+                if self.n < 3
+                    && matches!(
+                        self.phase,
+                        Phase::Settle | Phase::DomLoad | Phase::StagedFill | Phase::Staged
+                    ) =>
+            {
+                None
+            }
             // A tab's first frames, before its body height is known.
             Err(_) if self.tab_frames < 3 => None,
             Err(e) => {
@@ -570,24 +716,274 @@ impl SelfCheck {
         if self.rss_before.is_none() {
             self.rss_before = metrics::rss_bytes();
         }
+        if self.mode == Mode::Errors {
+            self.next(Phase::ErrLocked);
+            return;
+        }
         let Some(m) = main else {
-            if matches!(shell.screen, Screen::Start { .. }) && self.n > 2 {
-                self.check("index_built", false, "indexing failed".into());
+            if matches!(shell.screen, Screen::Start { .. } | Screen::Failed { .. }) && self.n > 2 {
+                self.check("index_built", false, "opening failed".into());
                 self.next(Phase::Done);
             }
             return;
         };
         self.rss_index = metrics::rss_bytes();
         let ready = shell.index_ready.unwrap_or_default();
-        self.field("index_ready_ms", json!(round3(ready.as_secs_f64() * 1e3)));
+        self.field("graph_ready_ms", json!(round3(ready.as_secs_f64() * 1e3)));
+        self.field("indexing_screen_shown", json!(shell.showed_indexing));
+        self.field(
+            "in_memory",
+            json!(crate::open::IN_MEMORY.load(Ordering::Relaxed)),
+        );
         self.check("index_built", true, String::new());
-        let (ph, pd) = (self.probe_hist.clone(), self.probe_dom.clone());
+        let ph = self.probe_hist.clone();
         m.update(cx, |v, cx| {
             v.hist.update(cx, |t, _| t.probe = Some(ph));
-            v.dom.update(cx, |t, _| t.probe = Some(pd));
+            v.set_tab(TAB_HISTOGRAM, window, cx);
+        });
+        let full_at_open = m.read(cx).heap.has_full();
+        self.field("full_stage_at_open", json!(full_at_open));
+        if full_at_open {
+            Self::release_gate(cx);
+            self.field("staged_opening_checked", json!(false));
+            self.next(Phase::Settle);
+        } else {
+            self.next(Phase::Staged);
+        }
+    }
+
+    fn release_gate(cx: &App) {
+        if let Some(g) = cx.try_global::<Scripted>().and_then(|s| s.gate.clone()) {
+            g.release();
+        }
+    }
+
+    /// Gives the dominator table its probe once it exists.
+    fn attach_dom_probe(&self, m: &Entity<MainView>, cx: &mut Context<Shell>) {
+        if let Some(d) = m.read(cx).dom.clone()
+            && d.read(cx).probe.is_none()
+        {
+            let pd = self.probe_dom.clone();
+            d.update(cx, |t, _| t.probe = Some(pd));
+        }
+    }
+
+    /// The graph stage with the full stage held back: the histogram is usable (all objects,
+    /// no retained column yet), the views that need the full stage say so. Scrolls and
+    /// selects in the histogram, opens the dominator tab, then lets the full stage in.
+    fn staged(
+        &mut self,
+        shell: &Shell,
+        m: &Entity<MainView>,
+        n: u64,
+        window: &mut Window,
+        cx: &mut Context<Shell>,
+    ) {
+        let h = Self::hist(m, cx);
+        let filled = {
+            let p = self.probe_hist.borrow();
+            p.placeholders == 0 && !p.rows.is_empty()
+        };
+        if filled {
+            self.note_histogram_drawn();
+        }
+        if !(filled && m.read(cx).queries_pending == 0 && n >= 5) {
+            if self.timed_out("graph_stage_histogram_filled") {
+                Self::release_gate(cx);
+                self.next(Phase::Settle);
+            }
+            return;
+        }
+        let mv = m.read(cx);
+        let count = h.read(cx).count();
+        let no_retained = h.read(cx).cell_text(0, 3).is_some_and(|c| c == "\u{2026}");
+        self.check(
+            "graph_stage_histogram_usable_before_the_full_stage",
+            !mv.heap.has_full() && count > 0 && no_retained && shell.full_ready.is_none(),
+            format!("{count} classes, retained column pending {no_retained}"),
+        );
+        self.check(
+            "graph_stage_full_views_wait",
+            mv.dom.is_none() && mv.threads.is_none() && mv.leak.is_none(),
+            String::new(),
+        );
+        // A place to keep: scrolled and a row selected, on the dominator tab.
+        let first = (count / 3).min(count.saturating_sub(1));
+        let sel = (first + 2).min(count.saturating_sub(1));
+        h.update(cx, |t, cx| {
+            t.scroll_to_row(first);
+            t.select(sel, cx);
+        });
+        let (sel_class, first_class) = {
+            let t = h.read(cx);
+            let src = t.model.source();
+            (src.class_at(sel), src.class_at(t.scroll.first))
+        };
+        m.update(cx, |v, cx| v.set_tab(TAB_DOMINATORS, window, cx));
+        self.staged = Some((sel_class, first_class, Instant::now()));
+        Self::release_gate(cx);
+        self.next(Phase::StagedFill);
+    }
+
+    /// Waits for the full stage, then checks the histogram and the dominator tab kept their
+    /// place and filled in.
+    fn staged_fill(
+        &mut self,
+        shell: &Shell,
+        m: &Entity<MainView>,
+        window: &mut Window,
+        cx: &mut Context<Shell>,
+    ) {
+        self.attach_dom_probe(m, cx);
+        let mv = m.read(cx);
+        let ready = mv.heap.has_full()
+            && mv.queries_pending == 0
+            && mv.hist.read(cx).model.source().has_retained()
+            && mv.dom.as_ref().is_some_and(|d| d.read(cx).model.loaded());
+        if !ready {
+            if self.timed_out("full_stage_fills_in") {
+                self.next(Phase::Settle);
+            }
+            return;
+        }
+        let Some((sel_class, first_class, released)) = self.staged else {
+            return;
+        };
+        self.field(
+            "full_stage_s_after_release",
+            json!(round3(released.elapsed().as_secs_f64())),
+        );
+        self.field(
+            "full_ready_ms",
+            json!(shell.full_ready.map(|d| round3(d.as_secs_f64() * 1e3))),
+        );
+        let t = mv.hist.read(cx);
+        let src = t.model.source();
+        let now_sel = t.selected.and_then(|r| src.class_at(r));
+        let now_first = src.class_at(t.scroll.first);
+        let tab = mv.tab;
+        // The histogram tab is not on screen: its rows' values, not its drawn cells.
+        let retained = src.values(t.scroll.first).is_some_and(|v| v.2.is_some());
+        self.check(
+            "full_stage_keeps_the_tab",
+            tab == TAB_DOMINATORS,
+            format!("tab {tab}"),
+        );
+        self.check(
+            "full_stage_keeps_the_histogram_selection_and_scroll",
+            now_sel == sel_class && now_first == first_class,
+            format!(
+                "selection kept {}, first row kept {}",
+                now_sel == sel_class,
+                now_first == first_class
+            ),
+        );
+        self.check(
+            "full_stage_fills_in_the_retained_column",
+            retained,
+            String::new(),
+        );
+        self.check("full_stage_fills_in", true, String::new());
+        self.field("staged_opening_checked", json!(true));
+        m.update(cx, |v, cx| {
+            v.hist.update(cx, |t, cx| {
+                t.scroll_to_row(0);
+                cx.notify();
+            });
             v.set_tab(TAB_HISTOGRAM, window, cx);
         });
         self.next(Phase::Settle);
+    }
+
+    /// The views run: lets the full stage in and waits for it.
+    fn wait_full(&mut self, shell: &Shell, m: &Entity<MainView>, cx: &mut Context<Shell>) {
+        Self::release_gate(cx);
+        self.attach_dom_probe(m, cx);
+        if !(m.read(cx).heap.has_full() && m.read(cx).queries_pending == 0) {
+            if self.timed_out("full_stage_built") {
+                self.next(Phase::Done);
+            }
+            return;
+        }
+        self.field(
+            "full_ready_ms",
+            json!(shell.full_ready.map(|d| round3(d.as_secs_f64() * 1e3))),
+        );
+        self.next(Phase::Settle);
+    }
+
+    /// Opens the dump again (its index complete now): no indexing screen, the histogram at
+    /// once, every view there.
+    fn reopen(
+        &mut self,
+        shell: &mut Shell,
+        main: Option<&Entity<MainView>>,
+        n: u64,
+        window: &mut Window,
+        cx: &mut Context<Shell>,
+    ) {
+        if n == 0 {
+            let Some(path) = cx
+                .try_global::<Scripted>()
+                .and_then(|s| s.dialog_answer.clone())
+            else {
+                self.next(Phase::Done);
+                return;
+            };
+            self.reopen_asked = Some(Instant::now());
+            shell.open(path, window, cx);
+            return;
+        }
+        let Some(m) = main else {
+            if matches!(shell.screen, Screen::Failed { .. }) {
+                self.check("reopen_shows_data_at_once", false, "failed".into());
+                self.next(Phase::Done);
+            } else if self.timed_out("reopen_shows_data_at_once") {
+                self.next(Phase::Done);
+            }
+            return;
+        };
+        if m.read(cx).hist.read(cx).probe.is_none() {
+            let ph = self.probe_hist.clone();
+            ph.borrow_mut().rows.clear();
+            m.update(cx, |v, cx| {
+                v.hist.update(cx, |t, _| t.probe = Some(ph));
+                v.set_tab(TAB_HISTOGRAM, window, cx);
+            });
+            return;
+        }
+        let filled = {
+            let p = self.probe_hist.borrow();
+            p.placeholders == 0 && !p.rows.is_empty()
+        };
+        if !filled || m.read(cx).tab != TAB_HISTOGRAM {
+            if self.timed_out("reopen_shows_data_at_once") {
+                self.next(Phase::Done);
+            }
+            return;
+        }
+        let ms = self
+            .reopen_asked
+            .map_or(0.0, |t| round3(t.elapsed().as_secs_f64() * 1e3));
+        self.field("reopen_histogram_drawn_ms", json!(ms));
+        self.check(
+            "reopen_without_an_indexing_screen",
+            !shell.showed_indexing && m.read(cx).heap.has_full(),
+            format!("histogram drawn {ms} ms after asking"),
+        );
+        self.next(Phase::Done);
+    }
+
+    /// The first frame the histogram was seen drawn with its rows, in ms since the process
+    /// started (an upper bound: seen at the start of the next frame; 10 ms resolution).
+    fn note_histogram_drawn(&mut self) {
+        if !self
+            .fields
+            .contains_key("histogram_drawn_ms_since_process_start")
+        {
+            let ms = metrics::ms_since_process_start();
+            self.field("histogram_drawn_ms_since_process_start", json!(ms));
+        }
     }
 
     fn settle(&mut self, m: &Entity<MainView>, n: u64, cx: &mut Context<Shell>) {
@@ -596,6 +992,9 @@ impl SelfCheck {
             let p = self.probe_hist.borrow();
             p.placeholders == 0 && !p.rows.is_empty()
         };
+        if filled {
+            self.note_histogram_drawn();
+        }
         let retained = mv.histogram_has_retained(cx) && mv.queries_pending == 0;
         if !(filled && retained && n >= 10) {
             if self.timed_out("histogram_filled_with_retained_sizes") {
@@ -603,10 +1002,6 @@ impl SelfCheck {
             }
             return;
         }
-        self.field(
-            "histogram_retained_column_s",
-            json!(mv.retained_seconds.map(round3)),
-        );
         self.field("histogram_classes_shown", json!(mv.hist.read(cx).count()));
         self.check("histogram_filled_with_retained_sizes", true, String::new());
         self.rss_idle = metrics::rss_bytes();
@@ -617,7 +1012,7 @@ impl SelfCheck {
         m.read(cx).hist.clone()
     }
 
-    fn dom(m: &Entity<MainView>, cx: &App) -> Entity<DomTable> {
+    fn dom(m: &Entity<MainView>, cx: &App) -> Option<Entity<DomTable>> {
         m.read(cx).dom.clone()
     }
 
@@ -904,7 +1299,13 @@ impl SelfCheck {
     }
 
     fn dom_load(&mut self, m: &Entity<MainView>, window: &mut Window, cx: &mut Context<Shell>) {
-        let d = Self::dom(m, cx);
+        self.attach_dom_probe(m, cx);
+        let Some(d) = Self::dom(m, cx) else {
+            if self.timed_out("dominator_top_level_loaded") {
+                self.next(Phase::Done);
+            }
+            return;
+        };
         let ready = {
             let t = d.read(cx);
             t.model.loaded() && t.model.pending == 0 && !self.probe_dom.borrow().rows.is_empty()
@@ -991,7 +1392,10 @@ impl SelfCheck {
     }
 
     fn dom_expand(&mut self, m: &Entity<MainView>, cx: &mut Context<Shell>) {
-        let d = Self::dom(m, cx);
+        let Some(d) = Self::dom(m, cx) else {
+            self.next(Phase::Done);
+            return;
+        };
         if let Some(e) = self.pending {
             let done = {
                 let t = d.read(cx);
@@ -1043,7 +1447,10 @@ impl SelfCheck {
         vis: Option<Vis>,
         cx: &mut Context<Shell>,
     ) {
-        let d = Self::dom(m, cx);
+        let Some(d) = Self::dom(m, cx) else {
+            self.next(Phase::Done);
+            return;
+        };
         if let Some(v) = vis {
             let tb = d.read(cx);
             let heap = tb.model.source().heap.clone();
@@ -1086,7 +1493,10 @@ impl SelfCheck {
     /// Collapses everything, scrolls to row 20, then expands a node above the viewport: the
     /// first visible node and the selection must stay put.
     fn dom_anchor(&mut self, m: &Entity<MainView>, n: u64, cx: &mut Context<Shell>) {
-        let d = Self::dom(m, cx);
+        let Some(d) = Self::dom(m, cx) else {
+            self.next(Phase::Done);
+            return;
+        };
         match n {
             0 => d.update(cx, |t, cx| {
                 if t.model.row(0).is_some_and(|r| r.expanded) {
@@ -1193,7 +1603,7 @@ impl SelfCheck {
             first.is_some(),
             format!("first row drawn {first:?}"),
         );
-        self.next(Phase::Done);
+        self.next(Phase::Reopen);
     }
 
     /// Prints the result and quits.
@@ -1202,16 +1612,19 @@ impl SelfCheck {
             return;
         }
         self.done = true;
+        self.es.writer = None;
+        remove_scratch();
         let clock = shell.clock.borrow();
         let rss_end = metrics::rss_bytes();
         let peak = metrics::peak_rss_bytes();
         let mut tree = Map::new();
         if let Some(m) = view(shell) {
             let mv = m.read(cx);
-            let d = mv.dom.read(cx);
-            let (nodes, entries) = d.model.stored();
-            tree.insert("expanded_nodes_stored".into(), json!(nodes));
-            tree.insert("child_list_entries_stored".into(), json!(entries));
+            if let Some(d) = &mv.dom {
+                let (nodes, entries) = d.read(cx).model.stored();
+                tree.insert("expanded_nodes_stored".into(), json!(nodes));
+                tree.insert("child_list_entries_stored".into(), json!(entries));
+            }
             let h = mv.hist.read(cx);
             let st = h.model.stats();
             self.fields.insert(
@@ -1224,24 +1637,14 @@ impl SelfCheck {
                     "cached_now": h.model.cached_pages(),
                 }),
             );
+            self.fields
+                .insert("index_bytes".into(), json!(mv.heap.run.index_bytes));
             self.fields.insert(
-                "index_bytes_estimate".into(),
-                json!(mv.heap.index_bytes_estimate()),
+                "index_built_this_run".into(),
+                json!([mv.heap.run.built_graph, mv.heap.run.built_full]),
             );
             let counts = mv.heap.counts();
             self.fields.insert("objects".into(), json!(counts.objects));
-            self.fields
-                .insert("index_peak_rss_bytes".into(), json!(mv.heap.run.peak_rss));
-            if let (Some(end), Some(before), Some(after)) =
-                (rss_end, self.rss_before, self.rss_index)
-            {
-                // What the app holds beyond the index: RSS now minus what indexing added.
-                let index = after.saturating_sub(before);
-                self.fields.insert(
-                    "app_rss_beyond_index_bytes".into(),
-                    json!(end.saturating_sub(index)),
-                );
-            }
         }
         tree.insert("expand_ms".into(), json!(self.expand_ms));
         tree.insert("levels_expanded".into(), json!(self.expansions.len()));
@@ -1257,12 +1660,15 @@ impl SelfCheck {
             "ms_spent_before_restart": u64::try_from(crate::gpu::time_before_retry().as_millis()).unwrap_or(u64::MAX),
             "load_average_start": self.load_start,
             "load_average_end": metrics::load_average(),
+            "frame_timings_representative": !software_rendering(),
+            "resident_bytes_end": metrics::rss_split().map(|(a, f)| json!({"anonymous": a, "file_backed": f})),
             "time_to_first_frame_ms": clock.first_paint.map(|d| round3(d.as_secs_f64() * 1e3)),
             "startup_ms_since_main": metrics::marks().into_iter().map(|(k, v)| json!([k, round3(v)])).collect::<Vec<_>>(),
             "run_ms": round3(self.started.elapsed().as_secs_f64() * 1e3),
             "frame_cpu_ms": {
                 "all": stats(&self.samples, None, |s| s.cpu),
                 "indexing": stats(&self.samples, Some("indexing"), |s| s.cpu),
+                "full_stage_building": stats(&self.samples, Some("full_stage_building"), |s| s.cpu),
                 "idle": stats(&self.samples, Some("idle"), |s| s.cpu),
                 "scrolling": stats(&self.samples, Some("scrolling"), |s| s.cpu),
                 "other": stats(&self.samples, Some("other"), |s| s.cpu),
@@ -1299,6 +1705,9 @@ impl SelfCheck {
 /// `quit` (the status is [`EXIT_CODE`]).
 pub(crate) fn exit_soon() {
     static ONCE: std::sync::Once = std::sync::Once::new();
+    if crate::gpu::RESTARTING.load(Ordering::Acquire) {
+        return; // the process waits for the restarted one and exits with its status
+    }
     ONCE.call_once(|| {
         let _ = std::thread::Builder::new().spawn(|| {
             std::thread::sleep(Duration::from_secs(2));

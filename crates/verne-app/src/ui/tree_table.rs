@@ -3,9 +3,11 @@
 //! A node's child list is computed once when it is expanded: on the UI thread when the source
 //! says it is cheap, otherwise on the background executor (the row shows `...` until it lands).
 //! Rows are formatted when they first become visible and the formatted cells are dropped when
-//! they scroll away, so the cache holds one screen of rows.
+//! they scroll away, so the cache holds one screen of rows. A source whose rows read the dump
+//! (names of fields, text of strings) has them formatted on the background executor; they draw
+//! as placeholders until they land.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 use std::ops::Range;
 use std::sync::Arc;
@@ -33,6 +35,14 @@ pub(crate) trait TreeSource: Send + Sync + 'static {
     fn children(&self, node: Self::Node) -> Self::Kids;
     /// The formatted cells of a row.
     fn cells(&self, node: Self::Node, parent: Self::Node) -> Row;
+    /// The cells of several rows, `(node, parent)`, in order (one query for all of them).
+    fn cells_batch(&self, rows: &[(Self::Node, Self::Node)]) -> Vec<Row> {
+        rows.iter().map(|&(n, p)| self.cells(n, p)).collect()
+    }
+    /// Whether formatting rows reads the dump: then it runs on the background executor.
+    fn slow_cells(&self) -> bool {
+        false
+    }
     /// The object a node stands for.
     fn target(&self, _node: Self::Node) -> Option<Target> {
         None
@@ -45,6 +55,10 @@ pub(crate) struct TreeModel<S: TreeSource> {
     /// Formatted cells of the nodes on screen.
     shown: HashMap<S::Node, Row>,
     shown_rows: Range<u64>,
+    /// Rows being formatted in the background.
+    in_flight: HashSet<S::Node>,
+    /// Bumped when the source is replaced: rows formatted for the old one are dropped.
+    generation: u64,
     /// Background child computations not back yet.
     pub pending: usize,
     /// A walk down to a node in progress ([`VTable::reveal`]).
@@ -79,10 +93,23 @@ impl<S: TreeSource> TreeModel<S> {
             tree,
             shown: HashMap::new(),
             shown_rows: 0..0,
+            in_flight: HashSet::new(),
+            generation: 0,
             pending: 0,
             reveal: None,
             revealed: None,
         }
+    }
+
+    /// Replaces the source with one over the same nodes (the same tree with more data, as
+    /// when the full stage arrives): expansions, scroll and selection stay; rows are formatted
+    /// again. Child lists already read stay as they are.
+    pub(crate) fn set_source(&mut self, src: Arc<S>) {
+        self.src = src;
+        self.shown.clear();
+        self.shown_rows = 0..0;
+        self.in_flight.clear();
+        self.generation += 1;
     }
 
     /// Whether a [`VTable::reveal`] is still walking.
@@ -164,21 +191,59 @@ impl<S: TreeSource> TableModel for TreeModel<S> {
         self.expand(root, cx);
     }
 
-    fn rows_needed(&mut self, rows: Range<u64>, _cx: &mut Context<VTable<Self>>) {
+    fn rows_needed(&mut self, rows: Range<u64>, cx: &mut Context<VTable<Self>>) {
         if rows == self.shown_rows {
             return;
         }
         let mut next = HashMap::with_capacity(self.shown.len().max(64));
+        let mut missing = Vec::new();
         for k in rows.clone() {
             let Some(r) = self.tree.row(k) else { break };
-            let cells = match self.shown.remove(&r.node) {
-                Some(c) => c,
-                None => self.src.cells(r.node, r.parent),
-            };
-            next.insert(r.node, cells);
+            match self.shown.remove(&r.node) {
+                Some(c) => {
+                    next.insert(r.node, c);
+                }
+                None => missing.push((r.node, r.parent)),
+            }
         }
         self.shown = next;
         self.shown_rows = rows;
+        if !self.src.slow_cells() {
+            let cells = self.src.cells_batch(&missing);
+            for ((node, _), c) in missing.into_iter().zip(cells) {
+                self.shown.insert(node, c);
+            }
+            return;
+        }
+        missing.retain(|(n, _)| !self.in_flight.contains(n));
+        if missing.is_empty() {
+            return;
+        }
+        self.in_flight.extend(missing.iter().map(|m| m.0));
+        let src = self.src.clone();
+        let generation = self.generation;
+        let work = platform::background(cx, move || {
+            let cells = src.cells_batch(&missing);
+            missing
+                .into_iter()
+                .map(|m| m.0)
+                .zip(cells)
+                .collect::<Vec<_>>()
+        });
+        cx.spawn(async move |this, cx| {
+            let rows = work.await;
+            let _ = this.update(cx, |table, cx| {
+                if table.model.generation != generation {
+                    return;
+                }
+                for (node, c) in rows {
+                    table.model.in_flight.remove(&node);
+                    table.model.shown.insert(node, c);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn toggle(&mut self, row: u64, cx: &mut Context<VTable<Self>>) {
