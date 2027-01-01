@@ -553,7 +553,6 @@ impl Kind {
         }
     }
 
-    #[allow(dead_code, reason = "TEMP: the grouped histogram names its markers")]
     pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Class => "class",
