@@ -289,11 +289,11 @@ CI runs `just ci` on Ubuntu, Fedora, Windows and macOS.
 
 ## Roadmap
 
-Done: the on-disk staged index, the commands, SQL over the index and the desktop app's first
-two rounds of views. Next:
+Done: the on-disk staged index, the commands, SQL over the index and the desktop app's views,
+with a SQL view, sorting by every table's headers and colour themes. Next:
 
-1. Desktop app: a SQL console, "copy as SQL", settings, and less memory held after the
-   collection and string views.
+1. Desktop app: "copy as SQL", settings, and less memory held after the collection and string
+   views.
 2. Browser build, served by a small axum server.
 3. A file-backed mode for dumps much larger than memory.
 4. Packaging for Linux, macOS and Windows.
