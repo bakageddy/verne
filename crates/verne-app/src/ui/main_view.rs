@@ -786,6 +786,12 @@ impl MainView {
             .is_some_and(|t| t.body.is_some() && registry::spec(t.kind).panel)
     }
 
+    /// Whether the panel is on screen: under a view that lists objects, once it has an object
+    /// to show (until then the view takes the whole height).
+    pub(crate) fn panel_visible(&self, cx: &App) -> bool {
+        self.shows_panel() && self.panel.read(cx).subject.is_some()
+    }
+
     /// F6: the sidebar, the view's table, the panel's table, in turn.
     fn switch_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let main = self.active_table(cx).map(|t| t.focus(cx));
@@ -798,7 +804,7 @@ impl MainView {
                 Some(f) => f.focus(window, cx),
                 None => self.focus.focus(window, cx),
             }
-        } else if in_main && self.shows_panel() {
+        } else if in_main && self.panel_visible(cx) {
             self.panel.update(cx, |p, cx| p.focus_table(window, cx));
         } else {
             self.focus_sidebar(window, cx);
@@ -1687,7 +1693,7 @@ impl Render for MainView {
     #[allow(clippy::too_many_lines)] // the window's layout and its key actions
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = pal(cx);
-        let panel = self.shows_panel().then(|| self.panel.clone());
+        let panel = self.panel_visible(cx).then(|| self.panel.clone());
         let content_bounds = self.content_bounds.clone();
         let menu = self.menu.as_ref().map(|(m, at, _)| {
             deferred(

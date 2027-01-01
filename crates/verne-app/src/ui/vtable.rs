@@ -806,7 +806,10 @@ impl<M: TableModel> VTable<M> {
                 .gap(px(sp::M))
                 .min_w_0()
                 .overflow_hidden()
-                .when_some(kind, |d, k| d.child(marker(k, p, mono)))
+                // Groups (sections, frames) have no marker: their names stand alone.
+                .when_some(kind.filter(|k| *k != Kind::Group), |d, k| {
+                    d.child(marker(k, p, mono))
+                })
                 .child(
                     div()
                         .min_w_0()
