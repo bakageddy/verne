@@ -71,6 +71,22 @@ impl Rows for InPreorder<'_> {
     }
 }
 
+/// Rows of a CSR graph, with the rows of unmarked sources left out.
+struct FromReached<'a> {
+    graph: Csr<'a>,
+    /// Per node: [`NONE`] when the node is not a source to keep.
+    mark: &'a [u32],
+}
+
+impl Rows for FromReached<'_> {
+    #[inline(always)]
+    fn for_each<F: FnMut(u32)>(&self, source: u32, f: F) {
+        if self.mark[source as usize] != NONE {
+            self.graph.targets_of(source).iter().copied().for_each(f);
+        }
+    }
+}
+
 /// Rows `p -> idom[p]` for `p >= 1`: their transpose is the dominator tree's children lists.
 pub(crate) struct Idom<'a>(pub(crate) &'a [u32]);
 
@@ -96,6 +112,23 @@ pub fn transpose(
     check_len("transpose sources", graph.num_edges(), sources.len())?;
     let num_src = graph.num_nodes();
     transpose_rows(&Plain(graph), num_src, num_dst, low, base, sources).map(|_| ())
+}
+
+/// [`transpose`] restricted to edges whose source `u` has `mark[u] != NONE` (for example
+/// `mark` = preorder numbers, so that only reached nodes appear as sources). Node ids are kept.
+/// `low` needs `n + 1` entries, `base` [`base_len`]`(n)`, `sources` at least the number of kept
+/// edges, which is returned; entries past it are untouched.
+pub fn transpose_from(
+    graph: Csr<'_>,
+    mark: &[u32],
+    low: &mut [u32],
+    base: &mut [u64],
+    sources: &mut [u32],
+) -> Result<u64, GraphError> {
+    let n = graph.num_nodes();
+    check_len("transpose mark", n as u64, mark.len())?;
+    let rows = FromReached { graph, mark };
+    transpose_rows(&rows, n, n, low, base, sources)
 }
 
 /// Predecessor lists in preorder numbering, from the outputs of [`dfs`](crate::dfs).
