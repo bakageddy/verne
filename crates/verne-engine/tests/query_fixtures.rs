@@ -415,3 +415,144 @@ fn queries_match_the_fixtures() {
     }
     assert!(ran > 0, "no fixture dumps in {}", fixture_dir().display());
 }
+
+/// The pass over all records on each fixture, from the in-memory index and from a stored one:
+/// objects and shallow bytes per class from the records equal the histogram, and the `int id`
+/// of every `fixture.*` instance, decoded from the lent record, is the one a single read gives,
+/// with as many instances per class as `expected.json` counts and every `{class, id}` selector
+/// of its dominator checks naming exactly one of them.
+#[test]
+#[ignore = "needs the fixture dumps: just fixtures"]
+fn record_pass_matches_the_fixtures() {
+    use std::collections::HashMap;
+    use verne_index::disk::{BuildOptions, StoredIndex, ensure_index};
+    use verne_store::Fingerprint;
+    use verne_store::index::Stage;
+    let mut ran = 0;
+    for variant in VARIANTS {
+        let dir = fixture_dir();
+        let path = dir.join(format!("graph-{variant}.hprof"));
+        if !path.exists() {
+            continue;
+        }
+        let expected: Json = serde_json::from_str(
+            &std::fs::read_to_string(dir.join(format!("graph-{variant}.expected.json"))).unwrap(),
+        )
+        .unwrap();
+        let src = FileSource::open(&path).unwrap();
+        let s = scan(&src).unwrap();
+        let hi = build_index(&src, &s, &IndexOptions::default(), &mut |_| {}).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let fp = Fingerprint::of_file(&src).unwrap();
+        let folder = tmp.path().join(fp.folder_name());
+        ensure_index(
+            &src,
+            &path,
+            &fp,
+            &folder,
+            Stage::Graph,
+            false,
+            &BuildOptions::default(),
+            &mut |_| {},
+        )
+        .unwrap();
+        let stored = StoredIndex::open(&folder).unwrap();
+        for (how, view) in [
+            ("memory", hi.view(&s.strings).unwrap()),
+            ("stored", stored.view().unwrap()),
+        ] {
+            let reader = DumpReader::new(&view, &src);
+            let objects = Objects::new(&view, &reader);
+            let classes = view.classes.len();
+            for threads in [1, 8] {
+                let parts = objects
+                    .for_each_record(
+                        None,
+                        threads,
+                        || vec![[0u64; 2]; classes],
+                        |h, r| {
+                            h[r.class as usize][0] += 1;
+                            h[r.class as usize][1] += view.shallow_of(r.id).unwrap();
+                            Ok(())
+                        },
+                    )
+                    .unwrap();
+                let mut hist = vec![[0u64; 2]; classes];
+                for p in &parts {
+                    for (a, b) in hist.iter_mut().zip(p) {
+                        a[0] += b[0];
+                        a[1] += b[1];
+                    }
+                }
+                let c = view.classes;
+                hist[c.java_lang_class as usize][0] += classes as u64;
+                hist[c.java_lang_class as usize][1] += c
+                    .classes
+                    .iter()
+                    .map(|x| u64::from(x.class_shallow))
+                    .sum::<u64>();
+                hist[c.java_lang_class_loader as usize][0] += 1;
+                hist[c.java_lang_class_loader as usize][1] +=
+                    view.shallow_of(view.objects - 1).unwrap();
+                assert_eq!(hist, view.histogram.as_slice(), "{variant} {how} {threads}");
+            }
+
+            // The `id` of every fixture instance, decoded from the records of their classes.
+            let mut flags = vec![false; classes];
+            for (i, c) in view.classes.classes.iter().enumerate() {
+                flags[i] = c.name.starts_with("fixture.");
+            }
+            let decoder = objects.decoder();
+            let parts = objects
+                .for_each_record(Some(&flags), 0, Vec::new, |found, r| {
+                    let o = decoder.decode(r.id, r.bytes, 0).unwrap();
+                    let id = match o.body {
+                        Body::Instance(fields) => {
+                            fields
+                                .filter(|f| f.name == b"id")
+                                .find_map(|f| match f.value {
+                                    Value::Int(i) => Some(i64::from(i)),
+                                    _ => None,
+                                })
+                        }
+                        _ => None,
+                    };
+                    found.push((r.id, r.class, id));
+                    Ok(())
+                })
+                .unwrap();
+            let found: Vec<(u32, u32, Option<i64>)> = parts.into_iter().flatten().collect();
+            let mut per_class: HashMap<&str, u64> = HashMap::new();
+            let mut by_id: HashMap<(&str, i64), u32> = HashMap::new();
+            for &(o, class, id) in &found {
+                assert_eq!(id, fixture_id(&objects, o), "{variant} {how}: id of {o}");
+                let name = objects.class_name(class);
+                *per_class.entry(name).or_default() += 1;
+                if let Some(id) = id {
+                    *by_id.entry((name, id)).or_default() += 1;
+                }
+            }
+            for (class, c) in expected["classes"].as_object().unwrap() {
+                if let Some(n) = c["instances_in_dump"].as_u64() {
+                    let got = per_class.get(class.as_str()).copied().unwrap_or(0);
+                    assert_eq!(got, n, "{variant} {how}: instances of {class}");
+                }
+            }
+            let mut selected = 0;
+            for d in expected["dominators"].as_array().unwrap() {
+                let sel = &d["select"];
+                if let (Some(class), Some(id)) = (sel["class"].as_str(), sel["id"].as_i64()) {
+                    assert_eq!(by_id.get(&(class, id)), Some(&1), "{variant} {how}: {sel}");
+                    selected += 1;
+                }
+            }
+            assert!(selected > 0, "{variant}");
+            println!(
+                "{variant:>10} {how}: {} fixture instances decoded, {selected} selectors",
+                found.len()
+            );
+        }
+        ran += 1;
+    }
+    assert!(ran > 0, "no fixture dumps in {}", fixture_dir().display());
+}

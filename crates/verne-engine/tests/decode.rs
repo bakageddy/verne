@@ -576,3 +576,76 @@ fn paths_leave_out_weak_referents_by_default() {
         assert!(n.via.is_some());
     }
 }
+
+/// Records lent by the reader are the bytes it reads, for a dump in memory, a mapped file and
+/// positional reads of either; and objects, array elements and strings decode the same from
+/// all of them.
+#[test]
+fn lent_and_read_records_are_the_same() {
+    use verne_engine::{ObjectReader, RecordBytes};
+    use verne_store::{DumpSource, FileSource, PositionalOnly, ReadMode};
+    let tmp = tempfile::tempdir().unwrap();
+    for (k, case) in CASES.iter().enumerate() {
+        let data = dump(case.id_size, case.jdk8, case.compressed);
+        let path = tmp.path().join(format!("{k}.hprof"));
+        std::fs::write(&path, &data).unwrap();
+        let mem = MemorySource::new(data.clone());
+        let s = scan(&mem).unwrap();
+        let hi = build_index(&mem, &s, &IndexOptions::default(), &mut |_| {}).unwrap();
+        let view = hi.view(&s.strings).unwrap();
+        let mapped = FileSource::open(&path).unwrap();
+        let file = FileSource::open_with(&path, ReadMode::Positional).unwrap();
+        let positional = PositionalOnly(mem.clone());
+        let sources: [(&dyn DumpSource, bool); 4] = [
+            (&mem, true),
+            (&mapped, mapped.is_mapped()),
+            (&file, false),
+            (&positional, false),
+        ];
+        let readers: Vec<_> = sources
+            .iter()
+            .map(|&(src, lends)| (DumpReader::new(&view, src), lends))
+            .collect();
+        let mut decoded = Vec::new();
+        for (reader, lends) in &readers {
+            let objects = Objects::new(&view, reader);
+            let mut all = Vec::new();
+            for id in 0..=view.objects {
+                for range in [0..u64::MAX, 0..3, 5..40, 17..17] {
+                    let mut copy = Vec::new();
+                    let len = reader.read_record(id, range.clone(), &mut copy).unwrap();
+                    let mut buf = Vec::new();
+                    let lent = reader.lend_record(id, range.clone(), &mut buf).unwrap();
+                    assert_eq!(lent.map(|l| l.1), len, "{k} {id}");
+                    if let Some((got, _)) = lent {
+                        assert_eq!(got.bytes(&buf), copy, "{k} {id} {range:?}");
+                        assert_eq!(matches!(got, RecordBytes::Lent(_)), *lends, "{k} {id}");
+                    }
+                    // The index's own borrowing read gives the whole record.
+                    let mut ibuf = Vec::new();
+                    if range.end == u64::MAX {
+                        let rec = view.object_record(sources[0].0, id, &mut ibuf).unwrap();
+                        assert_eq!(rec, len.map(|_| &copy[..]), "{k} {id}");
+                    }
+                }
+                let mut buf = Vec::new();
+                all.push(format!(
+                    "{:?}",
+                    objects.read(id, 1000, &mut buf).map(|o| o.body)
+                ));
+                let mut elements = Vec::new();
+                let _ = objects.for_each_element(id, 1, |i, a| {
+                    elements.push((i, a));
+                    true
+                });
+                all.push(format!("{elements:?}"));
+                all.push(format!("{:?}", objects.string(id, 100).ok().flatten()));
+            }
+            decoded.push(all);
+        }
+        for d in &decoded[1..] {
+            assert_eq!(d, &decoded[0], "case {k}");
+        }
+        assert!(decoded[0].iter().any(|d| d.contains("Instance")));
+    }
+}
