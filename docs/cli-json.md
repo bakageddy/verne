@@ -830,6 +830,41 @@ special characters is searched for as plain text.
 | `offset` | integer | Matches skipped (`--offset`). |
 | `page` | array of Brief | At most `--limit` (default 25) matches, texts cut at `--chars` (default 200). |
 
+### `CharArrayWaste`
+
+`verne char-array-waste <dump> [--min-waste N] [--limit N] [<selectors>]`: `char[]`s that
+strings use only part of (MAT's "Waste in Char Arrays"). Only strings of the oldest layout
+(`char_slices`: `char[] value` with `offset` and `count`, JDK 6 to 7u5) share arrays and use
+slices of them; for any other layout `applies` is false and nothing else is filled in. An
+array is listed when it has at least `min_waste` characters, at least `min_waste` of them
+in no string's slice, and (with the full stage) only strings refer to it, as MAT requires.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `format` | string ("verne-char-array-waste/1") | Version of this structure. |
+| `dump` | string | The dump's path. |
+| `stage` | string ("graph", "full") | The index stage used. |
+| `set` | SetSummary or null | The set, when selectors were given (its strings are read). |
+| `reachable_only` | boolean | Whether only reachable strings were read (the full stage). |
+| `layout` | string ("compact", "chars", "char_slices") | How the dump's strings hold their text. |
+| `applies` | boolean | Whether that layout can waste characters (`char_slices` only). |
+| `min_waste` | integer | `--min-waste` (default 50, MAT's). |
+| `referrers_checked` | boolean | Whether every referrer of a listed array was checked to be a string (the full stage); with the graph stage, referrers other than strings are not seen. |
+| `arrays` | integer | Arrays listed. |
+| `unused_chars` | integer | Their unused characters. |
+| `wasted_bytes` | integer | The same in bytes (two a character). |
+| `rows` | array of WastingArray | The first `--limit` (default 25) arrays, most waste first. |
+
+### `WastingArray`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `array` | integer | The array's object id. |
+| `length` | integer | Its length in characters. |
+| `unused_chars` | integer | Characters in no string's slice. |
+| `wasted_bytes` | integer | The same in bytes. |
+| `strings` | integer | Strings that use it. |
+
 ## Index and settings
 
 ### `Index`

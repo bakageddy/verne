@@ -478,6 +478,24 @@ enum Command {
         #[command(flatten)]
         query: QueryArgs,
     },
+    /// Character arrays that strings use only part of (Eclipse MAT's Waste in Char Arrays):
+    /// only strings of the oldest layout (char[] with offset and count, JDK 6 to 7u5) share
+    /// arrays this way; for others it says so.
+    #[command(name = "char-array-waste", after_help = SET_HELP)]
+    CharArrayWaste {
+        /// Path to the `.hprof` file (read only).
+        dump: PathBuf,
+        /// Arrays with at least this many unused characters (MAT's default).
+        #[arg(long, default_value_t = 50)]
+        min_waste: u64,
+        /// Arrays shown.
+        #[arg(long, default_value_t = 25)]
+        limit: usize,
+        #[command(flatten)]
+        set: cmd::select::SetArgs,
+        #[command(flatten)]
+        query: QueryArgs,
+    },
     /// One collection's contents, paged (Eclipse MAT's Hash Entries, Extract List Values and
     /// Hash Set Values): a map's entries, a list's or set's elements, in storage order, with
     /// its size, capacity, fill and collision ratios. An object array reads as a list.
@@ -1263,6 +1281,25 @@ fn main() -> ExitCode {
                     dump: &dump,
                     query: cmd::strings::Query::Duplicates { min_count, limit },
                     chars,
+                    set: &set,
+                    full: query.full,
+                    threads: query.threads,
+                },
+            )
+        }),
+        Command::CharArrayWaste {
+            dump,
+            min_waste,
+            limit,
+            set,
+            query,
+        } => query.context().and_then(|ctx| {
+            cmd::strings::run(
+                &ctx,
+                &cmd::strings::Args {
+                    dump: &dump,
+                    query: cmd::strings::Query::Waste { min_waste, limit },
+                    chars: 0,
                     set: &set,
                     full: query.full,
                     threads: query.threads,

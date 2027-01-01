@@ -1,13 +1,13 @@
 //! The string commands (Eclipse MAT's "Java Basics" queries on strings):
-//! `duplicate-strings` and `find-strings`, over the heap or a set.
+//! `duplicate-strings`, `find-strings` and `char-array-waste`, over the heap or a set.
 
 use std::fmt::Write as _;
 use std::path::Path;
 
 use serde_json::{Value as Json, json};
 use verne_engine::{
-    DumpReader, DuplicateStrings, FoundStrings, Objects, Pattern, StringsIn, duplicate_strings,
-    find_strings,
+    CharArrayWaste, DumpReader, DuplicateStrings, FoundStrings, Objects, Pattern, StringsIn,
+    char_array_waste, duplicate_strings, find_strings,
 };
 
 use super::select::{SetArgs, SetSummary, summary_line};
@@ -24,6 +24,10 @@ pub(crate) enum Query<'a> {
         pattern: &'a str,
         whole: bool,
         offset: u64,
+        limit: usize,
+    },
+    Waste {
+        min_waste: u64,
         limit: usize,
     },
 }
@@ -82,6 +86,11 @@ pub(crate) fn run(ctx: &Context, a: &Args<'_>) -> anyhow::Result<()> {
             v["pattern"] = json!(pattern);
             v["whole"] = json!(whole);
             ("verne-find-strings/1", v, found_table(&r))
+        }
+        Query::Waste { min_waste, limit } => {
+            let r = char_array_waste(&objects, scope, min_waste, limit, threads)?;
+            let v = serde_json::to_value(&r)?;
+            ("verne-char-array-waste/1", v, waste_table(&r))
         }
     };
     match ctx.format {
@@ -162,6 +171,48 @@ fn found_table(r: &FoundStrings<'_>) -> String {
     let next = r.offset + r.page.len() as u64;
     if next < r.matches {
         let _ = writeln!(s, "(more: --offset {next})");
+    }
+    s
+}
+
+fn waste_table(r: &CharArrayWaste) -> String {
+    if !r.applies {
+        return format!(
+            "This dump's strings ({} layout) own their whole character arrays: none can be \
+             partly unused.\n",
+            r.layout.name()
+        );
+    }
+    let mut s = format!(
+        "{} char[]s leave {} characters unused ({}){}\n\n",
+        output::count(r.arrays),
+        output::count(r.unused_chars),
+        output::bytes(r.wasted_bytes),
+        if r.referrers_checked {
+            ""
+        } else {
+            "; referrers other than strings not checked (graph stage)"
+        },
+    );
+    let mut t = Table::new(&[
+        ("Array", Align::Right),
+        ("Length", Align::Right),
+        ("Unused", Align::Right),
+        ("Wasted", Align::Right),
+        ("Strings", Align::Right),
+    ]);
+    for row in &r.rows {
+        t.row(vec![
+            row.array.to_string(),
+            output::count(row.length),
+            output::count(row.unused_chars),
+            output::bytes(row.wasted_bytes),
+            output::count(row.strings),
+        ]);
+    }
+    s.push_str(&t.render());
+    if (r.rows.len() as u64) < r.arrays {
+        let _ = writeln!(s, "({} more arrays)", r.arrays - r.rows.len() as u64);
     }
     s
 }

@@ -632,6 +632,7 @@ fn json_matches_cli_json_md() {
         &["collection", d, &list][..],
         &["duplicate-strings", d],
         &["find-strings", d, "i"],
+        &["char-array-waste", d],
         &["collections-by-size", d],
         &["collection-fill", d],
         &["map-collisions", d],
@@ -642,7 +643,7 @@ fn json_matches_cli_json_md() {
         formats.insert(cli_schema::validate(&c.json(args)));
     }
     // Every format of docs/cli-json.md and the report.
-    assert_eq!(formats.len(), 37, "{formats:?}");
+    assert_eq!(formats.len(), 38, "{formats:?}");
 }
 
 #[test]
@@ -1459,6 +1460,16 @@ fn collection_commands_read_the_jdk_layouts() {
     assert_eq!(e.code(&["find-strings", d, "("]), Some(2));
     let t = e.table(&["find-strings", d, "e"]);
     assert!(t.contains("3 of 3 strings match"), "{t}");
+
+    // The test dump's strings are compact: no char[] waste.
+    let w = e.checked(&["char-array-waste", d]);
+    assert_eq!(
+        (w["applies"].as_bool(), w["arrays"].as_u64()),
+        (Some(false), Some(0))
+    );
+    assert_eq!(w["layout"], "compact");
+    let t = e.table(&["char-array-waste", d]);
+    assert!(t.contains("none can be partly unused"), "{t}");
 
     // One collection, a page at a time.
     let list = format!("0x{LIST:x}");
