@@ -38,7 +38,7 @@ enum DebugCommand {
     Scan {
         /// Path to the `.hprof` file (read only).
         dump: PathBuf,
-        /// Worker threads for pass 1 (0 = one per core).
+        /// Worker threads for pass 1 (0 = one per physical core).
         #[arg(long, default_value_t = 0)]
         threads: usize,
     },
@@ -46,7 +46,7 @@ enum DebugCommand {
     Graph {
         /// Path to the `.hprof` file (read only).
         dump: PathBuf,
-        /// Worker threads (0 = one per core).
+        /// Worker threads (0 = one per physical core).
         #[arg(long, default_value_t = 0)]
         threads: usize,
         /// Write the raw graph (`degree.u32`, `targets.u32`, `shallow.u32`, `roots.u32`,

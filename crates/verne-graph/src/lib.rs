@@ -46,7 +46,7 @@ pub use dfs::{DfsStats, dfs};
 pub use dominators::dominators;
 pub use final_graph::{inbound_final, outbound_final};
 pub use offsets::{BLOCK, BLOCK_SHIFT, Offsets, OffsetsRef, base_len, build as build_offsets};
-pub use par::threads;
+pub use par::{threads, with_threads, worker_threads};
 pub use renumber::{
     RenumberOut, RenumberScratch, dominator_children, final_ids, final_ids_from_children,
     map_dominators, map_nodes, map_nodes_and_dominators, permute_sizes, permute_u32, permute_u64,
@@ -82,6 +82,9 @@ pub enum GraphError {
     /// The graph has `u32::MAX` nodes or more, so preorder numbers would collide with [`NONE`].
     #[error("graph has {nodes} nodes; at most {} are supported", u32::MAX - 1)]
     TooManyNodes { nodes: u64 },
+    /// The worker thread pool could not be started ([`with_threads`]).
+    #[error("cannot start the worker threads: {0}")]
+    ThreadPool(String),
 }
 
 /// A directed graph in CSR form: node `i`'s targets are `targets[offsets.urange(i)]`.

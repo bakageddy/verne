@@ -300,20 +300,33 @@ fn assert_same(x: &Output, y: &Output) {
 #[cfg(feature = "parallel")]
 #[test]
 fn one_thread_and_many_threads_agree() {
-    let results: Vec<Output> = [1usize, 3, 8]
+    // 0: one per physical core.
+    let results: Vec<Output> = [1usize, 3, 8, 0]
         .iter()
         .map(|&t| {
-            let pool = rayon::ThreadPoolBuilder::new()
-                .num_threads(t)
-                .build()
-                .unwrap();
             // More than one transpose chunk and bucket (65,536 ids each).
             let (inp, ..) = synth_input(400_000, 5);
-            pool.install(|| run(inp))
+            crate::with_threads(t, || {
+                assert_eq!(crate::threads(), crate::worker_threads(t));
+                run(inp)
+            })
+            .unwrap()
         })
         .collect();
     assert_same(&results[0], &results[1]);
     assert_same(&results[0], &results[2]);
+    assert_same(&results[0], &results[3]);
+}
+
+#[test]
+fn default_worker_threads_are_physical_cores() {
+    let want = if cfg!(feature = "parallel") {
+        verne_store::cpu::physical_cores()
+    } else {
+        1
+    };
+    assert_eq!(crate::worker_threads(0), want);
+    assert_eq!(crate::with_threads(0, crate::threads), Ok(want));
 }
 
 #[test]

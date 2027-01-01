@@ -24,7 +24,9 @@ use crate::walk::{
 /// Options for [`build_raw_graph`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FrontOptions {
-    /// Worker threads (`0` = one per core). Ignored without the `parallel` feature.
+    /// Worker threads (`0` = one per physical core: the passes are bound by memory bandwidth,
+    /// so hardware threads beyond one per core do not help). Ignored without the `parallel`
+    /// feature.
     pub threads: usize,
     /// Read window per worker, in bytes.
     pub window: u64,
@@ -114,7 +116,7 @@ pub fn build_raw_graph<S: DumpSource + ?Sized>(
     times.plan_units = seconds(t);
 
     let t = Instant::now();
-    let p1 = pass1(
+    let mut p1 = pass1(
         src,
         id_size,
         units,
@@ -158,7 +160,9 @@ pub fn build_raw_graph<S: DumpSource + ?Sized>(
     } else {
         last_instance_sizes(src, id_size, &p1.units, &missing, opts.threads, opts.window)?
     };
-    let classes = ClassTable::build(scan, &p1, &instance_sizes)?;
+    // The class table takes the dumps' field and static lists over (moved, not cloned).
+    let class_dumps = std::mem::take(&mut p1.class_dumps);
+    let classes = ClassTable::build(scan, &p1, class_dumps, &instance_sizes)?;
     if classes.len() >= 1 << 31 {
         return Err(IndexError::TooManyObjects);
     }
@@ -173,14 +177,12 @@ pub fn build_raw_graph<S: DumpSource + ?Sized>(
         units,
         unit_objects,
         counts,
-        class_dumps,
         roots: raw_roots,
         bitmap,
         layout,
         threads,
         ..
     } = p1;
-    drop(class_dumps);
     let index = AddressIndex {
         bitmap,
         perm,

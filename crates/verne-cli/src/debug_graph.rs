@@ -67,6 +67,7 @@ pub(crate) fn run(a: &Args<'_>) -> anyhow::Result<()> {
         "load_average_after": load_after,
         "counts": counts_json(&fe),
         "dropped": dropped_json(&fe),
+        "class_histogram": histogram_json(&fe),
         "layout": {
             "id_size": fe.layout.id_size.bytes(),
             "compressed_refs": fe.layout.compressed_refs,
@@ -163,6 +164,7 @@ fn dropped_json(fe: &FrontEnd) -> Json {
         "null_instance_fields": st.null_fields,
         "null_array_elements": st.null_elements,
         "unresolved_references": st.unresolved_refs,
+        "unresolved_references_breakdown": unresolved_json(fe),
         "unresolved_static_references": st.unresolved_statics,
         "unresolved_class_loaders": st.unresolved_loaders,
         "roots_without_object": fe.roots.missing_objects,
@@ -171,6 +173,59 @@ fn dropped_json(fe: &FrontEnd) -> Json {
         "short_instances": st.short_instances,
         "long_instances": st.long_instances,
         "duplicate_class_dumps": fe.classes.duplicate_class_dumps,
+    })
+}
+
+/// Number of classes in the histogram table.
+const HISTOGRAM_TOP: usize = 20;
+
+/// The classes with the most shallow bytes. Counts include unreachable objects (pass 2 runs
+/// before reachability), so they are not MAT's histogram, which counts reachable objects only.
+fn histogram_json(fe: &FrontEnd) -> Json {
+    let h = &fe.graph.histogram;
+    let top: Vec<Json> = h
+        .top_by_shallow(HISTOGRAM_TOP)
+        .into_iter()
+        .map(|c| {
+            // The name is borrowed from the class table; `json!` copies it into the output
+            // value here, at printing time.
+            json!({
+                "class": fe.classes.get(c).map_or("?", |k| k.name.as_str()),
+                "instances": h.instances(c),
+                "shallow_bytes": h.shallow_bytes(c),
+            })
+        })
+        .collect();
+    json!({
+        "note": "all objects in the dump, reachable or not (MAT's histogram counts reachable objects only)",
+        "classes_with_instances": h.classes_with_instances(),
+        "instances": h.total_instances(),
+        "shallow_bytes": h.total_shallow_bytes(),
+        "top_by_shallow_bytes": top,
+    })
+}
+
+/// Where the dropped references are: holder kind, address range, holding classes (top 10).
+fn unresolved_json(fe: &FrontEnd) -> Json {
+    let st = &fe.graph.stats;
+    let by_class: Vec<Json> = fe
+        .graph
+        .unresolved_by_class
+        .iter()
+        .take(10)
+        .map(|&(c, n)| {
+            // Borrowed from the class table; `json!` copies it into the output value.
+            let name = fe.classes.get(c).map_or("?", |k| k.name.as_str());
+            json!({ "class": name, "references": n })
+        })
+        .collect();
+    json!({
+        "instance_fields": st.unresolved_fields,
+        "array_elements": st.unresolved_elements,
+        "inside_heap_range": st.unresolved_inside_heap,
+        "outside_heap_range": st.unresolved_outside_heap,
+        "holder_classes": fe.graph.unresolved_by_class.len(),
+        "top_holder_classes": by_class,
     })
 }
 

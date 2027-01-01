@@ -507,7 +507,13 @@ fn graph_dump(id: IdSize) -> Vec<u8> {
         ],
     );
     b.instance(THREAD, 0, C_THREAD, &[Value::Object(FOO0)]);
-    b.object_array(OBJ_ARR, 0, C_OBJ_ARR, &[FOO0, 0, C_OBJECT, UNRESOLVED_B]);
+    // FOO1 + 8 lies inside the heap range but is not an object start.
+    b.object_array(
+        OBJ_ARR,
+        0,
+        C_OBJ_ARR,
+        &[FOO0, 0, C_OBJECT, UNRESOLVED_B, FOO1 + 8],
+    );
     b.primitive_array(
         INT_ARR,
         0,
@@ -561,7 +567,35 @@ fn edges(fe: &FrontEnd, id: u32) -> Vec<u32> {
     fe.graph.outbound_slow(id).to_vec()
 }
 
+/// The histogram agrees with the graph: every object counted once under its first edge (its
+/// class), with its shallow size.
+fn check_histogram(fe: &FrontEnd) {
+    let g = &fe.graph;
+    let n = fe.classes.len();
+    let (mut count, mut bytes) = (vec![0u64; n], vec![0u64; n]);
+    for (id, w) in (0u32..).zip(g.offsets().windows(2)) {
+        let class = g.targets()[usize::try_from(w[0]).unwrap()] as usize;
+        let class = if id < fe.index.class_count() {
+            fe.classes.java_lang_class as usize
+        } else {
+            class
+        };
+        count[class] += 1;
+        bytes[class] += g.shallow_of(id).unwrap();
+    }
+    assert_eq!(g.histogram.len(), n);
+    for (c, k, b) in g.histogram.iter() {
+        assert_eq!((k, b), (count[c as usize], bytes[c as usize]), "class {c}");
+    }
+    assert_eq!(g.histogram.total_instances(), g.node_count());
+}
+
 fn assert_same_graph(a: &FrontEnd, b: &FrontEnd) {
+    check_histogram(a);
+    check_histogram(b);
+    assert_eq!(a.graph.histogram, b.graph.histogram);
+    assert_eq!(a.graph.unresolved_by_class, b.graph.unresolved_by_class);
+    assert_eq!(a.graph.stats.unresolved_refs, b.graph.stats.unresolved_refs);
     assert_eq!(a.graph.degree(), b.graph.degree());
     assert_eq!(a.graph.targets(), b.graph.targets());
     assert_eq!(a.graph.shallow(), b.graph.shallow());
@@ -663,7 +697,17 @@ fn edges_follow_mat_rules() {
         let st = &fe.graph.stats;
         assert_eq!(st.null_fields, 1);
         assert_eq!(st.null_elements, 1);
-        assert_eq!(st.unresolved_refs, 2);
+        // FOO2's first field (outside the heap range), two array elements (one outside, one
+        // inside).
+        assert_eq!(st.unresolved_refs, 3);
+        assert_eq!(st.unresolved_fields, 1);
+        assert_eq!(st.unresolved_elements, 2);
+        assert_eq!(st.unresolved_inside_heap, 1);
+        assert_eq!(st.unresolved_outside_heap, 2);
+        assert_eq!(
+            fe.graph.unresolved_by_class,
+            [(class_named(&fe, "java.lang.Object[]"), 2), (foo, 1)]
+        );
         assert_eq!(st.unresolved_statics, 1);
         assert_eq!(st.unresolved_loaders, 1);
         assert_eq!(st.thread_local_edges, 2);
@@ -675,6 +719,41 @@ fn edges_follow_mat_rules() {
             fe.graph.offsets().last().copied(),
             Some(fe.graph.edge_count())
         );
+    }
+}
+
+#[test]
+fn class_histogram_counts_every_object() {
+    for id in [IdSize::U4, IdSize::U8] {
+        for threads in [1, 4] {
+            let fe = build(graph_dump(id), &opts(threads));
+            check_histogram(&fe);
+            let h = &fe.graph.histogram;
+            let foo = class_named(&fe, "Foo");
+            let class = fe.classes.java_lang_class;
+            let loader = fe.classes.java_lang_class_loader;
+            let shallow = |addr| fe.graph.shallow_of(id_of(&fe, addr)).unwrap();
+            assert_eq!(h.instances(foo), 3);
+            assert_eq!(
+                h.shallow_bytes(foo),
+                shallow(FOO0) + shallow(FOO1) + shallow(FOO2)
+            );
+            assert_eq!(h.instances(class), fe.classes.len() as u64);
+            // LOADER and the synthetic system class loader.
+            assert_eq!(h.instances(loader), 2);
+            assert_eq!(
+                h.shallow_bytes(loader),
+                shallow(LOADER) + fe.graph.shallow_of(fe.index.system_loader()).unwrap()
+            );
+            // Largest first; classes without instances are left out.
+            let top = h.top_by_shallow(100);
+            assert!(top.windows(2).all(|w| {
+                let (a, b) = (w[0], w[1]);
+                (h.shallow_bytes(a), h.instances(a)) >= (h.shallow_bytes(b), h.instances(b))
+            }));
+            assert_eq!(top.len(), h.classes_with_instances());
+            assert_eq!(h.top_by_shallow(2), top[..2]);
+        }
     }
 }
 
@@ -1197,6 +1276,68 @@ fn large_objects_dump(legacy: bool) -> Vec<u8> {
     }
     b.end_segment();
     b.finish()
+}
+
+/// An object array longer than pass 2's address batch, holding unresolved references on both
+/// sides of the batch boundaries, then an instance holding one.
+fn unresolved_dump() -> Vec<u8> {
+    let mut b = HprofBuilder::new(IdSize::U8);
+    names(&mut b);
+    b.begin_segment();
+    plain_class(&mut b, C_OBJECT, 0);
+    plain_class(&mut b, C_CLASS, C_OBJECT);
+    plain_class(&mut b, C_LOADER, C_OBJECT);
+    plain_class(&mut b, C_OBJ_ARR, C_OBJECT);
+    b.class_dump(&ClassDumpSpec {
+        class_id: C_FOO,
+        super_class_id: C_OBJECT,
+        instance_size: 20,
+        instance_fields: FOO_FIELDS,
+        ..ClassDumpSpec::default()
+    });
+    let arr = 0x10_0000u64;
+    let foo = 0x20_0000u64;
+    let elems: Vec<u64> = (0..40_000u64)
+        .map(|i| match i % 10 {
+            // Inside the array itself: in the heap range, not an object start.
+            3 => arr + 8,
+            7 => 0xbad_0000_0000,
+            _ => foo,
+        })
+        .collect();
+    b.object_array(arr, 0, C_OBJ_ARR, &elems);
+    b.instance(
+        foo,
+        0,
+        C_FOO,
+        &[Value::Object(0x10), Value::Int(0), Value::Object(arr)],
+    );
+    b.simple_root(GcRootKind::JniGlobal, arr);
+    b.end_segment().heap_dump_end();
+    b.finish()
+}
+
+#[test]
+fn unresolved_references_are_broken_down() {
+    for threads in [1, 4] {
+        let fe = build(unresolved_dump(), &opts(threads));
+        let st = &fe.graph.stats;
+        assert_eq!(st.unresolved_refs, 8001);
+        assert_eq!(st.unresolved_elements, 8000);
+        assert_eq!(st.unresolved_fields, 1);
+        // 0x10 is below the lowest object address (the class objects at 0x1000 and up).
+        assert_eq!(st.unresolved_inside_heap, 4000);
+        assert_eq!(st.unresolved_outside_heap, 4001);
+        assert_eq!(
+            fe.graph.unresolved_by_class,
+            [
+                (class_named(&fe, "java.lang.Object[]"), 8000),
+                (class_named(&fe, "Foo"), 1)
+            ]
+        );
+        let arr = id_of(&fe, 0x10_0000);
+        assert_eq!(edges(&fe, arr).len(), 1 + 32_000);
+    }
 }
 
 #[test]
