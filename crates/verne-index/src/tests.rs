@@ -2115,3 +2115,65 @@ fn many_placeholder_classes_are_linear() {
         t.elapsed()
     );
 }
+
+// ---------------------------------------------------------------------------------------------
+// Size caps.
+
+/// A dump with a chain of `depth` classes, each a subclass of the one before, under a root class
+/// with `root_refs` reference fields; every chain class adds one reference field.
+fn class_chain_dump(depth: u64, root_refs: u16) -> Vec<u8> {
+    const S_F: u64 = 0x90;
+    const C_ROOT: u64 = 0x10_0000;
+    let mut b = HprofBuilder::new(IdSize::U8);
+    names(&mut b);
+    b.utf8(S_F, "f");
+    b.begin_segment();
+    plain_class(&mut b, C_OBJECT, 0);
+    let root_fields = vec![(S_F, BasicType::Object); usize::from(root_refs)];
+    b.class_dump(&ClassDumpSpec {
+        class_id: C_ROOT,
+        super_class_id: C_OBJECT,
+        instance_size: u32::from(root_refs) * 8,
+        instance_fields: &root_fields,
+        ..ClassDumpSpec::default()
+    });
+    for i in 1..=depth {
+        b.class_dump(&ClassDumpSpec {
+            class_id: C_ROOT + i * 0x10,
+            super_class_id: C_ROOT + (i - 1) * 0x10,
+            instance_size: (u32::from(root_refs) + u32::try_from(i).unwrap()) * 8,
+            instance_fields: &[(S_F, BasicType::Int), (S_F, BasicType::Object)],
+            ..ClassDumpSpec::default()
+        });
+    }
+    b.end_segment();
+    b.finish()
+}
+
+#[test]
+fn planning_reports_a_sub_record_longer_than_the_window() {
+    // A class dump of 590 KB: planning through a 4 KiB window cannot see where it ends, which is
+    // a window too small, not a truncated dump.
+    let src = PositionalOnly(MemorySource::new(class_chain_dump(1, u16::MAX)));
+    let s = scan(&src).unwrap();
+    let small = UnitOptions {
+        window: 4096,
+        split_above: 0,
+        unit_target: 1,
+    };
+    assert!(matches!(
+        plan_units(&src, IdSize::U8, &s.segments, &small),
+        Err(IndexError::SubRecordTooLarge { window: 4096, .. })
+    ));
+    let big = UnitOptions {
+        split_above: 0,
+        unit_target: 1,
+        ..UnitOptions::default()
+    };
+    assert!(
+        plan_units(&src, IdSize::U8, &s.segments, &big)
+            .unwrap()
+            .len()
+            > 1
+    );
+}

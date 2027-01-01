@@ -369,10 +369,19 @@ impl Walker {
                 SubRecordLen::Known(n) => n,
                 SubRecordLen::NeedBytes(n) => {
                     let can_grow = pos.saturating_add(u64_of(avail.len())) < end;
-                    if !can_grow || off == 0 && avail.len() >= self.window {
+                    if !can_grow {
                         let e =
                             verne_hprof::Error::new(ErrorKind::UnexpectedEof { needed: n }, pos);
                         return Err(e.into());
+                    }
+                    if off == 0 && avail.len() >= self.window {
+                        // More of the dump follows, but the window cannot hold the sub-record's
+                        // length fields: as in the walk, the window is too small, not the dump
+                        // truncated.
+                        return Err(IndexError::SubRecordTooLarge {
+                            offset: pos,
+                            window: u64_of(self.window),
+                        });
                     }
                     self.refill(src, pos, end)?;
                     continue;
