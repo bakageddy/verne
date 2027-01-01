@@ -12,11 +12,12 @@ use verne_store::{DumpSource, Fingerprint, Outputs, Placement, SourceStat};
 use super::open::StoredIndex;
 use super::write::{save_full, save_graph};
 use super::{DumpHeader, FullSummary, GraphSummary, IndexerMeta, stage_seconds};
+use crate::cancel::Cancel;
 use crate::error::IndexError;
 use crate::index::{
-    FullStage, GraphStage, IndexOptions, StageTime, build_full_stage, build_graph_stage,
+    FullStage, GraphStage, IndexOptions, StageTime, build_full_stage_in, build_graph_stage_in,
 };
-use crate::scan::{Scan, scan};
+use crate::scan::{Scan, scan_cancellable};
 
 /// Where the stages' large arrays are built.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -87,7 +88,42 @@ pub fn ensure_index<S: DumpSource + ?Sized>(
     opts: &BuildOptions,
     observe: &mut (dyn FnMut(&'static str) + Send),
 ) -> Result<BuildReport, IndexError> {
+    let cancel = Cancel::new();
+    ensure_index_cancellable(
+        src,
+        path,
+        fingerprint,
+        dir,
+        want,
+        force,
+        opts,
+        observe,
+        &cancel,
+    )
+}
+
+/// [`ensure_index`], returning [`IndexError::Cancelled`] soon after `cancel` is set (from any
+/// thread; see [`Cancel`] for where it is checked).
+///
+/// After a cancel nothing partial is left: a new index folder is deleted; when the full stage
+/// was being added to an existing graph-stage index, the files written for it are removed and
+/// the graph stage stays as it was. Either way the folder lock is released before this
+/// returns, so the same dump can be opened again at once. A cancel that comes after the last
+/// check (just before the metadata is written) is ignored and the build completes.
+#[allow(clippy::too_many_arguments)]
+pub fn ensure_index_cancellable<S: DumpSource + ?Sized>(
+    src: &S,
+    path: &Path,
+    fingerprint: &Fingerprint,
+    dir: &Path,
+    want: Stage,
+    force: bool,
+    opts: &BuildOptions,
+    observe: &mut (dyn FnMut(&'static str) + Send),
+    cancel: &Cancel,
+) -> Result<BuildReport, IndexError> {
     let t0 = Instant::now();
+    cancel.check()?;
     let mut rebuilt = None;
     if force {
         remove_folder(dir)?;
@@ -104,7 +140,7 @@ pub fn ensure_index<S: DumpSource + ?Sized>(
                     meta: idx.meta().clone(),
                 });
             }
-            Ok(idx) => return upgrade(src, idx, opts, observe, t0),
+            Ok(idx) => return upgrade(src, idx, opts, observe, cancel, t0),
             Err(IndexError::Stored(StoreIndexError::Missing { .. })) => {}
             Err(e @ IndexError::Stored(StoreIndexError::Locked { .. })) => return Err(e),
             Err(e) => {
@@ -114,7 +150,19 @@ pub fn ensure_index<S: DumpSource + ?Sized>(
             }
         }
     }
-    let mut report = build_new(src, path, fingerprint, dir, want, opts, observe, t0)?;
+    let mut report = build_new(
+        src,
+        &NewIndex {
+            path,
+            fingerprint,
+            dir,
+            want,
+        },
+        opts,
+        observe,
+        cancel,
+        t0,
+    )?;
     report.rebuilt = rebuilt;
     Ok(report)
 }
@@ -210,21 +258,34 @@ fn step(times: &mut Vec<StageTime>, stage: &'static str, t: Instant) {
     });
 }
 
+/// What [`build_new`] builds: the dump's path and fingerprint, the folder and the stages.
+struct NewIndex<'a> {
+    path: &'a Path,
+    fingerprint: &'a Fingerprint,
+    dir: &'a Path,
+    want: Stage,
+}
+
 /// Builds the stages up to `want` from the dump into a new folder.
-#[allow(clippy::too_many_arguments)]
 fn build_new<S: DumpSource + ?Sized>(
     src: &S,
-    path: &Path,
-    fingerprint: &Fingerprint,
-    dir: &Path,
-    want: Stage,
+    new: &NewIndex<'_>,
     opts: &BuildOptions,
     observe: &mut (dyn FnMut(&'static str) + Send),
+    cancel: &Cancel,
     t0: Instant,
 ) -> Result<BuildReport, IndexError> {
+    let NewIndex {
+        path,
+        fingerprint,
+        dir,
+        want,
+    } = *new;
     let mut times = Vec::new();
     let writer = IndexWriter::create(dir, DumpInfo::new(path, fingerprint), opts.writer)?;
-    let result = build_into(src, &writer, want, opts, observe, &mut times);
+    // The last check: past it the build completes.
+    let result = build_into(src, &writer, want, opts, observe, cancel, &mut times)
+        .and_then(|m| cancel.check().map(|()| m));
     let meta = match result {
         Ok(m) => m,
         Err(e) => {
@@ -258,6 +319,7 @@ fn build_into<S: DumpSource + ?Sized>(
     want: Stage,
     opts: &BuildOptions,
     observe: &mut (dyn FnMut(&'static str) + Send),
+    cancel: &Cancel,
     times: &mut Vec<StageTime>,
 ) -> Result<IndexerMeta, IndexError> {
     let placement = opts.placement.place();
@@ -265,10 +327,10 @@ fn build_into<S: DumpSource + ?Sized>(
     let out = Outputs::to_index(writer, &policy);
     let t = Instant::now();
     observe("scan");
-    let s = scan(src)?;
+    let s = scan_cancellable(src, cancel)?;
     step(times, "scan", t);
     let t = Instant::now();
-    let g = build_graph_stage(src, &s, &opts.index, &out, observe)?;
+    let g = build_graph_stage_in(src, &s, &opts.index, &out, observe, cancel)?;
     let graph_seconds = t.elapsed().as_secs_f64();
     times.extend(g.times.iter().copied());
     let mut meta = IndexerMeta {
@@ -285,23 +347,25 @@ fn build_into<S: DumpSource + ?Sized>(
     if want == Stage::Full {
         let t = Instant::now();
         let root_ids = g.roots.object_ids();
-        let f = build_full_stage(&g.input(&root_ids)?, &opts.index, &out, observe)?;
+        let f = build_full_stage_in(&g.input(&root_ids)?, &opts.index, &out, observe, cancel)?;
         drop(root_ids);
         times.extend(f.times.iter().copied());
         meta.full = Some(full_summary(&f, t.elapsed().as_secs_f64()));
         // Written after the kernels, so that no array is in RAM and in the page cache at once
         // for longer than its write; each stage's RAM is freed as soon as it is written.
         let t = Instant::now();
+        cancel.check()?;
         observe("write");
-        save_graph(&out, &g, &s)?;
+        save_graph(&out, &g, &s, cancel)?;
         drop(g);
-        save_full(&out, &f)?;
+        save_full(&out, &f, cancel)?;
         drop(f);
         step(times, "write", t);
     } else {
         let t = Instant::now();
+        cancel.check()?;
         observe("write");
-        save_graph(&out, &g, &s)?;
+        save_graph(&out, &g, &s, cancel)?;
         drop(g);
         step(times, "write", t);
     }
@@ -314,6 +378,7 @@ fn upgrade<S: DumpSource + ?Sized>(
     idx: StoredIndex,
     opts: &BuildOptions,
     observe: &mut (dyn FnMut(&'static str) + Send),
+    cancel: &Cancel,
     t0: Instant,
 ) -> Result<BuildReport, IndexError> {
     let dir = idx.dir().to_path_buf();
@@ -328,22 +393,31 @@ fn upgrade<S: DumpSource + ?Sized>(
         let input = idx.graph_input(&root_ids)?;
         step(&mut times, "open", t);
         let t = Instant::now();
-        let f = build_full_stage(&input, &opts.index, &out, observe)?;
+        let f = build_full_stage_in(&input, &opts.index, &out, observe, cancel)?;
         times.extend(f.times.iter().copied());
         let mut meta = idx.meta().clone();
         meta.full = Some(full_summary(&f, t.elapsed().as_secs_f64()));
         let t = Instant::now();
+        cancel.check()?;
         observe("write");
-        save_full(&out, &f)?;
+        save_full(&out, &f, cancel)?;
         drop(f);
         step(&mut times, "write", t);
+        // The last check: past it the build completes.
+        cancel.check()?;
         Ok(meta)
     })();
     let meta = match result {
         Ok(m) => m,
         Err(e) => {
-            // Unlisted files are removed by the next writer; the graph stage stays usable.
+            // The graph stage stays usable. The files written for the full stage (1.8 GB on a
+            // 2.7 GB dump) are not listed in the metadata; reopening the folder for writing
+            // removes them now rather than at the next build.
             drop(writer);
+            drop(idx);
+            if let Ok(w) = IndexWriter::extend(&dir, opts.writer) {
+                drop(w);
+            }
             return Err(e);
         }
     };

@@ -9,6 +9,7 @@ use verne_hprof::{BasicType, ClassDump, GcRoot, IdSize, IdSlice};
 use verne_store::DumpSource;
 
 use crate::address::{AddressBitmap, Permutation};
+use crate::cancel::Cancel;
 use crate::error::IndexError;
 use crate::par::run_units;
 use crate::walk::{Unit, Visitor, Walker};
@@ -59,6 +60,7 @@ impl Visitor for PermVisitor<'_> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_permutation<S: DumpSource + ?Sized>(
     src: &S,
     id_size: IdSize,
@@ -67,6 +69,7 @@ pub(crate) fn build_permutation<S: DumpSource + ?Sized>(
     bitmap: &AddressBitmap,
     threads: usize,
     window: u64,
+    cancel: &Cancel,
 ) -> Result<Permutation, IndexError> {
     let n = bitmap.len() as usize;
     let file_index: Vec<AtomicU32> = (0..n).map(|_| AtomicU32::new(u32::MAX)).collect();
@@ -87,6 +90,7 @@ pub(crate) fn build_permutation<S: DumpSource + ?Sized>(
         units.len(),
         || Walker::new(window),
         |walker, i| {
+            cancel.check()?;
             let u = units.get(i).ok_or(IndexError::Internal("unit"))?;
             let (base, ranks) = slots
                 .get(i)

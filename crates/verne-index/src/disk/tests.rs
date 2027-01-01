@@ -26,6 +26,10 @@ struct FakeFile {
     change_after: u64,
     /// Computed once, so that tests can count the reads of indexing alone.
     fp: std::sync::OnceLock<Fingerprint>,
+    /// Set this flag once this many reads have been made.
+    cancel_after: Option<(u64, Cancel)>,
+    /// Sleep this long in every read.
+    read_delay: Duration,
 }
 
 impl FakeFile {
@@ -36,6 +40,8 @@ impl FakeFile {
             reads: AtomicU64::new(0),
             change_after: u64::MAX,
             fp: std::sync::OnceLock::new(),
+            cancel_after: None,
+            read_delay: Duration::ZERO,
         }
     }
 
@@ -52,7 +58,15 @@ impl DumpSource for FakeFile {
         self.data.len()
     }
     fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), StoreError> {
-        self.reads.fetch_add(1, Ordering::Relaxed);
+        let n = self.reads.fetch_add(1, Ordering::Relaxed) + 1;
+        if let Some((after, c)) = &self.cancel_after
+            && n >= *after
+        {
+            c.cancel();
+        }
+        if !self.read_delay.is_zero() {
+            std::thread::sleep(self.read_delay);
+        }
         self.data.read_exact_at(offset, buf)
     }
     fn as_slice(&self) -> Option<&[u8]> {
@@ -490,3 +504,5 @@ fn opening_maps_nothing_until_asked() {
     let h = idx.histogram().unwrap();
     assert_eq!(h.total_instances(), idx.meta().graph.objects);
 }
+
+mod cancel;

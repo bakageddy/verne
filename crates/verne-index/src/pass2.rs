@@ -65,6 +65,7 @@ use verne_hprof::{BasicType, IdSize, IdSlice};
 use verne_store::{Backing, Borrowed, Column, DumpSource, HugePageArray, Outputs, Owned, Storage};
 
 use crate::address::AddressIndex;
+use crate::cancel::Cancel;
 use crate::classes::ClassTable;
 use crate::error::IndexError;
 use crate::locate::CHECKPOINT;
@@ -1024,12 +1025,24 @@ fn class_edges(
 }
 
 /// Stage 2 over all units.
-#[allow(clippy::too_many_lines, clippy::many_single_char_names)]
 pub fn pass2<'o, S: DumpSource + ?Sized>(
     src: &S,
     input: &Pass2Input<'_>,
     opts: &Pass2Options,
     out: &Pass2Outputs<'_, 'o>,
+) -> Result<RawGraph<'o>, IndexError> {
+    pass2_in(src, input, opts, out, &Cancel::new())
+}
+
+/// [`pass2`], stopping with [`IndexError::Cancelled`] once `cancel` is set (checked before
+/// every unit; a cancel releases the workers waiting on the edge sink like a failed unit).
+#[allow(clippy::too_many_lines, clippy::many_single_char_names)]
+pub(crate) fn pass2_in<'o, S: DumpSource + ?Sized>(
+    src: &S,
+    input: &Pass2Input<'_>,
+    opts: &Pass2Options,
+    out: &Pass2Outputs<'_, 'o>,
+    cancel: &Cancel,
 ) -> Result<RawGraph<'o>, IndexError> {
     let classes = input.classes;
     let index = input.index;
@@ -1206,7 +1219,9 @@ pub fn pass2<'o, S: DumpSource + ?Sized>(
             )
         },
         |(walker, scratch, hist), i| {
-            let r = pass2_unit(walker, scratch, hist, i);
+            let r = cancel
+                .check()
+                .and_then(|()| pass2_unit(walker, scratch, hist, i));
             if r.is_err() {
                 sink.abort();
             }

@@ -7,20 +7,21 @@ use std::time::Instant;
 use verne_store::DumpSource;
 
 use crate::address::AddressIndex;
+use crate::cancel::Cancel;
 use crate::classes::ClassTable;
 use crate::error::IndexError;
 use crate::pass1::{
     DEFAULT_FINE_UNIT, HeapLayout, IdMap, IdSet, Pass1Options, SubRecordCounts,
-    last_instance_sizes, pass1,
+    last_instance_sizes, pass1_in,
 };
 use crate::pass2::{
-    DEFAULT_PENDING_LIMIT, Pass2Input, Pass2Options, Pass2Outputs, RawGraph, pass2,
+    DEFAULT_PENDING_LIMIT, Pass2Input, Pass2Options, Pass2Outputs, RawGraph, pass2_in,
 };
 use crate::perm::build_permutation;
 use crate::roots::Roots;
 use crate::scan::Scan;
 use crate::walk::{
-    DEFAULT_SPLIT_ABOVE, DEFAULT_UNIT_TARGET, DEFAULT_WINDOW, Unit, UnitOptions, plan_units,
+    DEFAULT_SPLIT_ABOVE, DEFAULT_UNIT_TARGET, DEFAULT_WINDOW, Unit, UnitOptions, plan_units_in,
 };
 
 /// Options for [`build_raw_graph`].
@@ -107,18 +108,29 @@ pub fn build_raw_graph<S: DumpSource + ?Sized>(
 
 /// Builds the raw graph of the dump that `scan` describes, allocating the shallow sizes and
 /// edge targets through `out`.
-#[allow(clippy::too_many_lines)]
 pub fn build_raw_graph_to<'o, S: DumpSource + ?Sized>(
     src: &S,
     scan: &Scan,
     opts: &FrontOptions,
     out: &Pass2Outputs<'_, 'o>,
 ) -> Result<FrontEnd<'o>, IndexError> {
+    build_raw_graph_in(src, scan, opts, out, &Cancel::new())
+}
+
+/// [`build_raw_graph_to`], stopping with [`IndexError::Cancelled`] once `cancel` is set.
+#[allow(clippy::too_many_lines)]
+pub(crate) fn build_raw_graph_in<'o, S: DumpSource + ?Sized>(
+    src: &S,
+    scan: &Scan,
+    opts: &FrontOptions,
+    out: &Pass2Outputs<'_, 'o>,
+    cancel: &Cancel,
+) -> Result<FrontEnd<'o>, IndexError> {
     let id_size = scan.header.id_size;
     let mut times = StageTimes::default();
 
     let t = Instant::now();
-    let units = plan_units(
+    let units = plan_units_in(
         src,
         id_size,
         &scan.segments,
@@ -127,11 +139,12 @@ pub fn build_raw_graph_to<'o, S: DumpSource + ?Sized>(
             split_above: opts.split_above,
             unit_target: opts.unit_target,
         },
+        cancel,
     )?;
     times.plan_units = seconds(t);
 
     let t = Instant::now();
-    let mut p1 = pass1(
+    let mut p1 = pass1_in(
         src,
         id_size,
         units,
@@ -140,6 +153,7 @@ pub fn build_raw_graph_to<'o, S: DumpSource + ?Sized>(
             window: opts.window,
             fine_unit: opts.fine_unit,
         },
+        cancel,
     )?;
     times.pass1 = seconds(t);
     let mut pass1_bytes_read = p1.bytes_read;
@@ -156,6 +170,7 @@ pub fn build_raw_graph_to<'o, S: DumpSource + ?Sized>(
             &p1.bitmap,
             opts.threads,
             opts.window,
+            cancel,
         )?;
         pass1_bytes_read += p1.bytes_read;
         Some(p)
@@ -173,7 +188,15 @@ pub fn build_raw_graph_to<'o, S: DumpSource + ?Sized>(
     let instance_sizes = if missing.is_empty() {
         IdMap::default()
     } else {
-        last_instance_sizes(src, id_size, &p1.units, &missing, opts.threads, opts.window)?
+        last_instance_sizes(
+            src,
+            id_size,
+            &p1.units,
+            &missing,
+            opts.threads,
+            opts.window,
+            cancel,
+        )?
     };
     // The class table takes the dumps' field and static lists over (moved, not cloned).
     let class_dumps = std::mem::take(&mut p1.class_dumps);
@@ -187,6 +210,7 @@ pub fn build_raw_graph_to<'o, S: DumpSource + ?Sized>(
         return Err(IndexError::TooManyObjects);
     }
     times.class_table = seconds(t);
+    cancel.check()?;
 
     let crate::pass1::Pass1 {
         units,
@@ -224,7 +248,8 @@ pub fn build_raw_graph_to<'o, S: DumpSource + ?Sized>(
         + counts.instance_field_bytes / id_size.bytes()
         + statics
         + roots.local_objects.len() as u64;
-    let graph = pass2(
+    cancel.check()?;
+    let graph = pass2_in(
         src,
         &Pass2Input {
             units: &units,
@@ -241,6 +266,7 @@ pub fn build_raw_graph_to<'o, S: DumpSource + ?Sized>(
             pending_limit: opts.pending_limit,
         },
         out,
+        cancel,
     )?;
     times.pass2 = seconds(t);
 

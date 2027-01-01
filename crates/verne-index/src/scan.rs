@@ -12,6 +12,7 @@ use verne_hprof::{
 };
 use verne_store::{Borrowed, DumpSource, Owned, Storage};
 
+use crate::cancel::{Cancel, SCAN_EVERY};
 use crate::error::IndexError;
 
 /// Read size while walking metadata sequentially.
@@ -400,6 +401,15 @@ impl<'s, S: DumpSource + ?Sized> Window<'s, S> {
 
 /// Stage 0. Reads the header and all metadata records, and locates every heap dump body.
 pub fn scan<S: DumpSource + ?Sized>(src: &S) -> Result<Scan, IndexError> {
+    scan_cancellable(src, &Cancel::new())
+}
+
+/// [`scan`], returning [`IndexError::Cancelled`] soon after `cancel` is set.
+pub fn scan_cancellable<S: DumpSource + ?Sized>(
+    src: &S,
+    cancel: &Cancel,
+) -> Result<Scan, IndexError> {
+    cancel.check()?;
     let mut w = Window::new(src);
     let file_len = w.file_len;
     let head = w.get(0, HEADER_READ.min(file_len))?;
@@ -443,6 +453,9 @@ pub fn scan<S: DumpSource + ?Sized>(src: &S) -> Result<Scan, IndexError> {
         }
         out.tags.add(rh.tag, rh.body_len);
         out.records = out.records.saturating_add(1);
+        if out.records.is_multiple_of(SCAN_EVERY) {
+            cancel.check()?;
+        }
         let rebase = |e: verne_hprof::Error| e.rebased(body_offset);
         match rh.tag {
             tag::HEAP_DUMP | tag::HEAP_DUMP_SEGMENT => out.segments.push(Segment {

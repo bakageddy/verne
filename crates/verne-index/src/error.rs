@@ -64,6 +64,10 @@ pub enum IndexError {
     /// A stored index whose arrays do not fit together (damaged, or written by a bug).
     #[error("damaged index: {0}")]
     BadIndex(&'static str),
+    /// The caller's [`crate::Cancel`] was set. A new index folder was deleted; an existing
+    /// index keeps the stages it had.
+    #[error("indexing was cancelled")]
+    Cancelled,
     /// A broken internal invariant.
     #[error("internal error: {0}")]
     Internal(&'static str),

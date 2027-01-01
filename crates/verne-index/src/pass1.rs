@@ -11,6 +11,7 @@ use verne_hprof::{BasicType, ClassDump, FieldDecl, GcRoot, GcRootKind, IdSize, I
 use verne_store::DumpSource;
 
 use crate::address::{AddressBitmap, ChunkPool, FragmentBuilder};
+use crate::cancel::Cancel;
 use crate::error::IndexError;
 use crate::par::run_units;
 use crate::walk::{DEFAULT_WINDOW, Unit, Visitor, Walker};
@@ -547,9 +548,21 @@ pub fn pass1<S: DumpSource + ?Sized>(
     units: Vec<Unit>,
     opts: &Pass1Options,
 ) -> Result<Pass1, IndexError> {
+    pass1_in(src, id_size, units, opts, &Cancel::new())
+}
+
+/// [`pass1`], stopping with [`IndexError::Cancelled`] once `cancel` is set (checked before
+/// every unit).
+pub(crate) fn pass1_in<S: DumpSource + ?Sized>(
+    src: &S,
+    id_size: IdSize,
+    units: Vec<Unit>,
+    opts: &Pass1Options,
+    cancel: &Cancel,
+) -> Result<Pass1, IndexError> {
     // Every HotSpot heap address is 8-byte aligned. If a dump has less aligned addresses, the
     // walk is repeated with a finer bitmap granule.
-    let first = pass1_with_shift(src, id_size, units, opts, 3)?;
+    let first = pass1_with_shift(src, id_size, units, opts, 3, cancel)?;
     let low_bits = first.1 & 7;
     if low_bits == 0 {
         return first.0;
@@ -559,7 +572,8 @@ pub fn pass1<S: DumpSource + ?Sized>(
         Ok(p) => p.units,
         Err(_) => first.2,
     };
-    pass1_with_shift(src, id_size, units, opts, shift)?.0
+    cancel.check()?;
+    pass1_with_shift(src, id_size, units, opts, shift, cancel)?.0
 }
 
 type ShiftAttempt = (Result<Pass1, IndexError>, u64, Vec<Unit>);
@@ -571,6 +585,7 @@ fn pass1_with_shift<S: DumpSource + ?Sized>(
     units: Vec<Unit>,
     opts: &Pass1Options,
     shift: u32,
+    cancel: &Cancel,
 ) -> Result<ShiftAttempt, IndexError> {
     let pool = ChunkPool::new(crate::limits::size_cap(src.len()), shift);
     let slots: Vec<Mutex<Option<UnitResult>>> = units.iter().map(|_| Mutex::new(None)).collect();
@@ -584,6 +599,7 @@ fn pass1_with_shift<S: DumpSource + ?Sized>(
             )
         },
         |(walker, v), i| {
+            cancel.check()?;
             let Some(u) = units.get(i) else {
                 return Err(IndexError::Internal("unit index out of range"));
             };
@@ -756,6 +772,7 @@ pub(crate) fn last_instance_sizes<S: DumpSource + ?Sized>(
     classes: &IdSet,
     threads: usize,
     window: u64,
+    cancel: &Cancel,
 ) -> Result<IdMap<u32>, IndexError> {
     struct V<'a> {
         classes: &'a IdSet,
@@ -788,6 +805,7 @@ pub(crate) fn last_instance_sizes<S: DumpSource + ?Sized>(
         units.len(),
         || Walker::new(window),
         |walker, i| {
+            cancel.check()?;
             let u = units.get(i).ok_or(IndexError::Internal("unit"))?;
             let mut v = V {
                 classes,

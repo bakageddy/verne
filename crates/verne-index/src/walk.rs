@@ -19,6 +19,7 @@ use verne_hprof::{
 };
 use verne_store::DumpSource;
 
+use crate::cancel::Cancel;
 use crate::error::IndexError;
 use crate::scan::Segment;
 
@@ -348,6 +349,7 @@ impl Walker {
 
     /// Cuts `seg` into units of about `target` bytes at sub-record boundaries. Reads only the
     /// sub-record headers it needs (large array payloads are skipped).
+    #[allow(clippy::too_many_arguments)]
     fn split<S: DumpSource + ?Sized>(
         &mut self,
         src: &S,
@@ -356,11 +358,12 @@ impl Walker {
         seg: &Segment,
         target: u64,
         out: &mut Vec<Unit>,
+        cancel: &Cancel,
     ) -> Result<(), IndexError> {
         let end = seg.body_offset.saturating_add(seg.body_len);
         if let Some(all) = src.as_slice() {
             let body = unit_bytes(all, seg.body_offset, end)?;
-            return split_bytes(body, id_size, index, seg.body_offset, target, out);
+            return split_bytes(body, id_size, index, seg.body_offset, target, out, cancel);
         }
         self.buf_len = 0;
         let mut pos = seg.body_offset;
@@ -407,6 +410,7 @@ impl Walker {
                     end: pos,
                 });
                 unit_start = pos;
+                cancel.check()?;
             }
         }
         if pos > unit_start {
@@ -441,6 +445,7 @@ fn split_bytes(
     base: u64,
     target: u64,
     out: &mut Vec<Unit>,
+    cancel: &Cancel,
 ) -> Result<(), IndexError> {
     let end = base.saturating_add(u64_of(body.len()));
     let mut pos = base;
@@ -469,6 +474,7 @@ fn split_bytes(
                 end: pos,
             });
             unit_start = pos;
+            cancel.check()?;
         }
     }
     if pos > unit_start {
@@ -715,9 +721,22 @@ pub fn plan_units<S: DumpSource + ?Sized>(
     segments: &[Segment],
     opts: &UnitOptions,
 ) -> Result<Vec<Unit>, IndexError> {
+    plan_units_in(src, id_size, segments, opts, &Cancel::new())
+}
+
+/// [`plan_units`], stopping with [`IndexError::Cancelled`] once `cancel` is set (checked per
+/// segment and per unit cut).
+pub(crate) fn plan_units_in<S: DumpSource + ?Sized>(
+    src: &S,
+    id_size: IdSize,
+    segments: &[Segment],
+    opts: &UnitOptions,
+    cancel: &Cancel,
+) -> Result<Vec<Unit>, IndexError> {
     let mut out = Vec::with_capacity(segments.len());
     let mut walker = Walker::new(opts.window);
     for (index, seg) in segments.iter().enumerate() {
+        cancel.check()?;
         if seg.body_len == 0 {
             continue;
         }
@@ -728,7 +747,15 @@ pub fn plan_units<S: DumpSource + ?Sized>(
                 end: seg.body_offset.saturating_add(seg.body_len),
             });
         } else {
-            walker.split(src, id_size, index, seg, opts.unit_target.max(1), &mut out)?;
+            walker.split(
+                src,
+                id_size,
+                index,
+                seg,
+                opts.unit_target.max(1),
+                &mut out,
+                cancel,
+            )?;
         }
     }
     Ok(out)

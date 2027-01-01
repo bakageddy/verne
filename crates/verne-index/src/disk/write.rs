@@ -3,6 +3,7 @@
 use verne_store::{Element, Outputs, Placement};
 
 use super::tables::{encode_full, encode_graph};
+use crate::cancel::Cancel;
 use crate::error::IndexError;
 use crate::index::{FullStage, Graph, GraphStage, names};
 use crate::scan::Scan;
@@ -32,6 +33,7 @@ pub(crate) fn save_graph(
     out: &Outputs<'_>,
     g: &GraphStage<'_>,
     scan: &Scan,
+    cancel: &Cancel,
 ) -> Result<(), IndexError> {
     save_graph_arrays(
         out,
@@ -40,8 +42,10 @@ pub(crate) fn save_graph(
         names::OUT_BASE,
         names::OUT_TARGETS,
     )?;
+    cancel.check()?;
     out.save(names::SHALLOW, &g.shallow)?;
     out.save(names::OBJ_CHECKPOINTS, &g.checkpoints)?;
+    cancel.check()?;
     let a = g.address_index.parts();
     ram(out, names::ADDR_KEYS, a.bitmap.keys)?;
     ram(out, names::ADDR_DIR, a.bitmap.dir_table)?;
@@ -53,6 +57,7 @@ pub(crate) fn save_graph(
     ram(out, names::CLASS_MAP_KEYS, a.class_keys)?;
     ram(out, names::CLASS_MAP_VALUES, a.class_values)?;
     ram(out, names::HIST, g.histogram.as_slice().as_flattened())?;
+    cancel.check()?;
     let (arena, ids, spans) = scan.strings.parts();
     ram(out, names::STR_IDS, ids)?;
     ram(out, names::STR_SPANS, spans.as_flattened())?;
@@ -62,12 +67,18 @@ pub(crate) fn save_graph(
 }
 
 /// Writes the full stage: its columns, the per-class summaries and the `full.tables` blob.
-pub(crate) fn save_full(out: &Outputs<'_>, f: &FullStage<'_>) -> Result<(), IndexError> {
+pub(crate) fn save_full(
+    out: &Outputs<'_>,
+    f: &FullStage<'_>,
+    cancel: &Cancel,
+) -> Result<(), IndexError> {
     out.save(names::IDOM, &f.idom)?;
     out.save(names::RETAINED, &f.retained)?;
+    cancel.check()?;
     out.save(names::SUBTREE, &f.subtree)?;
     out.save(names::DOM_POS, &f.dom_pos)?;
     out.save(names::DOM_ORDER, &f.dom_order)?;
+    cancel.check()?;
     save_graph_arrays(
         out,
         &f.inbound,
