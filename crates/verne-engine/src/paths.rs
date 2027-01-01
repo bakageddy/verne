@@ -17,7 +17,7 @@ use serde::Serialize;
 use verne_graph::{Csr, NONE};
 
 use crate::inspect::{ObjectBrief, brief, thread_name};
-use crate::objects::{Objects, QueryError};
+use crate::objects::{Body, Objects, QueryError};
 use crate::refs::{Via, for_each_outgoing};
 use crate::report::{Frame, PathStatus};
 
@@ -281,6 +281,25 @@ fn via_to<'v>(
     from: u32,
     to: u32,
 ) -> Result<Option<Via<'v>>, QueryError> {
+    let view = objects.view;
+    // An object array: compare the elements with the target's address instead of resolving
+    // each (a large array has millions). Element references are never excluded.
+    if to != view.class_of(from).unwrap_or(u32::MAX)
+        && crate::inspect::kind_of(objects, from) == crate::ObjectKind::Array
+        && let Some(address) = view.address_of(to)
+    {
+        let mut buf = Vec::new();
+        if let Body::ObjectArray { .. } = objects.read(from, 0, &mut buf)?.body {
+            let mut index = None;
+            objects.for_each_element(from, 0, |i, a| {
+                if a == address {
+                    index = Some(i);
+                }
+                index.is_none()
+            })?;
+            return Ok(index.map(|index| Via::Element { index }));
+        }
+    }
     let mut found = None;
     for_each_outgoing(objects, from, |via, t| {
         if t == to && filter.allows_via(from, &via) {
