@@ -25,7 +25,8 @@ pub struct Options {
     pub chain_rows: usize,
     /// Same-class hops that make a linked run (see [`LinkedRun`]).
     pub min_run: u64,
-    /// Objects the search for a path to a GC root may visit.
+    /// Objects the search for a path to a GC root may visit (by default what `verne path`
+    /// allows: [`PathOptions::search_limit`](crate::PathOptions::search_limit)).
     pub path_search_limit: usize,
     /// Most suspects reported.
     pub max_suspects: usize,
@@ -41,7 +42,7 @@ impl Default for Options {
             holds_rows: 10,
             chain_rows: 6,
             min_run: 8,
-            path_search_limit: 1 << 21,
+            path_search_limit: crate::PathOptions::default().search_limit,
             max_suspects: 20,
         }
     }
