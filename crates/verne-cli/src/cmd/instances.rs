@@ -5,9 +5,9 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
-use verne_engine::{InstanceOptions, InstancePage, instances};
+use verne_engine::{InstanceOptions, InstancePage, RowFilter, instances_where};
 
-use super::{Context, Envelope, More, Needs, Opened, brief, limit};
+use super::{Context, Envelope, Filtered, More, Needs, Opened, RowFilterArgs, brief, limit};
 use crate::output::{self, Align, Format, Table};
 
 pub(crate) struct Args<'a> {
@@ -17,12 +17,19 @@ pub(crate) struct Args<'a> {
     pub(crate) offset: u64,
     pub(crate) limit: usize,
     pub(crate) chars: usize,
+    pub(crate) rows: &'a RowFilterArgs,
     pub(crate) full: bool,
     pub(crate) threads: Option<usize>,
 }
 
 pub(crate) fn run(ctx: &Context, a: &Args<'_>) -> anyhow::Result<()> {
-    let needs = if a.full {
+    let pattern = a.rows.pattern()?;
+    let needs = if a.rows.min_retained > 0 {
+        Needs::Full {
+            what: "--min-retained",
+            build: a.full,
+        }
+    } else if a.full {
         Needs::Full {
             what: "instances",
             build: true,
@@ -32,7 +39,7 @@ pub(crate) fn run(ctx: &Context, a: &Args<'_>) -> anyhow::Result<()> {
     };
     let o = Opened::open(ctx, a.dump, needs, a.threads)?;
     o.with(|q| {
-        let page = instances(
+        let page = instances_where(
             &q.objects,
             a.class,
             &InstanceOptions {
@@ -40,6 +47,10 @@ pub(crate) fn run(ctx: &Context, a: &Args<'_>) -> anyhow::Result<()> {
                 offset: a.offset,
                 limit: limit(a.limit),
                 string_chars: a.chars,
+            },
+            &RowFilter {
+                name: pattern.as_ref(),
+                min_retained: a.rows.min_retained,
             },
         )?;
         match ctx.format {
@@ -49,7 +60,11 @@ pub(crate) fn run(ctx: &Context, a: &Args<'_>) -> anyhow::Result<()> {
                     dump: a.dump,
                     stage: o.stage(),
                     result: &More {
-                        result: &page,
+                        result: &Filtered {
+                            result: &page,
+                            filter: a.rows.filter.as_deref(),
+                            min_retained: a.rows.min_retained,
+                        },
                         more: a.offset.saturating_add(page.instances.len() as u64) < page.total,
                     },
                 },

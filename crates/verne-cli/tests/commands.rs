@@ -802,6 +802,81 @@ fn queries_answer_about_objects() {
     let out = e.run(&["instances", d, "no.such.Class", "--format", "json"]);
     assert_eq!(out.status.code(), Some(1));
 
+    // --filter and --min-retained, as the histogram's: counts are of the rows kept.
+    let holders = class(&h, "com.example.Holder")["objects"].as_u64().unwrap();
+    let f = e.checked(&[
+        "instances",
+        d,
+        "java.lang.Object",
+        "--subclasses",
+        "--filter",
+        "Holder$",
+    ]);
+    assert_eq!(f["total"].as_u64().unwrap(), holders);
+    assert_eq!(f["filter"], "Holder$");
+    for c in f["classes"].as_array().unwrap() {
+        assert!(c["class"].as_str().unwrap().ends_with("Holder"));
+    }
+    let all = e.checked(&[
+        "instances",
+        d,
+        "java.lang.Object",
+        "--subclasses",
+        "--limit",
+        "0",
+    ]);
+    let min = all["instances"][0]["retained_bytes"].as_u64().unwrap();
+    let big = e.checked(&[
+        "instances",
+        d,
+        "java.lang.Object",
+        "--subclasses",
+        "--min-retained",
+        &min.to_string(),
+    ]);
+    let want = all["instances"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|i| i["retained_bytes"].as_u64().unwrap() >= min)
+        .count() as u64;
+    assert_eq!(big["total"].as_u64().unwrap(), want);
+    let top = e.checked(&["dominators", d, "--limit", "0"]);
+    let rows = top["rows"].as_array().unwrap();
+    let cut = rows[rows.len() / 2]["object"]["retained_bytes"]
+        .as_u64()
+        .unwrap();
+    let kept = e.checked(&[
+        "dominators",
+        d,
+        "--limit",
+        "0",
+        "--min-retained",
+        &cut.to_string(),
+    ]);
+    let want: Vec<&Json> = rows
+        .iter()
+        .filter(|r| r["object"]["retained_bytes"].as_u64().unwrap() >= cut)
+        .collect();
+    assert_eq!(
+        kept["rows"].as_array().unwrap().iter().collect::<Vec<_>>(),
+        want
+    );
+    assert_eq!(kept["children"].as_u64().unwrap(), want.len() as u64);
+    let by_name = e.checked(&["dominators", d, "--limit", "0", "--filter", "String"]);
+    let n = by_name["rows"].as_array().unwrap();
+    assert_ne!(n.len(), 0);
+    assert!(
+        n.iter()
+            .all(|r| r["object"]["class"].as_str().unwrap().contains("String"))
+    );
+    assert_eq!(by_name["children"].as_u64().unwrap(), n.len() as u64);
+    let g = e.checked(&["dominators", d, "--group-by", "class", "--filter", "String"]);
+    for x in g["groups"].as_array().unwrap() {
+        assert!(x["label"].as_str().unwrap().contains("String"));
+    }
+    assert_eq!(e.code(&["dominators", d, "--filter", "("]), Some(2));
+
     // Bad objects.
     assert_eq!(e.code(&["inspect", d, "0x1"]), Some(1));
     assert_eq!(e.code(&["inspect", d, "12345678"]), Some(1));

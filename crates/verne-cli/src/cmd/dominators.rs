@@ -4,9 +4,11 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
-use verne_engine::{DomOptions, DomTree, Grouping, ObjectKind, ObjectRef, dominators};
+use verne_engine::{
+    DomOptions, DomTree, Grouping, ObjectKind, ObjectRef, RowFilter, dominators_where,
+};
 
-use super::{Context, Envelope, Needs, Opened, limit, object_id};
+use super::{Context, Envelope, Filtered, Needs, Opened, RowFilterArgs, limit, object_id};
 use crate::output::{self, Align, Format, Table};
 
 /// `--group-by` values.
@@ -23,11 +25,13 @@ pub(crate) struct Args<'a> {
     pub(crate) depth: u32,
     pub(crate) limit: usize,
     pub(crate) group_by: Option<GroupBy>,
+    pub(crate) rows: &'a RowFilterArgs,
     pub(crate) full: bool,
     pub(crate) threads: Option<usize>,
 }
 
 pub(crate) fn run(ctx: &Context, a: &Args<'_>) -> anyhow::Result<()> {
+    let pattern = a.rows.pattern()?;
     let o = Opened::open(
         ctx,
         a.dump,
@@ -39,7 +43,7 @@ pub(crate) fn run(ctx: &Context, a: &Args<'_>) -> anyhow::Result<()> {
     )?;
     o.with(|q| {
         let root = a.object.map(|s| object_id(q.index, s)).transpose()?;
-        let t = dominators(
+        let t = dominators_where(
             q.heap()?,
             root,
             &DomOptions {
@@ -52,6 +56,10 @@ pub(crate) fn run(ctx: &Context, a: &Args<'_>) -> anyhow::Result<()> {
                     Some(GroupBy::Package) => Grouping::Package,
                 },
             },
+            &RowFilter {
+                name: pattern.as_ref(),
+                min_retained: a.rows.min_retained,
+            },
         )?;
         match ctx.format {
             Format::Json => ctx.list_json(
@@ -59,7 +67,11 @@ pub(crate) fn run(ctx: &Context, a: &Args<'_>) -> anyhow::Result<()> {
                     format: "verne-dominators/1",
                     dump: a.dump,
                     stage: o.stage(),
-                    result: &t,
+                    result: &Filtered {
+                        result: &t,
+                        filter: a.rows.filter.as_deref(),
+                        min_retained: a.rows.min_retained,
+                    },
                 },
                 &[if t.grouping == Grouping::None {
                     "rows"

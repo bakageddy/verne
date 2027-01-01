@@ -415,6 +415,39 @@ pub(crate) struct Envelope<'a, T: serde::Serialize> {
     pub(crate) result: &'a T,
 }
 
+/// `--filter` and `--min-retained` of the lists of objects (`dominators`, `instances`), as the
+/// histogram has them.
+#[derive(Debug, Clone, Default, clap::Args)]
+pub(crate) struct RowFilterArgs {
+    /// Only rows whose class name (for groups, the group's name) matches this regular
+    /// expression (anywhere in the name).
+    #[arg(long, value_name = "REGEX")]
+    pub(crate) filter: Option<String>,
+    /// Only rows retaining at least this many bytes.
+    #[arg(long, default_value_t = 0)]
+    pub(crate) min_retained: u64,
+}
+
+impl RowFilterArgs {
+    /// The compiled pattern (a usage error when it is not a regular expression).
+    pub(crate) fn pattern(&self) -> anyhow::Result<Option<verne_engine::Pattern>> {
+        Ok(self
+            .filter
+            .as_deref()
+            .map(verne_engine::Pattern::find)
+            .transpose()?)
+    }
+}
+
+/// A list's result with the filter it was listed with.
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct Filtered<'a, T: serde::Serialize> {
+    #[serde(flatten)]
+    pub(crate) result: &'a T,
+    pub(crate) filter: Option<&'a str>,
+    pub(crate) min_retained: u64,
+}
+
 /// A list's result with `more`: whether rows follow the ones shown.
 #[derive(Debug, serde::Serialize)]
 pub(crate) struct More<'a, T: serde::Serialize> {

@@ -12,6 +12,7 @@ use serde::Serialize;
 use verne_graph::{NONE, VIRTUAL_ROOT};
 
 use crate::analyze::{Ctx, thread_objects};
+use crate::instances::RowFilter;
 use crate::objects::QueryError;
 use crate::paths::AllReferences;
 use crate::report::ObjectRef;
@@ -202,6 +203,19 @@ pub fn dominators<'a>(
     root: Option<u32>,
     opts: &DomOptions,
 ) -> Result<DomTree<'a>, QueryError> {
+    dominators_where(view, root, opts, &RowFilter::default())
+}
+
+/// [`dominators`], listing only the rows `filter` keeps (objects by class name, groups by
+/// label; both by retained size). A row left out is left out with the rows below it; `limit`
+/// counts the rows kept, and `children` counts the first level's objects kept (for groups, the
+/// objects of the groups kept).
+pub fn dominators_where<'a>(
+    view: &HeapView<'a>,
+    root: Option<u32>,
+    opts: &DomOptions,
+    filter: &RowFilter<'_>,
+) -> Result<DomTree<'a>, QueryError> {
     if let Some(r) = root
         && r >= view.objects()
     {
@@ -209,7 +223,20 @@ pub fn dominators<'a>(
     }
     let threads = thread_objects(view);
     let ctx = Ctx::new(view, &threads, None, None, &AllReferences);
-    let children = children_of(view, root).count() as u64;
+    let keeps = |id: u32| {
+        filter.keeps(
+            view.classes
+                .name(view.class_of(id).unwrap_or(NONE))
+                .unwrap_or("?"),
+            view.retained_of(id),
+        )
+    };
+    let all = filter.name.is_none() && filter.min_retained == 0;
+    let children = if all || opts.grouping != Grouping::None {
+        children_of(view, root).count() as u64
+    } else {
+        children_of(view, root).filter(|&c| keeps(c)).count() as u64
+    };
     let mut tree = DomTree {
         root: root.map(|r| ctx.object(r)),
         grouping: opts.grouping,
@@ -234,9 +261,12 @@ pub fn dominators<'a>(
                 continue;
             }
             let at = (depth > 0).then(|| tree.rows.len() as u64 - 1);
-            let mut all = children_of(view, id);
-            let kids: Vec<u32> = all.by_ref().take(opts.limit).collect();
-            tree.more |= all.next().is_some();
+            // Largest retained first: past --min-retained, none is kept.
+            let mut kept = children_of(view, id)
+                .take_while(|&c| view.retained_of(c) >= filter.min_retained)
+                .filter(|&c| keeps(c));
+            let kids: Vec<u32> = kept.by_ref().take(opts.limit).collect();
+            tree.more |= kept.next().is_some();
             for &c in kids.iter().rev() {
                 stack.push((Some(c), at, depth + 1));
             }
@@ -245,8 +275,11 @@ pub fn dominators<'a>(
     }
     // Groups, in preorder: a group's children are the groups of its members' children.
     let members: Vec<u32> = children_of(view, root).collect();
-    let (mut stack, more) = group(&ctx, &members, None, 1, opts);
+    let (mut stack, more, kept) = group(&ctx, &members, None, 1, opts, filter);
     tree.more |= more;
+    if !all {
+        tree.children = kept;
+    }
     stack.reverse();
     while let Some((g, members)) = stack.pop() {
         let depth = g.depth;
@@ -256,7 +289,7 @@ pub fn dominators<'a>(
             continue;
         }
         let kids: Vec<u32> = members.iter().flat_map(|&m| view.children(m)).collect();
-        let (mut next, more) = group(&ctx, &kids, Some(at), depth + 1, opts);
+        let (mut next, more, _) = group(&ctx, &kids, Some(at), depth + 1, opts, filter);
         tree.more |= more;
         next.reverse();
         stack.extend(next);
@@ -265,14 +298,16 @@ pub fn dominators<'a>(
 }
 
 /// `members` grouped, largest retained first, at most `opts.limit` groups, each with its
-/// members (kept only when the groups are expanded further); and whether there were more.
+/// members (kept only when the groups are expanded further), of the groups `filter` keeps;
+/// whether there were more, and the objects of all the groups kept.
 fn group<'a>(
     ctx: &Ctx<'_, 'a>,
     members: &[u32],
     parent: Option<u64>,
     depth: u32,
     opts: &DomOptions,
-) -> (Vec<(DomGroup<'a>, Vec<u32>)>, bool) {
+    filter: &RowFilter<'_>,
+) -> (Vec<(DomGroup<'a>, Vec<u32>)>, bool, u64) {
     let view = ctx.view;
     let keep = depth < opts.depth;
     let mut groups: HashMap<(u32, &'a str), (DomGroup<'a>, Vec<u32>)> = HashMap::new();
@@ -311,7 +346,11 @@ fn group<'a>(
             e.1.push(m);
         }
     }
-    let mut list: Vec<(DomGroup<'a>, Vec<u32>)> = groups.into_values().collect();
+    let mut list: Vec<(DomGroup<'a>, Vec<u32>)> = groups
+        .into_values()
+        .filter(|(g, _)| filter.keeps(g.label, g.retained_bytes))
+        .collect();
+    let kept = list.iter().map(|(g, _)| g.objects).sum();
     for (g, _) in &mut list {
         g.retained_percent = crate::analyze::percent(g.retained_bytes, view.reachable_bytes);
     }
@@ -323,5 +362,5 @@ fn group<'a>(
     });
     let more = list.len() > opts.limit;
     list.truncate(opts.limit);
-    (list, more)
+    (list, more, kept)
 }

@@ -249,6 +249,8 @@ enum Command {
         #[arg(long, value_enum)]
         group_by: Option<cmd::dominators::GroupBy>,
         #[command(flatten)]
+        rows: cmd::RowFilterArgs,
+        #[command(flatten)]
         query: QueryArgs,
     },
     /// The objects of a class, by name: with the full stage the reachable ones, largest
@@ -267,6 +269,8 @@ enum Command {
         /// Characters of strings shown.
         #[arg(long, default_value_t = 60)]
         chars: usize,
+        #[command(flatten)]
+        rows: cmd::RowFilterArgs,
         #[command(flatten)]
         query: QueryArgs,
     },
@@ -1097,6 +1101,7 @@ fn main() -> ExitCode {
             depth,
             limit,
             group_by,
+            rows,
             query,
         } => query.context(Shape::Rows).and_then(|ctx| {
             cmd::dominators::run(
@@ -1107,6 +1112,7 @@ fn main() -> ExitCode {
                     depth,
                     limit,
                     group_by,
+                    rows: &rows,
                     full: query.full,
                     threads: query.threads,
                 },
@@ -1118,6 +1124,7 @@ fn main() -> ExitCode {
             subclasses,
             page,
             chars,
+            rows,
             query,
         } => query.context(Shape::Rows).and_then(|ctx| {
             cmd::instances::run(
@@ -1129,6 +1136,7 @@ fn main() -> ExitCode {
                     offset: page.offset,
                     limit: page.limit,
                     chars,
+                    rows: &rows,
                     full: query.full,
                     threads: query.threads,
                 },

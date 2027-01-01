@@ -141,7 +141,7 @@ pub use contents::{
 };
 pub use domtree::{
     CHILD_CHECKPOINT, DomChildren, DomGroup, DomOptions, DomRow, DomTree, Grouping,
-    dominator_chain, dominators,
+    dominator_chain, dominators, dominators_where,
 };
 pub use gc_roots::{
     GcRoots, RootClassRow, RootKindRow, ThreadRoot, gc_roots, root_kind, root_objects,
@@ -158,8 +158,8 @@ pub use inspect::{
     brief, inspect, kind_of, root_kinds, static_value, thread_attributes, thread_name,
 };
 pub use instances::{
-    ClassCount, InstanceOptions, InstanceOrder, InstancePage, classes_named, instances,
-    instances_of, sort_instances,
+    ClassCount, InstanceOptions, InstanceOrder, InstancePage, RowFilter, classes_named, instances,
+    instances_of, instances_where, sort_instances,
 };
 pub use labels::{LABEL_CHARS, Labeler};
 pub use layouts::{CollectionKind, known_collections};

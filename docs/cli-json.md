@@ -321,10 +321,12 @@ for it alone; where several roots are as near, the one with the lowest object id
 | `stage` | string ("full") | The index stage used. |
 | `root` | Object or null | The object whose subtree is listed; `null` for the top of the tree. |
 | `grouping` | string ("none", "class", "class_loader", "package") | `--group-by`. |
-| `children` | integer | Objects immediately below the starting point. |
+| `children` | integer | Objects immediately below the starting point; with `--filter` or `--min-retained`, those kept (with a grouping, the objects of the first level's groups kept). |
 | `rows` | array of DomRow | Without grouping: objects in preorder, at most `--limit` per parent, `--depth` levels, largest retained size first. Empty with a grouping. |
 | `groups` | array of DomGroup | With a grouping: groups in preorder; a group's children are the groups of its objects' children. Empty without one. |
 | `more` | boolean | Whether some parent listed has more children (or groups) than `--limit`. |
+| `filter` | string or null | `--filter`: only rows whose class name (a group's name) matches it, anywhere in the name. A row left out is left out with the rows below it, and `--limit` counts the rows kept. |
+| `min_retained` | integer | `--min-retained`: only rows retaining at least this many bytes (0: all). |
 
 ### `DomRow`
 
@@ -358,11 +360,13 @@ for it alone; where several roots are as near, the one with the lowest object id
 | `stage` | string ("graph", "full") | The index stage used. |
 | `objects_counted` | string ("reachable", "all") | With the full stage only reachable objects count (as the histogram and Eclipse MAT); with the graph stage all of them. |
 | `order` | string ("retained", "id") | Largest retained size first (full stage), or file order. |
-| `classes` | array of ClassCount | The classes of that name (several loaders may define one), with their subclasses given `--subclasses`; those with no objects counted are left out. |
-| `total` | integer | Their objects. |
+| `classes` | array of ClassCount | The classes of that name (several loaders may define one), with their subclasses given `--subclasses`, and whose name `--filter` matches; those with no objects counted are left out. Their figures are the whole classes'. |
+| `total` | integer | Their objects (with `--min-retained`, those retaining that much). |
 | `total_shallow_bytes` | integer | Those objects' shallow sizes added up. |
 | `offset` | integer | Objects skipped. |
 | `instances` | array of Brief | At most `--limit` objects. |
+| `filter` | string or null | `--filter`: only the classes whose name matches it, anywhere in the name. |
+| `min_retained` | integer | `--min-retained`: only objects retaining at least this many bytes (needs the full stage; 0: all). |
 | `more` | boolean | Whether rows follow the ones shown (`--limit`, `--offset`). |
 
 ### `ClassCount`
