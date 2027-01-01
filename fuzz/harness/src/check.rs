@@ -666,7 +666,7 @@ pub fn index(data: &[u8]) {
     report(&src, &s, &hi);
 }
 
-/// The leak report over the index, as `verne debug report` computes it (thread names read back
+/// The leak report over the index, as `verne report` computes it (thread names read back
 /// from the dump, stack traces from the scan), at the default and a low threshold, formatted as
 /// text and JSON.
 fn report(src: &MemorySource, s: &Scan, hi: &HeapIndex) {

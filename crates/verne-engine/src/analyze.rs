@@ -7,11 +7,10 @@
 //! along the accumulation chains, and the objects a path search visits. Extra memory: a few
 //! arrays per class and a stack as deep as the dominator tree; nothing per object.
 
-use std::collections::{HashMap, VecDeque};
-
 use verne_graph::NONE;
 use verne_hprof::GcRootKind;
 
+use crate::paths::{AllReferences, PathFilter, RootSet, shortest};
 use crate::report::{
     Accumulation, ChainLink, ClassRetained, ClassShare, Frame, FrameLocals, Group, JvmName,
     KeptAlive, LinkedRun, Local, ObjectKind, ObjectRef, Options, PathStatus, Report, Rest,
@@ -70,10 +69,12 @@ pub(crate) struct Ctx<'v, 'a> {
     pub(crate) view: &'v HeapView<'a>,
     /// Thread objects, ascending.
     pub(crate) threads: &'v [u32],
-    /// GC root objects, ascending, distinct.
-    roots: Vec<u32>,
+    /// GC root objects.
+    roots: RootSet,
     stacks: Option<StackIndex<'a>>,
     names: Option<&'a ThreadNames>,
+    /// Which references a path to a GC root may use.
+    filter: &'v dyn PathFilter,
 }
 
 impl<'v, 'a> Ctx<'v, 'a> {
@@ -82,17 +83,15 @@ impl<'v, 'a> Ctx<'v, 'a> {
         threads: &'v [u32],
         stacks: Option<Stacks<'a>>,
         names: Option<&'a ThreadNames>,
+        filter: &'v dyn PathFilter,
     ) -> Self {
-        // Copy: the root ids, sorted for membership tests (one per root record, thousands).
-        let mut roots: Vec<u32> = view.roots.iter().map(|r| r.object).collect();
-        roots.sort_unstable();
-        roots.dedup();
         Self {
             view,
             threads,
-            roots,
+            roots: RootSet::new(view.roots),
             stacks: stacks.map(StackIndex::new),
             names,
+            filter,
         }
     }
 
@@ -103,10 +102,6 @@ impl<'v, 'a> Ctx<'v, 'a> {
 
     fn is_thread(&self, id: u32) -> bool {
         self.threads.binary_search(&id).is_ok()
-    }
-
-    fn is_root(&self, id: u32) -> bool {
-        self.roots.binary_search(&id).is_ok()
     }
 
     fn is_class_loader(&self, class: u32) -> bool {
@@ -430,53 +425,22 @@ fn accumulation_from<'a>(
 /// point is where the memory fans out (or the head of a draining [`LinkedRun`]).
 pub fn accumulation<'a>(view: &HeapView<'a>, from: u32, opts: &Options) -> Accumulation<'a> {
     let threads = thread_objects(view);
-    let ctx = Ctx::new(view, &threads, None, None);
+    let ctx = Ctx::new(view, &threads, None, None, &AllReferences);
     let d = descend(view, from, opts);
     let b = breakdowns(view, &[d.point]);
     accumulation_from(&ctx, from, &d, b.first().map_or(&[][..], |b| &b[..]), opts)
 }
 
-/// A shortest path from a GC root to `target` through inbound references, root first.
+/// A shortest path from a GC root to `target` through inbound references, root first (every
+/// reference counts; [`crate::path_to_root`] leaves out weak references as MAT does).
 pub fn path_to_gc_root(view: &HeapView<'_>, target: u32, limit: usize) -> (PathStatus, Vec<u32>) {
     let threads = thread_objects(view);
-    let ctx = Ctx::new(view, &threads, None, None);
+    let ctx = Ctx::new(view, &threads, None, None, &AllReferences);
     shortest_path(&ctx, target, limit)
 }
 
 fn shortest_path(ctx: &Ctx<'_, '_>, target: u32, limit: usize) -> (PathStatus, Vec<u32>) {
-    let view = ctx.view;
-    if target as usize >= view.inbound.num_nodes() {
-        return (PathStatus::NotFound, Vec::new());
-    }
-    if ctx.is_root(target) {
-        return (PathStatus::Found, vec![target]);
-    }
-    // Node -> the next node towards `target`.
-    let mut next: HashMap<u32, u32> = HashMap::new();
-    next.insert(target, NONE);
-    let mut queue = VecDeque::from([target]);
-    while let Some(v) = queue.pop_front() {
-        for &u in view.inbound.targets_of(v) {
-            if next.contains_key(&u) {
-                continue;
-            }
-            next.insert(u, v);
-            if ctx.is_root(u) {
-                let mut path = vec![u];
-                let mut x = v;
-                while x != NONE {
-                    path.push(x);
-                    x = next.get(&x).copied().unwrap_or(NONE);
-                }
-                return (PathStatus::Found, path);
-            }
-            if next.len() >= limit {
-                return (PathStatus::SearchLimit, Vec::new());
-            }
-            queue.push_back(u);
-        }
-    }
-    (PathStatus::NotFound, Vec::new())
+    shortest(ctx.view.inbound, &ctx.roots, ctx.filter, target, limit)
 }
 
 fn kept_alive<'a>(ctx: &Ctx<'_, 'a>, target: u32, opts: &Options) -> KeptAlive<'a> {
@@ -518,8 +482,90 @@ pub fn kept_alive_by<'a>(
     opts: &Options,
 ) -> KeptAlive<'a> {
     let threads = thread_objects(view);
-    let ctx = Ctx::new(view, &threads, stacks, Some(names));
+    let ctx = Ctx::new(view, &threads, stacks, Some(names), &AllReferences);
     kept_alive(&ctx, target, opts)
+}
+
+/// Frame `depth` of thread object `thread`'s stack trace, from the dump's stack metadata.
+pub fn thread_frame<'a>(
+    view: &HeapView<'a>,
+    stacks: Stacks<'a>,
+    thread: u32,
+    depth: u32,
+) -> Option<Frame<'a>> {
+    let threads = [thread];
+    let ctx = Ctx::new(view, &threads, Some(stacks), None, &AllReferences);
+    let trace = ctx.trace_of(thread)?;
+    ctx.frame(trace, depth)
+}
+
+/// Every thread object, largest retained size first, as in the report: the first
+/// [`Options::thread_details`] and every thread suspect with their frames and the objects each
+/// frame holds.
+pub fn threads<'a>(
+    view: &HeapView<'a>,
+    stacks: Option<Stacks<'a>>,
+    names: &'a ThreadNames,
+    opts: &Options,
+) -> Vec<Thread<'a>> {
+    let threads = thread_objects(view);
+    let ctx = Ctx::new(view, &threads, stacks, Some(names), &AllReferences);
+    thread_rows(&ctx, opts)
+}
+
+/// One thread object in detail (frames and the objects each holds).
+pub fn thread<'a>(
+    view: &HeapView<'a>,
+    stacks: Option<Stacks<'a>>,
+    names: &'a ThreadNames,
+    thread: u32,
+    opts: &Options,
+) -> Option<Thread<'a>> {
+    let threads = thread_objects(view);
+    if threads.binary_search(&thread).is_err() {
+        return None;
+    }
+    let ctx = Ctx::new(view, &threads, stacks, Some(names), &AllReferences);
+    let threshold = threshold_bytes(view.reachable_bytes, opts.threshold_percent);
+    let r = view.retained_of(thread);
+    let (frames, other_locals) = thread_details(&ctx, thread);
+    Some(Thread {
+        object: ctx.object(thread),
+        name: ctx.thread_name(thread),
+        is_suspect: r >= threshold && r > 0,
+        detailed: true,
+        frames,
+        other_locals,
+    })
+}
+
+fn thread_rows<'a>(ctx: &Ctx<'_, 'a>, opts: &Options) -> Vec<Thread<'a>> {
+    let view = ctx.view;
+    let threshold = threshold_bytes(view.reachable_bytes, opts.threshold_percent);
+    let big = |r: u64| r >= threshold && r > 0;
+    let mut by_size = ctx.threads.to_vec();
+    by_size.sort_unstable_by_key(|&t| (std::cmp::Reverse(view.retained_of(t)), t));
+    by_size
+        .iter()
+        .enumerate()
+        .map(|(i, &t)| {
+            let is_suspect = big(view.retained_of(t));
+            let detailed = i < opts.thread_details || is_suspect;
+            let (frames, other_locals) = if detailed {
+                thread_details(ctx, t)
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            Thread {
+                object: ctx.object(t),
+                name: ctx.thread_name(t),
+                is_suspect,
+                detailed,
+                frames,
+                other_locals,
+            }
+        })
+        .collect()
 }
 
 /// How thread `thread` holds `held`: the root record (and its frame) that makes the edge.
@@ -639,16 +685,28 @@ fn push_top(top: &mut Vec<(u64, u32)>, n: usize, r: u64, id: u32) {
 }
 
 /// Builds the leak report. `stacks` resolves threads' frames (without it, frames are empty);
-/// `names` holds the thread names read from the dump.
-#[allow(clippy::too_many_lines)] // the report's sections in order
+/// `names` holds the thread names read from the dump. Paths to GC roots use every reference;
+/// [`analyze_with`] with [`crate::MatExcludes`] leaves out weak references as MAT does.
 pub fn analyze<'a>(
     view: &HeapView<'a>,
     stacks: Option<Stacks<'a>>,
     names: &'a ThreadNames,
     opts: &Options,
 ) -> Report<'a> {
+    analyze_with(view, stacks, names, &AllReferences, opts)
+}
+
+/// [`analyze`], with paths to GC roots restricted to the references `filter` allows.
+#[allow(clippy::too_many_lines)] // the report's sections in order
+pub fn analyze_with<'a>(
+    view: &HeapView<'a>,
+    stacks: Option<Stacks<'a>>,
+    names: &'a ThreadNames,
+    filter: &dyn PathFilter,
+    opts: &Options,
+) -> Report<'a> {
     let threads = thread_objects(view);
-    let ctx = Ctx::new(view, &threads, stacks, Some(names));
+    let ctx = Ctx::new(view, &threads, stacks, Some(names), filter);
     let threshold = threshold_bytes(view.reachable_bytes, opts.threshold_percent);
     let big = |r: u64| r >= threshold && r > 0;
 
@@ -754,29 +812,7 @@ pub fn analyze<'a>(
     suspects.sort_by_key(|s| std::cmp::Reverse(s.retained_bytes));
 
     // Threads, largest first; the first few and every suspect in detail.
-    let mut by_size = threads.clone();
-    by_size.sort_unstable_by_key(|&t| (std::cmp::Reverse(view.retained_of(t)), t));
-    let thread_rows: Vec<Thread<'a>> = by_size
-        .iter()
-        .enumerate()
-        .map(|(i, &t)| {
-            let is_suspect = big(view.retained_of(t));
-            let detailed = i < opts.thread_details || is_suspect;
-            let (frames, other_locals) = if detailed {
-                thread_details(&ctx, t)
-            } else {
-                (Vec::new(), Vec::new())
-            };
-            Thread {
-                object: ctx.object(t),
-                name: ctx.thread_name(t),
-                is_suspect,
-                detailed,
-                frames,
-                other_locals,
-            }
-        })
-        .collect();
+    let thread_rows = thread_rows(&ctx, opts);
 
     let mut classes: Vec<(u64, u32)> = Vec::with_capacity(opts.top + 1);
     for (c, &r) in (0u32..).zip(&pass.retained) {

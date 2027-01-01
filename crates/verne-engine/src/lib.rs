@@ -1,5 +1,21 @@
-//! Analyses over a verne index. Today: the leak report, which answers "which object is leaking,
-//! or which thread is holding this much memory".
+//! Analyses over a verne index: the leak report, which answers "which object is leaking, or
+//! which thread is holding this much memory", and the queries an analyst runs next on one
+//! object or class.
+//!
+//! # Queries
+//!
+//! - [`Objects`] decodes objects read back from the dump through an [`ObjectReader`] (the seam:
+//!   [`DumpReader`] reads the dump file; the app or a test can bring its own), borrowing the
+//!   record's buffer and the index's names.
+//! - [`inspect`]: one object in full (fields, array elements, statics, dominator).
+//! - [`outgoing`] and [`incoming`]: references with the field or index that holds each.
+//! - [`path_to_root`] and [`merged_paths`]: what keeps an object alive, leaving out weak,
+//!   soft and phantom referents as Eclipse MAT does ([`MatExcludes`]).
+//! - [`dominators`]: the dominator tree, optionally grouped by class, loader or package.
+//! - [`instances`]: the objects of a class, largest retained first.
+//! - [`threads`] and [`thread`]: the report's thread section on its own.
+//!
+//! Queries return data (ids, borrowed names, decoded values); they never print.
 //!
 //! Rules for this crate:
 //! - The input is a [`HeapView`]: borrowed slices of an index, whoever owns them (a
@@ -40,7 +56,13 @@
 #![allow(clippy::many_single_char_names)]
 
 mod analyze;
+mod domtree;
+mod inspect;
+mod instances;
+mod objects;
 mod par;
+mod paths;
+mod refs;
 mod report;
 mod text;
 mod totals;
@@ -50,15 +72,32 @@ mod view;
 mod tests;
 
 pub use analyze::{
-    accumulation, analyze, kept_alive_by, path_to_gc_root, thread_objects, threshold_bytes,
+    accumulation, analyze, analyze_with, kept_alive_by, path_to_gc_root, thread, thread_frame,
+    thread_objects, threads, threshold_bytes,
 };
+pub use domtree::{DomGroup, DomOptions, DomRow, DomTree, Grouping, dominators};
+pub use inspect::{
+    ArrayContents, CharText, ClassDetails, Dominator, Element, FieldDecl, FieldValue,
+    InspectOptions, Inspection, ObjectBrief, ValueView, brief, inspect, kind_of, static_value,
+    thread_name,
+};
+pub use instances::{ClassCount, InstanceOptions, InstancePage, classes_named, instances};
+pub use objects::{
+    Body, DumpReader, Field, Fields, JavaString, Object, ObjectReader, Objects, QueryError,
+    primitive_element,
+};
+pub use paths::{
+    AllReferences, FrameLookup, GcRootPath, MatExcludes, MergedPaths, PathFilter, PathNode,
+    PathOptions, PathStep, PathThread, merged_paths, path_to_root,
+};
+pub use refs::{RefPage, Reference, Via, for_each_outgoing, incoming, outgoing};
 pub use report::{
     Accumulation, ChainLink, ClassRetained, ClassShare, FORMAT, Frame, FrameLocals, Group, JvmName,
     KeptAlive, LinkedRun, Local, ObjectKind, ObjectRef, Options, PathStatus, Report, Rest,
     RootCount, Summary, Suspect, SuspectKind, Text, Thread, ThreadHold, ThreadNames,
 };
-pub use text::{Bytes, Count, TextReport, Verdict};
-pub use view::{Children, ClassLookup, HeapView, Stacks};
+pub use text::{At, Bytes, Count, TextReport, Verdict};
+pub use view::{Children, ClassLookup, HeapView, Stacks, Strings};
 
 /// Errors building a [`HeapView`].
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]

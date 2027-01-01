@@ -7,7 +7,6 @@
 mod cmd;
 mod debug_graph;
 mod debug_index;
-mod debug_report;
 mod debug_scan;
 mod output;
 mod rss;
@@ -108,6 +107,137 @@ enum Command {
         #[command(flatten)]
         common: CommonArgs,
     },
+    /// The leak report: suspects, where their memory accumulates, what keeps them alive,
+    /// threads and the top consumers. Builds the full stage if it is missing. JSON:
+    /// docs/report-json.md.
+    #[command(after_help = cmd::EXIT_CODES_HELP)]
+    Report {
+        /// Path to the `.hprof` file (read only).
+        dump: PathBuf,
+        /// A suspect retains at least this share of the reachable heap, in percent.
+        #[arg(long, default_value_t = 10.0, value_parser = parse_percent)]
+        threshold: f64,
+        /// Threads shown with their stack and the objects each frame holds (the largest
+        /// ones; thread suspects always are).
+        #[arg(long, default_value_t = 5)]
+        detailed_threads: usize,
+        /// Worker threads, if the index has to be built.
+        #[arg(long)]
+        threads: Option<usize>,
+        #[command(flatten)]
+        common: CommonArgs,
+    },
+    /// One object: class and superclasses, address, sizes, dominator, every field with its
+    /// value, array elements, a class's statics and loader, a thread's name.
+    #[command(after_help = OBJECT_HELP)]
+    Inspect {
+        /// Path to the `.hprof` file (read only).
+        dump: PathBuf,
+        /// The object: a decimal object id or a 0x address.
+        object: String,
+        /// Array elements shown.
+        #[arg(long, default_value_t = 20)]
+        elements: u64,
+        /// Characters of strings shown.
+        #[arg(long, default_value_t = 200)]
+        chars: usize,
+        #[command(flatten)]
+        query: QueryArgs,
+    },
+    /// An object's references: outgoing (default) with the field or array index holding each,
+    /// or incoming (--in) with the referrer's field. Incoming needs the full stage.
+    #[command(after_help = OBJECT_HELP)]
+    Refs {
+        /// Path to the `.hprof` file (read only).
+        dump: PathBuf,
+        /// The object: a decimal object id or a 0x address.
+        object: String,
+        /// Incoming references (referrers).
+        #[arg(long = "in", conflicts_with = "outgoing")]
+        incoming: bool,
+        /// Outgoing references (the default).
+        #[arg(long = "out")]
+        outgoing: bool,
+        #[command(flatten)]
+        page: PageArgs,
+        /// Characters of strings shown.
+        #[arg(long, default_value_t = 80)]
+        chars: usize,
+        #[command(flatten)]
+        query: QueryArgs,
+    },
+    /// What keeps an object alive: the shortest path from a GC root (root kind, thread and
+    /// stack frame), or with --all the merged shortest paths from every root. Leaves out weak,
+    /// soft and phantom referents and Finalizer.unfinalized, as Eclipse MAT does by default.
+    /// Needs the full stage.
+    #[command(after_help = OBJECT_HELP)]
+    Path {
+        /// Path to the `.hprof` file (read only).
+        dump: PathBuf,
+        /// The object: a decimal object id or a 0x address.
+        object: String,
+        /// The merged tree of shortest paths from every GC root that reaches the object.
+        #[arg(long)]
+        all: bool,
+        /// Also follow the referents of weak, soft and phantom references.
+        #[arg(long)]
+        include_weak: bool,
+        /// With --all: paths (GC roots) collected at most.
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+        #[command(flatten)]
+        query: QueryArgs,
+    },
+    /// The dominator tree: its top, or the objects one object dominates, largest retained size
+    /// first; optionally grouped by class, class loader or package. Needs the full stage.
+    #[command(after_help = OBJECT_HELP)]
+    Dominators {
+        /// Path to the `.hprof` file (read only).
+        dump: PathBuf,
+        /// The object whose children are listed (default: the top of the tree).
+        object: Option<String>,
+        /// Levels listed.
+        #[arg(long, default_value_t = 1)]
+        depth: u32,
+        /// Rows listed per parent.
+        #[arg(long, default_value_t = 25)]
+        limit: usize,
+        /// Group the rows.
+        #[arg(long, value_enum)]
+        group_by: Option<cmd::dominators::GroupBy>,
+        #[command(flatten)]
+        query: QueryArgs,
+    },
+    /// The objects of a class, by name: with the full stage the reachable ones, largest
+    /// retained size first; with the graph stage all of them, in file order.
+    #[command(after_help = cmd::EXIT_CODES_HELP)]
+    Instances {
+        /// Path to the `.hprof` file (read only).
+        dump: PathBuf,
+        /// Class name as Java writes it (`java.lang.String`, `int[]`).
+        class: String,
+        /// Also the instances of its subclasses.
+        #[arg(long)]
+        subclasses: bool,
+        #[command(flatten)]
+        page: PageArgs,
+        /// Characters of strings shown.
+        #[arg(long, default_value_t = 60)]
+        chars: usize,
+        #[command(flatten)]
+        query: QueryArgs,
+    },
+    /// Threads with name, class and retained size; or one thread (id, 0x address or name)
+    /// with its stack and the objects each frame holds. Needs the full stage.
+    #[command(after_help = cmd::EXIT_CODES_HELP)]
+    Threads {
+        /// Path to the `.hprof` file (read only).
+        dump: PathBuf,
+        /// One thread: object id, 0x address, or thread name.
+        thread: Option<String>,
+        #[command(flatten)]
+        query: QueryArgs,
+    },
     /// The indexes in the index root.
     #[command(subcommand)]
     Cache(CacheCommand),
@@ -118,6 +248,38 @@ enum Command {
     #[command(subcommand)]
     Debug(DebugCommand),
 }
+
+/// Options of the query commands.
+#[derive(Debug, Args)]
+struct QueryArgs {
+    /// Build the full stage (dominators, retained sizes, inbound references) if it is missing.
+    #[arg(long)]
+    full: bool,
+    /// Worker threads, if the index has to be built.
+    #[arg(long)]
+    threads: Option<usize>,
+    #[command(flatten)]
+    common: CommonArgs,
+}
+
+/// Paging of long lists.
+#[derive(Debug, Args)]
+struct PageArgs {
+    /// Rows skipped.
+    #[arg(long, default_value_t = 0)]
+    offset: u64,
+    /// Rows shown.
+    #[arg(long, default_value_t = 25)]
+    limit: usize,
+}
+
+/// `--help` text of commands that take an object.
+const OBJECT_HELP: &str = "\
+Objects are named by their object id (decimal, as every command prints it) or by their
+address (0x...).
+
+Exit codes: 0 success, 1 failure, 2 wrong usage, 3 the dump changed, 4 the index is
+locked, 5 the command needs the full stage (pass --full to build it).";
 
 #[derive(Debug, Subcommand)]
 enum CacheCommand {
@@ -208,21 +370,6 @@ enum DebugCommand {
         #[arg(long, default_value_t = 0)]
         threads: usize,
     },
-    /// Build the index in memory and print the leak report: suspects, where their memory
-    /// accumulates and what keeps it alive, threads, and the top consumers.
-    Report {
-        /// Path to the `.hprof` file (read only).
-        dump: PathBuf,
-        /// A suspect retains at least this share of the reachable heap, in percent.
-        #[arg(long, default_value_t = 10.0, value_parser = parse_percent)]
-        threshold: f64,
-        /// `text` for a person, `json` for scripts and agents (see docs/report-json.md).
-        #[arg(long, value_enum, default_value_t = debug_report::Format::Text)]
-        format: debug_report::Format,
-        /// Threads shown with their stack and the objects each frame holds.
-        #[arg(long, default_value_t = 5)]
-        threads: usize,
-    },
 }
 
 /// A percentage above 0 and at most 100.
@@ -235,6 +382,7 @@ fn parse_percent(s: &str) -> Result<f64, String> {
     }
 }
 
+#[allow(clippy::too_many_lines)] // one arm per command
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match cli.command {
@@ -281,6 +429,144 @@ fn main() -> ExitCode {
                 },
             )
         }),
+        Command::Report {
+            dump,
+            threshold,
+            detailed_threads,
+            threads,
+            common,
+        } => common.context().and_then(|ctx| {
+            cmd::report::run(
+                &ctx,
+                &cmd::report::Args {
+                    dump: &dump,
+                    threshold,
+                    detailed_threads,
+                    threads,
+                },
+            )
+        }),
+        Command::Inspect {
+            dump,
+            object,
+            elements,
+            chars,
+            query,
+        } => query.common.context().and_then(|ctx| {
+            cmd::inspect::run(
+                &ctx,
+                &cmd::inspect::Args {
+                    dump: &dump,
+                    object: &object,
+                    elements,
+                    chars,
+                    full: query.full,
+                    threads: query.threads,
+                },
+            )
+        }),
+        Command::Refs {
+            dump,
+            object,
+            incoming,
+            outgoing: _,
+            page,
+            chars,
+            query,
+        } => query.common.context().and_then(|ctx| {
+            cmd::refs::run(
+                &ctx,
+                &cmd::refs::Args {
+                    dump: &dump,
+                    object: &object,
+                    incoming,
+                    offset: page.offset,
+                    limit: page.limit,
+                    chars,
+                    full: query.full,
+                    threads: query.threads,
+                },
+            )
+        }),
+        Command::Path {
+            dump,
+            object,
+            all,
+            include_weak,
+            limit,
+            query,
+        } => query.common.context().and_then(|ctx| {
+            cmd::path::run(
+                &ctx,
+                &cmd::path::Args {
+                    dump: &dump,
+                    object: &object,
+                    all,
+                    include_weak,
+                    limit,
+                    full: query.full,
+                    threads: query.threads,
+                },
+            )
+        }),
+        Command::Dominators {
+            dump,
+            object,
+            depth,
+            limit,
+            group_by,
+            query,
+        } => query.common.context().and_then(|ctx| {
+            cmd::dominators::run(
+                &ctx,
+                &cmd::dominators::Args {
+                    dump: &dump,
+                    object: object.as_deref(),
+                    depth,
+                    limit,
+                    group_by,
+                    full: query.full,
+                    threads: query.threads,
+                },
+            )
+        }),
+        Command::Instances {
+            dump,
+            class,
+            subclasses,
+            page,
+            chars,
+            query,
+        } => query.common.context().and_then(|ctx| {
+            cmd::instances::run(
+                &ctx,
+                &cmd::instances::Args {
+                    dump: &dump,
+                    class: &class,
+                    subclasses,
+                    offset: page.offset,
+                    limit: page.limit,
+                    chars,
+                    full: query.full,
+                    threads: query.threads,
+                },
+            )
+        }),
+        Command::Threads {
+            dump,
+            thread,
+            query,
+        } => query.common.context().and_then(|ctx| {
+            cmd::threads::run(
+                &ctx,
+                &cmd::threads::Args {
+                    dump: &dump,
+                    thread: thread.as_deref(),
+                    full: query.full,
+                    threads: query.threads,
+                },
+            )
+        }),
         Command::Cache(CacheCommand::Ls { common }) => {
             common.context().and_then(|ctx| cmd::cache::ls(&ctx))
         }
@@ -311,17 +597,6 @@ fn main() -> ExitCode {
             pending_limit,
         }),
         Command::Debug(DebugCommand::Index { dump, threads }) => debug_index::run(&dump, threads),
-        Command::Debug(DebugCommand::Report {
-            dump,
-            threshold,
-            format,
-            threads,
-        }) => debug_report::run(&debug_report::Args {
-            dump: &dump,
-            threshold,
-            format,
-            threads,
-        }),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

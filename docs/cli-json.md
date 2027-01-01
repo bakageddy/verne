@@ -1,0 +1,501 @@
+# Command JSON
+
+Every `verne` command prints one JSON object with `--format json` (the default when stdout is
+not a terminal), described here. `verne report` prints the leak report, whose structure has its
+own document, `docs/report-json.md`; the types `Object`, `Thread`, `FrameLocals`, `Local` and
+`Frame` used below are defined there.
+
+The structures are stable within a `format` version: fields are only added with a new version.
+The tables are read by a test (`json_matches_cli_json_md` in `crates/verne-cli/tests/commands.rs`),
+which fails when a command's output and this file disagree, so they are exact: every field
+listed is always present (`null` where the type says so), and there are no others.
+
+Conventions:
+
+- Sizes are bytes, counts are objects, both integers. Shares (`*_percent`) are numbers from 0
+  to 100.
+- Object ids are verne's: class objects first (id = class index), then instances and arrays in
+  file order, then MAT's synthetic system class loader. They are stable for a dump; every
+  command that takes an object accepts its id, or its address written `0x...`.
+- Addresses are integers in `address` fields and `0x` strings in `value` fields (see `Field`).
+- Retained sizes, dominators and incoming references need the full stage of the index. Fields
+  that need it are `null` with the graph stage only; commands that cannot answer without it
+  exit with code 5 (or build it, given `--full`).
+- Errors go to stderr as text, with the exit codes of `verne --help`; stdout is then empty.
+
+Types: `integer`, `number`, `string`, `boolean`; `scalar` is a number, boolean or string;
+`string ("a", "b")` is one of those strings; a capitalised name is one of the object types
+below (or of `docs/report-json.md`); `array of T`; `map of T` is an object whose keys are
+names and whose values are `T`; `T or null`.
+
+The query commands (`inspect`, `refs`, `path`, `dominators`, `instances`, `threads`) start with
+the same three fields, `format`, `dump` (the path as given) and `stage` (`"graph"` or `"full"`,
+the stage of the index used).
+
+## Queries
+
+### `Inspect`
+
+`verne inspect <dump> <object>`: one object in full.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `format` | string ("verne-inspect/1") | Version of this structure. |
+| `dump` | string | The dump's path. |
+| `stage` | string ("graph", "full") | The index stage used. |
+| `object` | Brief | The object. |
+| `class_id` | integer | The object's class (the id of its class object). |
+| `class_chain` | array of string | Its class, then each superclass up to `java.lang.Object`. |
+| `retained_objects` | integer or null | Objects it retains, itself included (full stage). |
+| `dominator` | Dominator or null | Its immediate dominator (full stage). |
+| `gc_roots` | array of string | Kinds of its GC root records; empty when it is not a root. |
+| `thread_name` | string or null | For a thread object, its name. |
+| `fields` | array of Field | An instance's fields in the dump's order: its class's own first, then each superclass's. A field name can appear more than once (shadowed fields). Empty for arrays and classes. |
+| `array` | Array or null | For an array, its length and first elements. |
+| `class` | ClassDetails or null | For a class object, the class. |
+
+### `Brief`
+
+An object in a list: what identifies it.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `id` | integer | The object id. |
+| `address` | integer | Its address in the dump (0 for the synthetic system class loader). |
+| `class` | string | Its class (`java.lang.Class` for class objects). |
+| `kind` | string ("instance", "array", "class", "class_loader", "thread") | As in the report's `Object`. |
+| `describes` | string or null | For class objects, the class it is. |
+| `shallow_bytes` | integer | Its own size. |
+| `retained_bytes` | integer or null | What it keeps alive alone (full stage; 0 when unreachable). |
+| `string` | JavaString or null | For a `java.lang.String`, its text. |
+
+### `JavaString`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `text` | string | The characters read, at most the command's `--chars`. |
+| `length` | integer | The string's length in UTF-16 units. |
+| `complete` | boolean | Whether `text` is the whole string. |
+
+### `Field`
+
+An instance field or a static field, with its value.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `declared_in` | string | The class that declares it. |
+| `name` | string | Its name (empty for the fields of classes the dump does not describe). |
+| `type` | string ("object", "boolean", "char", "float", "double", "byte", "short", "int", "long") | Its type. |
+| `value` | scalar or null | A primitive's value: a number, a boolean, a one-character string for a `char` (`\uXXXX` for a lone surrogate), the strings `NaN`, `inf`, `-inf` for floats that are not finite. A reference's address as a `0x` string; `null` for a null reference. |
+| `ref` | Brief or null | The object a reference refers to; `null` for primitives, null references and addresses that are no object of the dump. |
+
+### `Element`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `index` | integer | Position in the array. |
+| `value` | scalar or null | As `Field.value`. |
+| `ref` | Brief or null | As `Field.ref`. |
+
+### `Array`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `element_type` | string ("object", "boolean", "char", "float", "double", "byte", "short", "int", "long") | The element type. |
+| `length` | integer | The array's length. |
+| `elements` | array of Element | The first elements, at most the command's `--elements`. |
+
+### `ClassDetails`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `name` | string | The class. |
+| `superclass` | Brief or null | Its superclass's class object. |
+| `class_loader` | Brief or null | Its loader (MAT's synthetic system class loader for the bootstrap loader). |
+| `declared_instance_size` | integer | The instance size the JVM wrote. |
+| `instance_shallow_bytes` | integer | The shallow size of one instance, as Eclipse MAT computes it. |
+| `instances` | integer | Its instances in the dump, reachable or not. |
+| `is_array` | boolean | Whether it is an array class. |
+| `placeholder` | boolean | A class the dump refers to but does not describe (named `unknown-class-N`). |
+| `statics` | array of Field | Its static fields, in the dump's order (HotSpot adds `<resolved_references>`). |
+| `instance_fields` | array of FieldDecl | The instance fields it declares (not its superclasses'). |
+
+### `FieldDecl`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `name` | string | The field's name. |
+| `type` | string ("object", "boolean", "char", "float", "double", "byte", "short", "int", "long") | Its type. |
+
+### `Dominator`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `kind` | string ("root", "object", "unreachable") | `root`: dominated only by the virtual root (the object is at the top of the dominator tree); `unreachable`: no GC root keeps it alive. |
+| `object` | Brief or null | The dominator (kind `object`). |
+
+### `Refs`
+
+`verne refs <dump> <object> [--out | --in]`: a page of references.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `format` | string ("verne-refs/1") | Version of this structure. |
+| `dump` | string | The dump's path. |
+| `stage` | string ("graph", "full") | The index stage used. |
+| `object` | Brief | The object. |
+| `direction` | string ("outgoing", "incoming") | Which references. |
+| `total` | integer | Outgoing: the object's references in the index (the class first; null fields and addresses that are no object are not references). Incoming: its distinct referrers, reachable ones only. |
+| `offset` | integer | References (or referrers) skipped. |
+| `references` | array of Reference | Outgoing: in the index's order, at most `--limit`. Incoming: every reference of at most `--limit` referrers, ascending by referrer id; a referrer holding the object in two fields appears twice. |
+
+### `Reference`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `via` | Via | What holds the reference, in the referring object. |
+| `object` | Brief | Outgoing: the object referred to. Incoming: the referrer. |
+
+### `Via`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `kind` | string ("class", "superclass", "class_loader", "static", "field", "element", "thread_root") | `class`: every object's first reference, to its class; `superclass`, `class_loader`: of a class object; `static`: a static field of a class object; `field`: an instance field; `element`: an object array's element; `thread_root`: a GC root record of a thread (a stack frame's local variable, a JNI local, ...), which MAT counts as a reference of the thread object. |
+| `name` | string or null | The field's name (kinds `static` and `field`). |
+| `declared_in` | string or null | The class that declares the field (kind `field`). |
+| `index` | integer or null | The element's index (kind `element`). |
+| `root_kind` | string or null | The root record's kind (kind `thread_root`). |
+| `frame` | integer or null | The frame number of that record in the thread's stack, if it has one (kind `thread_root`). |
+
+### `Path`
+
+`verne path <dump> <object>`: a shortest path from a GC root.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `format` | string ("verne-path/1") | Version of this structure. |
+| `dump` | string | The dump's path. |
+| `stage` | string ("full") | The index stage used. |
+| `status` | string ("found", "search_limit", "not_found") | `not_found`: no path (unreachable, or only through excluded references); `search_limit`: the search stopped before it found one. |
+| `excludes_weak_references` | boolean | Whether the referents of weak, soft and phantom references and `Finalizer.unfinalized` were left out (the default, as Eclipse MAT; `--include-weak` follows them). |
+| `root_kinds` | array of string | Kinds of the GC root records of the first object. |
+| `steps` | array of PathStep | The GC root first, the object last. |
+| `thread` | PathThread or null | When the path starts at a thread object: how it holds the next object. |
+
+### `PathStep`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `object` | Brief | An object on the path. |
+| `via` | Via or null | How it refers to the next object; `null` for the last. |
+
+### `PathThread`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `thread` | integer | The thread object's id. |
+| `name` | string or null | The thread's name. |
+| `root_kind` | string or null | The root record that holds the next object (`java_frame`, `jni_local`, ...); `null` when a field of the thread holds it. |
+| `frame` | Frame or null | The stack frame whose local variable holds it. |
+
+### `Paths`
+
+`verne path <dump> <object> --all`: the merged shortest paths from every GC root that reaches
+the object (at most `--limit` roots).
+
+| Field | Type | Meaning |
+|---|---|---|
+| `format` | string ("verne-paths/1") | Version of this structure. |
+| `dump` | string | The dump's path. |
+| `stage` | string ("full") | The index stage used. |
+| `status` | string ("found", "search_limit", "not_found") | As in `Path`. |
+| `excludes_weak_references` | boolean | As in `Path`. |
+| `paths` | integer | GC roots reached: the paths in the tree. |
+| `truncated` | boolean | Whether the search stopped at a limit, so more roots may reach the object. |
+| `nodes` | array of PathNode | The tree, in preorder: the object first, then each node's referrers. A node's path to its root is its chain of parents read backwards. |
+
+### `PathNode`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `parent` | integer or null | Position in `nodes` of the node it refers to (one step nearer the object); `null` for the object. |
+| `depth` | integer | Steps from the object. |
+| `object` | Brief | The node's object. |
+| `via` | Via or null | How it refers to its parent; `null` for the object. |
+| `root_kinds` | array of string | Kinds of its GC root records: non-empty exactly at the ends of paths. |
+| `thread` | PathThread or null | For a thread at the end of a path, how it holds the next object. |
+
+### `Dominators`
+
+`verne dominators <dump> [<object>]`: the dominator tree.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `format` | string ("verne-dominators/1") | Version of this structure. |
+| `dump` | string | The dump's path. |
+| `stage` | string ("full") | The index stage used. |
+| `root` | Object or null | The object whose subtree is listed; `null` for the top of the tree. |
+| `grouping` | string ("none", "class", "class_loader", "package") | `--group-by`. |
+| `children` | integer | Objects immediately below the starting point. |
+| `rows` | array of DomRow | Without grouping: objects in preorder, at most `--limit` per parent, `--depth` levels, largest retained size first. Empty with a grouping. |
+| `groups` | array of DomGroup | With a grouping: groups in preorder; a group's children are the groups of its objects' children. Empty without one. |
+
+### `DomRow`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `parent` | integer or null | Position in `rows` of the object that dominates it; `null` at the first level. |
+| `depth` | integer | 1 for the first level. |
+| `object` | Object | The object. It has children when `retained_objects` is above 1. |
+
+### `DomGroup`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `parent` | integer or null | Position in `groups` of the parent group; `null` at the first level. |
+| `depth` | integer | 1 for the first level. |
+| `label` | string | The class; the package (`""` for none); or the class of the loader object `key_id`. |
+| `key_id` | integer or null | The class id, or the loader's object id; `null` for packages. |
+| `objects` | integer | Objects in the group. |
+| `shallow_bytes` | integer | Their shallow sizes added up. |
+| `retained_bytes` | integer | Their retained sizes added up (siblings in the tree retain disjoint sets). |
+| `retained_percent` | number | As a share of the reachable heap. |
+
+### `Instances`
+
+`verne instances <dump> <class>`: a page of a class's objects.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `format` | string ("verne-instances/1") | Version of this structure. |
+| `dump` | string | The dump's path. |
+| `stage` | string ("graph", "full") | The index stage used. |
+| `objects_counted` | string ("reachable", "all") | With the full stage only reachable objects count (as the histogram and Eclipse MAT); with the graph stage all of them. |
+| `order` | string ("retained", "id") | Largest retained size first (full stage), or file order. |
+| `classes` | array of ClassCount | The classes of that name (several loaders may define one), with their subclasses given `--subclasses`; those with no objects counted are left out. |
+| `total` | integer | Their objects. |
+| `total_shallow_bytes` | integer | Those objects' shallow sizes added up. |
+| `offset` | integer | Objects skipped. |
+| `instances` | array of Brief | At most `--limit` objects. |
+
+### `ClassCount`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `class_id` | integer | The class. |
+| `class` | string | Its name. |
+| `objects` | integer | Its objects counted, as `verne histogram` counts them. |
+| `shallow_bytes` | integer | Their shallow sizes. |
+| `retained_bytes` | integer or null | The class's retained size as the index stores it, as `verne histogram --sort retained` shows it (full stage): a lower bound, the sum over instances that no other instance of the class dominates (Eclipse MAT's minimum retained size). |
+
+### `Threads`
+
+`verne threads <dump>`: every thread.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `format` | string ("verne-threads/1") | Version of this structure. |
+| `dump` | string | The dump's path. |
+| `stage` | string ("full") | The index stage used. |
+| `threads` | array of Thread | Every thread object, largest retained size first, without frames (`detailed` false). |
+
+### `OneThread`
+
+`verne threads <dump> <thread>`: one thread with its stack.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `format` | string ("verne-thread/1") | Version of this structure. |
+| `dump` | string | The dump's path. |
+| `stage` | string ("full") | The index stage used. |
+| `thread` | Thread | The thread, `detailed`: its frames and what each holds. |
+
+## Index and settings
+
+### `Index`
+
+`verne index <dump>`.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `format` | string ("verne-index/1") | Version of this structure. |
+| `dump` | string | The dump's path. |
+| `index_dir` | string | The index folder. |
+| `stage` | string ("graph", "full") | The stage the index has now. |
+| `built` | array of string | The stages this run built; empty when the index was there. |
+| `rebuilt_because` | string or null | Why an existing index was unusable and rebuilt. |
+| `counts` | IndexCounts | Counts from the index. |
+| `timings` | map of number | Seconds per build step (keys `<step>_s`); empty when nothing was built. |
+| `seconds` | number | Wall time of the command. |
+
+### `IndexCounts`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `objects` | integer | Objects, with MAT's synthetic system class loader. |
+| `classes` | integer | Classes. |
+| `outbound_edges` | integer | References. |
+| `gc_roots` | integer | GC root records the virtual root points at. |
+| `thread_local_roots` | integer | Root records attributed to their thread. |
+| `strings` | integer | `UTF8` records. |
+| `reachable_objects` | integer or null | Full stage. |
+| `reachable_bytes` | integer or null | Full stage. |
+| `unreachable_objects` | integer or null | Full stage. |
+| `unreachable_bytes` | integer or null | Full stage. |
+| `inbound_edges` | integer or null | Full stage. |
+
+### `Info`
+
+`verne info <dump>`: builds nothing.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `format` | string ("verne-info/1") | Version of this structure. |
+| `dump` | string | The dump's path. |
+| `size_bytes` | integer | The dump's size. |
+| `header` | InfoHeader | The dump's header. |
+| `index` | InfoIndex | The index's state. |
+| `counts` | InfoCounts or null | Counts, when there is a usable index. |
+
+### `InfoHeader`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `format` | string | The HPROF version string. |
+| `id_size` | integer | Identifier size, 4 or 8. |
+| `timestamp_ms` | integer | When the dump was written, milliseconds since the Unix epoch. |
+| `written` | string | The same as a UTC date and time (ISO 8601, `2026-11-22T23:56:02.028Z`). |
+
+### `InfoIndex`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `state` | string ("none", "graph", "full", "unusable") | The index's stage, or why there is none. |
+| `unusable_because` | string or null | For `unusable`, why. |
+| `dir` | string | The index folder. |
+| `bytes` | integer or null | Its size. |
+
+### `InfoCounts`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `objects` | integer | As in `IndexCounts`. |
+| `classes` | integer | |
+| `outbound_edges` | integer | |
+| `gc_roots` | integer | |
+| `thread_local_roots` | integer | |
+| `strings` | integer | |
+| `reachable_objects` | integer or null | |
+| `reachable_bytes` | integer or null | |
+| `unreachable_objects` | integer or null | |
+| `unreachable_bytes` | integer or null | |
+
+### `Histogram`
+
+`verne histogram <dump>`.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `format` | string ("verne-histogram/1") | Version of this structure. |
+| `dump` | string | The dump's path. |
+| `stage` | string ("graph", "full") | The index stage used. |
+| `objects_counted` | string ("all", "reachable") | As in `Instances`. |
+| `sort` | string ("shallow", "count", "retained") | `--sort`. |
+| `totals` | HistogramTotals | Over every class, before `--limit`. |
+| `classes` | array of HistogramClass | Largest first, at most `--limit`. |
+
+### `HistogramTotals`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `classes` | integer | Classes with objects counted. |
+| `objects` | integer | Objects counted. |
+| `shallow_bytes` | integer | Their shallow sizes. |
+| `unreachable_objects` | integer or null | Full stage: objects not counted. |
+| `unreachable_bytes` | integer or null | Full stage: their bytes. |
+
+### `HistogramClass`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `class` | string | The class. |
+| `objects` | integer | Its objects counted. |
+| `shallow_bytes` | integer | Their shallow sizes. |
+| `retained_bytes` | integer or null | The class's retained size (full stage): a lower bound, the sum over instances that no other instance of the class dominates (Eclipse MAT's minimum retained size). |
+
+### `CacheList`
+
+`verne cache ls`.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `format` | string ("verne-cache-ls/1") | Version of this structure. |
+| `root` | string | The index root. |
+| `bytes` | integer | The indexes' size. |
+| `indexes` | array of CacheIndex | Least recently used first. |
+
+### `CacheIndex`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `name` | string | The folder name (what `verne cache rm` takes). |
+| `dir` | string | The folder. |
+| `state` | string ("complete", "unreadable") | Whether the index can be read. |
+| `stage` | string or null | Its stage, if readable. |
+| `dump` | string or null | The dump it was built from. |
+| `unreadable_because` | string or null | Why it cannot be read. |
+| `bytes` | integer | Its size. |
+| `last_used_unix_ms` | integer | When a command last used it. |
+
+### `CacheRemoved`
+
+`verne cache rm`.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `format` | string ("verne-cache-rm/1") | Version of this structure. |
+| `removed` | array of string | Folder names removed. |
+| `missing` | array of string | Names given that are no index. |
+
+### `CacheGc`
+
+`verne cache gc`.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `format` | string ("verne-cache-gc/1") | Version of this structure. |
+| `max_bytes` | integer | `--max-size`. |
+| `removed` | array of CacheIndex | The indexes removed. |
+| `skipped` | array of CacheSkipped | Indexes that could not be removed. |
+| `bytes_left` | integer | What the root holds now. |
+
+### `CacheSkipped`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `name` | string | The folder name. |
+| `reason` | string | Why it was kept. |
+
+### `ConfigPath`
+
+`verne config path`.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `format` | string ("verne-config-path/1") | Version of this structure. |
+| `path` | string or null | The config file's path (`null` when the OS has no config directory). |
+| `exists` | boolean | Whether it exists. |
+
+### `ConfigShow`
+
+`verne config show`.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `format` | string ("verne-config-show/1") | Version of this structure. |
+| `config_file` | string or null | The config file's path. |
+| `index_dir` | string | The index root in effect. |
+| `index_dir_from` | string ("--index-dir", "VERNE_INDEX_DIR", "config file", "default") | Where it comes from. |
+| `threads` | integer | Worker threads in effect. |
+| `threads_from` | string | Where that comes from. |
+| `memory_budget_bytes` | integer | The memory budget for building indexes. |

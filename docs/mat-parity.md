@@ -1,0 +1,299 @@
+# Parity with Eclipse MAT 1.17
+
+This file lists what Eclipse Memory Analyzer (MAT) 1.17 offers and where verne stands on each
+item, so that later work can be planned against one inventory. It was compiled from the MAT
+1.17.0 installation: the query registry (the `org.eclipse.mat.report.query` extensions in the
+`plugin.xml` of the `api`, `report` and `hprof` plugins, with the `@CommandName` and `@Category`
+annotations of each query class and the names in the `annotations.properties` files), the report
+definitions, the name resolvers and heap dump providers, the UI plugin's views, menus and
+preferences, and the bundled help. Descriptions are verne's own summaries, not MAT's text.
+
+Summary: 154 MAT features listed; 15 done, 29 partly, 97 not yet, 13 out of scope.
+
+Every query in MAT's registry (63: 60 in the `api` plugin, 2 in `report`, 1 in `hprof`) appears
+exactly once, in the section of its query browser category. Queries MAT hides from the query
+browser (category `__hidden__`) are in their own section, because the views, context menus and
+reports run them. Three registered queries have no `@CommandName`; MAT then uses the lower-cased
+class name, shown here in brackets (for example `[simplecomparison]`).
+
+Columns:
+
+- `MAT name`: as MAT shows it, with the command name for queries.
+- `Category`: the menu path in MAT (query browser category, view, menu or preference page).
+- `What it answers`: one line.
+- `Needs`: what verne needs to answer it: `graph stage`, `full stage`, `object fields` (decoding
+  object field values from the dump), or what verne does not index or have yet.
+- `verne today`: `done`, `partly`, `not yet` or `out of scope`.
+- `Notes`: the verne command or app view that covers it, or what is missing.
+
+verne's commands referred to below: `index`, `info`, `cache`, `config`, `histogram`, `report`,
+`inspect`, `refs`, `path`, `dominators`, `instances`, `threads`. The desktop app (`verne-app`)
+has an overview tab, the class histogram, the dominator tree and the leak report. SQL over the
+index (an OQL equivalent) is being built on another branch and counts as `not yet` here.
+
+## Queries: Java Basics
+
+| MAT name | Category | What it answers | Needs | verne today | Notes |
+|---|---|---|---|---|---|
+| Class Loader Explorer `[classloaderexplorerquery]` | Java Basics | Which class loaders exist, their parents, the classes each defined and how many instances those have. | graph stage, class loader names | not yet | `dominators` can group by class loader, but there is no loader listing. |
+| Customized Retained Set `customized_retained_set` | Java Basics | What a set of objects keeps alive when references through chosen fields or objects are ignored. | full stage, exclude lists, retained set of sets | not yet | |
+| Duplicate Classes `duplicate_classes` | Java Basics | Which class names are loaded by more than one class loader, and by which. | graph stage, class loader names | not yet | |
+| Find Strings `find_strings` | Java Basics | Which `String` objects have text matching a regular expression, optionally within a set. | object fields, string contents index | not yet | `inspect` shows one string's text. |
+| GC Roots `gc_roots` | Java Basics | All GC roots grouped by root kind and then by class, with the objects. | graph stage | not yet | `report` counts roots by kind in its summary; no listing command. |
+| Group By Value `group_by_value` | Java Basics | Objects of a set grouped by their text label or a field value, with counts and sizes (finds duplicate strings). | object fields, name resolvers | not yet | |
+| Show As Histogram `histogram` | Java Basics | Class histogram of any object set, grouped by class, superclass, class loader or package. | graph stage, full stage for retained | partly | `histogram` and the app's histogram cover the whole heap by class; no object sets, no other groupings. |
+| OQL `oql` | Java Basics | Results of an Object Query Language statement. | OQL engine | not yet | SQL over the index is on another branch. See the OQL section. |
+| Open In Dominator Tree `show_dominator_tree` | Java Basics | The dominator subtree of chosen objects, optionally grouped by class, loader or package. | full stage | partly | `dominators <object>` for one object; no object sets. |
+| Select Objects by Field `select_objects_by_field` | Java Basics | The distinct objects reached from a set through a (nested) field path. | object fields | not yet | |
+| Simple Comparison `[simplecomparison]` | Java Basics | The difference between one query's results on this dump and on a baseline dump. | second dump | not yet | |
+| System Properties `system_properties` | Java Basics | The JVM system properties at dump time, read from the properties object. | object fields | not yet | |
+| Thread Details `thread_details` | Java Basics | A report per chosen thread: attributes, stack and thread-specific extras from resolvers. | graph stage, object fields | partly | `threads <thread>`; no state, priority, daemon or context loader, no resolver extras. |
+| Thread Overview and Stacks `thread_overview` | Java Basics | Every thread with name, class, retained size, attributes, and expandable stack with frame locals. | graph stage, full stage | partly | `threads` lists name, class, retained; `threads <thread>` shows frames and locals. Missing columns: state, priority, daemon, context class loader, max locals retained. |
+| Unreachable Objects Histogram `unreachable_objects` | Java Basics | Per-class counts and sizes of the objects no GC root keeps alive. | full stage | partly | The full stage stores unreachable objects per class and `report` shows the total; no per-class listing command. |
+| Waste in Char Arrays `waste_in_char_arrays` | Java Basics | Strings whose backing char array is much longer than the text they use. | object fields | not yet | |
+| Finalizer Overview `finalizer_overview` | Java Basics | Objects waiting for finalization, the one being finalized, and the finalizer thread with its locals. | object fields, full stage | not yet | |
+
+## Queries: Java Basics > References
+
+| MAT name | Category | What it answers | Needs | verne today | Notes |
+|---|---|---|---|---|---|
+| References Statistics... `references_statistics` | Java Basics > References | For reference objects of a chosen kind: histogram of referents, what only the referents keep alive, and referents also held strongly. | object fields, full stage | not yet | |
+| Weak References Statistics `weak_references_statistics` | Java Basics > References | The same statistics for weak references. | object fields, full stage | not yet | |
+| Soft References Statistics `soft_references_statistics` | Java Basics > References | The same statistics for soft references (what a GC under memory pressure could free). | object fields, full stage | not yet | |
+| Phantom References Statistics `phantom_references_statistics` | Java Basics > References | The same statistics for phantom references. | object fields, full stage | not yet | |
+| Finalizer References Statistics `finalizer_references_statistics` | Java Basics > References | The same statistics for finalizer references. | object fields, full stage | not yet | |
+
+## Queries: Java Collections
+
+| MAT name | Category | What it answers | Needs | verne today | Notes |
+|---|---|---|---|---|---|
+| Array Fill Ratio `array_fill_ratio` | Java Collections | Distribution of how full object arrays are (share of non-null slots). | object fields | not yet | |
+| Arrays Grouped By Size `arrays_grouped_by_size` | Java Collections | Distribution of arrays by length, with counts and sizes per bucket. | graph stage | not yet | `inspect` shows one array's length. |
+| Collection Fill Ratio `collection_fill_ratio` | Java Collections | Distribution of how full known collections are (size versus capacity). | object fields, collection layouts | not yet | |
+| Collections Grouped By Size `collections_grouped_by_size` | Java Collections | Distribution of known collections by element count. | object fields, collection layouts | not yet | |
+| Extract List Values `extract_list_values` | Java Collections | The elements of one `ArrayList`, `LinkedList` or `Vector`. | object fields, collection layouts | not yet | `refs --out` shows the backing array's slots. |
+| Hash Entries `hash_entries` | Java Collections | The key and value pairs of hash maps and hash tables. | object fields, collection layouts | not yet | |
+| Extract Hash Set Values `hash_set_values` | Java Collections | The elements of one hash set. | object fields, collection layouts | not yet | |
+| Map Collision Ratio `map_collision_ratio` | Java Collections | Distribution of hash collision ratios of map-like collections. | object fields, collection layouts | not yet | |
+| Primitive Arrays With a Constant Value `primitive_arrays_with_a_constant_value` | Java Collections | Primitive arrays whose elements all have the same value (wasted space). | object fields | not yet | |
+
+## Queries: Leak Identification
+
+| MAT name | Category | What it answers | Needs | verne today | Notes |
+|---|---|---|---|---|---|
+| Big Drops in Dominator Tree `big_drops_in_dominator_tree` | Leak Identification | Dominator tree nodes whose retained size is much larger than any child's (accumulation points). | full stage | not yet | `report` finds the accumulation point below each suspect only. |
+| Compare Snapshots Leak Report `comparison_report` | Leak Identification | A report comparing two dumps: growth-based suspects plus an overview comparison. | second dump | not yet | |
+| Component Report `component_report` | Leak Identification | For a set of objects (a component): size, top consumers, duplicate strings, empty or sparse collections, soft/weak references, finalizers, maps. | full stage, object fields, collection layouts | not yet | |
+| Top Components Report `component_report_top` | Leak Identification | A component report for each class loader above a share of the heap. | full stage, class loader names, object fields | not yet | |
+| Find Leaks `leakhunter` | Leak Identification | Leak suspects (single objects and class groups above a threshold), their accumulation points, paths to GC roots and involved threads. | full stage, object fields | done | `report` and the app's leak report. No HTML, no custom exclude list or skip pattern option. |
+| Find Leaks between Snapshots `leakhunter2` | Leak Identification | Leak suspects from the growth of dominator tree nodes against a baseline dump. | second dump | not yet | |
+| Reference Leaks `reference_leak` | Leak Identification | Referents of weak/soft references that are also held strongly by the reference object's own graph, so they are never freed. | full stage, object fields | not yet | |
+| Top Consumers `top_consumers_html` | Leak Identification | Biggest objects, and biggest classes, class loaders and packages by retained size, for the heap or a set. | full stage | partly | `report` lists top classes and top objects; no class loader or package breakdown, no object sets. |
+
+## Queries: Eclipse
+
+| MAT name | Category | What it answers | Needs | verne today | Notes |
+|---|---|---|---|---|---|
+| Equinox Bundle Explorer `bundle_registry` | Eclipse | The OSGi bundles of an Equinox runtime with state, dependencies, extensions and services. | object fields | out of scope | Eclipse/OSGi specific. |
+| Leaking Bundles `leaking_bundles` | Eclipse | Bundle class loaders kept alive after their bundle was stopped or replaced. | object fields, class loader names | out of scope | Eclipse/OSGi specific. |
+
+## Queries: object context menu, top level
+
+These have no category, so MAT puts them at the top of the context menu of any object or row.
+
+| MAT name | Category | What it answers | Needs | verne today | Notes |
+|---|---|---|---|---|---|
+| Path To GC Roots `path2gc` | Context menu > Path To GC Roots (8 exclude variants, plus custom excludes) | Why one object is alive: the paths from GC roots to it, shortest first, more on request. | full stage | partly | `path <object>`: shortest path with root kind, thread and frame; weak/soft/phantom referents excluded by default or all included. No further paths, no other exclude variants, no custom exclude lists. |
+| Merge Shortest Paths to GC Roots `merge_shortest_paths` | Context menu > Merge Shortest Paths to GC Roots (8 exclude variants, plus custom excludes) | The shortest paths of a set of objects merged into one tree, optionally grouped by class, in either direction. | full stage | partly | `path <object> --all` for one object; no object sets, no grouping, no reversed view. |
+| Immediate Dominators `immediate_dominators` | Context menu | For a set of objects, the classes of the objects that dominate them, aggregated, optionally skipping JDK classes. | full stage | not yet | `inspect` shows one object's immediate dominator. |
+| Show Retained Set `show_retained_set` | Context menu | The histogram of all objects a set keeps alive. | full stage, retained set of sets | not yet | `dominators <object>` shows one object's dominated children. |
+| Compare Tables and Trees `[comparetablesquery]` | Compare Basket > Compare (4 variants) | Row-by-row differences of two or more result tables or trees, from one dump or several, with set operations. | second dump | not yet | |
+
+## Queries MAT hides from the query browser
+
+MAT runs these from its views, context menus, toolbar and reports.
+
+| MAT name | Category | What it answers | Needs | verne today | Notes |
+|---|---|---|---|---|---|
+| Dominator Tree `dominator_tree` | Toolbar, Overview pane | The whole dominator tree, biggest first, optionally grouped by class, class loader or package. | full stage | done | `dominators` (depth, grouping) and the app's dominator tree. |
+| List Objects `list_objects` | Context menu > List objects > with outgoing / incoming references | A set of objects as a tree expandable along outgoing or incoming references. | graph stage, full stage for incoming | partly | `refs <object> --out / --in` for one object, one level, paged; no multi-object tree. |
+| Show objects by class `class_references` | Context menu > Show objects by class > by outgoing / incoming references | Like List Objects, but referenced objects grouped by class per level. | graph stage, full stage for incoming | not yet | |
+| Heap Dump Overview `heap_dump_overview` | Overview pane, overview report | Dump facts: size, object/class/loader/root counts, format, identifier size, date, JVM info. | graph stage, object fields | partly | `info` and the app's overview tab; no JVM version or JVM arguments (needs system properties). |
+| Top Consumers `top_consumers` | Overview pane | Text-table version of Top Consumers. | full stage | partly | As Top Consumers above. |
+| Biggest Objects Pie Chart `pie_biggest_objects` | Overview pane | A pie chart of the largest top-level dominators. | full stage | partly | Data from `dominators`; no chart in the app. |
+| Find Leaks `find_leaks` | Leak suspects internals | The suspect search behind the leak report, as a table. | full stage | done | Part of `report`. |
+| Find Leaks by Snapshot Comparison `find_leaks2` | Comparison report internals | The suspect search against a baseline dump. | second dump | not yet | |
+| Compare Snapshots `delta_histogram` | Histogram toolbar > compare, comparison reports | The difference between two dumps' class histograms. | second dump | not yet | |
+| Thread Stacks `thread_stack` | Thread overview, reports | The stack traces of chosen threads as text. | graph stage | done | `threads <thread>`. |
+| Finalizer In Processing `finalizer_in_processing` | Finalizer Overview part | The object the finalizer thread is finalizing now. | object fields | not yet | |
+| Finalizer Queue `finalizer_queue` | Finalizer Overview part | The objects queued for finalization. | object fields | not yet | |
+| Finalizer Thread Locals `finalizer_thread_locals` | Finalizer Overview part | The objects held by the finalizer thread's stack. | graph stage | not yet | `threads <finalizer thread>` shows them. |
+| Finalizer Thread `finalizer_thread` | Finalizer Overview part | The finalizer thread object(s). | graph stage | not yet | |
+| Run registered report `default_report` | Batch mode, Run Report menu | Runs a report by its id (suspects, overview, ...). | reports | not yet | `report` is verne's one fixed report. |
+| Run report definition `create_report` | Batch mode, Run Report... menu | Runs a report from a user-supplied XML definition. | reports | not yet | |
+| Export Snapshot `export_hprof` | Batch mode, Export menu | Writes the dump as a new HPROF file, optionally gzipped, redacted or with obfuscated names. | graph stage, object fields, HPROF writer | not yet | |
+
+## Reports
+
+MAT's registered reports, runnable from the toolbar, the getting started wizard and batch mode.
+
+| MAT name | Category | What it answers | Needs | verne today | Notes |
+|---|---|---|---|---|---|
+| Leak Suspects `org.eclipse.mat.api:suspects` | Run Report | System overview plus the leak suspects, as zipped HTML. | full stage, object fields | partly | `report` (table or JSON): suspects, accumulation points, paths, threads, top consumers; no system properties or histogram section, no HTML. |
+| Heap Dump Overview `org.eclipse.mat.api:overview` | Run Report | Dump details, system properties, thread overview, top consumers and class histogram. | full stage, object fields | partly | Pieces exist as `info`, `threads`, `histogram`, `report`; no combined report, no system properties. |
+| Top Components `org.eclipse.mat.api:top_components` | Run Report | A component report for each class loader above 1% of the heap. | full stage, class loader names, object fields | not yet | |
+| Compare Snapshots `org.eclipse.mat.api:compare` | Batch only | A histogram comparison of two dumps. | second dump | not yet | |
+| Leak Suspects by Snapshot Comparison `org.eclipse.mat.api:suspects2` | Batch only | Growth-based suspects plus an overview comparison. | second dump | not yet | |
+| Heap Dump Overview comparison `org.eclipse.mat.api:overview2` | Batch only | The overview report run on two dumps side by side. | second dump | not yet | |
+| Single Query `org.eclipse.mat.api:query` | Batch only | Runs one command line query and writes its result as a report. | reports | partly | Each verne command already runs one query from the command line; output is table or JSON, not HTML. |
+| Export HPROF `org.eclipse.mat.hprof:export` | Batch only | Runs Export Snapshot from the command line (redact, map file, compress). | HPROF writer | not yet | |
+
+## Views and UI features
+
+The queries behind these views are listed above; these rows are the view-level features.
+
+| MAT name | Category | What it answers | Needs | verne today | Notes |
+|---|---|---|---|---|---|
+| Overview pane | Heap editor tab | First page of a dump: details, biggest objects chart, links to the main actions and reports. | graph stage, full stage | partly | The app's overview tab; `info`. |
+| Histogram: group by class loader / superclass / package | Histogram toolbar | The histogram regrouped by loader, superclass or package. | graph stage, class loader names | not yet | `dominators` groups by loader and package, the histogram does not. |
+| Histogram: retained size column | Histogram toolbar > Calculate retained size | Retained size per class (the objects all its instances keep alive together), as a quick lower bound or precisely. | full stage | partly | `histogram` with the full stage, and the app's histogram, show the lower bound (MAT's minimum retained size, its default `>=` figure); the precise size is not computed. |
+| Histogram: list instances of a row | Histogram context menu > List objects | The instances of a class, expandable. | graph stage | done | `instances <class>` (with subclasses, largest first, paged). |
+| Filter row (regex and numeric ranges) | All tables and trees | Only rows whose columns match a regex or a numeric condition. | none | not yet | No `--filter` on `histogram`, `dominators`, `instances`. |
+| Quick search on typing | All tables and trees | Highlights rows matching the typed text. | none | not yet | App only. |
+| Sort by any column | All tables and trees | Reorders rows. | none | partly | `histogram` sorts by count, shallow or retained; other commands have fixed order. App histogram sorts. |
+| Calculate totals | Tree context menu | Sums of the visible rows of a tree level. | none | not yet | |
+| Show as Histogram | Result context menu | Turns any object list result into a class histogram. | graph stage | not yet | |
+| Inspector view | Window > Inspector | Selected object's class, loader, sizes, GC root status, fields, statics, class hierarchy and value. | graph stage, object fields | done | `inspect` (CLI). The app has no inspector. |
+| Find object by address | Toolbar / menu | Opens the object at a given address. | graph stage | done | `inspect`, `refs`, `path` accept `0x` addresses. |
+| Copy > Address / Class Name / Value | Object context menu | Copies an object's address, class name or label to the clipboard. | none | partly | CLI output is text to copy; the app has no copy menu. |
+| Copy > OQL Query | Object context menu | Copies an OQL statement that selects the chosen objects. | OQL engine | not yet | |
+| Save Value To File | Object context menu | Writes a string's or primitive array's contents to a file. | object fields | not yet | `inspect` shows the first elements only. |
+| OQL studio | Toolbar > OQL | Editor to type and run OQL with syntax colors, content assist, and results as tables. | OQL engine | not yet | SQL over the index is on another branch. |
+| Thread overview view | Toolbar > thread overview | Thread table with expandable stacks and locals. | graph stage, full stage | partly | `threads`; no thread view in the app. |
+| Dominator tree view | Toolbar | Lazy tree of the whole heap by retained size, with grouping. | full stage | done | `dominators` and the app's dominator tree. |
+| Leak suspects in the UI | Getting started wizard, toolbar | The leak suspects report opened inside the tool. | full stage | done | The app's leak report. |
+| Compare Basket | Window > Compare Basket | Collects result tables from one or more dumps and compares them. | second dump | not yet | |
+| Histogram: compare to another heap dump | Histogram toolbar | Class histogram differences against another open dump. | second dump | not yet | |
+| Heap Dump History | Window > Heap Dump History | Recently opened dumps; reopen, delete index files or the dump. | none | partly | `cache ls`, `cache rm`, `cache gc` manage indexes; no recent-dumps list in the app. |
+| Heap Dump Details | Window > Heap Dump Details | Short facts about the current dump. | graph stage | done | `info`, app overview. |
+| Navigation History | Window > Navigation History | Tree of the queries run in this session, to revisit results. | none | not yet | App only. |
+| Notes | Window > Notes | Free text notes kept with a dump. | none | not yet | App only. |
+| Query Browser and search | Toolbar, Ctrl+Q | Browse and search all queries by name and description, run with arguments. | none | partly | `verne --help` lists the commands. |
+| Query history | Ctrl+H | Rerun previous queries. | none | not yet | |
+| Icon Assist | Help menu | Explains the icons used in result trees. | none | out of scope | MAT GUI help aid. |
+| Export to HTML / CSV / TXT | Result toolbar | Saves the current table or tree. | none | partly | Every command prints a table (text) or JSON; no CSV or HTML. |
+| Open Source File | Class context menu | Opens the Java source of a class in the Eclipse IDE. | IDE | out of scope | Needs an IDE workspace. |
+| Acquire Heap Dump (HotSpot jmap / jcmd) | File > Acquire Heap Dump | Lists local JVMs and triggers an HPROF dump, then opens it. | JVM attach | not yet | |
+| Acquire Heap Dump (IBM Attach API providers) | File > Acquire Heap Dump | Triggers IBM/OpenJ9 dumps through the attach API, directly or via a helper JVM. | JVM attach | out of scope | IBM dump formats. |
+| Memory Analyzer Diagnostics | Help menu | Dumps MAT's own threads or heap. | none | out of scope | Self-diagnostics of the MAT process. |
+| Open a Sample Heap Dump | Help / cheat sheets | Opens a bundled example dump. | none | out of scope | Tutorial content. |
+| Getting started wizard | After opening a dump | Offers the leak suspects, components or resume choice. | none | partly | The app opens the overview; the leak report is a tab. |
+
+## Object labels (name resolvers)
+
+MAT shows a short label next to each object ("class specific name"); labels also drive Group By
+Value, Find Strings and the reports. Resolvers registered in the `api` plugin unless noted.
+
+| MAT name | Category | What it answers | Needs | verne today | Notes |
+|---|---|---|---|---|---|
+| String label | Name resolver | The text of a `String`. | object fields | done | `inspect` and labels of strings. |
+| StringBuilder / StringBuffer label | Name resolver | The text held by a string builder. | object fields | not yet | |
+| Thread label | Name resolver | A thread's name. | object fields | done | `threads`, `inspect`. |
+| ThreadGroup label | Name resolver | A thread group's name. | object fields | not yet | |
+| Boxed values, LongAdder, DoubleAdder | Name resolver | The numeric value. | object fields | not yet | |
+| char[] and byte[] label | Name resolver | The array's contents as text. | object fields | not yet | `inspect` shows first elements. |
+| URL / URI label | Name resolver | The URL or URI text. | object fields | not yet | |
+| Reflection labels (Field, Method, Constructor, MemberName, Module) | Name resolver | The member or module being described. | object fields | not yet | |
+| Class type and StackTraceElement labels | Name resolver | Type name; class, method, file and line. | object fields | not yet | |
+| Enum label | Name resolver | The constant's name. | object fields | not yet | |
+| Locale labels (JDK, sun, ICU) | Name resolver | The locale tag. | object fields | not yet | |
+| BigInteger / BigDecimal labels | Name resolver | The number. | object fields | not yet | |
+| Network labels (InetAddress, Inet6Address, InetSocketAddress, their holders, SocketChannel) | Name resolver | Host, address and port. | object fields | not yet | |
+| External data label | Name resolver | A short description of an externally held buffer object. | object fields | not yet | |
+| Stack frame label | Name resolver | Method and line of a stack frame pseudo-object. | stack frames as objects | not yet | verne shows frames in `threads`, not as objects. |
+| Jetty and WildFly class loader labels | Name resolver | The web application or module a loader belongs to. | object fields, class loader names | not yet | |
+| Jetty request resolver | Request resolver | The HTTP request a thread was serving, in thread details. | object fields | not yet | |
+| Eclipse / Equinox class loader and SWT labels | Name resolver | Bundle name of a loader; RGB, Point, Rectangle values; OSGi version. | object fields | out of scope | Eclipse specific. |
+| JRuby script and stack resolvers (`jruby.resolver` plugin) | Request resolver | The Ruby script and Ruby-level stack of a JRuby thread. | object fields | out of scope | JRuby specific. |
+| DTFJ thread details resolver (`dtfj` plugin) | Thread resolver | Native thread details from IBM system dumps. | DTFJ | out of scope | IBM dumps only. |
+| Collection extractors | Collection extractor provider | How to read size, capacity and entries of JDK collections; used by the collection queries. | object fields, collection layouts | not yet | Prerequisite for the Java Collections section. |
+
+## OQL
+
+MAT's OQL is a SQL-like language over heap objects. All of it needs an `OQL engine`; verne's SQL
+over the index (another branch) would cover part of it with different syntax.
+
+| MAT name | Category | What it answers | Needs | verne today | Notes |
+|---|---|---|---|---|---|
+| SELECT with columns, DISTINCT, AS RETAINED SET, OBJECTS | OQL | Which objects or values to return, optionally their retained set. | OQL engine | not yet | SQL branch. |
+| FROM class name, regex, INSTANCEOF, addresses, object ids, subqueries | OQL | Which objects to start from. | OQL engine | not yet | SQL branch. |
+| WHERE with comparisons, LIKE, IN, logical operators | OQL | Which objects to keep. | OQL engine, object fields | not yet | SQL branch. |
+| UNION | OQL | Concatenates query results. | OQL engine | not yet | |
+| Property accessors (fields, bean properties, `@` attributes such as sizes, ids, class, GC root info) | OQL | Values of objects in expressions. | OQL engine, object fields | not yet | |
+| Array and collection access, subarrays | OQL | Elements of arrays and collections in expressions. | OQL engine, object fields, collection layouts | not yet | |
+| Built-in functions (text of object, dominators, referrers, referees, class of, dominator of, and others) | OQL | Graph navigation and conversions in expressions. | OQL engine, full stage | not yet | |
+| Results as object list, table, or histogram | OQL | How to view the result. | OQL engine | not yet | |
+
+## Retained sizes
+
+| MAT name | Category | What it answers | Needs | verne today | Notes |
+|---|---|---|---|---|---|
+| Retained size per object | Concept, every result | Bytes freed if the object were gone. | full stage | done | Matches MAT 1.17 exactly on a 46M-object dump. |
+| Calculate Precise Retained Size (rows, groups, object sets) | Result context menu | Exact combined retained size of all objects in a row or group. | full stage, retained set of sets | not yet | Needs the retained set of a set of objects (what stays alive only through the set as a whole). |
+| Calculate Minimum Retained Size (quick approx.) | Result context menu | A fast lower bound of a group's retained size. | full stage | partly | Stored per class in the full stage (the sum over instances no other instance of the class dominates) and shown by `histogram`; not for package, loader or arbitrary groups. |
+| Retained object count | Concept | How many objects an object keeps alive. | full stage | done | Stored per object in the full stage. |
+
+## Preferences and parse options that change results
+
+| MAT name | Category | What it answers | Needs | verne today | Notes |
+|---|---|---|---|---|---|
+| Keep unreachable objects (`-keep_unreachable_objects`) | Preferences > Memory Analyzer; batch | Analyses unreachable objects as if they were alive instead of dropping them. | full stage | not yet | The graph-stage histogram counts all objects, but dominators and reports are for reachable objects only. |
+| Bytes display (B, KB, MB, GB, smart) | Preferences > Memory Analyzer | Units of sizes in results. | none | not yet | verne prints one fixed format. |
+| Expanded entries in tables and trees | Preferences > Memory Analyzer | How many rows appear before "more". | none | partly | `--limit` and paging options. |
+| Discard objects (ratio, pattern, offset, seed) | Preferences > Memory Analyzer / HPROF; batch | Drops a sample of objects so a huge dump fits in memory. | none | out of scope | verne has no object-count limit that needs sampling. |
+| HPROF parser strictness (strict, warning, permissive) | Preferences > HPROF Parser | What to do when the file breaks the format. | none | not yet | verne has one fixed behavior. |
+| HPROF additional class references | Preferences > HPROF Parser | Adds extra references from class objects (for example to constant pool objects). | graph stage | not yet | |
+| Stack frames as pseudo-objects, methods as pseudo-classes | Preferences > HPROF Parser | Models frames and methods as heap objects so they appear in paths and dominators. | graph stage | not yet | verne attributes locals to threads and frames without pseudo-objects. |
+| Snapshot identifier (`-snapshot_identifier`) | Batch; open dialog | Which heap dump to use when a file holds several. | graph stage | not yet | |
+| Hide getting started wizard, welcome screen, query help | Preferences > Memory Analyzer | GUI behavior. | none | out of scope | MAT GUI only. |
+| DTFJ parser preferences | Preferences > IBM DTFJ | Options of the IBM dump parser. | DTFJ | out of scope | IBM dumps only. |
+
+## Batch mode (`ParseHeapDump.sh`)
+
+| MAT name | Category | What it answers | Needs | verne today | Notes |
+|---|---|---|---|---|---|
+| Parse a dump and keep the index files | Batch | Builds the index once so later opens are fast. | graph stage, full stage | done | `index` (`--full`), reused by every command; `cache` manages the files. |
+| Run reports while parsing (suspects, overview, top components) | Batch | Writes report archives without a GUI. | full stage | partly | `report` runs the leak report; no overview or top components report. |
+| Report output formats (HTML zip, CSV, text) and options (`-format`, `-limit`, ...) | Batch | Chooses renderer and trimming of report tables. | none | partly | Table or JSON output, limits per command; no HTML or CSV. |
+| Two-dump reports (`-snapshot2`, `-baseline`) | Batch | Comparison reports from the command line. | second dump | not yet | |
+| Single query report (`-command=...`) | Batch | One query's result as a report. | none | partly | See Single Query report. |
+| Export with redaction (`-redact`, `-map`, compress) | Batch | A shareable HPROF copy with sensitive data removed or names obfuscated. | HPROF writer | not yet | |
+
+## Out of scope
+
+| Item | Reason |
+|---|---|
+| IBM system dumps, PHD, javacores through DTFJ (`dtfj`, `ibmdumps` plugins), DTFJ thread resolver and preferences | verne reads HPROF only. |
+| IBM/OpenJ9 dump acquisition providers | They produce IBM formats verne does not read. |
+| Equinox Bundle Explorer, Leaking Bundles, Eclipse/Equinox/SWT name resolvers | Eclipse/OSGi runtime specific; a small audience. |
+| JRuby resolvers | JRuby specific. |
+| Open Source File | Needs an Eclipse IDE workspace. |
+| Discard options | A workaround for MAT's memory and object-count limits, which verne does not share. |
+| Memory Analyzer Diagnostics, sample dumps, Icon Assist, welcome/wizard/help-popup preferences | Features of the MAT application itself, not of dump analysis. |
+
+## Defaults worth matching
+
+- Path To GC Roots and Merge Shortest Paths (`path2gc`, `merge_shortest_paths`), when run
+  without a menu variant, exclude these fields: `java.lang.ref.WeakReference:referent`,
+  `java.lang.ref.SoftReference:referent`, `java.lang.ref.PhantomReference:referent`,
+  `java.lang.ref.Finalizer:unfinalized`, `java.lang.Runtime:<Unfinalized>`. A class name in an
+  exclude is a regular expression and matches subclasses; with no field names all of the class's
+  references are excluded. An edge is skipped only when every reference from the referrer to the
+  next object goes through excluded fields. Class objects are checked too, against their static
+  fields, so `Finalizer.unfinalized` (static) is excluded when the referrer is the `Finalizer`
+  class object. The menu variants use other lists (for example "exclude all phantom/weak/soft etc.
+  references" uses `java.lang.ref.Reference:referent`, which also covers final references).
+- Leak suspects (`leakhunter`, `find_leaks`) exclude `java.lang.ref.Reference:referent`,
+  `java.lang.ref.Finalizer:unfinalized` and `java.lang.Runtime:<Unfinalized>` when finding paths,
+  use a 10% threshold (`find_leaks`: 20%), and skip `java.*`, `javax.*`, `com.sun.*`, `sun.*`,
+  `jdk.*` classes when describing a suspect.

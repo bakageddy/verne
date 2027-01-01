@@ -137,7 +137,7 @@ impl Display for Obj<'_, '_> {
 
 /// `java.lang.Thread.run(Thread.java:1583)`.
 #[derive(Debug, Clone, Copy)]
-struct At<'r, 'a>(&'r Frame<'a>);
+pub struct At<'r, 'a>(pub &'r Frame<'a>);
 
 impl Display for At<'_, '_> {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {

@@ -1,0 +1,222 @@
+//! The objects of a class: one pass over every object's first reference (its class), split
+//! across workers. With the full stage, reachable objects only (as the histogram counts them)
+//! and largest retained size first; with the graph stage, every object in id (file) order.
+//!
+//! Memory: a flag per class and, per worker, the best `offset + limit` objects.
+
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
+
+use serde::Serialize;
+use verne_graph::NONE;
+use verne_index::HeapView as IndexView;
+
+use crate::inspect::{ObjectBrief, brief};
+use crate::objects::{Objects, QueryError};
+
+/// What to list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InstanceOptions {
+    /// Also the instances of subclasses.
+    pub subclasses: bool,
+    pub offset: u64,
+    pub limit: usize,
+    /// Characters of each string shown (0: none read).
+    pub string_chars: usize,
+}
+
+impl Default for InstanceOptions {
+    fn default() -> Self {
+        Self {
+            subclasses: false,
+            offset: 0,
+            limit: 25,
+            string_chars: 0,
+        }
+    }
+}
+
+/// A class whose instances are listed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct ClassCount<'v> {
+    pub class_id: u32,
+    pub class: &'v str,
+    /// Objects counted (reachable ones with the full stage, all otherwise).
+    pub objects: u64,
+    pub shallow_bytes: u64,
+    /// With the full stage: the class's retained size as the index stores it (instances not
+    /// dominated by another instance of the class).
+    pub retained_bytes: Option<u64>,
+}
+
+/// A page of instances.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct InstancePage<'v> {
+    /// `reachable` with the full stage, `all` with the graph stage only.
+    pub objects_counted: &'static str,
+    /// `retained` (largest first) or `id`.
+    pub order: &'static str,
+    /// The classes matched, largest count first.
+    pub classes: Vec<ClassCount<'v>>,
+    /// Objects of those classes.
+    pub total: u64,
+    pub total_shallow_bytes: u64,
+    pub offset: u64,
+    pub instances: Vec<ObjectBrief<'v>>,
+}
+
+/// The classes named `name` (several loaders may define one), with their subclasses if asked.
+pub fn classes_named(view: &IndexView<'_>, name: &str, subclasses: bool) -> Vec<u32> {
+    let named: Vec<u32> = view.classes.by_name(name).collect();
+    if !subclasses || named.is_empty() {
+        return named;
+    }
+    let classes = view.classes;
+    (0..u32::try_from(classes.len()).unwrap_or(u32::MAX))
+        .filter(|&c| {
+            let mut x = Some(c);
+            for _ in 0..=classes.len() {
+                match x {
+                    Some(v) if named.contains(&v) => return true,
+                    Some(v) => {
+                        x = classes
+                            .get(v)
+                            .and_then(|i| i.super_index.filter(|_| i.super_address != 0));
+                    }
+                    None => return false,
+                }
+            }
+            false
+        })
+        .collect()
+}
+
+/// One worker's share of the pass.
+struct Part {
+    count: u64,
+    shallow: u64,
+    /// Full stage: min-heap of the best `(retained, Reverse(id))`. Graph stage: the first ids.
+    best: BinaryHeap<Reverse<(u64, Reverse<u32>)>>,
+    first: Vec<u32>,
+}
+
+/// The instances of the classes named `name`.
+#[allow(clippy::too_many_lines)]
+pub fn instances<'v>(
+    objects: &Objects<'v, '_>,
+    name: &str,
+    opts: &InstanceOptions,
+) -> Result<InstancePage<'v>, QueryError> {
+    let view = objects.view;
+    let matched = classes_named(view, name, opts.subclasses);
+    if matched.is_empty() {
+        return Err(QueryError::NoClass(name.to_owned()));
+    }
+    let mut wanted = vec![false; view.classes.len()];
+    for &c in &matched {
+        if let Some(w) = wanted.get_mut(c as usize) {
+            *w = true;
+        }
+    }
+    let full = view.full.as_ref();
+    let keep = usize::try_from(opts.offset)
+        .unwrap_or(usize::MAX)
+        .saturating_add(opts.limit);
+    let n = view.objects;
+    let tasks = (crate::par::workers() * 4).clamp(1, (n as usize / (1 << 16)).max(1));
+    let chunk = n.div_ceil(u32::try_from(tasks).unwrap_or(1)).max(1);
+    let out = view.outbound;
+    let parts = crate::par::map_tasks(tasks, |t| {
+        let lo = u32::try_from(t)
+            .unwrap_or(u32::MAX)
+            .saturating_mul(chunk)
+            .min(n);
+        let hi = lo.saturating_add(chunk).min(n);
+        let mut p = Part {
+            count: 0,
+            shallow: 0,
+            best: BinaryHeap::new(),
+            first: Vec::new(),
+        };
+        for id in lo..hi {
+            let s = out.offsets.start(id as usize);
+            if s == out.offsets.start(id as usize + 1) {
+                continue;
+            }
+            let class = usize::try_from(s)
+                .ok()
+                .and_then(|s| out.targets.get(s))
+                .copied()
+                .unwrap_or(NONE);
+            if !wanted.get(class as usize).copied().unwrap_or(false) {
+                continue;
+            }
+            if let Some(f) = full {
+                if f.dom_pos.get(id as usize).is_none_or(|&p| p == NONE) {
+                    continue;
+                }
+                let r = f.retained.get(id as usize).copied().unwrap_or(0);
+                p.best.push(Reverse((r, Reverse(id))));
+                if p.best.len() > keep {
+                    p.best.pop();
+                }
+            } else if p.first.len() < keep {
+                p.first.push(id);
+            }
+            p.count += 1;
+            p.shallow += view.shallow_of(id).unwrap_or(0);
+        }
+        p
+    });
+    let total = parts.iter().map(|p| p.count).sum();
+    let total_shallow_bytes = parts.iter().map(|p| p.shallow).sum();
+    let ids: Vec<u32> = if full.is_some() {
+        let mut all: Vec<(u64, u32)> = parts
+            .into_iter()
+            .flat_map(|p| p.best.into_iter().map(|Reverse((r, Reverse(id)))| (r, id)))
+            .collect();
+        all.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        all.into_iter().map(|e| e.1).collect()
+    } else {
+        parts.into_iter().flat_map(|p| p.first).collect()
+    };
+    let mut instances = Vec::with_capacity(opts.limit.min(ids.len()));
+    for &id in ids
+        .iter()
+        .skip(usize::try_from(opts.offset).unwrap_or(usize::MAX))
+        .take(opts.limit)
+    {
+        instances.push(brief(objects, id, opts.string_chars)?);
+    }
+    let mut classes: Vec<ClassCount<'v>> = matched
+        .iter()
+        .map(|&c| {
+            let (objects_n, shallow) = match full {
+                Some(f) => f
+                    .reachable_histogram
+                    .get(c as usize)
+                    .map_or((0, 0), |h| (h[0], h[1])),
+                None => (view.histogram.instances(c), view.histogram.shallow_bytes(c)),
+            };
+            ClassCount {
+                class_id: c,
+                class: objects.class_name(c),
+                objects: objects_n,
+                shallow_bytes: shallow,
+                retained_bytes: full
+                    .map(|f| f.class_retained.get(c as usize).copied().unwrap_or(0)),
+            }
+        })
+        .filter(|c| c.objects > 0 || matched.len() == 1)
+        .collect();
+    classes.sort_by(|a, b| b.objects.cmp(&a.objects).then(a.class_id.cmp(&b.class_id)));
+    Ok(InstancePage {
+        objects_counted: if full.is_some() { "reachable" } else { "all" },
+        order: if full.is_some() { "retained" } else { "id" },
+        classes,
+        total,
+        total_shallow_bytes,
+        offset: opts.offset,
+        instances,
+    })
+}

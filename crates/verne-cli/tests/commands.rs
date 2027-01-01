@@ -2,6 +2,7 @@
 //! no work. Over a small dump made with the testkit builder.
 
 #![allow(
+    clippy::too_many_lines,
     clippy::unwrap_used,
     clippy::indexing_slicing,
     clippy::panic,
@@ -289,4 +290,345 @@ fn table_is_the_default_only_on_a_terminal() {
     let text = String::from_utf8(out.stdout).unwrap();
     assert!(text.contains("index"));
     assert!(serde_json::from_str::<Json>(&text).is_err());
+}
+
+mod cli_schema;
+
+const C_STRING: u64 = 0x1500;
+const C_THREAD: u64 = 0x1600;
+const C_WEAK: u64 = 0x1700;
+const C_HOLDER: u64 = 0x1800;
+const HOLDER: u64 = 0x3_0000;
+const NAME: u64 = 0x3_0100;
+const NAME_BYTES: u64 = 0x3_0200;
+const THREAD: u64 = 0x3_0300;
+const WEAK: u64 = 0x3_0400;
+const WEAK_ONLY: u64 = 0x3_0500;
+const LOCAL: u64 = 0x3_0600;
+
+/// A holder with a string, a thread holding a local in a frame, and a weak reference whose
+/// referent nothing else holds.
+fn query_dump() -> Vec<u8> {
+    let mut b = HprofBuilder::new(IdSize::U8);
+    let names = [
+        (C_OBJECT, "java/lang/Object"),
+        (C_CLASS, "java/lang/Class"),
+        (C_LOADER, "java/lang/ClassLoader"),
+        (C_BYTES, "[B"),
+        (C_STRING, "java/lang/String"),
+        (C_THREAD, "java/lang/Thread"),
+        (C_WEAK, "java/lang/ref/WeakReference"),
+        (C_HOLDER, "com/example/Holder"),
+    ];
+    for (serial, (c, n)) in (1u32..).zip(names) {
+        b.utf8(u64::from(serial), n);
+        b.load_class(&LoadClass {
+            class_serial: serial,
+            class_id: c,
+            stack_trace_serial: 0,
+            name_id: u64::from(serial),
+        });
+    }
+    for (id, s) in [
+        (0x60, "value"),
+        (0x61, "coder"),
+        (0x62, "name"),
+        (0x63, "referent"),
+        (0x64, "label"),
+        (0x65, "weak"),
+        (0x66, "count"),
+        (0x67, "run"),
+        (0x68, "Worker.java"),
+        (0x69, "INSTANCE"),
+    ] {
+        b.utf8(id, s);
+    }
+    b.stack_frame(&verne_hprof::StackFrame {
+        frame_id: 0x70,
+        method_name_id: 0x67,
+        method_signature_id: 0,
+        source_file_id: 0x68,
+        class_serial: 8,
+        line: 42,
+    });
+    b.stack_trace(1, 1, &[0x70]);
+    b.begin_segment();
+    for (c, sup) in [
+        (C_OBJECT, 0),
+        (C_CLASS, C_OBJECT),
+        (C_LOADER, C_OBJECT),
+        (C_BYTES, C_OBJECT),
+    ] {
+        b.class_dump(&ClassDumpSpec {
+            class_id: c,
+            super_class_id: sup,
+            ..ClassDumpSpec::default()
+        });
+    }
+    for (c, fields) in [
+        (
+            C_STRING,
+            &[(0x60, BasicType::Object), (0x61, BasicType::Byte)][..],
+        ),
+        (C_THREAD, &[(0x62, BasicType::Object)][..]),
+        (C_WEAK, &[(0x63, BasicType::Object)][..]),
+        (
+            C_HOLDER,
+            &[
+                (0x64, BasicType::Object),
+                (0x65, BasicType::Object),
+                (0x66, BasicType::Int),
+            ][..],
+        ),
+    ] {
+        b.class_dump(&ClassDumpSpec {
+            class_id: c,
+            super_class_id: C_OBJECT,
+            instance_fields: fields,
+            static_fields: if c == C_HOLDER {
+                &[(0x69, Value::Object(HOLDER))]
+            } else {
+                &[]
+            },
+            ..ClassDumpSpec::default()
+        });
+    }
+    b.instance(
+        HOLDER,
+        0,
+        C_HOLDER,
+        &[Value::Object(NAME), Value::Object(WEAK), Value::Int(7)],
+    );
+    b.instance(
+        NAME,
+        0,
+        C_STRING,
+        &[Value::Object(NAME_BYTES), Value::Byte(0)],
+    );
+    b.primitive_array_raw(NAME_BYTES, 0, BasicType::Byte, 6, b"worker");
+    b.instance(THREAD, 0, C_THREAD, &[Value::Object(NAME)]);
+    b.instance(WEAK, 0, C_WEAK, &[Value::Object(WEAK_ONLY)]);
+    b.instance(WEAK_ONLY, 0, C_OBJECT, &[]);
+    b.instance(LOCAL, 0, C_OBJECT, &[]);
+    b.root(&verne_hprof::GcRoot {
+        kind: GcRootKind::ThreadObject,
+        object_id: THREAD,
+        thread_serial: Some(1),
+        frame: None,
+        jni_global_ref_id: None,
+        stack_trace_serial: Some(1),
+    });
+    b.root(&verne_hprof::GcRoot {
+        kind: GcRootKind::JavaFrame,
+        object_id: LOCAL,
+        thread_serial: Some(1),
+        frame: Some(0),
+        jni_global_ref_id: None,
+        stack_trace_serial: None,
+    });
+    b.simple_root(GcRootKind::StickyClass, C_HOLDER);
+    b.end_segment().heap_dump_end();
+    b.finish()
+}
+
+impl Env {
+    fn with(dump: &[u8]) -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("test.hprof");
+        std::fs::write(&path, dump).unwrap();
+        Self { tmp, dump: path }
+    }
+
+    /// Runs a command with `--format json`, expecting success; checks its output against the
+    /// documents and parses it.
+    fn checked(&self, args: &[&str]) -> Json {
+        let j = self.json(args);
+        cli_schema::validate(&j);
+        j
+    }
+
+    fn code(&self, args: &[&str]) -> Option<i32> {
+        let mut a = args.to_vec();
+        a.extend(["--format", "json"]);
+        self.run(&a).status.code()
+    }
+}
+
+/// The id of the object at `address`, through `inspect`.
+fn id_of(e: &Env, address: u64) -> u64 {
+    let j = e.json(&["inspect", e.dump_arg(), &format!("0x{address:x}")]);
+    j["object"]["id"].as_u64().unwrap()
+}
+
+#[test]
+fn json_matches_cli_json_md() {
+    let e = Env::with(&query_dump());
+    let d = e.dump_arg();
+    let holder = format!("0x{HOLDER:x}");
+    // Graph stage: what works without dominators.
+    let mut formats = std::collections::BTreeSet::new();
+    for args in [
+        &["info", d][..],
+        &["index", d],
+        &["histogram", d],
+        &["inspect", d, &holder],
+        &["refs", d, &holder],
+        &["instances", d, "com.example.Holder"],
+        &["cache", "ls"],
+        &["config", "show"],
+        &["config", "path"],
+    ] {
+        formats.insert(cli_schema::validate(&e.json(args)));
+    }
+    let thread = format!("0x{THREAD:x}");
+    let holder_class = format!("0x{C_HOLDER:x}");
+    let bytes = format!("0x{NAME_BYTES:x}");
+    for args in [
+        &["index", d, "--full"][..],
+        &["info", d],
+        &["histogram", d, "--sort", "retained"],
+        &["inspect", d, &holder],
+        &["inspect", d, &holder_class],
+        &["inspect", d, &thread],
+        &["inspect", d, &bytes],
+        &["refs", d, &holder],
+        &["refs", d, &holder, "--in"],
+        &["path", d, &holder],
+        &["path", d, &format!("0x{LOCAL:x}")],
+        &["path", d, &format!("0x{NAME:x}"), "--all"],
+        &["dominators", d],
+        &["dominators", d, "--group-by", "package", "--depth", "2"],
+        &["dominators", d, "--group-by", "loader"],
+        &["instances", d, "java.lang.Object", "--subclasses"],
+        &["threads", d],
+        &["threads", d, "worker"],
+        &["report", d],
+        &["cache", "gc", "--max-size", "1GiB"],
+    ] {
+        formats.insert(cli_schema::validate(&e.json(args)));
+    }
+    let rm = e.json(&["cache", "rm", "00000000000000000000000000000000"]);
+    formats.insert(cli_schema::validate(&rm));
+    // Every format of docs/cli-json.md and the report.
+    assert_eq!(formats.len(), 17, "{formats:?}");
+}
+
+#[test]
+fn queries_answer_about_objects() {
+    let e = Env::with(&query_dump());
+    let d = e.dump_arg();
+    let holder = format!("0x{HOLDER:x}");
+    let i = e.checked(&["inspect", d, &holder]);
+    assert_eq!(i["stage"], "graph");
+    assert_eq!(i["object"]["class"], "com.example.Holder");
+    assert!(i["object"]["retained_bytes"].is_null());
+    let fields = i["fields"].as_array().unwrap();
+    assert_eq!(fields.len(), 3);
+    assert_eq!(fields[0]["name"], "label");
+    assert_eq!(fields[0]["ref"]["string"]["text"], "worker");
+    assert_eq!(fields[2]["value"], 7);
+    // By id, the same object.
+    let id = id_of(&e, HOLDER);
+    let by_id = e.json(&["inspect", d, &id.to_string()]);
+    assert_eq!(by_id["object"], i["object"]);
+
+    // Outgoing references are named; incoming needs the full stage.
+    let r = e.checked(&["refs", d, &holder]);
+    let vias: Vec<&str> = r["references"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| {
+            x["via"]["name"]
+                .as_str()
+                .unwrap_or(x["via"]["kind"].as_str().unwrap())
+        })
+        .collect();
+    assert_eq!(vias, ["class", "label", "weak"]);
+    for args in [
+        &["refs", d, &holder, "--in"][..],
+        &["path", d, &holder],
+        &["dominators", d],
+        &["threads", d],
+    ] {
+        assert_eq!(e.code(args), Some(5), "{args:?}");
+    }
+    let out = e.run(&["path", d, &holder, "--format", "json"]);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--full"));
+    // --full builds it.
+    let p = e.checked(&["path", d, &holder, "--full"]);
+    assert_eq!(p["status"], "found");
+    assert_eq!(p["root_kinds"][0], "sticky_class");
+    assert_eq!(p["steps"][0]["via"]["name"], "INSTANCE");
+    let inc = e.checked(&["refs", d, &holder, "--in"]);
+    assert_eq!(inc["total"], 1);
+    assert_eq!(inc["references"][0]["via"]["kind"], "static");
+
+    // The weak referent has no path unless weak references are followed.
+    let weak_only = format!("0x{WEAK_ONLY:x}");
+    let p = e.checked(&["path", d, &weak_only]);
+    assert_eq!(p["status"], "not_found");
+    let p = e.checked(&["path", d, &weak_only, "--include-weak"]);
+    assert_eq!(p["status"], "found");
+    assert_eq!(p["excludes_weak_references"], false);
+
+    // A frame's local: the thread, its name and frame.
+    let p = e.checked(&["path", d, &format!("0x{LOCAL:x}")]);
+    let t = &p["thread"];
+    assert_eq!(t["name"], "worker");
+    assert_eq!(t["root_kind"], "java_frame");
+    assert_eq!(t["frame"]["method"], "run");
+    assert_eq!(t["frame"]["line"], 42);
+    let th = e.checked(&["threads", d, "worker"]);
+    assert_eq!(
+        th["thread"]["frames"][0]["objects"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Instances: counts as the histogram.
+    let h = e.json(&["histogram", d]);
+    let ins = e.checked(&["instances", d, "java.lang.Object"]);
+    let objects = class(&h, "java.lang.Object")["objects"].as_u64().unwrap();
+    assert_eq!(ins["total"].as_u64().unwrap(), objects);
+    assert_eq!(ins["order"], "retained");
+    let out = e.run(&["instances", d, "no.such.Class", "--format", "json"]);
+    assert_eq!(out.status.code(), Some(1));
+
+    // Bad objects.
+    assert_eq!(e.code(&["inspect", d, "0x1"]), Some(1));
+    assert_eq!(e.code(&["inspect", d, "12345678"]), Some(1));
+    assert_eq!(e.code(&["inspect", d, "nope"]), Some(1));
+
+    // Tables.
+    for args in [
+        &["inspect", d, &holder][..],
+        &["refs", d, &holder, "--in"],
+        &["path", d, &format!("0x{LOCAL:x}"), "--all"],
+        &["dominators", d, "--group-by", "class"],
+        &["instances", d, "com.example.Holder"],
+        &["threads", d, "worker"],
+        &["report", d],
+    ] {
+        let mut a = args.to_vec();
+        a.extend(["--format", "table"]);
+        let out = e.run(&a);
+        assert!(out.status.success(), "{args:?}");
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(serde_json::from_str::<Json>(&text).is_err(), "{args:?}");
+        assert!(text.lines().count() > 1, "{args:?}");
+    }
+}
+
+#[test]
+fn report_builds_the_full_stage() {
+    let e = Env::with(&query_dump());
+    let d = e.dump_arg();
+    let r = e.checked(&["report", d, "--detailed-threads", "0"]);
+    assert_eq!(r["format"], "verne-report/1");
+    let info = e.json(&["info", d]);
+    assert_eq!(info["index"]["state"], "full");
+    assert_eq!(info["header"]["written"], "1970-01-01T00:00:00.000Z");
 }

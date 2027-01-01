@@ -1,6 +1,6 @@
 # Leak report JSON (`verne-report/1`)
 
-`verne debug report <dump> --format json` prints one JSON object, described here. The structure
+`verne report <dump> --format json` prints one JSON object, described here. The structure
 is stable within a `format` version: fields are only added with a new version. The tables are
 read by a test (`json_matches_the_documented_structure` in `crates/verne-engine`), which fails
 when the output and this file disagree, so they are exact: every field listed is always present

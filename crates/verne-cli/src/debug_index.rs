@@ -1,5 +1,5 @@
 //! `verne debug index`: the whole in-memory pipeline (front end and graph kernels) with
-//! per-stage times, memory and counts. The largest retainers are in `verne debug report`.
+//! per-stage times, memory and counts. The largest retainers are in `verne report`.
 
 use std::path::Path;
 use std::time::Instant;

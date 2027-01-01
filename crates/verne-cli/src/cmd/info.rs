@@ -28,12 +28,14 @@ pub(crate) fn run(ctx: &Context, path: &Path) -> anyhow::Result<()> {
     let index_bytes = idx.as_ref().map(|i| i.files().meta().array_bytes());
     match ctx.format {
         Format::Json => output::json(&json!({
+            "format": "verne-info/1",
             "dump": dump.path.display().to_string(),
             "size_bytes": dump.src.len(),
             "header": {
                 "format": header.version.as_str(),
                 "id_size": header.id_size.bytes(),
                 "timestamp_ms": header.timestamp_ms,
+                "written": super::utc_date(header.timestamp_ms),
             },
             "index": {
                 "state": state,
@@ -62,7 +64,9 @@ pub(crate) fn run(ctx: &Context, path: &Path) -> anyhow::Result<()> {
                 ("id size", header.id_size.bytes().to_string()),
                 (
                     "written",
-                    format!("{} ms after the Unix epoch", header.timestamp_ms),
+                    super::utc_date(header.timestamp_ms)
+                        .replace('T', " ")
+                        .replace('Z', " UTC"),
                 ),
                 ("index", format!("{state} ({})", dump.dir.display())),
             ];

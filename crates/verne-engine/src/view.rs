@@ -9,8 +9,22 @@ use verne_index::{
     ClassTable, GcRootEntry, HeapIndex, SHALLOW_OVERFLOW, Scan, StackTraces, StringTable,
     ThreadLocal,
 };
+use verne_store::Storage;
 
 use crate::EngineError;
+
+/// The dump's `UTF8` records by id: an owned table from a scan or one borrowed from a stored
+/// index.
+pub trait Strings: fmt::Debug + Sync {
+    /// The raw (modified UTF-8) bytes of string `id`.
+    fn get(&self, id: u64) -> Option<&[u8]>;
+}
+
+impl<S: Storage> Strings for StringTable<S> {
+    fn get(&self, id: u64) -> Option<&[u8]> {
+        StringTable::get(self, id)
+    }
+}
 
 /// What the analyses need to know about classes. Class index = id of the class object.
 pub trait ClassLookup: fmt::Debug + Sync {
@@ -293,13 +307,24 @@ impl Iterator for Children<'_> {
 /// The dump's stack metadata, borrowed: what turns a thread's frame numbers into methods.
 #[derive(Debug, Clone, Copy)]
 pub struct Stacks<'a> {
-    pub strings: &'a StringTable,
+    pub strings: &'a dyn Strings,
     pub frames: &'a [StackFrame],
     pub traces: &'a StackTraces,
     pub load_classes: &'a [LoadClass],
 }
 
 impl<'a> Stacks<'a> {
+    /// The metadata of an opened index: its string table and its graph-stage tables.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn from_tables(strings: &'a dyn Strings, tables: &'a verne_index::disk::Tables) -> Self {
+        Self {
+            strings,
+            frames: &tables.frames,
+            traces: &tables.traces,
+            load_classes: &tables.load_classes,
+        }
+    }
+
     pub fn from_scan(scan: &'a Scan) -> Self {
         Self {
             strings: &scan.strings,

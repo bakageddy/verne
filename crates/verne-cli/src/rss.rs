@@ -57,15 +57,3 @@ pub(crate) fn page_faults() -> Option<[u64; 2]> {
 pub(crate) fn page_faults() -> Option<[u64; 2]> {
     None
 }
-
-/// Resets the peak RSS to the current RSS (writes `5` to `/proc/self/clear_refs`), so a later
-/// [`peak_rss_bytes`] measures one phase. Returns whether it worked.
-#[cfg(target_os = "linux")]
-pub(crate) fn reset_peak_rss() -> bool {
-    std::fs::write("/proc/self/clear_refs", "5").is_ok()
-}
-
-#[cfg(not(target_os = "linux"))]
-pub(crate) fn reset_peak_rss() -> bool {
-    false
-}

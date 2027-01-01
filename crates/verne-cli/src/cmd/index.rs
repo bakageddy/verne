@@ -39,6 +39,7 @@ pub(crate) fn report_json(dump: &Dump, r: &BuildReport) -> Json {
         .map(|t| (format!("{}_s", t.stage), json!(t.seconds)))
         .collect();
     json!({
+        "format": "verne-index/1",
         "dump": dump.path.display().to_string(),
         "index_dir": r.dir.display().to_string(),
         "stage": r.stage.name(),
