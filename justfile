@@ -51,9 +51,13 @@ ci: fmt-check clippy test wasm-check
 bench-scan dump=env("VERNE_SAMPLE_DUMP"):
     cargo run --release -p verne-cli -- debug scan "{{ dump }}"
 
+# MALLOC_ARENA_MAX below: glibc otherwise keeps what the parallel queries free in per-thread
+# arenas (588 MB against 191 MB of anonymous memory after every view on a 46-million-object
+# dump; queries are not slower). Ignored off glibc.
+
 # Run the desktop app (optionally on a dump).
 app *args:
-    cargo run --release -p verne-app -- {{ args }}
+    MALLOC_ARENA_MAX="${MALLOC_ARENA_MAX:-2}" cargo run --release -p verne-app -- {{ args }}
 
 # Lints and unit tests of the desktop app (needs the GUI libraries; not part of `ci`).
 app-check:

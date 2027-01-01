@@ -59,9 +59,11 @@ compares the features with Eclipse MAT's.
 
 Known limits:
 
-- The desktop app can keep several hundred megabytes after the collection and string views
-  have run on a large dump (about 700 MB measured on a 46-million-object dump); the cause is
-  not yet found.
+- On Linux the desktop app keeps the memory its parallel queries free, in glibc's per-thread
+  arenas: 588 MB of anonymous memory after every view on a 46-million-object dump, against
+  191 MB with `MALLOC_ARENA_MAX=2` and 83 MB with `MALLOC_ARENA_MAX=1` (queries are not
+  slower with either). `just app` sets `MALLOC_ARENA_MAX=2`; set it yourself when starting
+  `verne-app` directly. The app does not yet do this on its own.
 - `verne path --all` for a set of objects searches the whole heap from the GC roots: seconds
   on a large dump, tens of seconds on a busy machine.
 - Cancelling an index build takes effect at the next stage boundary inside the dominator
