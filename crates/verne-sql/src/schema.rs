@@ -758,7 +758,10 @@ comparisons without SQL.";
 /// tests).
 pub static ATTACH_EXAMPLES: &[Example] = &[
     Example {
-        question: "Which classes grew most since the baseline (Eclipse MAT's delta histogram)?",
+        question: "Which classes grew most since the baseline, counting every object of the \
+                   dumps? (Eclipse MAT's delta histogram and verne diff count reachable objects \
+                   when both dumps have the full stage: use reachable_instances and \
+                   reachable_shallow_bytes for that.)",
         sql: "WITH cur AS (SELECT name, sum(instances) AS n, sum(shallow_bytes) AS bytes \
               FROM classes GROUP BY name), \
               old AS (SELECT name, sum(instances) AS n, sum(shallow_bytes) AS bytes \
