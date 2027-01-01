@@ -82,6 +82,12 @@ pub(crate) trait Visitor {
     /// A sub-record starts at file offset `offset`: called about every
     /// [`Walker::with_splits`] bytes, before the sub-record is visited.
     fn split_point(&mut self, _offset: u64) {}
+    /// The next instance or array visited starts at file offset `offset`: called once per
+    /// instance and array, just before its [`Visitor::instance`], [`Visitor::object_array`]
+    /// or [`Visitor::primitive_array`]. `record` is the whole sub-record when the walk has it
+    /// in hand (always with a slice; with a read window, unless the record is larger than it).
+    #[inline]
+    fn object_at(&mut self, _offset: u64, _record: Option<&[u8]>) {}
 }
 
 /// Reads units through a reusable buffer.
@@ -231,6 +237,7 @@ impl Walker {
                         return Err(e.rebased(rec_pos).into());
                     }
                     let payload_at = rec_pos.saturating_add(h.header_len);
+                    v.object_at(rec_pos, None);
                     self.large_object(src, id_size, &h, payload_at, v)?;
                     pos = rec_end;
                 }
@@ -561,6 +568,7 @@ fn walk_slice<const ID: usize, V: Visitor>(
                 let Some(fields) = rest.get(hdr..end) else {
                     return Ok(Some(p));
                 };
+                v.object_at(splits.base.saturating_add(u64_of(p)), rest.get(..end));
                 v.instance(id, class, fields, n)?;
                 p += end;
             }
@@ -583,6 +591,7 @@ fn walk_slice<const ID: usize, V: Visitor>(
                 let Some(elements) = rest.get(hdr..end) else {
                     return Ok(Some(p));
                 };
+                v.object_at(splits.base.saturating_add(u64_of(p)), rest.get(..end));
                 v.object_array(id, class, n)?;
                 v.object_array_elements(IdSlice::new(elements, id_size))?;
                 p += end;
@@ -615,6 +624,7 @@ fn walk_slice<const ID: usize, V: Visitor>(
                 if rest.len() < end {
                     return Ok(Some(p));
                 }
+                v.object_at(splits.base.saturating_add(u64_of(p)), rest.get(..end));
                 v.primitive_array(id, ty, n)?;
                 p += end;
             }
@@ -623,8 +633,18 @@ fn walk_slice<const ID: usize, V: Visitor>(
                 match subs.next() {
                     None => return Ok(None),
                     Some(Ok((_, rec))) => {
+                        let len = rest.len() - subs.remaining().len();
+                        if matches!(
+                            rec,
+                            SubRecord::Instance(_)
+                                | SubRecord::ObjectArray(_)
+                                | SubRecord::PrimitiveArray(_)
+                                | SubRecord::PrimitiveArrayNoData { .. }
+                        ) {
+                            v.object_at(splits.base.saturating_add(u64_of(p)), rest.get(..len));
+                        }
                         dispatch(rec, v)?;
-                        p += rest.len() - subs.remaining().len();
+                        p += len;
                     }
                     Some(Err(e)) => {
                         if matches!(e.kind, ErrorKind::UnexpectedEof { .. }) {

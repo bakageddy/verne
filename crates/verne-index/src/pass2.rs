@@ -67,6 +67,7 @@ use verne_store::{Backing, Borrowed, Column, DumpSource, HugePageArray, Outputs,
 use crate::address::AddressIndex;
 use crate::classes::ClassTable;
 use crate::error::IndexError;
+use crate::locate::CHECKPOINT;
 use crate::par::run_units_keep;
 use crate::pass1::{HeapLayout, IdMap};
 use crate::roots::Roots;
@@ -150,6 +151,8 @@ pub struct RawGraph<'o> {
     targets: Column<'o, u32>,
     edges: usize,
     shallow: Column<'o, u32>,
+    /// File offset of every [`CHECKPOINT`]th instance or array (see [`RawGraph::checkpoints`]).
+    checkpoints: Column<'o, u64>,
     /// `(raw id, size)` of objects of 4 GiB or more, ascending ids.
     pub shallow_overflow: Vec<(u32, u64)>,
     pub stats: Pass2Stats,
@@ -274,6 +277,12 @@ impl<'o> RawGraph<'o> {
         &self.shallow
     }
 
+    /// File offset of the sub-record of instance or array number `k * CHECKPOINT` (numbered
+    /// from 0 in raw-id order, class objects not counted), for every `k`.
+    pub fn checkpoints(&self) -> &[u64] {
+        &self.checkpoints
+    }
+
     pub fn node_count(&self) -> u64 {
         u64::try_from(self.degree.len()).unwrap_or(u64::MAX)
     }
@@ -315,6 +324,7 @@ impl<'o> RawGraph<'o> {
             mut targets,
             edges,
             shallow,
+            checkpoints,
             shallow_overflow,
             stats,
             unresolved_by_class,
@@ -325,6 +335,7 @@ impl<'o> RawGraph<'o> {
             degree,
             targets,
             shallow,
+            checkpoints,
             shallow_overflow,
             stats,
             unresolved_by_class,
@@ -356,6 +367,8 @@ pub struct RawGraphParts<'o> {
     pub targets: Column<'o, u32>,
     /// Shallow size per raw id ([`SHALLOW_OVERFLOW`] → `shallow_overflow`).
     pub shallow: Column<'o, u32>,
+    /// See [`RawGraph::checkpoints`].
+    pub checkpoints: Column<'o, u64>,
     /// `(raw id, size)` of objects of 4 GiB or more, ascending ids.
     pub shallow_overflow: Vec<(u32, u64)>,
     pub stats: Pass2Stats,
@@ -549,6 +562,11 @@ struct P2<'c, 'w, 'o> {
     hist: &'w mut [[u64; 2]],
     degree: &'w mut [u32],
     shallow: &'w mut [u32],
+    /// The unit's share of the checkpoints: those of objects `ordinal0..` of the unit, the
+    /// first being checkpoint `first_checkpoint`.
+    checkpoints: &'w mut [u64],
+    ordinal0: u64,
+    first_checkpoint: u64,
     overflow: Vec<(u32, u64)>,
     base_raw: u32,
     next: usize,
@@ -768,6 +786,19 @@ impl P2<'_, '_, '_> {
 }
 
 impl Visitor for P2<'_, '_, '_> {
+    #[inline]
+    fn object_at(&mut self, offset: u64, _record: Option<&[u8]>) {
+        // `next` is the unit-local number of the object about to be visited.
+        let ordinal = self.ordinal0 + self.next as u64;
+        if ordinal.is_multiple_of(CHECKPOINT)
+            && let Some(slot) = usize::try_from(ordinal / CHECKPOINT - self.first_checkpoint)
+                .ok()
+                .and_then(|k| self.checkpoints.get_mut(k))
+        {
+            *slot = offset;
+        }
+    }
+
     fn class_dump(&mut self, _cd: &verne_hprof::ClassDump<'_>) -> Result<(), IndexError> {
         Ok(())
     }
@@ -929,6 +960,8 @@ pub struct Pass2Outputs<'a, 'o> {
     pub out: &'a Outputs<'o>,
     pub shallow: &'static str,
     pub targets: &'static str,
+    /// The checkpoints ([`RawGraph::checkpoints`]).
+    pub checkpoints: &'static str,
 }
 
 impl Pass2Outputs<'_, '_> {
@@ -937,6 +970,7 @@ impl Pass2Outputs<'_, '_> {
         out: &Outputs::RAM,
         shallow: "shallow",
         targets: "targets",
+        checkpoints: "checkpoints",
     };
 }
 
@@ -1039,6 +1073,12 @@ pub fn pass2<'o, S: DumpSource + ?Sized>(
     let class_count = classes.len();
     let mut degree = HugePageArray::<u32>::zeroed(n);
     let mut shallow = out.out.array::<u32>(out.shallow, n, Backing::HugePages)?;
+    let non_class: u64 = input.unit_objects.iter().map(|&c| u64::from(c)).sum();
+    let checkpoint_len =
+        usize::try_from(non_class.div_ceil(CHECKPOINT)).map_err(|_| IndexError::TooManyObjects)?;
+    let mut checkpoints = out
+        .out
+        .array::<u64>(out.checkpoints, checkpoint_len, Backing::Heap)?;
     let cap = usize::try_from(input.edge_capacity).map_err(|_| IndexError::TooManyObjects)?;
     let mut targets = out.out.array::<u32>(out.targets, cap, Backing::HugePages)?;
     let mut class_targets = Vec::new();
@@ -1064,7 +1104,9 @@ pub fn pass2<'o, S: DumpSource + ?Sized>(
     let mut slots = Vec::with_capacity(input.units.len());
     let mut d_rest = rest_degree;
     let mut s_rest = rest_shallow;
+    let mut c_rest: &mut [u64] = &mut checkpoints;
     let mut base = u32::try_from(class_count).map_err(|_| IndexError::TooManyObjects)?;
+    let mut ordinal = 0u64;
     for &count in input.unit_objects {
         let k = count as usize;
         if k > d_rest.len() {
@@ -1074,8 +1116,17 @@ pub fn pass2<'o, S: DumpSource + ?Sized>(
         let (s, sr) = s_rest.split_at_mut(k);
         d_rest = dr;
         s_rest = sr;
-        slots.push(Mutex::new(Some((base, d, s))));
+        // Checkpoints of the objects `ordinal..ordinal + count`.
+        let first = ordinal.div_ceil(CHECKPOINT);
+        let end = (ordinal + u64::from(count)).div_ceil(CHECKPOINT);
+        let (c, cr) = usize::try_from(end - first)
+            .ok()
+            .and_then(|n| c_rest.split_at_mut_checked(n))
+            .ok_or(IndexError::Internal("checkpoint slots"))?;
+        c_rest = cr;
+        slots.push(Mutex::new(Some((base, d, s, c, ordinal, first))));
         base += count;
+        ordinal += u64::from(count);
     }
     // The synthetic system class loader is what remains: one entry.
     let (Some(sys_d), Some(sys_s)) = (d_rest.first_mut(), s_rest.first_mut()) else {
@@ -1103,7 +1154,7 @@ pub fn pass2<'o, S: DumpSource + ?Sized>(
     let pass2_unit =
         |walker: &mut Walker, scratch: &mut Scratch, hist: &mut Vec<[u64; 2]>, i: usize| {
             let unit = input.units.get(i).ok_or(IndexError::Internal("unit"))?;
-            let (base_raw, d, s) = slots
+            let (base_raw, d, s, c, ordinal0, first_checkpoint) = slots
                 .get(i)
                 .and_then(|m| m.lock().unwrap_or_else(PoisonError::into_inner).take())
                 .ok_or(IndexError::Internal("unit slot taken"))?;
@@ -1116,6 +1167,9 @@ pub fn pass2<'o, S: DumpSource + ?Sized>(
                 hist,
                 degree: d,
                 shallow: s,
+                checkpoints: c,
+                ordinal0,
+                first_checkpoint,
                 overflow: Vec::new(),
                 base_raw,
                 next: 0,
@@ -1247,6 +1301,7 @@ pub fn pass2<'o, S: DumpSource + ?Sized>(
         targets,
         edges,
         shallow,
+        checkpoints,
         shallow_overflow,
         stats,
         unresolved_by_class,

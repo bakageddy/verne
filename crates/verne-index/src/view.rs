@@ -39,6 +39,9 @@ pub struct HeapView<'a> {
     /// The units of the heap bodies and their object counts (to find an object in the file).
     pub units: &'a [Unit],
     pub unit_objects: &'a [u32],
+    /// File offset of the sub-record of instance or array number `k * CHECKPOINT` (class
+    /// objects not counted), for every `k`: where [`HeapView::locate_object`] starts.
+    pub checkpoints: &'a [u64],
     /// The full stage, if the index has it.
     pub full: Option<FullView<'a>>,
 }
@@ -126,6 +129,7 @@ impl HeapIndex {
             layout: &self.layout,
             units: &self.units,
             unit_objects: &self.unit_objects,
+            checkpoints: &self.checkpoints,
             full: Some(FullView {
                 reachable: self.reachable,
                 idom: &self.idom,
@@ -161,6 +165,7 @@ impl GraphStage<'_> {
             layout: &self.layout,
             units: &self.units,
             unit_objects: &self.unit_objects,
+            checkpoints: &self.checkpoints,
             full: None,
         })
     }

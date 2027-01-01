@@ -619,6 +619,7 @@ fn same_graph(a: &FrontEnd, b: &FrontEnd) {
     assert_eq!(a.graph.targets(), b.graph.targets());
     assert_eq!(a.graph.shallow(), b.graph.shallow());
     assert_eq!(a.graph.shallow_overflow, b.graph.shallow_overflow);
+    assert_eq!(a.graph.checkpoints(), b.graph.checkpoints());
     assert_eq!(a.counts, b.counts);
     assert_eq!(a.layout, b.layout);
     assert_eq!(a.roots.entries, b.roots.entries);
@@ -685,11 +686,31 @@ pub fn index(data: &[u8]) {
     assert_eq!(stages.first(), Some(&"front"));
     assert_eq!(stages.last(), Some(&"done"));
     check_index_basic(&hi);
+    check_locate(&src, &s, &hi);
     if hi.objects <= NAIVE_LIMIT {
         let fe = build_raw_graph(&src, &s, &front).expect("front end ran once already");
         check_index_naive(&fe, &hi);
     }
     report(&src, &s, &hi);
+}
+
+/// Every object is found through its checkpoint where the walk of its unit finds it, from the
+/// slice and through positional reads.
+fn check_locate(src: &MemorySource, s: &Scan, hi: &HeapIndex) {
+    let view = hi.view(&s.strings).expect("view of a built index");
+    let read = PositionalOnly(src);
+    let mut locator = verne_index::ObjectLocator::new();
+    for raw in 0..=hi.objects {
+        let want = view
+            .locate_object_by_unit(src, raw)
+            .expect("walk of the unit of an indexed object");
+        let got = view.locate_object(src, raw).expect("checkpoint of an object");
+        assert_eq!(got, want, "object {raw}");
+        let got = locator
+            .locate(&view, &read, raw)
+            .expect("checkpoint of an object, positional");
+        assert_eq!(got, want, "object {raw}, positional");
+    }
 }
 
 /// The leak report over the index, as `verne report` computes it (thread names read back

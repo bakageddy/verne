@@ -2,7 +2,7 @@
 //!
 //! ```json
 //! {
-//!   "format_version": 1,
+//!   "format_version": 2,
 //!   "stage": "graph",
 //!   "created_unix_ms": 1798761600000,
 //!   "updated_unix_ms": 1798761600000,

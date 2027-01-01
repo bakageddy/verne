@@ -17,7 +17,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::{DumpSource, StoreError};
 
 /// Version of the on-disk index format. Bump on any change to the files or their meaning.
-pub const INDEX_FORMAT_VERSION: u32 = 1;
+///
+/// 2: the graph stage has `obj.checkpoints` (see `docs/index-format.md`). The version is part
+/// of the folder name, so an index of an older version is never opened by this build: the
+/// dump is indexed again into a new folder, and the old one is left to `verne cache gc`.
+pub const INDEX_FORMAT_VERSION: u32 = 2;
 
 /// Bytes hashed at each end of the dump.
 pub const EDGE_BYTES: u64 = 1 << 20;
