@@ -22,7 +22,8 @@
 //! # Pipeline
 //!
 //! [`dfs`] → [`predecessors`] → [`dominators`] → [`retained_sizes`] → [`renumber`] →
-//! [`outbound_final`] and [`inbound_final`]. [`pipeline::run`] chains them with owned memory;
+//! [`outbound_final`] and [`inbound_final`]. [`pipeline::run`] chains them with owned memory
+//! ([`pipeline::columns`] and [`pipeline::Renumbered::finish`] are its two halves);
 //! each kernel can also be called on caller-owned slices.
 
 // Hot-loop helpers are inlined on purpose; each use was measured.

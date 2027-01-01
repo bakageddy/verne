@@ -119,14 +119,126 @@ impl Stage {
     }
 }
 
+/// The kernels' results up to the renumbered columns, with the input graph still alive.
+///
+/// [`columns`] stops here so that the caller can read the input graph in the light of the final
+/// ids (for example the first target of each unreached node) before [`Renumbered::finish`]
+/// builds the final graphs and frees it.
+#[derive(Debug)]
+pub struct Renumbered {
+    /// Input out-edge offsets.
+    pub offsets: OwnedOffsets,
+    /// Input adjacency lists.
+    pub targets: HugePageArray<u32>,
+    /// Input shallow size per node (node order). [`Renumbered::finish`] does not read it, so
+    /// the caller may swap it out and free it early.
+    pub shallow: HugePageArray<u32>,
+    /// DFS counts.
+    pub dfs: DfsStats,
+    /// Per node: final id or [`NONE`](crate::NONE).
+    pub node_to_final: HugePageArray<u32>,
+    /// Per final id: node.
+    pub final_to_node: HugePageArray<u32>,
+    /// Per final id: dominator's final id or [`NONE`](crate::NONE).
+    pub dominator: HugePageArray<u32>,
+    /// Per final id: retained bytes.
+    pub retained: HugePageArray<u64>,
+    /// Per final id: retained node count.
+    pub subtree: HugePageArray<u32>,
+}
+
+impl Renumbered {
+    /// The input graph.
+    pub fn graph(&self) -> Result<Csr<'_>, GraphError> {
+        Csr::new(self.offsets.view(), &self.targets)
+    }
+
+    /// Builds the outbound and inbound graphs in final ids, freeing the input graph as soon as
+    /// the outbound one is written. `observe` is called at the start of each stage and once at
+    /// the end.
+    pub fn finish(self, observe: &mut dyn FnMut(Stage)) -> Result<Output, GraphError> {
+        let arr32 = |len: usize| HugePageArray::<u32>::with_backing(len, Backing::Heap);
+        let Self {
+            offsets,
+            targets,
+            shallow,
+            dfs: stats,
+            node_to_final,
+            final_to_node,
+            dominator,
+            retained,
+            subtree,
+        } = self;
+        drop(shallow);
+        let graph = Csr::new(offsets.view(), &targets)?;
+        let n = graph.num_nodes();
+        let r = stats.reached as usize;
+        let m = to_usize(stats.reached_edges);
+
+        observe(Stage::Outbound);
+        let mut out_low = arr32(r + 1);
+        let mut out_base = vec![0u64; base_len(r)];
+        let mut out_targets = arr32(m);
+        outbound_final(
+            graph,
+            &node_to_final,
+            &final_to_node,
+            &mut out_low,
+            &mut out_base,
+            &mut out_targets,
+        )?;
+        drop(targets);
+        drop(offsets);
+        let out_offsets = Offsets::from_parts(out_low, out_base)?;
+
+        observe(Stage::Inbound);
+        let mut in_low = arr32(r + 1);
+        let mut in_base = vec![0u64; base_len(r)];
+        let mut in_sources = arr32(m);
+        inbound_final(
+            Csr::new(out_offsets.view(), &out_targets)?,
+            &mut in_low,
+            &mut in_base,
+            &mut in_sources,
+        )?;
+        let in_offsets = Offsets::from_parts(in_low, in_base)?;
+        observe(Stage::Done);
+
+        Ok(Output {
+            dfs: stats,
+            unreached: (n - r) as u64,
+            node_to_final,
+            final_to_node,
+            dominator,
+            retained,
+            subtree,
+            out_offsets,
+            out_targets,
+            in_offsets,
+            in_sources,
+        })
+    }
+}
+
 /// Runs every kernel. `observe` is called at the start of each stage and once at the end.
-#[allow(clippy::too_many_lines)] // one straight sequence of stages; splitting it hides the lifetimes
 pub fn run(
     input: Input,
     backing: Backing,
     tuning: Tuning,
     observe: &mut dyn FnMut(Stage),
 ) -> Result<Output, GraphError> {
+    columns(input, backing, tuning, observe)?.finish(observe)
+}
+
+/// Runs the kernels up to the renumbered columns (stages [`Stage::Dfs`] to
+/// [`Stage::RenumberColumns`]); [`Renumbered::finish`] does the rest.
+#[allow(clippy::too_many_lines)] // one straight sequence of stages; splitting it hides the lifetimes
+pub fn columns(
+    input: Input,
+    backing: Backing,
+    tuning: Tuning,
+    observe: &mut dyn FnMut(Stage),
+) -> Result<Renumbered, GraphError> {
     // `backing` applies to the arrays that the sequential kernels access at random (DFS parents
     // and dominators, predecessor lists, Semi-NCA slots, retained sizes, final ids): there the
     // TLB misses of 4 KiB pages are on the critical path. Arrays written by parallel passes
@@ -190,7 +302,6 @@ pub fn run(
     let mut ret = rnd64(r + 1);
     let mut sub = rnd32(r + 1);
     retained_sizes_prepare(&order, &shallow, &mut ret, &mut sub)?;
-    drop(shallow);
     // The sweep is sequential; the dominator tree's children lists (parallel) need only `idom`.
     let mut child_low = arr32(r + 2);
     let mut child_base = vec![0u64; base_len(r + 1)];
@@ -237,46 +348,15 @@ pub fn run(
     drop(sub);
     drop(fin);
 
-    observe(Stage::Outbound);
-    let mut out_low = arr32(r + 1);
-    let mut out_base = vec![0u64; base_len(r)];
-    let mut out_targets = arr32(m);
-    outbound_final(
-        graph,
-        &node_to_final,
-        &final_to_node,
-        &mut out_low,
-        &mut out_base,
-        &mut out_targets,
-    )?;
-    drop(targets);
-    drop(offsets);
-    let out_offsets = Offsets::from_parts(out_low, out_base)?;
-
-    observe(Stage::Inbound);
-    let mut in_low = arr32(r + 1);
-    let mut in_base = vec![0u64; base_len(r)];
-    let mut in_sources = arr32(m);
-    inbound_final(
-        Csr::new(out_offsets.view(), &out_targets)?,
-        &mut in_low,
-        &mut in_base,
-        &mut in_sources,
-    )?;
-    let in_offsets = Offsets::from_parts(in_low, in_base)?;
-    observe(Stage::Done);
-
-    Ok(Output {
+    Ok(Renumbered {
+        offsets,
+        targets,
+        shallow,
         dfs: stats,
-        unreached: (n - r) as u64,
         node_to_final,
         final_to_node,
         dominator,
         retained,
         subtree,
-        out_offsets,
-        out_targets,
-        in_offsets,
-        in_sources,
     })
 }
