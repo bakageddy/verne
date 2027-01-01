@@ -523,6 +523,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "verne-engine"
+version = "0.1.0"
+dependencies = [
+ "thiserror",
+ "verne-graph",
+ "verne-hprof",
+ "verne-index",
+]
+
+[[package]]
 name = "verne-graph"
 version = "0.1.0"
 dependencies = [
