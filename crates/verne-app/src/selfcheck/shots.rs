@@ -37,7 +37,7 @@ pub(super) fn listen() {
 }
 
 /// The fixed stops, in order; the registry's other views follow "leak-report".
-const STOPS: [&str; 19] = [
+const STOPS: [&str; 20] = [
     "start",
     "indexing",
     "graph-stage-histogram",
@@ -56,6 +56,7 @@ const STOPS: [&str; 19] = [
     "leak-report",
     "wide-histogram",
     "wide-dominator-tree",
+    "start-with-recents",
     "error-unreadable",
 ];
 
@@ -339,6 +340,10 @@ impl SelfCheck {
                 window.resize(gpui_kit::size(gpui_kit::px(WIDE.0), gpui_kit::px(WIDE.1)));
                 tab(main, TAB_HISTOGRAM, window, cx);
             }
+            "start-with-recents" => {
+                window.resize(gpui_kit::size(gpui_kit::px(1280.), gpui_kit::px(820.)));
+                shell.go_start(None, cx);
+            }
             "error-unreadable" => {
                 window.resize(gpui_kit::size(gpui_kit::px(1280.), gpui_kit::px(820.)));
                 let copy = super::scratch_dir("shots-copy").map(|d| d.join("header-only.hprof"));
@@ -400,6 +405,9 @@ impl SelfCheck {
         let full = mv.is_some_and(|m| m.heap(cx).has_full() && m.queries_pending(cx) == 0);
         match name {
             "start" => shell.open_button.get().is_some(),
+            "start-with-recents" => {
+                shell.recents.is_some() && !shell.recent_rows.borrow().is_empty()
+            }
             "indexing" => shell.showed_indexing,
             "graph-stage-histogram" | "graph-stage-dominator-tree-waiting" => {
                 mv.is_some_and(|m| m.queries_pending(cx) == 0)

@@ -177,6 +177,8 @@ enum Phase {
     /// Row actions, history, tabs and the go-to box.
     RowActions,
     Leaks,
+    /// The start screen lists the dump among the recent ones (from the run's index root).
+    Recents,
     /// Opens the dump again: its index is there now.
     Reopen,
     ErrLocked,
@@ -565,7 +567,7 @@ impl SelfCheck {
             (Mode::Views, Phase::HistSweep) => Phase::Instances,
             (Mode::Views, Phase::Staged) => Phase::WaitFull,
             (Mode::Tables, Phase::Instances) => Phase::Registry,
-            (Mode::Views, Phase::Reopen) => Phase::Done,
+            (Mode::Views, Phase::Reopen | Phase::Recents) => Phase::Done,
             (Mode::Errors, Phase::Indexing) => Phase::ErrLocked,
             _ => p,
         };
@@ -623,6 +625,7 @@ impl SelfCheck {
         match (self.phase, main) {
             (Phase::Open, _) => self.open(shell, window, cx),
             (Phase::Indexing, main) => self.indexing(shell, main.as_ref(), window, cx),
+            (Phase::Recents, _) => self.recents(shell, n, window, cx),
             (Phase::Reopen, main) => self.reopen(shell, main.as_ref(), n, window, cx),
             (Phase::ErrLocked, _) => self.err_locked(shell, window, cx),
             (Phase::ErrTruncated, _) => self.err_truncated(shell, window, cx),
@@ -948,6 +951,52 @@ impl SelfCheck {
             json!(shell.full_ready.map(|d| round3(d.as_secs_f64() * 1e3))),
         );
         self.next(Phase::Settle);
+    }
+
+    /// Back to the start screen: the dump is listed among the recent ones with its full
+    /// stage and every listed dump exists; a click on its row opens it (the reopen check
+    /// times that).
+    fn recents(&mut self, shell: &mut Shell, n: u64, window: &mut Window, cx: &mut Context<Shell>) {
+        let Some(path) = cx
+            .try_global::<Scripted>()
+            .and_then(|s| s.dialog_answer.clone())
+        else {
+            self.next(Phase::Reopen);
+            return;
+        };
+        if n == 0 {
+            shell.go_start(None, cx);
+            return;
+        }
+        let same = |a: &std::path::Path| {
+            a == path || std::fs::canonicalize(a).ok() == std::fs::canonicalize(&path).ok()
+        };
+        let row = shell
+            .recent_rows
+            .borrow()
+            .iter()
+            .find(|(p, _)| same(p))
+            .map(|(_, b)| *b);
+        let (Some(list), Some(row)) = (shell.recents.clone(), row) else {
+            if self.timed_out("start_screen_lists_the_dump") {
+                self.next(Phase::Reopen);
+            }
+            return;
+        };
+        let listed = list.iter().find(|r| same(&r.path));
+        self.check(
+            "start_screen_lists_the_dump",
+            listed.is_some_and(|r| r.stage == "full")
+                && list.iter().all(|r| r.path.is_file())
+                && list.len() <= crate::ui::start::RECENTS,
+            format!("{} recent dumps", list.len()),
+        );
+        // After this frame: the row's handler updates the shell, which is being drawn now.
+        self.reopen_asked = Some(Instant::now());
+        window.defer(cx, move |window, cx| views::click(window, cx, row));
+        self.next(Phase::Reopen);
+        // The click opens it: the reopen check starts at its second step.
+        self.n = 1;
     }
 
     /// Opens the dump again (its index complete now): no indexing screen, the histogram at
@@ -1678,7 +1727,7 @@ impl SelfCheck {
             first.is_some(),
             format!("first row drawn {first:?}"),
         );
-        self.next(Phase::Reopen);
+        self.next(Phase::Recents);
     }
 
     /// Prints the result and quits.

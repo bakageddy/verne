@@ -15,22 +15,23 @@ use std::time::{Duration, Instant};
 use gpui_kit::component::{
     ActiveTheme as _, ElementExt as _,
     button::{Button, ButtonVariants as _},
-    h_flex, v_flex,
+    v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Bounds, Context, Entity, InteractiveElement as _,
-    IntoElement, KeyBinding, ParentElement as _, Pixels, Render, SharedString, Styled as _, Window,
-    actions, canvas, div, px,
+    AnyElement, App, AppContext as _, Bounds, Context, Entity, ExternalPaths,
+    InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _, Pixels, Render,
+    SharedString, Styled as _, Window, actions, canvas, div, px,
 };
 
 use crate::adapter::Heap;
-use crate::format::{bytes, seconds};
+
 use crate::metrics::FrameClock;
 use crate::open::{self, Failure, Progress, Request, SharedProgress};
 use crate::platform;
 use crate::selfcheck::SelfCheck;
 use crate::ui::main_view::MainView;
+use crate::ui::start::{Recent, RecentRows, recents, recents_root, render_indexing, render_start};
 
 actions!(shell, [OpenDump]);
 
@@ -88,6 +89,11 @@ pub(crate) struct Shell {
     pub failure_button: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// Bumped per dump opened: results for an older one are dropped.
     generation: u64,
+    /// The start screen's recent dumps: `None` until read (after the start screen shows).
+    pub recents: Option<Vec<Recent>>,
+    recents_loading: bool,
+    /// Where the recent rows were painted.
+    pub recent_rows: RecentRows,
 }
 
 impl Shell {
@@ -103,6 +109,9 @@ impl Shell {
             open_button: Rc::default(),
             failure_button: Rc::default(),
             generation: 0,
+            recents: None,
+            recents_loading: false,
+            recent_rows: Rc::default(),
         }
     }
 
@@ -299,6 +308,44 @@ impl Shell {
         .detach();
     }
 
+    /// Reads the recent dumps in the background, once per visit of the start screen.
+    fn load_recents(&mut self, cx: &mut Context<Self>) {
+        if self.recents_loading || self.recents.is_some() {
+            return;
+        }
+        let Some(root) = recents_root(cx) else {
+            self.recents = Some(Vec::new());
+            return;
+        };
+        self.recents_loading = true;
+        let work = platform::background(cx, move || recents(&root));
+        cx.spawn(async move |this, cx| {
+            let list = work.await;
+            let _ = this.update(cx, |this, cx| {
+                this.recents_loading = false;
+                this.recents = Some(list);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Back to the start screen from the indexing screen: the build goes on in the background
+    /// (the index writer cannot be stopped midway) and its result is dropped.
+    pub(crate) fn cancel_indexing(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.screen, Screen::Indexing(_)) {
+            self.generation += 1;
+            self.go_start(None, cx);
+        }
+    }
+
+    /// Shows the start screen, with its recent list read again.
+    pub(crate) fn go_start(&mut self, error: Option<SharedString>, cx: &mut Context<Self>) {
+        self.screen = Screen::Start { error };
+        self.recents = None;
+        cx.notify();
+    }
+
     /// The failure screen's button.
     pub(crate) fn dismiss_failure(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Screen::Failed { failure, .. } = &self.screen else {
@@ -307,10 +354,7 @@ impl Shell {
         match failure {
             Failure::Changed(_) => platform::quit_with(cx, EXIT_DUMP_CHANGED),
             Failure::Locked { .. } => self.wait_for_lock(window, cx),
-            Failure::Unreadable(_) => {
-                self.screen = Screen::Start { error: None };
-                cx.notify();
-            }
+            Failure::Unreadable(_) => self.go_start(None, cx),
         }
     }
 
@@ -323,49 +367,14 @@ impl Shell {
                 Ok(Some(path)) => this.open(path, window, cx),
                 Ok(None) => {}
                 Err(e) => {
-                    this.screen = Screen::Start {
-                        error: Some(format!("Cannot open the file dialog: {e:#}").into()),
-                    };
-                    cx.notify();
+                    this.go_start(
+                        Some(format!("Cannot open the file dialog: {e:#}").into()),
+                        cx,
+                    );
                 }
             });
         })
         .detach();
-    }
-
-    fn render_start(
-        error: Option<&SharedString>,
-        button: Rc<Cell<Option<Bounds<Pixels>>>>,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let theme = cx.theme();
-        v_flex()
-            .size_full()
-            .items_center()
-            .justify_center()
-            .gap_4()
-            .child(div().text_2xl().child("verne"))
-            .child(
-                div().text_color(theme.muted_foreground).child(
-                    "Open a JVM heap dump (.hprof) to see its histogram and dominator tree.",
-                ),
-            )
-            .child(
-                div().on_prepaint(move |b, _, _| button.set(Some(b))).child(
-                    Button::new("open")
-                        .primary()
-                        .label("Open heap dump\u{2026}")
-                        .on_click(cx.listener(|_, _, window, cx| Self::pick(window, cx))),
-                ),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child("Ctrl+O, or run: verne-app <dump.hprof>"),
-            )
-            .children(error.map(|e| div().text_color(theme.danger).child(e.clone())))
-            .into_any_element()
     }
 
     fn render_failed(
@@ -431,60 +440,6 @@ impl Shell {
             )
             .into_any_element()
     }
-
-    fn render_indexing(ix: &Indexing, cx: &mut Context<Self>) -> AnyElement {
-        let theme = cx.theme();
-        let now = Instant::now();
-        let stages: Vec<(&'static str, Instant)> = ix
-            .progress
-            .lock()
-            .map_or_else(|_| Vec::new(), |g| g.stages.clone());
-        let mono = theme.mono_font_family.clone();
-        let rows = stages.iter().enumerate().map(|(i, &(name, start))| {
-            let (end, running) = match stages.get(i + 1) {
-                Some(&(_, next)) => (next, false),
-                None => (now, true),
-            };
-            let label = if name == "done" {
-                "done".to_owned()
-            } else {
-                name.replace('_', " ")
-            };
-            h_flex()
-                .gap_4()
-                .when(running, |d| d.text_color(theme.primary))
-                .child(div().w(px(220.)).child(label))
-                .child(
-                    div()
-                        .w(px(100.))
-                        .flex()
-                        .justify_end()
-                        .font_family(mono.clone())
-                        .child(if name == "done" {
-                            String::new()
-                        } else {
-                            seconds((end - start).as_secs_f64())
-                        }),
-                )
-        });
-        v_flex()
-            .size_full()
-            .p_8()
-            .gap_2()
-            .child(div().text_xl().child("Indexing"))
-            .child(
-                div()
-                    .text_color(theme.muted_foreground)
-                    .child(ix.path.display().to_string()),
-            )
-            .child(div().text_sm().child(format!(
-                "elapsed {}   memory {}",
-                seconds(ix.started.elapsed().as_secs_f64()),
-                crate::metrics::rss_bytes().map_or_else(|| "n/a".into(), bytes)
-            )))
-            .child(v_flex().mt_4().gap_1().text_sm().children(rows))
-            .into_any_element()
-    }
 }
 
 impl Render for Shell {
@@ -504,7 +459,15 @@ impl Render for Shell {
         let content = match &self.screen {
             Screen::Start { error } => {
                 let error = error.clone();
-                Self::render_start(error.as_ref(), self.open_button.clone(), cx)
+                self.load_recents(cx);
+                let recents = self.recents.clone();
+                render_start(
+                    error.as_ref(),
+                    self.open_button.clone(),
+                    recents.as_deref(),
+                    &self.recent_rows,
+                    cx,
+                )
             }
             Screen::Indexing(ix) => {
                 // Keep the clock and the stage list moving.
@@ -512,7 +475,7 @@ impl Render for Shell {
                 let building = ix.progress.lock().is_ok_and(|g| !g.stages.is_empty());
                 if building {
                     self.showed_indexing = true;
-                    Self::render_indexing(ix, cx)
+                    render_indexing(ix, cx)
                 } else {
                     // Opening an index that is there takes milliseconds: draw nothing rather
                     // than flash a screen.
@@ -536,6 +499,14 @@ impl Render for Shell {
             .on_action(cx.listener(|this, _: &OpenDump, window, cx| {
                 if !matches!(this.screen, Screen::Indexing(_)) {
                     Self::pick(window, cx);
+                }
+            }))
+            // A dump dropped on the window opens (the first one, when several are).
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                if let Some(path) = paths.paths().first()
+                    && !matches!(this.screen, Screen::Indexing(_))
+                {
+                    this.open(path.clone(), window, cx);
                 }
             }))
             .bg(theme.background)

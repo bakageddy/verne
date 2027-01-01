@@ -172,6 +172,33 @@ The desktop app is `verne-app`: `just app` opens the start screen (with a file d
 platform and a GPU that GPUI can use (Vulkan on Linux). If no frame appears within 8 seconds it
 says why and, when `VK_ICD_FILENAMES` is set, restarts once without it.
 
+The app's views are listed in a sidebar (overview, leak report, histogram, dominator tree, top
+consumers, big drops, unreachable objects, threads, GC roots, class loaders, duplicate classes)
+and open as tabs; a row's menu (right click, the Menu key or Shift+F10) opens more for its class
+or object: its instances, retained set, immediate dominators, its place in the dominator tree,
+its paths from the GC roots. The start screen lists the dumps opened before (from the index
+folder) and takes a dropped `.hprof` file. Keys:
+
+| Keys | Where | What |
+|---|---|---|
+| Ctrl+O | anywhere | Open a heap dump |
+| Ctrl+K | main window | Go to an object id, a `0x` address or a class (part of its name) |
+| Alt+Left, Alt+Right | main window | Back and forward, across tabs and the objects shown |
+| Ctrl+W, middle click | main window | Close the tab |
+| Ctrl+Tab, Ctrl+Shift+Tab | main window | Next and previous tab |
+| Ctrl+1 to Ctrl+9 | main window | Open the sidebar's views, in order |
+| Ctrl+B, Ctrl+0 | main window | Fold the sidebar; move the focus to it (then Up, Down, Enter) |
+| Ctrl+F | main window | Focus the view's filter |
+| F6 | main window | Move the focus between the view and the object panel |
+| Alt+O, Alt+I, Alt+P, Alt+F | main window | The object panel's outgoing and incoming references, paths from GC roots, fields |
+| Up, Down, Page Up, Page Down, Home, End | tables | Move the selection |
+| Left, Right | trees | Collapse (or go to the parent row), expand |
+| Enter, double click | tables | The row's default action (list instances for a class, open the object otherwise); Space toggles a tree row |
+| Ctrl+Enter | tables | Open the row's object in the object panel |
+| Ctrl+I, Ctrl+D | tables | List the instances of the row's class; show the row's object in the dominator tree |
+| Ctrl+C, Ctrl+Shift+C | tables | Copy the cell; copy the row as text |
+| Menu, Shift+F10, right click | tables | The row's actions |
+
 Heap dumps contain whatever was in the process's memory, including secrets. verne only reads
 them, and `.gitignore` excludes dump and index files.
 
@@ -186,7 +213,7 @@ them, and `.gitignore` excludes dump and index files.
 | `crates/verne-engine` | Analyses over borrowed views of an index: the leak report, and per-object queries (decoding objects from the dump, references, paths, dominators, instances). |
 | `crates/verne-sql` | SQL over an index (Apache DataFusion): tables whose columns point into the index's mappings, table and scalar functions, the schema document. |
 | `crates/verne-cli` | The `verne` binary (`verne sql` and `verne schema` behind the default `sql` feature). |
-| `crates/verne-app` | The `verne-app` desktop app (GPUI): row-index table and lazy tree-table widgets, histogram, dominator tree, leak report. Not built by `just ci`. |
+| `crates/verne-app` | The `verne-app` desktop app (GPUI): a registry of views shown as tabs (histogram, dominator tree, leak report, top consumers, GC roots and more) over row-index table and lazy tree-table widgets. Not built by `just ci`. |
 | `fixtures/` | Java programs that produce small heap dumps with known contents, under nine JVM configurations. |
 | `tools/mat-check` | Compares verne's results with Eclipse MAT's own index files for the same dump. |
 | `spikes/` | Throwaway experiments behind design decisions (GPUI table, DataFusion). Results are in `docs/spikes.md`. |
