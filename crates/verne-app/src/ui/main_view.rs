@@ -14,8 +14,9 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{
-    AnyElement, AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render,
-    SharedString, Styled as _, Subscription, Window, div, px,
+    AnyElement, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Window, div, px,
 };
 
 use crate::adapter::Heap;
@@ -33,6 +34,7 @@ pub(crate) type DomTable = VTable<TreeModel<Dominators>>;
 pub(crate) const TAB_OVERVIEW: usize = 0;
 pub(crate) const TAB_HISTOGRAM: usize = 1;
 pub(crate) const TAB_DOMINATORS: usize = 2;
+pub(crate) const TAB_LEAKS: usize = 3;
 
 pub(crate) struct MainView {
     pub heap: Arc<Heap>,
@@ -47,6 +49,9 @@ pub(crate) struct MainView {
     pub queries_pending: usize,
     retained: Option<Arc<[u64]>>,
     pub retained_seconds: Option<f64>,
+    /// The leak report's lines once built, or why it failed.
+    pub leak: Option<Result<Vec<SharedString>, SharedString>>,
+    pub leak_seconds: Option<f64>,
     _subs: Vec<Subscription>,
 }
 
@@ -99,9 +104,12 @@ impl MainView {
             queries_pending: 0,
             retained: None,
             retained_seconds: None,
+            leak: None,
+            leak_seconds: None,
             _subs: subs,
         };
         this.compute_retained(cx);
+        this.compute_leak_report(cx);
         this
     }
 
@@ -122,6 +130,68 @@ impl MainView {
             });
         })
         .detach();
+    }
+
+    /// Builds the leak report in the background.
+    fn compute_leak_report(&mut self, cx: &mut Context<Self>) {
+        let heap = self.heap.clone();
+        let work = platform::background(cx, move || {
+            let t = Instant::now();
+            let lines = heap
+                .leak_report()
+                .map(|text| {
+                    text.lines()
+                        .map(|l| SharedString::from(l.to_owned()))
+                        .collect()
+                })
+                .map_err(|e| SharedString::from(format!("The leak report failed: {e:#}")));
+            (lines, t.elapsed().as_secs_f64())
+        });
+        cx.spawn(async move |this, cx| {
+            let (lines, s) = work.await;
+            let _ = this.update(cx, |this, cx| {
+                this.leak = Some(lines);
+                this.leak_seconds = Some(s);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn render_leaks(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let body: Vec<AnyElement> = match &self.leak {
+            None => vec![
+                div()
+                    .child("Building the leak report...")
+                    .into_any_element(),
+            ],
+            Some(Err(e)) => vec![
+                div()
+                    .text_color(theme.danger)
+                    .child(e.clone())
+                    .into_any_element(),
+            ],
+            Some(Ok(lines)) => lines
+                .iter()
+                .map(|l| {
+                    div()
+                        .whitespace_nowrap()
+                        .min_h(px(16.))
+                        .child(l.clone())
+                        .into_any_element()
+                })
+                .collect(),
+        };
+        div()
+            .id("leak-report")
+            .size_full()
+            .overflow_scroll()
+            .p_4()
+            .text_sm()
+            .font_family(theme.mono_font_family.clone())
+            .children(body)
+            .into_any_element()
     }
 
     /// Rebuilds the histogram's rows for the current query in the background.
@@ -251,6 +321,11 @@ impl MainView {
             .child(line("total", seconds(total)))
             .child(line("threads", c.threads.to_string()))
             .child(line(
+                "leak report",
+                self.leak_seconds
+                    .map_or_else(|| "computing".into(), seconds),
+            ))
+            .child(line(
                 "histogram retained column",
                 self.retained_seconds
                     .map_or_else(|| "computing".into(), seconds),
@@ -300,6 +375,7 @@ impl Render for MainView {
                 .child(div().flex_1().min_h_0().child(self.hist.clone()))
                 .into_any_element(),
             TAB_DOMINATORS => self.dom.clone().into_any_element(),
+            TAB_LEAKS => self.render_leaks(cx),
             _ => self.render_overview(cx),
         };
         let _ = window;
@@ -315,6 +391,7 @@ impl Render for MainView {
                             .child(Tab::new().label("Overview"))
                             .child(Tab::new().label("Histogram"))
                             .child(Tab::new().label("Dominator tree"))
+                            .child(Tab::new().label("Leak report"))
                             .on_click(cx.listener(|this, ix: &usize, window, cx| {
                                 this.set_tab(*ix, window, cx);
                             })),

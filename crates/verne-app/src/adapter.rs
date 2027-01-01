@@ -10,9 +10,9 @@
 use std::path::PathBuf;
 
 use rayon::prelude::*;
-use verne_engine::HeapView;
+use verne_engine::{HeapView, Options, Stacks, TextReport, ThreadNames, analyze, thread_objects};
 use verne_index::verne_graph::VIRTUAL_ROOT;
-use verne_index::{FrontOptions, HeapIndex, IndexOptions, build_index, scan};
+use verne_index::{FrontOptions, HeapIndex, IndexOptions, Scan, build_index, scan};
 use verne_store::DumpSource;
 
 /// A node of the dominator tree: an object id, or [`DOM_ROOT`].
@@ -30,9 +30,12 @@ pub(crate) struct RunInfo {
     pub rss_before: Option<u64>,
 }
 
-/// An indexed dump.
+/// An indexed dump. The source and the scan stay open for what reads the dump again (thread
+/// names for the leak report).
 pub(crate) struct Heap {
     index: HeapIndex,
+    scan: Scan,
+    src: Box<dyn DumpSource>,
     pub run: RunInfo,
 }
 
@@ -68,7 +71,12 @@ pub(crate) fn index_dump(
     run.peak_rss = crate::metrics::peak_rss_bytes();
     // Fails only when the index's arrays disagree in length; better now than in a view.
     HeapView::from_index(&index)?;
-    Ok(Heap { index, run })
+    Ok(Heap {
+        index,
+        scan: s,
+        src,
+        run,
+    })
 }
 
 /// Counts for the overview.
@@ -131,6 +139,24 @@ impl Heap {
     /// The engine's view of the index (checked when the heap was built).
     fn view(&self) -> Option<HeapView<'_>> {
         HeapView::from_index(&self.index).ok()
+    }
+
+    /// The leak report as text (seconds of work on a large dump: run it in the background).
+    pub(crate) fn leak_report(&self) -> anyhow::Result<String> {
+        let view = HeapView::from_index(&self.index)?;
+        let threads = thread_objects(&view);
+        let mut buf = Vec::new();
+        let names = ThreadNames::resolve(&threads, |id| match self.index.address_of(id) {
+            Some(a) => self.index.thread_name(&*self.src, &self.scan, a, &mut buf),
+            None => Ok(None),
+        })?;
+        let report = analyze(
+            &view,
+            Some(Stacks::from_scan(&self.scan)),
+            &names,
+            &Options::default(),
+        );
+        Ok(TextReport::new(&report).to_string())
     }
 
     // ---- classes ----

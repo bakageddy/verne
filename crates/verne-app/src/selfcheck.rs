@@ -20,7 +20,9 @@ use crate::adapter::{DOM_ROOT, DomNode};
 use crate::metrics::{self, quantile};
 use crate::out;
 use crate::scroll::{Scroll, f64_of};
-use crate::ui::main_view::{DomTable, HistTable, MainView, TAB_DOMINATORS, TAB_HISTOGRAM};
+use crate::ui::main_view::{
+    DomTable, HistTable, MainView, TAB_DOMINATORS, TAB_HISTOGRAM, TAB_LEAKS,
+};
 use crate::ui::paged::RowSource as _;
 use crate::ui::shell::{Screen, Shell};
 use crate::ui::vtable::{Anchor, LayoutProbe, ROW_H, TableModel as _};
@@ -49,6 +51,7 @@ enum Phase {
     DomExpand,
     DomSweep,
     DomAnchor,
+    Leaks,
     Done,
 }
 
@@ -340,6 +343,7 @@ impl SelfCheck {
             (Phase::DomExpand, Some(m)) => self.dom_expand(&m, cx),
             (Phase::DomSweep, Some(m)) => self.dom_sweep(&m, t, vis, cx),
             (Phase::DomAnchor, Some(m)) => self.dom_anchor(&m, n, cx),
+            (Phase::Leaks, Some(m)) => self.leaks(&m, n, window, cx),
             (Phase::Done, _) => {}
         }
         if self.phase == Phase::Done {
@@ -927,13 +931,13 @@ impl SelfCheck {
                     }
                     _ => {
                         self.check("dominator_anchor_kept", true, "too few rows to test".into());
-                        self.next(Phase::Done);
+                        self.next(Phase::Leaks);
                     }
                 }
             }
             _ => {
                 let Some((node, target, sel)) = self.anchor_node else {
-                    self.next(Phase::Done);
+                    self.next(Phase::Leaks);
                     return;
                 };
                 let t = d.read(cx);
@@ -941,7 +945,7 @@ impl SelfCheck {
                     t.model.pending == 0 && t.model.row(target).is_some_and(|r| !r.loading);
                 if !loaded {
                     if self.timed_out("dominator_anchor_kept") {
-                        self.next(Phase::Done);
+                        self.next(Phase::Leaks);
                     }
                     return;
                 }
@@ -952,7 +956,7 @@ impl SelfCheck {
                     now == Some(node) && now_sel == Some(sel) && t.scroll.first > 20,
                     format!("first row now {}", t.scroll.first),
                 );
-                self.next(Phase::Done);
+                self.next(Phase::Leaks);
             }
         }
     }
@@ -973,6 +977,36 @@ impl SelfCheck {
             *v = json!({"frames": xs.len(), "p50": quantile(&xs, 0.5).map(round3), "p99": quantile(&xs, 0.99).map(round3)});
         }
         m
+    }
+
+    /// Shows the leak report tab once the report is built.
+    fn leaks(
+        &mut self,
+        m: &Entity<MainView>,
+        n: u64,
+        window: &mut Window,
+        cx: &mut Context<Shell>,
+    ) {
+        let mv = m.read(cx);
+        let Some(leak) = &mv.leak else {
+            if self.timed_out("leak_report_built") {
+                self.next(Phase::Done);
+            }
+            return;
+        };
+        let lines = leak.as_ref().map_or(0, Vec::len);
+        let secs = mv.leak_seconds;
+        if n == 0 || mv.tab != TAB_LEAKS {
+            m.update(cx, |v, cx| v.set_tab(TAB_LEAKS, window, cx));
+            return;
+        }
+        if n < 5 {
+            return; // a few frames of the report on screen, for the timings
+        }
+        self.field("leak_report_s", json!(secs.map(round3)));
+        self.field("leak_report_lines", json!(lines));
+        self.check("leak_report_built", lines > 0, format!("{lines} lines"));
+        self.next(Phase::Done);
     }
 
     /// Prints the result and quits.
