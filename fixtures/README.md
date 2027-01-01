@@ -8,6 +8,7 @@ dominator tree and retained-set results against these files.
 just fixtures                      # all variants, then check every dump
 just fixtures --variants=g1,zgc    # a subset
 just fixtures --no-check           # skip the Java-side check
+just fixtures --scenarios=collections  # only the collections scenario
 ```
 
 The recipe runs `java fixtures/Generate.java` from the repo root (single-file launcher, no
@@ -66,6 +67,31 @@ Every structure hangs off its own static field of `fixture.Roots`.
 | 9 | `BASE`, `MIDDLE`, `LEAF` | `Base` <- `Middle` <- `Leaf`: each level declares all eight primitive types, an Object field and `int shadow` (shadowed at every level). `Leaf` has static fields of every type; interface `fixture.Constants` has `ANSWER`, `BIG`, `NAME` and a non-constant `MARKER` |
 | 10 | `DUP_APP`, `PLUGIN` | `fixture.plugin.PluginObject` id 1 from URLClassLoader `"fixture-plugin"` (parent: platform loader). **Two classes named `fixture.DupName`**: app loader (id 1, fields `id`) and plugin loader (id 2, fields `id`, `pluginOnly`) |
 | 11 | (none) | 1,000 `fixture.Garbage` in an unreachable ring (ids 0..999) and 1,000 single ones (ids 1000..1999) |
+
+## Scenario `collections`
+
+`collfixture.Main` builds 106 structures, each in one slot of the static `Object[]
+collfixture.Roots.ALL`, dumps its heap (live), then writes
+`collections-<variant>.expected.json` (format `verne-fixture-collections/1`), reading every
+structure back by reflection (so sizes, capacities and table slots are the JVM's, not
+assumed). It runs on `g1` and `nocoops` only: nothing in it depends on the collector. It has
+no separate checker.
+
+| Slots | Content |
+|---|---|
+| 0-19 | lists and queues: `ArrayList` (empty with default and zero capacity, 1, 10, 11, 100, 100 trimmed, with nulls), `Vector`, `Stack`, `LinkedList` (empty, 3, 50), `ArrayDeque` (empty, 5, wrapped), `PriorityQueue`, `CopyOnWriteArrayList` (empty, 4), `Arrays.asList` |
+| 20-39 | maps: `HashMap` (empty with no table yet, capacity 64, cleared, 1, 12 and 13 around the resize, a null key, 20 keys in 4 buckets, 100 in 10 tree bins), `LinkedHashMap` (insertion and access order), `Hashtable`, `Properties` (over a `ConcurrentHashMap`), `ConcurrentHashMap` (empty, 20, 100 in 10 tree bins), `TreeMap` (empty, 25), `IdentityHashMap`, `WeakHashMap` |
+| 40-45 | sets: `HashSet`, `LinkedHashSet`, `TreeSet`, `CopyOnWriteArraySet`, `ConcurrentHashMap.newKeySet()` |
+| 46-56 | immutables: `List.of` and `Set.of` of 0, 1, 2 and 5 elements, `Map.of` of 0, 1 and 3 entries |
+| 57-61 | `Collections.unmodifiable*`, `synchronized*` and `checked*` wrappers |
+| 62-67 | object arrays of known length and non-null slots |
+| 68-77 | primitive arrays, some with one value throughout |
+| 78-82 | strings: 20 sharing one value array, 30 equal texts with their own arrays, UTF-16 ones, 3 of 300 characters, 12 for a regular expression search |
+| 83-105 | objects with a class-specific label: `StringBuilder`, `StringBuffer`, boxed primitives, atomics, an enum constant, a `Class`, a `Thread`, a `ThreadGroup`, a `URL`, a `File`, `StackTraceElement`s, `char[]` and `byte[]` |
+
+`Colliding` keys (`collfixture.Colliding`, an `id` and a chosen hash) make the collisions
+exact. The system property `verne.fixture.property` is set before the dump; `expected.json`
+lists every system property (`system_properties`).
 
 ## Variants
 

@@ -19,20 +19,32 @@ import javax.tools.ToolProvider;
  *
  * <pre>
  * java fixtures/Generate.java [--out=target/fixtures] [--variants=g1,zgc] [--jobs=4] [--no-check]
+ *      [--scenarios=graph,collections]
  *
  * The opt-in variant g1-grow (only with --variants) is g1 with 5,000 more list items.
  * </pre>
  *
- * Compiles fixtures/src (the scenario), fixtures/plugin (classes for the second class loader)
+ * Compiles fixtures/src (the scenarios), fixtures/plugin (classes for the second class loader)
  * and fixtures/check (the independent checker) into OUT/classes, then for every variant
  * launches one JVM that builds the graph and dumps its own heap, and one JVM that checks the
- * dump against its expectation file. Writes OUT/fixtures.json listing what was produced.
+ * dump against its expectation file; then, for the variants of the collections scenario, one
+ * JVM that builds the collections and dumps its heap (that scenario has no separate checker:
+ * its expectation file is read back from the live objects). Writes OUT/fixtures.json listing
+ * what was produced.
  */
 public final class Generate {
     /** softCleared: the collector clears every SoftReference on the GC before a live dump. */
     record Variant(String name, boolean live, boolean softCleared, List<String> flags) {}
 
     static final String SCENARIO = "graph";
+    /** JDK collections, strings and arrays of known content (collfixture.Main). */
+    static final String COLLECTIONS = "collections";
+    /** The collections scenario's variants: its content does not depend on the collector. */
+    static final List<String> COLLECTION_VARIANTS = List.of("g1", "nocoops");
+    /** The collections scenario reads JDK internals back by reflection. */
+    static final List<String> OPENS = List.of("--add-opens=java.base/java.util=ALL-UNNAMED",
+            "--add-opens=java.base/java.util.concurrent=ALL-UNNAMED",
+            "--add-opens=java.base/java.lang=ALL-UNNAMED");
     static final List<String> COMMON = List.of("-Xmx256m", "-Xms64m");
 
     /** Live dumps everywhere except Epsilon, which never collects (see fixtures/README.md). */
@@ -61,11 +73,13 @@ public final class Generate {
         List<String> only = null;
         int jobs = Math.max(1, Math.min(4, Runtime.getRuntime().availableProcessors() / 2));
         boolean check = true;
+        List<String> scenarios = List.of(SCENARIO, COLLECTIONS);
         for (String a : args) {
             if (a.startsWith("--out=")) out = root.resolve(a.substring(6));
             else if (a.startsWith("--variants=")) only = List.of(a.substring(11).split(","));
             else if (a.startsWith("--jobs=")) jobs = Integer.parseInt(a.substring(7));
             else if (a.equals("--no-check")) check = false;
+            else if (a.startsWith("--scenarios=")) scenarios = List.of(a.substring(12).split(","));
             else throw new IllegalArgumentException("unknown argument " + a);
         }
         Path fixtures = root.resolve("fixtures");
@@ -96,18 +110,28 @@ public final class Generate {
         final Path outDir = out;
         final boolean doCheck = check;
         List<Future<Map<String, Object>>> results = new ArrayList<>();
+        for (String sc : scenarios) {
+            if (!sc.equals(SCENARIO) && !sc.equals(COLLECTIONS)) {
+                throw new IllegalArgumentException("unknown scenario " + sc);
+            }
+        }
         for (Variant v : todo) {
-            results.add(pool.submit(() -> runVariant(java, v, outDir, app, plugin, checker, work, doCheck)));
+            if (scenarios.contains(SCENARIO)) {
+                results.add(pool.submit(() -> runVariant(java, v, outDir, app, plugin, checker, work, doCheck)));
+            }
+            if (scenarios.contains(COLLECTIONS) && COLLECTION_VARIANTS.contains(v.name())) {
+                results.add(pool.submit(() -> runCollections(java, v, outDir, app, work)));
+            }
         }
         pool.shutdown();
         List<Map<String, Object>> rows = new ArrayList<>();
         for (Future<Map<String, Object>> f : results) rows.add(f.get());
 
         System.out.println();
-        System.out.printf("%-11s %-8s %-6s %10s %8s  %s%n", "variant", "status", "live", "dump MB", "time s", "detail");
+        System.out.printf("%-11s %-11s %-8s %-6s %10s %8s  %s%n", "scenario", "variant", "status", "live", "dump MB", "time s", "detail");
         boolean failed = false;
         for (Map<String, Object> r : rows) {
-            System.out.printf("%-11s %-8s %-6s %10s %8s  %s%n", r.get("variant"), r.get("status"),
+            System.out.printf("%-11s %-11s %-8s %-6s %10s %8s  %s%n", r.getOrDefault("scenario", SCENARIO), r.get("variant"), r.get("status"),
                     r.getOrDefault("live", ""), r.containsKey("dump_bytes")
                             ? String.format("%.1f", ((Long) r.get("dump_bytes")) / 1e6) : "",
                     r.containsKey("seconds") ? String.format("%.1f", (Double) r.get("seconds")) : "",
@@ -198,6 +222,59 @@ public final class Generate {
         } else {
             r.put("status", "unchecked");
         }
+        r.put("seconds", (System.nanoTime() - t0) / 1e9);
+        return r;
+    }
+
+    /** One dump of the collections scenario (live, no separate checker). */
+    static Map<String, Object> runCollections(String java, Variant v, Path out, Path app,
+            Path work) throws Exception {
+        long t0 = System.nanoTime();
+        Map<String, Object> r = new LinkedHashMap<>();
+        r.put("scenario", COLLECTIONS);
+        r.put("variant", v.name());
+        String base = COLLECTIONS + "-" + v.name();
+        Path dump = out.resolve(base + ".hprof");
+        Path expected = out.resolve(base + ".expected.json");
+        Path log = work.resolve(base + ".log");
+        try (Stream<Path> s = Files.list(out)) {
+            for (Path p : s.toList()) {
+                String n = p.getFileName().toString();
+                if (Files.isRegularFile(p) && (n.startsWith(base + ".") || n.startsWith(base + "_"))) {
+                    Files.delete(p);
+                }
+            }
+        }
+        List<String> flags = new ArrayList<>(COMMON);
+        flags.addAll(v.flags());
+        List<String> versionCmd = new ArrayList<>(List.of(java));
+        versionCmd.addAll(flags);
+        versionCmd.add("-version");
+        Path versionFile = work.resolve(base + ".version.txt");
+        if (exec(versionCmd, versionFile, 60) != 0) {
+            r.put("status", "skipped");
+            r.put("detail", "JVM rejected the flags");
+            return r;
+        }
+        List<String> cmd = new ArrayList<>(List.of(java));
+        cmd.addAll(flags);
+        cmd.addAll(OPENS);
+        cmd.addAll(List.of("-cp", app.toString(), "collfixture.Main", dump.toString(),
+                expected.toString(), v.name(), versionFile.toString()));
+        cmd.addAll(flags);
+        int rc = exec(cmd, log, 300);
+        r.put("live", true);
+        if (rc != 0 || !Files.exists(dump) || !Files.exists(expected)) {
+            r.put("status", "failed");
+            r.put("detail", "fixture JVM exit " + rc + ", see " + log);
+            return r;
+        }
+        r.put("dump", dump.getFileName().toString());
+        r.put("expected", expected.getFileName().toString());
+        r.put("dump_bytes", Files.size(dump));
+        r.put("flags", flags);
+        r.put("status", "ok");
+        r.put("detail", "no separate checker");
         r.put("seconds", (System.nanoTime() - t0) / 1e9);
         return r;
     }
