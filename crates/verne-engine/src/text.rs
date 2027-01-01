@@ -605,7 +605,7 @@ fn suspect(f: &mut Formatter<'_>, n: usize, s: &Suspect<'_>) -> fmt::Result {
                 k.root_kinds.join("/")
             )?;
             for (i, o) in k.path.iter().enumerate() {
-                let arrow = if i == 0 { "  " } else { "<-" };
+                let arrow = if i == 0 { "  " } else { "->" };
                 writeln!(f, "       {arrow} {}", Obj(o))?;
                 if i == 0
                     && let Some(t) = &k.thread
