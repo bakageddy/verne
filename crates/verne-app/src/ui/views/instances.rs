@@ -38,6 +38,8 @@ pub(crate) fn open(
 ) -> Rc<dyn AnyBody> {
     let class = match arg {
         Arg::Class(c) => c,
+        // Opened for one object: the instances of its class.
+        Arg::Object(id) => state.read(cx).heap.class_of(id).unwrap_or(0),
         Arg::None => 0,
     };
     let state = state.clone();

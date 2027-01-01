@@ -1,13 +1,14 @@
 //! The views over one engine summary each: their build functions (run on the background
 //! executor) and their `open` functions for the registry.
 
+use std::fmt::Write as _;
 use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui_kit::{App, Entity, Window};
 use verne_engine::{
-    JDK_CLASSES, Pattern, big_drops, class_loaders, duplicate_classes, gc_roots, root_objects,
-    top_consumers,
+    JDK_CLASSES, ObjectSet, Pattern, big_drops, class_loaders, duplicate_classes, gc_roots,
+    immediate_dominators, retained_set_of, root_objects, top_consumers,
 };
 use verne_index::HeapView as IndexView;
 
@@ -493,6 +494,149 @@ fn build_big_drops(heap: &Arc<Heap>, _: Arg) -> Result<Built, String> {
             ),
             status,
             default_action: Some(ObjectAction::ShowInDominatorTree),
+        })
+    })
+}
+
+// ---- views of a class's instances or of one object ----
+
+/// The objects `arg` stands for: a class's reachable instances, or one object.
+fn members(v: &IndexView<'_>, arg: Arg) -> Result<ObjectSet, String> {
+    match arg {
+        Arg::Class(c) => Ok(ObjectSet::instances_of(v, &[c], true)),
+        Arg::Object(id) => ObjectSet::from_ids(v.objects, [id]).map_err(|e| e.to_string()),
+        Arg::None => Err("No class or object was given".to_owned()),
+    }
+}
+
+pub(crate) fn open_retained_set(
+    s: &Entity<DumpState>,
+    arg: Arg,
+    _: &mut Window,
+    cx: &mut App,
+) -> Rc<dyn AnyBody> {
+    open_with(s, arg, "Computing the retained set", build_retained_set, cx)
+}
+
+/// What would be freed with the objects: their retained set, by class.
+fn build_retained_set(heap: &Arc<Heap>, arg: Arg) -> Result<Built, String> {
+    run(heap, |v| {
+        let set = members(v, arg)?;
+        let rs = retained_set_of(v, &set).map_err(|e| e.to_string())?;
+        let opts = verne_engine::HistogramOptions {
+            retained: false,
+            min_objects: 1,
+            ..Default::default()
+        };
+        let h = verne_engine::histogram(v, verne_engine::HistogramScope::Set(&rs.objects), &opts)
+            .map_err(|e| e.to_string())?;
+        let recs = h
+            .rows
+            .iter()
+            .map(|r| {
+                let name = r
+                    .key_id
+                    .map_or_else(|| Name::Text(r.label.to_owned().into()), Name::Class);
+                Rec::new(
+                    name,
+                    Some(Kind::Class),
+                    vec![
+                        Val::Num(r.objects),
+                        Val::Num(r.shallow_bytes),
+                        Val::Share(r.shallow_bytes),
+                    ],
+                )
+                .target(r.key_id.map(class_target))
+            })
+            .collect();
+        let status = format!(
+            "{} objects retain {} objects of {} classes, {}",
+            group_digits(rs.members),
+            group_digits(rs.objects.len()),
+            h.rows.len(),
+            bytes(rs.bytes)
+        );
+        let cols = vec![
+            ColumnSpec::name("Class name", 420.),
+            ColumnSpec::number("Objects", 120.),
+            ColumnSpec::number("Shallow bytes", 150.),
+            ColumnSpec::share("% of the retained set", 170.),
+        ];
+        Ok(Built {
+            records: Records::list(heap.clone(), cols, recs, rs.bytes),
+            status,
+            default_action: Some(ObjectAction::ListInstances),
+        })
+    })
+}
+
+pub(crate) fn open_immediate_dominators(
+    s: &Entity<DumpState>,
+    arg: Arg,
+    _: &mut Window,
+    cx: &mut App,
+) -> Rc<dyn AnyBody> {
+    open_with(
+        s,
+        arg,
+        "Finding the immediate dominators",
+        build_immediate_dominators,
+        cx,
+    )
+}
+
+/// Who keeps the objects alive: their nearest dominators not of a JDK class, by class.
+fn build_immediate_dominators(heap: &Arc<Heap>, arg: Arg) -> Result<Built, String> {
+    let skip = Pattern::whole(JDK_CLASSES).map_err(|e| e.to_string())?;
+    run(heap, |v| {
+        let set = members(v, arg)?;
+        let d = immediate_dominators(v, &set, Some(&skip)).map_err(|e| e.to_string())?;
+        let recs = d
+            .rows
+            .iter()
+            .map(|r| {
+                let name = r
+                    .class_id
+                    .map_or_else(|| Name::Text(r.class.to_owned().into()), Name::Class);
+                Rec::new(
+                    name,
+                    Some(if r.class_id.is_some() {
+                        Kind::Class
+                    } else {
+                        Kind::GcRoot
+                    }),
+                    vec![
+                        Val::Num(r.dominators),
+                        Val::Num(r.dominators_shallow_bytes),
+                        Val::Num(r.dominated),
+                        Val::Num(r.dominated_shallow_bytes),
+                    ],
+                )
+                .target(r.class_id.map(class_target))
+            })
+            .collect();
+        let mut status = format!(
+            "The nearest dominators of {} objects, JDK classes skipped",
+            group_digits(set.len())
+        );
+        if d.unreachable_members > 0 {
+            let _ = write!(
+                status,
+                "; {} unreachable, not counted",
+                group_digits(d.unreachable_members)
+            );
+        }
+        let cols = vec![
+            ColumnSpec::name("Dominator class", 420.),
+            ColumnSpec::number("Dominators", 120.),
+            ColumnSpec::number("Their shallow bytes", 170.),
+            ColumnSpec::number("Dominated objects", 160.),
+            ColumnSpec::number("Dominated shallow bytes", 190.),
+        ];
+        Ok(Built {
+            records: Records::list(heap.clone(), cols, recs, 0),
+            status,
+            default_action: Some(ObjectAction::ListInstances),
         })
     })
 }

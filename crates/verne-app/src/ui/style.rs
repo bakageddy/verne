@@ -528,7 +528,6 @@ fn warm(cx: &App, first: bool) {
 
 /// What a row stands for, shown as a small marker before its name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[allow(dead_code, reason = "TEMP: the grouped histogram uses packages")]
 pub(crate) enum Kind {
     Class,
     Instance,

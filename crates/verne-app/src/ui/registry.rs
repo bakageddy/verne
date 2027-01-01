@@ -28,6 +28,8 @@ pub(crate) enum ViewKind {
     GcRoots,
     ClassLoaders,
     DuplicateClasses,
+    RetainedSet,
+    ImmediateDominators,
 }
 
 /// The sidebar's groups, in order.
@@ -67,6 +69,8 @@ pub(crate) enum Arg {
     None,
     /// A class (its index, which is the id of its class object).
     Class(u32),
+    /// One object.
+    Object(u32),
 }
 
 /// What a view takes as its argument.
@@ -74,6 +78,8 @@ pub(crate) enum Arg {
 pub(crate) enum Takes {
     Nothing,
     Class,
+    /// A class (its instances) or one object.
+    ClassOrObject,
 }
 
 /// Opens a view for `arg`: creates its body (its work starts in the background).
@@ -95,7 +101,7 @@ pub(crate) struct ViewSpec {
     pub open: Open,
 }
 
-pub(crate) static VIEWS: [ViewSpec; 11] = [
+pub(crate) static VIEWS: [ViewSpec; 13] = [
     ViewSpec {
         kind: ViewKind::Overview,
         title: "Overview",
@@ -205,6 +211,26 @@ pub(crate) static VIEWS: [ViewSpec; 11] = [
         takes: Takes::Nothing,
         panel: true,
         open: summaries::open_duplicate_classes,
+    },
+    ViewSpec {
+        kind: ViewKind::RetainedSet,
+        title: "Retained set",
+        group: None,
+        icon: IconName::Package,
+        needs: Stage::Full,
+        takes: Takes::ClassOrObject,
+        panel: true,
+        open: summaries::open_retained_set,
+    },
+    ViewSpec {
+        kind: ViewKind::ImmediateDominators,
+        title: "Immediate dominators",
+        group: None,
+        icon: IconName::ListTree,
+        needs: Stage::Full,
+        takes: Takes::ClassOrObject,
+        panel: true,
+        open: summaries::open_immediate_dominators,
     },
 ];
 

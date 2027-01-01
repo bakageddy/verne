@@ -28,6 +28,9 @@ pub(super) struct State {
     opened: Option<Instant>,
     /// When the view's rows were first seen drawn.
     filled_at: Option<Instant>,
+    /// The frame it was first seen drawn: the layout is checked two frames later (the window
+    /// lays the view out again once the object panel shows or goes).
+    filled_frame: u64,
     probe: Rc<RefCell<LayoutProbe>>,
     /// The probe the table had before (the other phases' checks), put back after.
     prev_probe: Option<Rc<RefCell<LayoutProbe>>>,
@@ -133,8 +136,9 @@ impl SelfCheck {
                 };
                 if filled && self.rs.filled_at.is_none() {
                     self.rs.filled_at = Some(Instant::now());
+                    self.rs.filled_frame = self.n;
                 }
-                if !filled || self.rs_frames() < 3 {
+                if !filled || self.rs_frames() < 3 || self.n < self.rs.filled_frame + 2 {
                     if self.timed_out(&format!("view_{label}_draws_its_rows")) {
                         self.rs_next_view(cx);
                     }

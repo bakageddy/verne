@@ -211,6 +211,12 @@ fn title_of(spec: &ViewSpec, arg: Arg, heap: &Heap) -> SharedString {
     match arg {
         Arg::None => spec.title.into(),
         Arg::Class(c) => format!("{} of {}", spec.title, heap.class_name(c)).into(),
+        Arg::Object(id) => {
+            let label = heap
+                .with(|q| crate::objects::object_label(q, id, 40))
+                .unwrap_or_else(|_| format!("object {id}"));
+            format!("{} of {label}", spec.title).into()
+        }
     }
 }
 
@@ -705,7 +711,18 @@ impl MainView {
                 }
             }
             ObjectAction::RetainedSet | ObjectAction::ImmediateDominators => {
-                self.note = "Not available yet".into();
+                let kind = if action == ObjectAction::RetainedSet {
+                    ViewKind::RetainedSet
+                } else {
+                    ViewKind::ImmediateDominators
+                };
+                // A class row stands for the class's instances; any other for its object.
+                let arg = if target.class == Some(target.object) {
+                    Arg::Class(target.object)
+                } else {
+                    Arg::Object(target.object)
+                };
+                self.open_view(kind, arg, window, cx);
             }
         }
         cx.notify();
