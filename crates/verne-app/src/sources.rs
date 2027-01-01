@@ -350,6 +350,11 @@ impl TreeSource for Dominators {
         self.subtree(node) > 1
     }
 
+    /// A row's label reads its object from the dump (page faults on a cold dump).
+    fn slow_cells(&self) -> bool {
+        true
+    }
+
     /// One step per object below the node (the walk skips subtrees, so this is an upper bound).
     fn cost(&self, node: DomNode) -> u64 {
         self.subtree(node).saturating_sub(1)
