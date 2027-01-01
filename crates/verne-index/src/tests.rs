@@ -15,7 +15,7 @@ use crate::*;
 const FIELDS: &[(u64, BasicType)] = &[(0x201, BasicType::Object), (0x202, BasicType::Int)];
 
 /// Strings big enough to cross the scan's 8 MiB read chunks, segments between metadata records.
-fn metadata_dump(id_size: IdSize) -> Vec<u8> {
+pub(crate) fn metadata_dump(id_size: IdSize) -> Vec<u8> {
     let mut b = HprofBuilder::new(id_size);
     let filler = "x".repeat(1000);
     for i in 0..10_000u64 {
@@ -458,7 +458,7 @@ const FOO_FIELDS: &[(u64, BasicType)] = &[
 ];
 
 /// Classes in segment 1, objects in segment 2, roots in segment 3.
-fn graph_dump(id: IdSize) -> Vec<u8> {
+pub(crate) fn graph_dump(id: IdSize) -> Vec<u8> {
     let mut b = HprofBuilder::new(id);
     names(&mut b);
     let statics = [
@@ -1066,7 +1066,7 @@ fn class_id_that_is_an_object_is_an_error() {
 // Address order, windows, units and threads.
 
 /// Many segments; with `descending`, each segment's objects lie below the previous one's.
-fn multi_segment_dump(descending: bool, segments: u64, per_segment: u64) -> Vec<u8> {
+pub(crate) fn multi_segment_dump(descending: bool, segments: u64, per_segment: u64) -> Vec<u8> {
     let mut b = HprofBuilder::new(IdSize::U8);
     names(&mut b);
     b.begin_segment();
@@ -1200,7 +1200,7 @@ fn graph_is_identical_across_threads_windows_and_units() {
 }
 
 /// Objects larger than any small window: a big byte[], a big Object[], a wide instance.
-fn large_objects_dump(legacy: bool) -> Vec<u8> {
+pub(crate) fn large_objects_dump(legacy: bool) -> Vec<u8> {
     let mut b = HprofBuilder::new(IdSize::U8);
     names(&mut b);
     b.utf8(0x99, "[B");
@@ -1289,7 +1289,7 @@ fn large_objects_dump(legacy: bool) -> Vec<u8> {
 
 /// An object array longer than pass 2's address batch, holding unresolved references on both
 /// sides of the batch boundaries, then an instance holding one.
-fn unresolved_dump() -> Vec<u8> {
+pub(crate) fn unresolved_dump() -> Vec<u8> {
     let mut b = HprofBuilder::new(IdSize::U8);
     names(&mut b);
     b.begin_segment();
@@ -1803,11 +1803,8 @@ fn full_pipeline_adds_the_size_of_huge_objects_to_their_dominators() {
     );
 }
 
-/// Threads named through `java.lang.String`: JDK 9+ LATIN1 and UTF16 `byte[]`, JDK 8 `char[]`,
-/// and a thread subclass whose own fields come first in the instance data.
-#[test]
 #[allow(clippy::too_many_lines)]
-fn thread_names_are_read_back_from_the_dump() {
+pub(crate) fn thread_names_dump() -> Vec<u8> {
     const S_NAME: u64 = 0x80;
     const S_VALUE: u64 = 0x81;
     const S_CODER: u64 = 0x82;
@@ -1916,7 +1913,15 @@ fn thread_names_are_read_back_from_the_dump() {
         b.root(&thread_root(GcRootKind::ThreadObject, t, serial, 0));
     }
     b.end_segment();
-    let data = b.finish();
+    b.finish()
+}
+
+/// Threads named through `java.lang.String`: JDK 9+ LATIN1 and UTF16 `byte[]`, JDK 8 `char[]`,
+/// and a thread subclass whose own fields come first in the instance data.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn thread_names_are_read_back_from_the_dump() {
+    let data = thread_names_dump();
     let src = MemorySource::new(data);
     let s = scan(&src).unwrap();
     let hi = build_index(&src, &s, &IndexOptions::default(), &mut |_| {}).unwrap();

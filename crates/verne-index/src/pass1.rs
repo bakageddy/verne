@@ -15,7 +15,7 @@ use crate::error::IndexError;
 use crate::par::run_units;
 use crate::walk::{DEFAULT_WINDOW, Unit, Visitor, Walker};
 
-const GC_ROOT_KINDS: usize = GcRootKind::ALL.len();
+pub(crate) const GC_ROOT_KINDS: usize = GcRootKind::ALL.len();
 const BASIC_TYPES: usize = BasicType::ALL.len();
 /// Slots of the per-unit cache of recently seen instance class ids.
 const CLASS_CACHE: usize = 256;

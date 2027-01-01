@@ -55,8 +55,8 @@ pub struct ClassInfo {
     /// Bytes of instance field data the class hierarchy declares (HPROF layout, identifier-sized
     /// references).
     pub field_bytes: u32,
-    ref_start: u32,
-    ref_len: u32,
+    pub(crate) ref_start: u32,
+    pub(crate) ref_len: u32,
 }
 
 /// All classes with their reference layouts.
@@ -64,12 +64,12 @@ pub struct ClassInfo {
 pub struct ClassTable {
     pub classes: Vec<ClassInfo>,
     /// Flattened reference-field offsets of every class, concatenated.
-    ref_offsets: Vec<u32>,
+    pub(crate) ref_offsets: Vec<u32>,
     pub java_lang_class: u32,
     pub java_lang_class_loader: u32,
     pub java_lang_object: Option<u32>,
     /// Class of primitive arrays by element type, indexed by [`BasicType::index`].
-    primitive_arrays: [Option<u32>; 9],
+    pub(crate) primitive_arrays: [Option<u32>; 9],
     /// `CLASS_DUMP` records whose address was already dumped (the first one wins lookups).
     pub duplicate_class_dumps: u64,
     /// Placeholder classes created.

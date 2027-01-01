@@ -214,11 +214,11 @@ impl<S: Storage> StringTable<S> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct TraceEntry {
-    serial: u32,
-    thread_serial: u32,
-    start: usize,
-    len: usize,
+pub(crate) struct TraceEntry {
+    pub(crate) serial: u32,
+    pub(crate) thread_serial: u32,
+    pub(crate) start: usize,
+    pub(crate) len: usize,
 }
 
 /// One stack trace, frames innermost first.
@@ -232,8 +232,8 @@ pub struct StackTraceRef<'a> {
 /// `STACK_TRACE` records with their frame ids in one arena.
 #[derive(Debug, Clone, Default)]
 pub struct StackTraces {
-    frame_ids: Vec<u64>,
-    traces: Vec<TraceEntry>,
+    pub(crate) frame_ids: Vec<u64>,
+    pub(crate) traces: Vec<TraceEntry>,
 }
 
 impl StackTraces {

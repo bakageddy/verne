@@ -58,6 +58,30 @@ pub mod names {
     pub const IN_LOW: &str = "in.low";
     pub const IN_BASE: &str = "in.base";
     pub const IN_SOURCES: &str = "in.sources";
+    /// Graph stage: the address index.
+    pub const ADDR_KEYS: &str = "addr.keys";
+    pub const ADDR_DIR: &str = "addr.dir";
+    pub const ADDR_BITS: &str = "addr.bits";
+    pub const ADDR_RANK: &str = "addr.rank";
+    pub const ADDR_FILE_INDEX: &str = "addr.file-index";
+    pub const ADDR_RANK_OF_FILE: &str = "addr.rank-of-file";
+    pub const CLASS_ADDR: &str = "class.addr";
+    pub const CLASS_MAP_KEYS: &str = "class.map-keys";
+    pub const CLASS_MAP_VALUES: &str = "class.map-values";
+    /// Graph stage: objects and shallow bytes per class, all objects.
+    pub const HIST: &str = "hist";
+    /// Graph stage: the string table.
+    pub const STR_IDS: &str = "str.ids";
+    pub const STR_SPANS: &str = "str.spans";
+    pub const STR_BYTES: &str = "str.bytes";
+    /// Graph stage: the small tables (one blob).
+    pub const TABLES: &str = "tables";
+    /// Full stage: objects and shallow bytes per class, reachable objects only.
+    pub const HIST_REACHABLE: &str = "hist.reachable";
+    /// Full stage: retained bytes per class.
+    pub const CLASS_RETAINED: &str = "class.retained";
+    /// Full stage: the small tables (one blob).
+    pub const FULL_TABLES: &str = "full.tables";
 }
 
 /// The full stage's output names.

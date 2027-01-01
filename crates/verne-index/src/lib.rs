@@ -13,6 +13,8 @@
 
 mod address;
 mod classes;
+#[cfg(not(target_family = "wasm"))]
+pub mod disk;
 mod error;
 mod front;
 mod index;
