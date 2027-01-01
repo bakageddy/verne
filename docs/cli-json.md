@@ -533,6 +533,115 @@ content as `docs/sql-schema.md` (which `--format table` prints).
 | `rules` | string | How the attached dump's tables and functions are named, and how to match rows across dumps. |
 | `examples` | array of SchemaExample | Example queries over two dumps, the older one attached as `base`. |
 
+## Collections
+
+The collection commands read the JDK's collections as Eclipse MAT 1.17 does (its "collection
+extractors"; see the Collections section of `docs/mat-parity.md` for the classes known). An
+object takes the layout of the first known class it is or extends; a known class whose fields
+do not match any layout of the JDK that wrote the dump is counted in `unknown_layout`, not
+read. Over the heap, every object array is read as a collection too (its non-null slots
+against its length), as MAT does when given every object. With the graph stage only, every
+collection in the dump is read, unreachable ones included (`reachable_only` is false); with
+the full stage, those reachable from the GC roots.
+
+Every one of these commands starts with the fields `format`, `dump`, `stage`, then:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `set` | SetSummary or null | The set, when selectors were given (its members with a layout, and its object arrays). |
+| `reachable_only` | boolean | Whether only reachable objects were read (the full stage). |
+| `collections` | integer | Collections and object arrays read. |
+| `unknown_layout` | integer | Objects of a known collection class in a layout this dump's JDK does not match. |
+| `skipped` | integer | Objects of a known class with nothing to read (MAT's catch-alls for unknown subclasses of `AbstractList`, `AbstractMap`, `AbstractSet` and `AbstractCollection`, and views of such). |
+
+### `CollectionsBySize`
+
+`verne collections-by-size <dump> [<selectors>]`: collections grouped by their number of
+elements or entries (MAT's "Collections Grouped By Size"). Sizes are MAT's: the size field,
+else the non-null slots of the backing array (`Arrays.asList`, `List.of`, `Set.of`), else the
+elements counted (linked queues without a counter).
+
+| Field | Type | Meaning |
+|---|---|---|
+| `format` | string ("verne-collections-by-size/1") | Version of this structure. |
+| `dump` | string | The dump's path. |
+| `stage` | string ("graph", "full") | The index stage used. |
+| `set` | SetSummary or null | See above. |
+| `reachable_only` | boolean | See above. |
+| `collections` | integer | See above. |
+| `unknown_layout` | integer | See above. |
+| `skipped` | integer | See above. |
+| `empty_objects` | integer | Collections of size 0. |
+| `empty_shallow_bytes` | integer | Their shallow sizes. |
+| `rows` | array of SizeRow | One per size, most shallow bytes first, then smaller sizes first. |
+
+### `SizeRow`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `size` | integer | Elements or entries. |
+| `objects` | integer | Collections of that size. |
+| `shallow_bytes` | integer | Their shallow sizes (the collection objects only). |
+
+### `CollectionFill`
+
+`verne collection-fill <dump> [--segments N] [<selectors>]`: how full collections are (MAT's
+"Collection Fill Ratio"): size against capacity, the length of the backing array (of a hash
+map's table; half the table of an identity map). Linked lists, trees and `TreeSet` have no
+capacity and are not bucketed; a hash map without a table counts as full, as in MAT. The
+buckets are MAT's: `--segments` per unit (default 5) up to 5.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `format` | string ("verne-collection-fill/1") | Version of this structure. |
+| `dump` | string | The dump's path. |
+| `stage` | string ("graph", "full") | The index stage used. |
+| `set` | SetSummary or null | See above. |
+| `reachable_only` | boolean | See above. |
+| `collections` | integer | See above. |
+| `unknown_layout` | integer | See above. |
+| `skipped` | integer | See above. |
+| `bucketed` | integer | Collections with a fill ratio. |
+| `segments` | integer | Buckets per unit. |
+| `upper_bound` | number | The last bucket's bound (5 here, 1 for collisions); above it, the bucket `1.7976931348623157e308`. |
+| `rows` | array of RatioRow | Buckets with collections, ascending. |
+
+### `MapCollisions`
+
+`verne map-collisions <dump> [--segments N] [<selectors>]`: how many entries of maps share a
+table slot (MAT's "Map Collision Ratio"): (entries − occupied slots) / entries, 0 for an empty
+map; for identity maps and `Map.of`, whose entries move to the next free slot, MAT's estimate
+from runs of occupied slots. Only what MAT reads as maps (sets over maps included). Buckets
+of `1 / --segments` (default 5) from 0 to 1.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `format` | string ("verne-map-collisions/1") | Version of this structure. |
+| `dump` | string | The dump's path. |
+| `stage` | string ("graph", "full") | The index stage used. |
+| `set` | SetSummary or null | See above. |
+| `reachable_only` | boolean | See above. |
+| `collections` | integer | See above. |
+| `unknown_layout` | integer | See above. |
+| `skipped` | integer | See above. |
+| `bucketed` | integer | Maps bucketed. |
+| `segments` | integer | Buckets per unit. |
+| `upper_bound` | number | 1. |
+| `rows` | array of RatioRow | Buckets with maps, ascending. |
+
+### `RatioRow`
+
+A bucket holds the ratios at most its bound and above the bound before it; 0 is a bucket of
+its own. Bounds are MAT's doubles (`0.3999999999999999`, computed as `upper − k / segments`);
+the table prints them with at most five decimals, as MAT does.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `upper` | number | The bucket's bound. |
+| `objects` | integer | Collections in the bucket. |
+| `shallow_bytes` | integer | Their shallow sizes. |
+| `wasted_bytes` | integer or null | Fill ratios: the empty part of the capacity in reference-sized slots, MAT's "Wasted Heap" (`capacity × reference size × (1 − fill)`, cut to an integer per collection); `null` for collisions. |
+
 ## Index and settings
 
 ### `Index`

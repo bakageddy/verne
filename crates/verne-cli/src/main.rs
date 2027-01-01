@@ -437,6 +437,47 @@ enum Command {
         #[command(flatten)]
         common: CommonArgs,
     },
+    /// Collections grouped by their number of elements or entries (Eclipse MAT's
+    /// Collections Grouped By Size), for the heap or a set of objects.
+    #[command(name = "collections-by-size", after_help = SET_HELP)]
+    CollectionsBySize {
+        /// Path to the `.hprof` file (read only).
+        dump: PathBuf,
+        /// Show at most this many sizes in the table (JSON has them all).
+        #[arg(long)]
+        limit: Option<usize>,
+        #[command(flatten)]
+        set: cmd::select::SetArgs,
+        #[command(flatten)]
+        query: QueryArgs,
+    },
+    /// How full collections are: size against the capacity of their backing array (Eclipse
+    /// MAT's Collection Fill Ratio), with the bytes the empty slots take.
+    #[command(name = "collection-fill", after_help = SET_HELP)]
+    CollectionFill {
+        /// Path to the `.hprof` file (read only).
+        dump: PathBuf,
+        /// Buckets per unit of fill ratio.
+        #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u32).range(1..=1000))]
+        segments: u32,
+        #[command(flatten)]
+        set: cmd::select::SetArgs,
+        #[command(flatten)]
+        query: QueryArgs,
+    },
+    /// How many entries of hash maps share a bucket (Eclipse MAT's Map Collision Ratio).
+    #[command(name = "map-collisions", after_help = SET_HELP)]
+    MapCollisions {
+        /// Path to the `.hprof` file (read only).
+        dump: PathBuf,
+        /// Buckets between 0 and 1.
+        #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u32).range(1..=1000))]
+        segments: u32,
+        #[command(flatten)]
+        set: cmd::select::SetArgs,
+        #[command(flatten)]
+        query: QueryArgs,
+    },
     /// The indexes in the index root.
     #[command(subcommand)]
     Cache(CacheCommand),
@@ -1105,6 +1146,63 @@ fn main() -> ExitCode {
                     diff: &diff,
                     full,
                     workers,
+                },
+            )
+        }),
+        Command::CollectionsBySize {
+            dump,
+            limit,
+            set,
+            query,
+        } => query.context().and_then(|ctx| {
+            cmd::collections::run(
+                &ctx,
+                &cmd::collections::Args {
+                    dump: &dump,
+                    query: cmd::collections::Query::BySize,
+                    segments: 5,
+                    limit,
+                    set: &set,
+                    full: query.full,
+                    threads: query.threads,
+                },
+            )
+        }),
+        Command::CollectionFill {
+            dump,
+            segments,
+            set,
+            query,
+        } => query.context().and_then(|ctx| {
+            cmd::collections::run(
+                &ctx,
+                &cmd::collections::Args {
+                    dump: &dump,
+                    query: cmd::collections::Query::Fill,
+                    segments,
+                    limit: None,
+                    set: &set,
+                    full: query.full,
+                    threads: query.threads,
+                },
+            )
+        }),
+        Command::MapCollisions {
+            dump,
+            segments,
+            set,
+            query,
+        } => query.context().and_then(|ctx| {
+            cmd::collections::run(
+                &ctx,
+                &cmd::collections::Args {
+                    dump: &dump,
+                    query: cmd::collections::Query::Collisions,
+                    segments,
+                    limit: None,
+                    set: &set,
+                    full: query.full,
+                    threads: query.threads,
                 },
             )
         }),

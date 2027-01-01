@@ -527,6 +527,19 @@ impl Env {
         j
     }
 
+    /// Runs a command with `--format table`, expecting success.
+    fn table(&self, args: &[&str]) -> String {
+        let mut a = args.to_vec();
+        a.extend(["--format", "table"]);
+        let out = self.run(&a);
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    }
+
     fn code(&self, args: &[&str]) -> Option<i32> {
         let mut a = args.to_vec();
         a.extend(["--format", "json"]);
@@ -612,8 +625,17 @@ fn json_matches_cli_json_md() {
     }
     let rm = e.json(&["cache", "rm", "00000000000000000000000000000000"]);
     formats.insert(cli_schema::validate(&rm));
+    let c = Env::with(&collections_dump());
+    let d = c.dump_arg();
+    for args in [
+        &["collections-by-size", d][..],
+        &["collection-fill", d],
+        &["map-collisions", d],
+    ] {
+        formats.insert(cli_schema::validate(&c.json(args)));
+    }
     // Every format of docs/cli-json.md and the report.
-    assert_eq!(formats.len(), 28, "{formats:?}");
+    assert_eq!(formats.len(), 31, "{formats:?}");
 }
 
 #[test]
@@ -1170,4 +1192,207 @@ fn diff_compares_two_dumps() {
         e.code(&["diff", base, cur, "--dominators", "--threads"]),
         Some(2)
     );
+}
+
+const C_OBJECTS: u64 = 0x1900;
+const C_ABSTRACT_LIST: u64 = 0x1a00;
+const C_ARRAY_LIST: u64 = 0x1b00;
+const C_HASH_MAP: u64 = 0x1c00;
+const C_NODE_HM: u64 = 0x1d00;
+const C_NODES: u64 = 0x1e00;
+const C_MY_LIST: u64 = 0x1f00;
+const LIST: u64 = 0x4_0000;
+const EMPTY_LIST: u64 = 0x4_0100;
+const MAP: u64 = 0x4_0200;
+const MY_LIST: u64 = 0x4_0300;
+const ELEMENTS: u64 = 0x4_1000;
+const NO_ELEMENTS: u64 = 0x4_1100;
+const TABLE: u64 = 0x4_1200;
+const NODE_1: u64 = 0x4_2000;
+const NODE_2: u64 = 0x4_2100;
+const ITEM_A: u64 = 0x4_3000;
+const ITEM_B: u64 = 0x4_3100;
+
+/// JDK collections: an `ArrayList` of 2 in 5 slots, an empty one, a `HashMap` of 2 entries
+/// chained in one slot of 4, and a list subclass MAT has no layout for.
+fn collections_dump() -> Vec<u8> {
+    let mut b = HprofBuilder::new(IdSize::U8);
+    let names = [
+        (C_OBJECT, "java/lang/Object"),
+        (C_CLASS, "java/lang/Class"),
+        (C_OBJECTS, "[Ljava/lang/Object;"),
+        (C_ABSTRACT_LIST, "java/util/AbstractList"),
+        (C_ARRAY_LIST, "java/util/ArrayList"),
+        (C_HASH_MAP, "java/util/HashMap"),
+        (C_NODE_HM, "java/util/HashMap$Node"),
+        (C_NODES, "[Ljava/util/HashMap$Node;"),
+        (C_MY_LIST, "com/example/MyList"),
+    ];
+    for (serial, (c, n)) in (1u32..).zip(names) {
+        b.utf8(u64::from(serial), n);
+        b.load_class(&LoadClass {
+            class_serial: serial,
+            class_id: c,
+            stack_trace_serial: 0,
+            name_id: u64::from(serial),
+        });
+    }
+    for (id, s) in [
+        (0x60, "size"),
+        (0x61, "elementData"),
+        (0x62, "table"),
+        (0x63, "hash"),
+        (0x64, "key"),
+        (0x65, "value"),
+        (0x66, "next"),
+    ] {
+        b.utf8(id, s);
+    }
+    b.begin_segment();
+    for (c, sup, fields) in [
+        (C_OBJECT, 0, &[][..]),
+        (C_CLASS, C_OBJECT, &[][..]),
+        (C_OBJECTS, C_OBJECT, &[][..]),
+        (C_NODES, C_OBJECT, &[][..]),
+        (C_ABSTRACT_LIST, C_OBJECT, &[][..]),
+        (
+            C_ARRAY_LIST,
+            C_ABSTRACT_LIST,
+            &[(0x60, BasicType::Int), (0x61, BasicType::Object)][..],
+        ),
+        (
+            C_HASH_MAP,
+            C_OBJECT,
+            &[(0x62, BasicType::Object), (0x60, BasicType::Int)][..],
+        ),
+        (
+            C_NODE_HM,
+            C_OBJECT,
+            &[
+                (0x63, BasicType::Int),
+                (0x64, BasicType::Object),
+                (0x65, BasicType::Object),
+                (0x66, BasicType::Object),
+            ][..],
+        ),
+        (C_MY_LIST, C_ABSTRACT_LIST, &[][..]),
+    ] {
+        b.class_dump(&ClassDumpSpec {
+            class_id: c,
+            super_class_id: sup,
+            instance_fields: fields,
+            ..ClassDumpSpec::default()
+        });
+    }
+    b.instance(
+        LIST,
+        0,
+        C_ARRAY_LIST,
+        &[Value::Int(2), Value::Object(ELEMENTS)],
+    );
+    b.object_array(ELEMENTS, 0, C_OBJECTS, &[ITEM_A, ITEM_B, 0, 0, 0]);
+    b.instance(
+        EMPTY_LIST,
+        0,
+        C_ARRAY_LIST,
+        &[Value::Int(0), Value::Object(NO_ELEMENTS)],
+    );
+    b.object_array(NO_ELEMENTS, 0, C_OBJECTS, &[]);
+    b.instance(MAP, 0, C_HASH_MAP, &[Value::Object(TABLE), Value::Int(2)]);
+    b.object_array(TABLE, 0, C_NODES, &[NODE_1, 0, 0, 0]);
+    for (node, key, value, next) in [
+        (NODE_1, ITEM_A, ITEM_B, NODE_2),
+        (NODE_2, ITEM_B, ITEM_A, 0),
+    ] {
+        b.instance(
+            node,
+            0,
+            C_NODE_HM,
+            &[
+                Value::Int(0),
+                Value::Object(key),
+                Value::Object(value),
+                Value::Object(next),
+            ],
+        );
+    }
+    b.instance(MY_LIST, 0, C_MY_LIST, &[]);
+    b.instance(ITEM_A, 0, C_OBJECT, &[]);
+    b.instance(ITEM_B, 0, C_OBJECT, &[]);
+    for r in [LIST, EMPTY_LIST, MAP, MY_LIST] {
+        b.simple_root(GcRootKind::Unknown, r);
+    }
+    b.end_segment().heap_dump_end();
+    b.finish()
+}
+
+/// `(bucket or size, objects)` of a collection command's rows.
+fn rows(j: &Json, key: &str) -> Vec<(f64, u64)> {
+    j["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| (r[key].as_f64().unwrap(), r["objects"].as_u64().unwrap()))
+        .collect()
+}
+
+#[test]
+fn collection_commands_read_the_jdk_layouts() {
+    let e = Env::with(&collections_dump());
+    let d = e.dump_arg();
+    // Two lists, a map, and the three object arrays; the list subclass has nothing to read.
+    let s = e.checked(&["collections-by-size", d]);
+    assert_eq!(s["stage"], "graph");
+    assert_eq!(s["reachable_only"], false);
+    assert_eq!(s["collections"], 6);
+    assert_eq!(s["skipped"], 1);
+    assert_eq!(s["unknown_layout"], 0);
+    assert_eq!(s["empty_objects"], 2);
+    let mut sizes = rows(&s, "size");
+    sizes.sort_by(|a, b| a.0.total_cmp(&b.0));
+    assert_eq!(sizes, [(0.0, 2), (1.0, 1), (2.0, 3)]);
+
+    // 2 of 5 and 2 of 4 land in MAT's bucket below 0.6, 1 of 4 below 0.4, the empty ones
+    // count as full.
+    let f = e.checked(&["collection-fill", d]);
+    assert_eq!(f["bucketed"], 6);
+    assert_eq!(
+        rows(&f, "upper"),
+        [
+            (0.399_999_999_999_999_47, 1),
+            (0.599_999_999_999_999_6, 3),
+            (1.0, 2)
+        ]
+    );
+    let wasted: Vec<u64> = f["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["wasted_bytes"].as_u64().unwrap())
+        .collect();
+    // 3 of 4 slots of the table, 3 + 2 + 3 of the others, 8-byte references.
+    assert_eq!(wasted, [24, 64, 0]);
+
+    // One map, its 2 entries in one slot.
+    let c = e.checked(&["map-collisions", d]);
+    assert_eq!(c["bucketed"], 1);
+    assert_eq!(rows(&c, "upper"), [(0.6, 1)]);
+    assert!(c["rows"][0]["wasted_bytes"].is_null());
+
+    // Over a set: the map alone; with the full stage, only what is reachable.
+    let m = e.checked(&["map-collisions", d, "--class", "java.util.HashMap"]);
+    assert_eq!(m["collections"], 1);
+    assert_eq!(m["set"]["objects"], 1);
+    let t = e.table(&["collection-fill", d]);
+    assert!(t.contains("Fill ratio"), "{t}");
+    assert!(t.contains("0.6"), "{t}");
+    assert!(t.contains("unreachable ones included"), "{t}");
+    let t = e.table(&["collections-by-size", d, "--limit", "1"]);
+    assert!(t.contains("2 empty collections"), "{t}");
+    assert!(t.contains("(2 more sizes)"), "{t}");
+    let full = e.checked(&["collections-by-size", d, "--full"]);
+    assert_eq!(full["reachable_only"], true);
+    assert_eq!(full["collections"], 6);
+
+    assert_eq!(e.code(&["map-collisions", d, "--segments", "0"]), Some(2));
 }
