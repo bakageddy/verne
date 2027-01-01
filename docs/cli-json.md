@@ -692,6 +692,37 @@ MAT's "Duplicate Classes"), most definitions first.
 | `loader_class` | string | The loader's class. |
 | `instances` | integer | Objects of this class (reachable ones with the full stage). |
 
+### `BigDrops`
+
+`verne big-drops <dump>`: accumulation points in the dominator tree (Eclipse MAT's "Big Drops in
+Dominator Tree"): walking down from the root, a node whose retained size exceeds its largest
+child's by more than the threshold is a drop, and its children above the threshold are walked,
+their drops nested under it; otherwise the walk continues at the largest child. Leaves above
+the threshold are listed too; nodes on the single path down from the root are not (as MAT).
+Needs the full stage.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `format` | string ("verne-big-drops/1") | Version of this structure. |
+| `dump` | string | The dump's path. |
+| `stage` | string ("full") | The index stage used. |
+| `threshold_percent` | integer | `--threshold` (default 1, MAT's). |
+| `threshold_bytes` | integer | That share of the used heap. |
+| `used_heap_bytes` | integer | The reachable objects' shallow sizes. |
+| `skip` | string or null | The dominators' skip pattern (MAT's default: JDK classes); `null` with `--no-skip`. |
+| `drops` | array of BigDrop | In walk order, a drop before those nested in it. |
+
+### `BigDrop`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `object` | Brief | The accumulation point (its `retained_bytes` its retained size). |
+| `children` | integer | Objects it dominates directly. |
+| `dominator` | Brief or null | The first object, from the accumulation point itself up the dominator tree, whose technical name (`class @ 0xaddress`; `class name @ 0xaddress` for class objects) the skip pattern does not match (MAT's definition); `null` for the root. |
+| `dominator_retained_bytes` | integer | The dominator's retained size (the used heap for the root). |
+| `depth` | integer | Nesting, 0 for the outermost drops. |
+| `parent` | integer or null | Index in `drops` of the drop this one is nested under. |
+
 ### `SetSummary`
 
 The set of objects a command worked on: the union of its selectors, `--object <id|0xADDR>`,

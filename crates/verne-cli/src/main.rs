@@ -363,6 +363,26 @@ enum Command {
         #[command(flatten)]
         common: CommonArgs,
     },
+    /// Accumulation points in the dominator tree: objects that retain much more than any one
+    /// of their children, where many small objects add up (Eclipse MAT's Big Drops in
+    /// Dominator Tree, with its defaults). Needs the full stage.
+    #[command(name = "big-drops", after_help = cmd::EXIT_CODES_HELP)]
+    BigDrops {
+        /// Path to the `.hprof` file (read only).
+        dump: PathBuf,
+        /// A drop is more than this percent of the used heap.
+        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(0..=100))]
+        threshold: u32,
+        /// Dominators skip objects whose technical name (`class @ 0xaddress`) matches this
+        /// regular expression. Default: JDK classes, as MAT.
+        #[arg(long, value_name = "REGEX", conflicts_with = "no_skip")]
+        skip: Option<String>,
+        /// Skip no dominators.
+        #[arg(long)]
+        no_skip: bool,
+        #[command(flatten)]
+        query: QueryArgs,
+    },
     /// The indexes in the index root.
     #[command(subcommand)]
     Cache(CacheCommand),
@@ -860,6 +880,25 @@ fn main() -> ExitCode {
                     dump: &dump,
                     limit,
                     threads,
+                },
+            )
+        }),
+        Command::BigDrops {
+            dump,
+            threshold,
+            skip,
+            no_skip,
+            query,
+        } => query.common.context().and_then(|ctx| {
+            cmd::big_drops::run(
+                &ctx,
+                &cmd::big_drops::Args {
+                    dump: &dump,
+                    threshold,
+                    skip: skip.as_deref(),
+                    no_skip,
+                    full: query.full,
+                    threads: query.threads,
                 },
             )
         }),

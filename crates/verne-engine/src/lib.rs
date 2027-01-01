@@ -14,6 +14,7 @@
 //! - [`dominators`]: the dominator tree, optionally grouped by class, loader or package.
 //! - [`instances`]: the objects of a class, largest retained first.
 //! - [`threads`] and [`thread`]: the report's thread section on its own.
+//! - [`big_drops`]: accumulation points in the dominator tree.
 //! - [`gc_roots`]: the GC roots by kind and class.
 //! - [`class_loaders`], [`duplicate_classes`]: class loaders with what they defined, and
 //!   classes several loaders define.
@@ -67,6 +68,7 @@
 #![allow(clippy::many_single_char_names)]
 
 mod analyze;
+mod big_drops;
 mod domtree;
 mod gc_roots;
 mod histogram;
@@ -96,6 +98,7 @@ pub use analyze::{
     accumulation, analyze, analyze_with, kept_alive_by, path_to_gc_root, thread, thread_frame,
     thread_objects, threads, threshold_bytes,
 };
+pub use big_drops::{BigDrop, BigDrops, big_drops};
 pub use domtree::{DomGroup, DomOptions, DomRow, DomTree, Grouping, dominators};
 pub use gc_roots::{GcRoots, RootClassRow, RootKindRow, gc_roots, root_objects};
 pub use histogram::{

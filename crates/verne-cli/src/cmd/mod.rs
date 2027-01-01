@@ -6,6 +6,7 @@
 //! prints its result on stdout in the chosen [`Format`], and reports failures through
 //! [`CliError`] kinds that map to stable exit codes ([`exit_code`]).
 
+pub(crate) mod big_drops;
 pub(crate) mod cache;
 pub(crate) mod config;
 pub(crate) mod dominators;

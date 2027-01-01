@@ -574,6 +574,7 @@ fn json_matches_cli_json_md() {
         &["roots", d, "--kind", "java_frame"],
         &["loaders", d],
         &["duplicate-classes", d],
+        &["big-drops", d],
         &["inspect", d, &holder],
         &["inspect", d, &holder_class],
         &["inspect", d, &thread],
@@ -597,7 +598,7 @@ fn json_matches_cli_json_md() {
     let rm = e.json(&["cache", "rm", "00000000000000000000000000000000"]);
     formats.insert(cli_schema::validate(&rm));
     // Every format of docs/cli-json.md and the report.
-    assert_eq!(formats.len(), 23, "{formats:?}");
+    assert_eq!(formats.len(), 24, "{formats:?}");
 }
 
 #[test]
@@ -950,4 +951,20 @@ fn loaders_list_what_they_defined() {
     assert_eq!(dup["total"], 0);
     let out = e.run(&["duplicate-classes", d, "--format", "table"]);
     assert!(out.status.success());
+}
+
+#[test]
+fn big_drops_need_the_full_stage() {
+    let e = Env::with(&query_dump());
+    let d = e.dump_arg();
+    assert_eq!(e.code(&["big-drops", d]), Some(5));
+    let b = e.checked(&["big-drops", d, "--full", "--threshold", "5"]);
+    assert_eq!(b["threshold_percent"], 5);
+    for x in b["drops"].as_array().unwrap() {
+        assert!(x["object"]["retained_bytes"].as_u64() > b["threshold_bytes"].as_u64());
+    }
+    assert_eq!(e.code(&["big-drops", d, "--threshold", "101"]), Some(2));
+    let out = e.run(&["big-drops", d, "--format", "table"]);
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("accumulation points"), "{text}");
 }
