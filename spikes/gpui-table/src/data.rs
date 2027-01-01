@@ -31,7 +31,7 @@ pub struct ClassPool(Vec<SharedString>);
 impl ClassPool {
     pub fn new() -> Self {
         const PKGS: [&str; 8] = ["com.acme.billing", "org.apache.catalina", "java.util", "io.netty.buffer",
-            "com.fasterxml.jackson", "sun.nio.ch", "jdk.internal.loader", "com.zoho.desk.core"];
+            "com.fasterxml.jackson", "sun.nio.ch", "jdk.internal.loader", "com.example.desk.core"];
         const NOUNS: [&str; 12] = ["Session", "Request", "Buffer", "Entry", "Node", "Cache", "Handler",
             "Context", "Record", "Segment", "Ticket", "Listener"];
         let names = (0..CLASS_POOL)
