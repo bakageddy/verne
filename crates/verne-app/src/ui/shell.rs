@@ -21,7 +21,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext as _, Bounds, Context, Entity, ExternalPaths,
     InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _, Pixels, Render,
-    SharedString, Styled as _, Window, actions, canvas, div, px,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Window, actions, canvas, div, px,
 };
 
 use crate::adapter::Heap;
@@ -412,7 +412,6 @@ impl Shell {
         button: Rc<Cell<Option<Bounds<Pixels>>>>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let theme = cx.theme();
         let (title, detail, label): (&str, String, &str) = match failure {
             Failure::Locked { dir, holder } => (
                 "The index is being written by another process",
@@ -440,33 +439,38 @@ impl Shell {
             Failure::Unreadable(e) => ("The dump cannot be read", e.clone(), "Open another dump"),
         };
         let click = cx.listener(|this, _, window, cx| this.dismiss_failure(window, cx));
-        v_flex()
-            .size_full()
-            .items_center()
-            .justify_center()
-            .gap_4()
-            .p_8()
-            .child(
-                div()
-                    .text_xl()
-                    .text_color(theme.danger)
-                    .child(title.to_owned()),
-            )
-            .child(
-                div()
-                    .text_color(theme.muted_foreground)
-                    .child(path.display().to_string()),
-            )
-            .child(div().max_w(px(900.)).text_sm().child(detail))
-            .child(
-                div().on_prepaint(move |b, _, _| button.set(Some(b))).child(
+        let p = crate::ui::style::pal(cx);
+        let whole = path.display().to_string();
+        crate::ui::style::centred_state(
+            crate::ui::style::StateTone::Failed,
+            title,
+            Some(detail.into()),
+            None,
+            p,
+        )
+        .child(
+            div()
+                .id("failed-path")
+                .max_w(px(crate::ui::style::MEASURE))
+                .text_size(px(crate::ui::style::TEXT_SM))
+                .text_color(p.text_faint)
+                .child(crate::ui::style::middle_ellipsis(&whole, 80))
+                .tooltip(move |w, cx| {
+                    gpui_kit::component::tooltip::Tooltip::new(whole.clone()).build(w, cx)
+                }),
+        )
+        .child(
+            div()
+                .mt(px(crate::ui::style::sp::M))
+                .on_prepaint(move |b, _, _| button.set(Some(b)))
+                .child(
                     Button::new("failure")
                         .primary()
                         .label(label)
                         .when(!waiting, |b| b.on_click(click)),
                 ),
-            )
-            .into_any_element()
+        )
+        .into_any_element()
     }
 }
 
