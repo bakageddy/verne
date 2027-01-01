@@ -199,6 +199,11 @@ fn inst_sorted(heap: &Heap, ids: &[u32], col: InstCol, desc: bool) -> bool {
     })
 }
 
+/// The keys that open the sidebar's views, in order.
+const VIEW_KEYS: [&str; 9] = [
+    "ctrl-1", "ctrl-2", "ctrl-3", "ctrl-4", "ctrl-5", "ctrl-6", "ctrl-7", "ctrl-8", "ctrl-9",
+];
+
 impl SelfCheck {
     fn step_to(&mut self, step: u32) {
         self.vs.step = step;
@@ -1078,7 +1083,7 @@ impl SelfCheck {
         }
     }
 
-    /// The threads tab (Ctrl+5): largest retained first, one row per thread of the report, and
+    /// The threads tab (by its Ctrl+<n> key): largest retained first, one row per thread of the report, and
     /// what each frame holds is a real object, retained by the thread when it says so.
     pub(super) fn threads(
         &mut self,
@@ -1094,7 +1099,11 @@ impl SelfCheck {
                 if let Some(d) = Self::dom(m, cx) {
                     d.read(cx).focus.clone().focus(window, cx);
                 }
-                key(window, cx, "ctrl-5");
+                // Ctrl+<n> opens the sidebar's n-th view.
+                let n = crate::ui::registry::sidebar().position(|s| s.kind == TAB_THREADS);
+                if let Some(k) = n.and_then(|n| VIEW_KEYS.get(n)) {
+                    key(window, cx, k);
+                }
                 self.step_to(1);
             }
             1 => {
