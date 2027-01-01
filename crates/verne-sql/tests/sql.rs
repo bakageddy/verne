@@ -684,6 +684,26 @@ fn sorts_larger_than_the_memory_pool_spill_and_finish() {
 const SLOW: &str = "SELECT count(DISTINCT regexp_replace(repeat(CAST(id AS VARCHAR), 300), \
                     '1', '2', 'g')) FROM all_objects";
 
+/// The batches scanned once the scans have stopped: the count after it stayed the same for
+/// 300 ms. A cancelled query's tasks stop at their next batch, which a busy machine can delay,
+/// so this waits for the quiet window instead of expecting it at a fixed moment.
+fn settled(sql: &verne_sql::Sql) -> u64 {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut last = sql.scan_batches();
+    loop {
+        std::thread::sleep(Duration::from_millis(300));
+        let now = sql.scan_batches();
+        if now == last {
+            return now;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "scans still run after 30 s ({last} then {now} batches)"
+        );
+        last = now;
+    }
+}
+
 #[test]
 fn dropped_and_timed_out_queries_stop() {
     let sql = big().sql_with(true, |o| o.batch_size = 64);
@@ -700,11 +720,12 @@ fn dropped_and_timed_out_queries_stop() {
         .unwrap_err();
     assert!(matches!(e, Error::Timeout(_)), "{e}");
     assert!(t0.elapsed() < Duration::from_secs(1), "{:?}", t0.elapsed());
-    // The aborted query's scans stop too.
-    std::thread::sleep(Duration::from_millis(200));
-    let a = sql.scan_batches();
-    std::thread::sleep(Duration::from_millis(300));
-    assert_eq!(sql.scan_batches(), a, "the timed-out query still scans");
+    // The aborted query's scans stop too, long before the table's last batch.
+    let a = settled(&sql);
+    assert!(
+        a < 300_000 / 64,
+        "{a} batches: the timed-out query scanned to the end"
+    );
     // Dropping a stream stops its scans.
     let start = sql.scan_batches();
     let stream = sql.stream(SLOW);
@@ -712,10 +733,7 @@ fn dropped_and_timed_out_queries_stop() {
     let running = sql.scan_batches();
     assert!(running > start, "the query did not start");
     drop(stream);
-    std::thread::sleep(Duration::from_millis(200));
-    let a = sql.scan_batches();
-    std::thread::sleep(Duration::from_millis(300));
-    assert_eq!(sql.scan_batches(), a, "the dropped query still scans");
+    let a = settled(&sql);
     // A query long enough for the above to mean something: it had not finished.
     assert!(
         a - start < 300_000 / 64,
