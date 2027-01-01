@@ -176,8 +176,9 @@ The app's views are listed in a sidebar (overview, leak report, histogram, domin
 consumers, big drops, unreachable objects, threads, GC roots, class loaders, duplicate classes)
 and open as tabs; a row's menu (right click, the Menu key or Shift+F10) opens more for its class
 or object: its instances, retained set, immediate dominators, its place in the dominator tree,
-its paths from the GC roots. The start screen lists the dumps opened before (from the index
-folder) and takes a dropped `.hprof` file. Keys:
+its paths from the GC roots. The object panel under a view offers the same actions as buttons.
+The start screen lists the dumps opened before (from the index folder) and takes a dropped
+`.hprof` file. Keys:
 
 | Keys | Where | What |
 |---|---|---|
@@ -231,7 +232,12 @@ just sql-fixtures   # the fixture questions through SQL
 just mat-check /path/to/dump.hprof   # needs MAT's index files next to the dump
 just app-check   # clippy and tests of the desktop app (needs the GUI libraries)
 just app-selfcheck /path/to/dump.hprof   # scripted app run with layout and data checks, JSON out
+just app-selfcheck-private /path/to/dump.hprof   # the same on a private X display (Xvfb)
+just app-shots   # the screenshot tour of the fixtures, both themes, into target/shots
 ```
+
+`VERNE_APP_STARTUP_MARKS=1 verne-app dump.hprof` prints the start-up milestones once the first
+view is being drawn.
 
 CI runs `just ci` on Ubuntu, Fedora, Windows and macOS.
 
