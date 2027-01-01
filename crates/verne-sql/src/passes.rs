@@ -267,11 +267,13 @@ impl CollectionsTable {
     }
 }
 
-/// One worker's batch of collections being filled (all columns: they cost a copy of
-/// numbers the pass has at hand; the projection picks from them).
+/// One worker's batch of collections being filled: the pass's rows when a column of them
+/// is selected (a copy of numbers the pass has at hand; the projection picks from them), the
+/// shallow sizes when selected, else only the count.
 struct CollBatch {
     rows: Vec<CollectionRow>,
     shallow: Vec<u64>,
+    n: usize,
 }
 
 impl CollBatch {
@@ -279,7 +281,7 @@ impl CollBatch {
         let rows = std::mem::take(&mut self.rows);
         // Moved into its Arrow buffer (the column appears once in a projection).
         let mut shallow = Some(std::mem::take(&mut self.shallow));
-        let n = rows.len();
+        let n = std::mem::take(&mut self.n);
         let text = |f: &dyn Fn(&CollectionRow) -> &'static str| -> ArrayRef {
             let mut b = StringBuilder::with_capacity(n, n * 16);
             for r in &rows {
@@ -363,6 +365,7 @@ fn run_collections(
 ) -> Result<()> {
     let size = opts.batch_size.max(1);
     let failed = FirstError::default();
+    let (want_rows, want_shallow) = (cols.iter().any(|&c| c < 8), cols.contains(&8));
     with_objects(h, "collections", |objects| {
         let view = objects.view;
         let done = verne_engine::visit_collections(
@@ -373,14 +376,20 @@ fn run_collections(
             || CollBatch {
                 rows: Vec::new(),
                 shallow: Vec::new(),
+                n: 0,
             },
             |b, r| {
                 if tx.stopped() {
                     return;
                 }
-                b.rows.push(*r);
-                b.shallow.push(view.shallow_of(r.id).unwrap_or(0));
-                if b.rows.len() >= size {
+                if want_rows {
+                    b.rows.push(*r);
+                }
+                if want_shallow {
+                    b.shallow.push(view.shallow_of(r.id).unwrap_or(0));
+                }
+                b.n += 1;
+                if b.n >= size {
                     match b.take(cols, schema) {
                         Ok(rb) => {
                             tx.send(rb);
@@ -400,7 +409,7 @@ fn run_collections(
             return Ok(());
         };
         for mut b in states {
-            if !b.rows.is_empty() && !tx.send(b.take(cols, schema)?) {
+            if b.n > 0 && !tx.send(b.take(cols, schema)?) {
                 break;
             }
         }
