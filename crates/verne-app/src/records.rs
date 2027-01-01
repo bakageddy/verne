@@ -13,7 +13,7 @@ use std::sync::Arc;
 use gpui_kit::SharedString;
 
 use crate::adapter::Heap;
-use crate::format::{group_digits, percent, size};
+use crate::format::{group_digits, percent, signed_count, signed_size, size};
 use crate::objects::{labelled, target_in};
 use crate::ui::style::Kind;
 use crate::ui::tree_table::TreeSource;
@@ -31,22 +31,34 @@ pub(crate) enum Val {
     /// The share of [`Records::total`] these bytes are.
     Share(u64),
     Text(SharedString),
+    /// A signed difference in counts (`+12`).
+    Delta(i64),
+    /// A signed difference in bytes.
+    DeltaBytes(i64),
+    /// A signed difference not known (retained sizes without the full stage on both sides).
+    MaybeDelta(Option<i64>),
 }
 
 impl Val {
     fn text(&self, total: u64) -> SharedString {
         match self {
-            Self::Blank | Self::Maybe(None) => SharedString::default(),
+            Self::Blank | Self::Maybe(None) | Self::MaybeDelta(None) => SharedString::default(),
             Self::Num(n) => group_digits(*n).into(),
             Self::Bytes(n) | Self::Maybe(Some(n)) => size(*n).into(),
             Self::Share(n) => percent(*n, total).into(),
             Self::Text(t) => t.clone(),
+            Self::Delta(d) => signed_count(*d).into(),
+            Self::DeltaBytes(d) | Self::MaybeDelta(Some(d)) => signed_size(*d).into(),
         }
     }
 
     fn cmp(&self, other: &Self) -> Ordering {
         match (self, other) {
             (Self::Text(a), Self::Text(b)) => a.cmp(b),
+            (
+                Self::Delta(a) | Self::DeltaBytes(a) | Self::MaybeDelta(Some(a)),
+                Self::Delta(b) | Self::DeltaBytes(b) | Self::MaybeDelta(Some(b)),
+            ) => a.cmp(b),
             _ => self.number().cmp(&other.number()),
         }
     }

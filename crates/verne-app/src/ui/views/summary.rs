@@ -12,11 +12,12 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
-use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::{Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, AppContext as _, Context, Entity, EventEmitter, IntoElement, ParentElement as _, Render,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, px,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
 };
 
 use crate::adapter::Heap;
@@ -70,6 +71,26 @@ impl Built {
 /// 0 for views with one).
 pub(crate) type Build = fn(&Arc<Heap>, Arg, usize) -> Result<Built, String>;
 
+/// What a comparison view asks for: its mode, the name filter and whether unchanged rows go.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct DiffAsk {
+    pub mode: usize,
+    /// A regular expression the names must contain a match of (empty: all).
+    pub filter: String,
+    pub changed_only: bool,
+}
+
+/// Computes a comparison of the baseline (first) and the dump open (second).
+pub(crate) type BuildDiff = fn(&Arc<Heap>, &Arc<Heap>, &DiffAsk) -> Result<Built, String>;
+
+/// How a summary view computes its rows.
+#[derive(Clone, Copy)]
+pub(crate) enum Builder {
+    One(Build),
+    /// Over the baseline and the dump open; `bool`: it offers the filter and "changed only".
+    Two(BuildDiff, bool),
+}
+
 /// What the table shows, once built.
 pub(crate) struct Shown {
     pub table: Entity<RecTable>,
@@ -82,7 +103,11 @@ pub(crate) struct SummaryView {
     pub table: Work<Shown>,
     what: &'static str,
     arg: Arg,
-    build: Build,
+    build: Builder,
+    /// The comparison's name filter (comparisons that offer one).
+    pub filter: Option<Entity<InputState>>,
+    pub changed_only: bool,
+    _filter_sub: Option<Subscription>,
     /// The modes' labels (none or one: no switch).
     modes: &'static [&'static str],
     pub mode: usize,
@@ -120,7 +145,56 @@ pub(crate) fn open_modes(
             table: Work::running(what),
             what,
             arg,
-            build,
+            build: Builder::One(build),
+            filter: None,
+            changed_only: false,
+            _filter_sub: None,
+            modes,
+            mode: 0,
+            generation: 0,
+            refreshing: false,
+        };
+        v.start(heap, false, cx);
+        v
+    }))
+}
+
+/// Opens a comparison view: the baseline against the dump open.
+pub(crate) fn open_diff(
+    state: &Entity<DumpState>,
+    what: &'static str,
+    build: BuildDiff,
+    modes: &'static [&'static str],
+    options: bool,
+    window: &mut Window,
+    cx: &mut App,
+) -> Rc<dyn AnyBody> {
+    let heap = state.read(cx).heap.clone();
+    let state = state.clone();
+    Rc::new(cx.new(|cx| {
+        let (filter, sub) = if options {
+            let input = cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("A regular expression found in the names (Enter applies)")
+            });
+            let sub = cx.subscribe(&input, |this: &mut SummaryView, _, e: &InputEvent, cx| {
+                if let InputEvent::PressEnter { .. } = e {
+                    this.rebuild(cx);
+                }
+            });
+            (Some(input), Some(sub))
+        } else {
+            (None, None)
+        };
+        let mut v = SummaryView {
+            state,
+            table: Work::running(what),
+            what,
+            arg: Arg::None,
+            build: Builder::Two(build, options),
+            filter,
+            changed_only: options,
+            _filter_sub: sub,
             modes,
             mode: 0,
             generation: 0,
@@ -132,6 +206,20 @@ pub(crate) fn open_modes(
 }
 
 impl SummaryView {
+    /// Computes the summary again from the start (an option changed).
+    pub(crate) fn rebuild(&mut self, cx: &mut Context<Self>) {
+        self.table = Work::running(self.what);
+        let heap = self.state.read(cx).heap.clone();
+        self.start(heap, false, cx);
+    }
+
+    pub(crate) fn set_changed_only(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.changed_only != on {
+            self.changed_only = on;
+            self.rebuild(cx);
+        }
+    }
+
     /// Builds the summary in the background; `refresh` keeps the table shown and updates it in
     /// place (same rows with more figures).
     fn start(&mut self, heap: Arc<Heap>, refresh: bool, cx: &mut Context<Self>) {
@@ -139,9 +227,24 @@ impl SummaryView {
         self.refreshing = refresh;
         let generation = self.generation;
         let (arg, build, mode) = (self.arg, self.build, self.mode);
+        let ask = DiffAsk {
+            mode,
+            filter: self
+                .filter
+                .as_ref()
+                .map_or_else(String::new, |f| f.read(cx).value().trim().to_owned()),
+            changed_only: self.changed_only,
+        };
+        let baseline = self.state.read(cx).baseline.clone();
         let work = platform::background(cx, move || {
             let t = Instant::now();
-            let r = build(&heap, arg, mode);
+            let r = match build {
+                Builder::One(b) => b(&heap, arg, mode),
+                Builder::Two(b, _) => match &baseline {
+                    Some(base) => b(base, &heap, &ask),
+                    None => Err("No baseline is open: compare with another dump first".into()),
+                },
+            };
             (r, t.elapsed().as_secs_f64())
         });
         cx.spawn(async move |this, cx| {
@@ -257,19 +360,35 @@ impl Body for SummaryView {
 impl Render for SummaryView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = pal(cx);
-        let modes = (self.modes.len() > 1).then(|| {
+        let options = matches!(self.build, Builder::Two(_, true));
+        let modes = (self.modes.len() > 1 || options).then(|| {
             let chips = self.modes.iter().enumerate().map(|(i, &label)| {
                 chip(("mode", i), label, self.mode == i, cx)
                     .on_click(cx.listener(move |this, _, _, cx| this.set_mode(i, cx)))
             });
+            let changed = self.changed_only;
             toolbar(cx)
-                .child(
-                    div()
-                        .text_size(px(TEXT_SM))
-                        .text_color(p.text_muted)
-                        .child("Show"),
-                )
-                .child(h_flex().gap(px(sp::XS)).children(chips))
+                .when(self.modes.len() > 1, |d| {
+                    d.child(
+                        div()
+                            .text_size(px(TEXT_SM))
+                            .text_color(p.text_muted)
+                            .child("Show"),
+                    )
+                    .child(h_flex().gap(px(sp::XS)).children(chips))
+                })
+                .when_some(self.filter.clone(), |d, f| {
+                    d.child(
+                        div()
+                            .w(px(360.))
+                            .child(Input::new(&f).cleanable(true).small()),
+                    )
+                })
+                .when(options, |d| {
+                    d.child(chip("changed-only", "Changed only", changed, cx).on_click(
+                        cx.listener(move |this, _, _, cx| this.set_changed_only(!changed, cx)),
+                    ))
+                })
         });
         let body = match &self.table {
             Work::Done(s) => {

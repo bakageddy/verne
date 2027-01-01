@@ -225,7 +225,17 @@ impl Shell {
         if full {
             self.full_ready = self.index_ready;
         }
-        let view = cx.new(|cx| MainView::new(heap.clone(), window, cx));
+        let recent: Vec<std::path::PathBuf> = self
+            .recents
+            .iter()
+            .flatten()
+            .map(|r| r.path.clone())
+            .collect();
+        let view = cx.new(|cx| {
+            let mut v = MainView::new(heap.clone(), window, cx);
+            v.recent_dumps = recent;
+            v
+        });
         self.screen = Screen::Ready(view.clone());
         if !full {
             self.build_full(req, heap, view, window, cx);

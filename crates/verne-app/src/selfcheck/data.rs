@@ -350,7 +350,7 @@ impl SelfCheck {
             );
             self.field("data_views_ms", times);
             self.ds = State::default();
-            self.next(Phase::HistGroups);
+            self.next(Phase::Compare);
             return;
         };
         let name = label(case);

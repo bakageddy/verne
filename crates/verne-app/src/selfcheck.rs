@@ -14,6 +14,7 @@
 //! time. On a display without Wayland (the private X display), `VERNE_APP_SELFCHECK_LIMIT_S`
 //! raises the time limit.
 
+mod compare;
 mod data;
 mod errors;
 mod registry;
@@ -175,6 +176,8 @@ enum Phase {
     Registry,
     /// The collection, array and string views against the engine.
     Data,
+    /// The comparison views, with a baseline named for the run.
+    Compare,
     /// The histogram's groupings and regular expression filter.
     HistGroups,
     /// Row actions, history, tabs and the go-to box.
@@ -325,6 +328,7 @@ pub(crate) struct SelfCheck {
     vs: views::State,
     rs: registry::State,
     ds: data::State,
+    cs: compare::State,
     /// The instance table drawn last frame.
     drawn_table: Option<gpui_kit::EntityId>,
     /// Milliseconds the script took in the last frame.
@@ -535,6 +539,7 @@ impl SelfCheck {
             vs: views::State::default(),
             rs: registry::State::default(),
             ds: data::State::default(),
+            cs: compare::State::default(),
             tab_frames: 0,
             last_script: 0.0,
             drawn_table: None,
@@ -676,6 +681,7 @@ impl SelfCheck {
             (Phase::Threads, Some(m)) => self.threads(&m, window, cx),
             (Phase::Registry, Some(m)) => self.registry(&m, window, cx),
             (Phase::Data, Some(m)) => self.data(&m, window, cx),
+            (Phase::Compare, Some(m)) => self.compare(&m, window, cx),
             (Phase::HistGroups, Some(m)) => self.hist_groups(&m, window, cx),
             (Phase::RowActions, Some(m)) => self.row_actions(&m, window, cx),
             (Phase::Leaks, Some(m)) => self.leaks(&m, n, window, cx),

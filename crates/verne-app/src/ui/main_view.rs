@@ -13,6 +13,7 @@
 //! records the tabs and the objects shown; Back and Forward walk it across tabs.
 
 use std::cell::Cell;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -178,6 +179,10 @@ pub(crate) struct MainView {
     pub panel: Entity<ObjectPanel>,
     /// The panel's height, as the splitter left it.
     pub panel_h: f32,
+    /// The dump being opened or open as the baseline of the comparison views.
+    pub baseline: Option<Baseline>,
+    /// Dumps with an index (the start screen's recent list), offered as baselines.
+    pub recent_dumps: Vec<PathBuf>,
     split_start: (Pixels, f32),
     content_bounds: Rc<Cell<Bounds<Pixels>>>,
     /// Tabs and objects visited, oldest first, and the position of the current one.
@@ -226,6 +231,24 @@ fn title_of(spec: &ViewSpec, arg: Arg, heap: &Heap) -> SharedString {
     }
 }
 
+/// The dump the comparison views compare the open one with (an earlier dump, usually).
+pub(crate) struct Baseline {
+    pub path: PathBuf,
+    /// Its stages' steps, as its build reports them (its own progress).
+    pub progress: crate::open::SharedProgress,
+    cancel: verne_index::Cancel,
+    /// Open with both stages.
+    pub ready: bool,
+    pub error: Option<SharedString>,
+}
+
+impl Drop for Baseline {
+    /// A baseline let go (closed, replaced, its window's dump closed) stops its build.
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
 impl MainView {
     pub(crate) fn new(heap: Arc<Heap>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let state = cx.new(|_| DumpState {
@@ -234,6 +257,7 @@ impl MainView {
             full_error: None,
             memory: None,
             counts: heap.counts(),
+            baseline: None,
         });
         let panel = cx.new(|_| ObjectPanel::new(heap.clone()));
         let goto = cx.new(|cx| {
@@ -269,6 +293,8 @@ impl MainView {
             next_tab: 0,
             panel,
             panel_h: PANEL_H,
+            baseline: None,
+            recent_dumps: Vec::new(),
             split_start: (px(0.), PANEL_H),
             content_bounds: Rc::default(),
             history: Vec::new(),
@@ -294,6 +320,124 @@ impl MainView {
         Self::watch_memory(window, cx);
         Self::tick(window, cx);
         this
+    }
+
+    /// Whether a baseline is open (the comparison views are listed then).
+    pub(crate) fn comparing(&self, cx: &App) -> bool {
+        self.state.read(cx).baseline.is_some()
+    }
+
+    /// Opens `path` as the baseline: both stages, through the same path as any dump (its index
+    /// is built if missing), in the background with its own progress in the top bar.
+    pub(crate) fn open_baseline(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_baseline(window, cx);
+        let mut req = crate::open::Request::new(path.clone());
+        if let Some(s) = cx.try_global::<crate::platform::Scripted>() {
+            req.root.clone_from(&s.index_root);
+        }
+        let progress: crate::open::SharedProgress = Arc::default();
+        self.baseline = Some(Baseline {
+            path,
+            progress: progress.clone(),
+            cancel: req.cancel.clone(),
+            ready: false,
+            error: None,
+        });
+        let p = progress.clone();
+        let work = platform::background(cx, move || {
+            let graph = crate::open::open_graph(&req, &p)?;
+            if graph.has_full() {
+                return Ok(graph);
+            }
+            crate::open::open_full(&req, &graph, &p)
+        });
+        // The step shown while it opens.
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(200))
+                    .await;
+                let going = this
+                    .update(cx, |this, cx| {
+                        cx.notify();
+                        this.baseline.as_ref().is_some_and(|b| {
+                            Arc::ptr_eq(&b.progress, &progress) && !b.ready && b.error.is_none()
+                        })
+                    })
+                    .unwrap_or(false);
+                if !going {
+                    break;
+                }
+            }
+        })
+        .detach();
+        let mine = self.baseline.as_ref().map(|b| b.progress.clone());
+        cx.spawn_in(window, async move |this, cx| {
+            let res: anyhow::Result<Heap> = work.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let same = matches!((&this.baseline, &mine), (Some(b), Some(m)) if Arc::ptr_eq(&b.progress, m));
+                if !same {
+                    return; // closed or replaced meanwhile
+                }
+                match res {
+                    Ok(heap) => {
+                        let heap = Arc::new(heap);
+                        if let Some(b) = &mut this.baseline {
+                            b.ready = true;
+                        }
+                        this.state.update(cx, |s, cx| {
+                            s.baseline = Some(heap);
+                            cx.notify();
+                        });
+                        this.open_view(ViewKind::HistogramDiff, Arg::None, window, cx);
+                    }
+                    Err(e) => {
+                        if let Some(b) = &mut this.baseline {
+                            b.error = Some(format!("{e:#}").into());
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Closes the baseline and the comparison views (a build under way stops).
+    pub(crate) fn close_baseline(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Dropping it stops its build.
+        self.baseline = None;
+        if self.state.read(cx).baseline.is_some() {
+            self.state.update(cx, |s, cx| {
+                s.baseline = None;
+                cx.notify();
+            });
+        }
+        while let Some(i) = self
+            .tabs
+            .iter()
+            .position(|t| registry::spec(t.kind).group == Some(registry::Group::Comparison))
+        {
+            self.close_tab(i, window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Asks for the baseline in the file dialog, then opens it.
+    pub(crate) fn pick_baseline(window: &mut Window, cx: &mut Context<Self>) {
+        let pick = platform::pick_dump(cx);
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Some(path)) = pick.await {
+                let _ = this.update_in(cx, |this, window, cx| this.open_baseline(path, window, cx));
+            }
+        })
+        .detach();
     }
 
     pub(crate) fn heap(&self, cx: &App) -> Arc<Heap> {
@@ -514,7 +658,7 @@ impl MainView {
         self.note = SharedString::default();
         self.active = Some(i);
         self.tab_scroll.scroll_to_item(i);
-        if let Some(s) = registry::sidebar().position(|s| s.kind == kind) {
+        if let Some(s) = registry::sidebar(self.comparing(cx)).position(|s| s.kind == kind) {
             self.sidebar_sel = s;
         }
         self.focus_tab(i, window, cx);
@@ -614,7 +758,7 @@ impl MainView {
     }
 
     fn open_nth(&mut self, n: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(s) = registry::sidebar().nth(n) {
+        if let Some(s) = registry::sidebar(self.comparing(cx)).nth(n) {
             self.open_view(s.kind, Arg::None, window, cx);
         }
     }
@@ -995,6 +1139,14 @@ impl MainView {
     fn open_menu(&mut self, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         let this = cx.entity().downgrade();
         let choice = self.theme_choice;
+        let comparing = self.baseline.is_some();
+        let current = self.heap(cx).run.path.clone();
+        let recent: Vec<PathBuf> = self
+            .recent_dumps
+            .iter()
+            .filter(|p| **p != current)
+            .cloned()
+            .collect();
         let menu = PopupMenu::build(window, cx, move |mut menu, _, _| {
             menu = menu.item(PopupMenuItem::label("Theme"));
             for (label, c) in [
@@ -1011,7 +1163,36 @@ impl MainView {
             }
             let this2 = this.clone();
             let this3 = this.clone();
+            let this4 = this.clone();
+            let this5 = this.clone();
             let binary = crate::format::binary_sizes();
+            menu = menu.item(PopupMenuItem::separator()).item(
+                PopupMenuItem::new("Compare with another dump\u{2026}").on_click(
+                    move |_, window, cx| {
+                        let _ = this4.update(cx, |_, cx| Self::pick_baseline(window, cx));
+                    },
+                ),
+            );
+            for r in recent.iter().take(5) {
+                let this = this.clone();
+                let path = r.clone();
+                let name = path
+                    .file_name()
+                    .map_or_else(String::new, |f| f.to_string_lossy().into_owned());
+                menu = menu.item(PopupMenuItem::new(format!("Compare with {name}")).on_click(
+                    move |_, window, cx| {
+                        let p = path.clone();
+                        let _ = this.update(cx, |t, cx| t.open_baseline(p, window, cx));
+                    },
+                ));
+            }
+            if comparing {
+                menu = menu.item(PopupMenuItem::new("Close the baseline").on_click(
+                    move |_, window, cx| {
+                        let _ = this5.update(cx, |t, cx| t.close_baseline(window, cx));
+                    },
+                ));
+            }
             menu.item(PopupMenuItem::separator())
                 .item(
                     PopupMenuItem::new("Sizes in binary units (KiB, MiB)")
@@ -1142,6 +1323,77 @@ impl MainView {
     }
 
     #[allow(clippy::too_many_lines)] // the bar's parts, left to right
+    /// The baseline in the top bar: its name and its step while it opens, a button to close it.
+    fn render_baseline(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let b = self.baseline.as_ref()?;
+        let p = pal(cx);
+        let name = b
+            .path
+            .file_name()
+            .map_or_else(String::new, |f| f.to_string_lossy().into_owned());
+        let state: SharedString = match (&b.error, b.ready) {
+            (Some(_), _) => "could not be opened".into(),
+            (None, true) => "baseline".into(),
+            (None, false) => {
+                let step = crate::open::Progress::current(&b.progress).map_or_else(
+                    || "opening".to_owned(),
+                    |(s, t)| format!("{} {:.0} s", s.replace('_', " "), t.elapsed().as_secs_f64()),
+                );
+                format!("baseline: {step}\u{2026}").into()
+            }
+        };
+        let tip: SharedString = match &b.error {
+            Some(e) => format!("{}: {e}", b.path.display()).into(),
+            None => format!("Compared with {}", b.path.display()).into(),
+        };
+        Some(
+            h_flex()
+                .id("baseline")
+                .min_w_0()
+                .gap(px(sp::S))
+                .px(px(sp::S))
+                .py(px(2.))
+                .rounded(px(RADIUS))
+                .border_1()
+                .border_color(p.border)
+                .child(
+                    div()
+                        .text_size(px(TEXT_SM))
+                        .text_color(p.text_muted)
+                        .whitespace_nowrap()
+                        .child("vs"),
+                )
+                .child(
+                    div()
+                        .text_size(px(TEXT_MD))
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .whitespace_nowrap()
+                        .child(name),
+                )
+                .child(
+                    div()
+                        .text_size(px(TEXT_SM))
+                        .text_color(if b.error.is_some() {
+                            p.danger
+                        } else {
+                            p.text_muted
+                        })
+                        .whitespace_nowrap()
+                        .child(state),
+                )
+                .child(
+                    Self::icon_button("close-baseline", IconName::Close, true, cx)
+                        .tooltip(|w, cx| Tooltip::new("Close the baseline").build(w, cx))
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.close_baseline(window, cx)),
+                        ),
+                )
+                .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx)),
+        )
+    }
+
+    #[allow(clippy::too_many_lines)] // the bar's parts, in display order
     fn render_topbar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let p = pal(cx);
         let heap = self.heap(cx);
@@ -1204,6 +1456,7 @@ impl MainView {
                     )
                     .tooltip(move |w, cx| Tooltip::new(full_path.clone()).build(w, cx)),
             )
+            .children(self.render_baseline(cx))
             .child(div().w(px(sp::M)))
             .child(
                 Self::icon_button("back", IconName::ArrowLeft, self.can_back(), cx)
@@ -1383,7 +1636,7 @@ impl MainView {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &SidebarDown, _, cx| {
-                let n = registry::sidebar().count();
+                let n = registry::sidebar(this.comparing(cx)).count();
                 this.sidebar_sel = (this.sidebar_sel + 1).min(n.saturating_sub(1));
                 cx.notify();
             }))
@@ -1392,7 +1645,7 @@ impl MainView {
                 this.open_nth(n, window, cx);
             }));
         let mut last_group = None;
-        for (i, s) in registry::sidebar().enumerate() {
+        for (i, s) in registry::sidebar(self.comparing(cx)).enumerate() {
             if s.group != last_group {
                 last_group = s.group;
                 if let Some(g) = s.group {

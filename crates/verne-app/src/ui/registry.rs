@@ -12,7 +12,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::{App, Entity, Window};
 
 use crate::ui::body::{AnyBody, DumpState};
-use crate::ui::views::{collections, strings, summaries};
+use crate::ui::views::{collections, compare, strings, summaries};
 
 /// Every view the app has.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -37,6 +37,9 @@ pub(crate) enum ViewKind {
     FindStrings,
     CharArrayWaste,
     SystemProperties,
+    HistogramDiff,
+    DominatorDiff,
+    ThreadDiff,
 }
 
 /// The sidebar's groups, in order.
@@ -47,15 +50,18 @@ pub(crate) enum Group {
     Collections,
     Threads,
     Classes,
+    /// Listed only while a baseline is open.
+    Comparison,
 }
 
 impl Group {
-    pub(crate) const ALL: [Self; 5] = [
+    pub(crate) const ALL: [Self; 6] = [
         Self::Summary,
         Self::Memory,
         Self::Collections,
         Self::Threads,
         Self::Classes,
+        Self::Comparison,
     ];
 
     pub(crate) fn title(self) -> &'static str {
@@ -65,6 +71,7 @@ impl Group {
             Self::Collections => "Collections and strings",
             Self::Threads => "Threads",
             Self::Classes => "Roots and classes",
+            Self::Comparison => "Compared with the baseline",
         }
     }
 }
@@ -120,7 +127,7 @@ pub(crate) struct ViewSpec {
     pub open: Open,
 }
 
-pub(crate) static VIEWS: [ViewSpec; 20] = [
+pub(crate) static VIEWS: [ViewSpec; 23] = [
     ViewSpec {
         kind: ViewKind::Overview,
         title: "Overview",
@@ -321,6 +328,36 @@ pub(crate) static VIEWS: [ViewSpec; 20] = [
         panel: true,
         open: strings::open_props,
     },
+    ViewSpec {
+        kind: ViewKind::HistogramDiff,
+        title: "Histogram difference",
+        group: Some(Group::Comparison),
+        icon: IconName::Diff,
+        needs: Stage::Graph,
+        takes: Takes::Nothing,
+        panel: true,
+        open: compare::open_histogram_diff,
+    },
+    ViewSpec {
+        kind: ViewKind::DominatorDiff,
+        title: "Dominator tree difference",
+        group: Some(Group::Comparison),
+        icon: IconName::GitCompare,
+        needs: Stage::Full,
+        takes: Takes::Nothing,
+        panel: true,
+        open: compare::open_dominator_diff,
+    },
+    ViewSpec {
+        kind: ViewKind::ThreadDiff,
+        title: "Thread difference",
+        group: Some(Group::Comparison),
+        icon: IconName::ArrowLeftRight,
+        needs: Stage::Full,
+        takes: Takes::Nothing,
+        panel: true,
+        open: compare::open_thread_diff,
+    },
 ];
 
 /// The spec of `kind`.
@@ -329,9 +366,11 @@ pub(crate) fn spec(kind: ViewKind) -> &'static ViewSpec {
 }
 
 /// The sidebar's views, in order, with their groups.
-pub(crate) fn sidebar() -> impl Iterator<Item = &'static ViewSpec> {
+/// The sidebar's views in order; the comparison views only while `comparing`.
+pub(crate) fn sidebar(comparing: bool) -> impl Iterator<Item = &'static ViewSpec> {
     Group::ALL
         .into_iter()
+        .filter(move |g| comparing || *g != Group::Comparison)
         .flat_map(|g| VIEWS.iter().filter(move |s| s.group == Some(g)))
 }
 

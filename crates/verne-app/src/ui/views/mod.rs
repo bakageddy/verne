@@ -2,6 +2,7 @@
 //! of a view computing in the background).
 
 pub(crate) mod collections;
+pub(crate) mod compare;
 pub(crate) mod dominators;
 pub(crate) mod histogram;
 pub(crate) mod instances;

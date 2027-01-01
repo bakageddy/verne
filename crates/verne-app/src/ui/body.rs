@@ -30,6 +30,8 @@ pub(crate) struct DumpState {
     pub memory: Option<Memory>,
     /// The heap's counts (a pass over the classes and the roots: computed once per stage).
     pub counts: crate::adapter::Counts,
+    /// The dump compared with, once opened with both stages (the comparison views use it).
+    pub baseline: Option<Arc<Heap>>,
 }
 
 /// Resident memory: allocated, of mapped files, and the peak.
