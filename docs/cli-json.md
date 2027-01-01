@@ -1518,3 +1518,5 @@ that loader defined) and `--ids-from <file|->` (one id or `0x` address per line)
 | `memory_budget_bytes` | integer | The memory budget for building indexes. |
 | `mmap` | boolean | Whether dumps are memory-mapped (`false` with `mmap = false`; `--no-mmap` overrides it per command). |
 | `mmap_from` | string ("config file", "default") | Where that comes from. |
+| `theme` | string | The desktop app's theme id (`"system"`: follow the system's appearance). The CLI does not use it. |
+| `theme_from` | string ("config file", "default") | Where that comes from. |

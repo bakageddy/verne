@@ -107,6 +107,12 @@ app-shots fixture=(env("VERNE_FIXTURES", justfile_directory() / "target/fixtures
     cargo build --release -p verne-app
     env -u WAYLAND_DISPLAY VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json VERNE_APP_FIRST_FRAME_TIMEOUT_MS=15000 VERNE_APP_SELFCHECK_LIMIT_S=120 VERNE_APP_SELFCHECK_BASELINE="{{ baseline }}" VERNE_INDEX_DIR="${VERNE_INDEX_DIR:-{{ justfile_directory() }}/target/shots-index}" xvfb-run -a -s "-screen 0 1600x1000x24" bash tools/app-shots.sh "{{ fixture }}" target/shots
 
+# The screenshot tour in each theme named (all of them by default), one folder per theme in
+# target/shots-themes/<id>/.
+app-shots-themes fixture=(env("VERNE_FIXTURES", justfile_directory() / "target/fixtures") / "graph-g1.hprof") themes="gruvbox-dark gruvbox-light github-dark github-light everforest-dark everforest-light one-dark one-light rose-pine rose-pine-moon rose-pine-dawn classic classic-tomorrow":
+    cargo build --release -p verne-app
+    for t in {{ themes }}; do env -u WAYLAND_DISPLAY VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json VERNE_APP_FIRST_FRAME_TIMEOUT_MS=15000 VERNE_APP_SELFCHECK_LIMIT_S=120 VERNE_INDEX_DIR="${VERNE_INDEX_DIR:-{{ justfile_directory() }}/target/shots-index}" xvfb-run -a -s "-screen 0 1600x1000x24" bash tools/app-shots.sh "{{ fixture }}" "target/shots-themes/$t" --theme "$t" || exit 1; done
+
 # Build the fixture heap dumps (JDK 21) into target/fixtures and check them.
 fixtures *args:
     java fixtures/Generate.java {{ args }}

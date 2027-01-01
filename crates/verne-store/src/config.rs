@@ -5,11 +5,16 @@
 //! memory_budget = "auto"              # "auto" (half of RAM), "unlimited", or a size: "2GiB"
 //! threads = 8                         # worker threads (default: one per physical core)
 //! mmap = false                        # read dumps without mapping them (default: true)
+//! theme = "gruvbox-dark"              # the desktop app's theme (default: "system")
 //! ```
 //!
 //! `mmap = false` (or `--no-mmap` on a command) reads dumps with positional reads instead of
 //! mapping them: for dumps on network file systems, where page faults on a mapping are slow and
 //! a server that goes away can stall the process.
+//!
+//! `theme` is read by the desktop app only (the CLI shows it and otherwise ignores it); an id
+//! the app does not know makes it follow the system. The app writes that one key back when a
+//! theme is picked ([`save_key`]), leaving the rest of the file as it was.
 //!
 //! Every key is optional and a missing file means all defaults. Unknown keys are an error, so a
 //! misspelt key is reported instead of silently ignored.
@@ -44,6 +49,8 @@ pub struct Config {
     pub threads: Option<NonZero<usize>>,
     /// Whether to map dumps (`None`: yes). See [`Config::read_mode`].
     pub mmap: Option<bool>,
+    /// The desktop app's theme id; `None` (or `"system"`) follows the system's appearance.
+    pub theme: Option<String>,
 }
 
 /// Errors reading the configuration.
@@ -123,6 +130,76 @@ pub fn config_path_with(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> Opt
         return Some(PathBuf::from(p));
     }
     dirs::config_dir().map(|d| d.join("config.toml"))
+}
+
+/// `text` (a config file's contents) with the top-level `key` set to `value` (already written
+/// as TOML, quotes included): its line replaced when the key is there, else a line appended.
+/// Every other byte stays as it was (comments, order, the other keys, the line ends).
+pub fn set_key(text: &str, key: &str, value: &str) -> String {
+    let crlf = text.contains("\r\n");
+    let mut out = String::with_capacity(text.len() + key.len() + value.len() + 5);
+    let mut done = false;
+    for line in text.split_inclusive('\n') {
+        let body = line.trim_end_matches(['\r', '\n']);
+        let head = body.trim_start();
+        let is_key = !done
+            && head
+                .strip_prefix(key)
+                .is_some_and(|rest| rest.trim_start().starts_with('='));
+        if is_key {
+            out.push_str(&body[..body.len() - head.len()]);
+            out.push_str(key);
+            out.push_str(" = ");
+            out.push_str(value);
+            out.push_str(&line[body.len()..]);
+            done = true;
+        } else {
+            out.push_str(line);
+        }
+    }
+    if !done {
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push_str(if crlf { "\r\n" } else { "\n" });
+        }
+        out.push_str(key);
+        out.push_str(" = ");
+        out.push_str(value);
+        out.push_str(if crlf { "\r\n" } else { "\n" });
+    }
+    out
+}
+
+/// Sets `key` to `value` in the config file at `path` ([`set_key`]): creates the file, and its
+/// folder (mode 0700 on Unix), when missing, and writes through a temporary file renamed over
+/// it, so a reader never sees half a file.
+pub fn save_key(path: &Path, key: &str, value: &str) -> std::io::Result<()> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e),
+    };
+    let dir = path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if !dir.exists() {
+        let mut b = std::fs::DirBuilder::new();
+        b.recursive(true);
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+        b.create(dir)?;
+    }
+    let name = path.file_name().map_or_else(
+        || "config.toml".into(),
+        |n| n.to_string_lossy().into_owned(),
+    );
+    let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
+    let written =
+        std::fs::write(&tmp, set_key(&text, key, value)).and_then(|()| std::fs::rename(&tmp, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
 }
 
 /// The OS directories of the application, laid out as the `directories` crate's
@@ -368,6 +445,94 @@ mod tests {
         );
         let c = parse("mmap = false").unwrap();
         assert_eq!(c.read_mode(), crate::ReadMode::Positional);
+        let c = parse("theme = \"gruvbox-dark\"").unwrap();
+        assert_eq!(c.theme.as_deref(), Some("gruvbox-dark"));
+        assert_eq!(parse("").unwrap().theme, None);
+    }
+
+    #[test]
+    fn set_key_edits_one_line() {
+        let v = "\"one-dark\"";
+        // Present: that line changes, nothing else.
+        let text = "# verne\nthreads = 4 # four\n  theme = \"classic\"\nmmap = false\n";
+        assert_eq!(
+            set_key(text, "theme", v),
+            "# verne\nthreads = 4 # four\n  theme = \"one-dark\"\nmmap = false\n"
+        );
+        // Absent: appended after the comments and keys.
+        let text = "# verne\n\n# threads = 2\nthreads = 4\n";
+        assert_eq!(
+            set_key(text, "theme", v),
+            "# verne\n\n# threads = 2\nthreads = 4\ntheme = \"one-dark\"\n"
+        );
+        // Commented out: the comment stays, the key is appended.
+        let text = "# theme = \"classic\"\nthreads = 4\n";
+        assert_eq!(
+            set_key(text, "theme", v),
+            "# theme = \"classic\"\nthreads = 4\ntheme = \"one-dark\"\n"
+        );
+        // A key that only starts with the name is another key.
+        let text = "themes = 1\n";
+        assert_eq!(
+            set_key(text, "theme", v),
+            "themes = 1\ntheme = \"one-dark\"\n"
+        );
+        // CRLF line ends are kept, and used for an appended line.
+        let text = "threads = 4\r\ntheme = \"classic\"\r\n";
+        assert_eq!(
+            set_key(text, "theme", v),
+            "threads = 4\r\ntheme = \"one-dark\"\r\n"
+        );
+        let text = "threads = 4\r\nmmap = false";
+        assert_eq!(
+            set_key(text, "theme", v),
+            "threads = 4\r\nmmap = false\r\ntheme = \"one-dark\"\r\n"
+        );
+        // No trailing newline: the last line keeps its (absent) end.
+        assert_eq!(
+            set_key("theme=\"classic\"", "theme", v),
+            "theme = \"one-dark\""
+        );
+        assert_eq!(
+            set_key("threads = 4", "theme", v),
+            "threads = 4\ntheme = \"one-dark\"\n"
+        );
+        // Empty file.
+        assert_eq!(set_key("", "theme", v), "theme = \"one-dark\"\n");
+        // The result parses and holds the value.
+        let text = set_key("# c\nthreads = 4\r\n", "theme", v);
+        assert_eq!(parse(&text).unwrap().theme.as_deref(), Some("one-dark"));
+    }
+
+    #[test]
+    fn save_key_creates_the_file_and_its_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("verne").join("config.toml");
+        save_key(&path, "theme", "\"classic\"").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "theme = \"classic\"\n"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(path.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o700);
+        }
+        std::fs::write(&path, "# mine\nthreads = 2\ntheme = \"classic\"\n").unwrap();
+        save_key(&path, "theme", "\"one-dark\"").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "# mine\nthreads = 2\ntheme = \"one-dark\"\n"
+        );
+        let left: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(left, vec![std::ffi::OsString::from("config.toml")]);
     }
 
     #[test]

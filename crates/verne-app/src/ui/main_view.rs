@@ -22,7 +22,6 @@ use gpui_kit::component::{
     ActiveTheme as _, ElementExt as _, Icon, IconName, Sizable as _, h_flex,
     input::{Input, InputEvent, InputState},
     menu::{PopupMenu, PopupMenuItem},
-    theme::ThemeMode,
     tooltip::Tooltip,
     v_flex,
 };
@@ -93,7 +92,8 @@ actions!(
         PanelPath,
         PanelFields,
         SwitchFocus,
-        FocusFilter
+        FocusFilter,
+        ThemeMenu
     ]
 );
 
@@ -126,6 +126,7 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new("alt-f", PanelFields, ctx),
         KeyBinding::new("f6", SwitchFocus, ctx),
         KeyBinding::new("ctrl-f", FocusFilter, ctx),
+        KeyBinding::new("ctrl-shift-t", ThemeMenu, ctx),
         KeyBinding::new("up", SidebarUp, Some("Sidebar")),
         KeyBinding::new("down", SidebarDown, Some("Sidebar")),
         KeyBinding::new("enter", SidebarOpen, Some("Sidebar")),
@@ -202,11 +203,12 @@ pub(crate) struct MainView {
     pub goto_pending: usize,
     goto_gen: u64,
     pub goto_text: String,
-    /// Where the settings button was last painted (the self-check clicks it).
+    /// Where the theme button was last painted (the self-check clicks it; the theme menu
+    /// opens under it from the keyboard).
     pub theme_button: Rc<Cell<Option<Bounds<Pixels>>>>,
     menu: Option<(Entity<PopupMenu>, Point<Pixels>, Subscription)>,
-    /// The theme picked in the menu; `None` follows the system.
-    pub theme_choice: Option<ThemeMode>,
+    /// Whether the open menu is the theme menu.
+    theme_menu: bool,
     /// The tab strip's scroll (the active tab is scrolled into view).
     tab_scroll: gpui_kit::ScrollHandle,
     _subs: Vec<Subscription>,
@@ -312,11 +314,14 @@ impl MainView {
             goto_text: String::new(),
             theme_button: Rc::default(),
             menu: None,
-            theme_choice: None,
+            theme_menu: false,
             tab_scroll: gpui_kit::ScrollHandle::new(),
             _subs: subs,
         };
         this.open_view(ViewKind::Overview, Arg::None, window, cx);
+        if let Some(n) = style::take_theme_note(cx) {
+            this.note = n;
+        }
         Self::watch_memory(window, cx);
         Self::tick(window, cx);
         this
@@ -1108,16 +1113,62 @@ impl MainView {
 
     // ---- theme ----
 
+    /// Puts `choice` in force for the whole window and remembers it in the config file.
     pub(crate) fn set_theme(
         &mut self,
-        choice: Option<ThemeMode>,
+        choice: style::Choice,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.theme_choice = choice;
-        let mode = choice.unwrap_or_else(|| style::system_mode(window.appearance()));
-        style::set_mode(mode, window, cx);
+        style::apply_theme(choice, window.appearance(), cx);
+        if let Err(e) = platform::save_theme(cx, choice.id()) {
+            self.note = format!("The theme could not be saved: {e:#}").into();
+        }
         cx.notify();
+    }
+
+    /// Whether the theme menu is open (the self-check).
+    pub(crate) fn theme_menu_open(&self) -> bool {
+        self.menu.is_some() && self.theme_menu
+    }
+
+    /// The theme menu, at `at` (under the theme button from the keyboard): "Follow system",
+    /// then every theme by family, the one asked for checked.
+    fn open_theme_menu(&mut self, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let this = cx.entity().downgrade();
+        let choice = style::theme_choice(cx);
+        let menu = PopupMenu::build(window, cx, move |mut menu, _, _| {
+            let item = |menu: PopupMenu, label: &'static str, c: style::Choice| {
+                let this = this.clone();
+                menu.item(PopupMenuItem::new(label).checked(choice == c).on_click(
+                    move |_, window, cx| {
+                        let _ = this.update(cx, |t, cx| t.set_theme(c, window, cx));
+                    },
+                ))
+            };
+            menu = item(menu, "Follow system", style::Choice::System);
+            let mut family = "";
+            for (i, t) in style::THEMES.iter().enumerate() {
+                if t.family != family {
+                    family = t.family;
+                    menu = menu
+                        .item(PopupMenuItem::separator())
+                        .item(PopupMenuItem::label(family));
+                }
+                menu = item(menu, t.name, style::Choice::Named(i));
+            }
+            menu.max_h(px(640.))
+        });
+        self.show_menu(menu, at, true, window, cx);
+    }
+
+    /// The theme menu from the keyboard, under the theme button.
+    fn theme_menu_from_keys(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let at = self.theme_button.get().map_or_else(
+            || Point::new(window.bounds().size.width - px(240.), px(TOPBAR_H)),
+            |b| b.bottom_left(),
+        );
+        self.open_theme_menu(at, window, cx);
     }
 
     /// Shows sizes in tables as exact bytes or in binary units: every table formats its rows
@@ -1138,7 +1189,6 @@ impl MainView {
 
     fn open_menu(&mut self, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         let this = cx.entity().downgrade();
-        let choice = self.theme_choice;
         let comparing = self.baseline.is_some();
         let current = self.heap(cx).run.path.clone();
         let recent: Vec<PathBuf> = self
@@ -1148,25 +1198,12 @@ impl MainView {
             .cloned()
             .collect();
         let menu = PopupMenu::build(window, cx, move |mut menu, _, _| {
-            menu = menu.item(PopupMenuItem::label("Theme"));
-            for (label, c) in [
-                ("Follow the system", None),
-                ("Light", Some(ThemeMode::Light)),
-                ("Dark", Some(ThemeMode::Dark)),
-            ] {
-                let this = this.clone();
-                menu = menu.item(PopupMenuItem::new(label).checked(choice == c).on_click(
-                    move |_, window, cx| {
-                        let _ = this.update(cx, |t, cx| t.set_theme(c, window, cx));
-                    },
-                ));
-            }
             let this2 = this.clone();
             let this3 = this.clone();
             let this4 = this.clone();
             let this5 = this.clone();
             let binary = crate::format::binary_sizes();
-            menu = menu.item(PopupMenuItem::separator()).item(
+            menu = menu.item(
                 PopupMenuItem::new("Compare with another dump\u{2026}").on_click(
                     move |_, window, cx| {
                         let _ = this4.update(cx, |_, cx| Self::pick_baseline(window, cx));
@@ -1212,6 +1249,17 @@ impl MainView {
                         }),
                 )
         });
+        self.show_menu(menu, at, false, window, cx);
+    }
+
+    fn show_menu(
+        &mut self,
+        menu: Entity<PopupMenu>,
+        at: Point<Pixels>,
+        theme: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let sub = cx.subscribe_in(&menu, window, |this, _, _: &DismissEvent, window, cx| {
             this.menu = None;
             if let Some(a) = this.active {
@@ -1221,6 +1269,7 @@ impl MainView {
         });
         menu.read(cx).focus_handle(cx).focus(window, cx);
         self.menu = Some((menu, at, sub));
+        self.theme_menu = theme;
         cx.notify();
     }
 
@@ -1405,7 +1454,7 @@ impl MainView {
         let size = bytes(heap.run.file_bytes);
         let full_path: SharedString = heap.run.path.display().to_string().into();
         let theme_button = self.theme_button.clone();
-        let dark = cx.theme().mode.is_dark();
+        let dark = pal(cx).dark;
         let results = self.render_goto_results(cx);
         h_flex()
             .h(px(TOPBAR_H))
@@ -1498,25 +1547,20 @@ impl MainView {
                             true,
                             cx,
                         )
-                        .tooltip(move |w, cx| {
-                            Tooltip::new(if dark { "Light theme" } else { "Dark theme" })
-                                .build(w, cx)
-                        })
-                        .on_click(cx.listener(
-                            move |this, _, window, cx| {
-                                let mode = if dark {
-                                    ThemeMode::Light
-                                } else {
-                                    ThemeMode::Dark
-                                };
-                                this.set_theme(Some(mode), window, cx);
-                            },
-                        )),
+                        .tooltip(|w, cx| Tooltip::new("Theme (Ctrl+Shift+T)").build(w, cx))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, e: &MouseDownEvent, window, cx| {
+                                // The menu keeps the focus (its keys work at once).
+                                cx.stop_propagation();
+                                this.open_theme_menu(e.position, window, cx);
+                            }),
+                        ),
                     ),
             )
             .child(
                 Self::icon_button("settings", IconName::Settings, true, cx)
-                    .tooltip(|w, cx| Tooltip::new("Theme and layout").build(w, cx))
+                    .tooltip(|w, cx| Tooltip::new("Comparison and layout").build(w, cx))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, e: &MouseDownEvent, window, cx| {
@@ -2048,6 +2092,7 @@ impl Render for MainView {
             )
             .on_action(cx.listener(|this, _: &SwitchFocus, w, cx| this.switch_focus(w, cx)))
             .on_action(cx.listener(|this, _: &FocusFilter, w, cx| this.focus_filter(w, cx)))
+            .on_action(cx.listener(|this, _: &ThemeMenu, w, cx| this.theme_menu_from_keys(w, cx)))
             .child(self.render_topbar(cx))
             .child(
                 h_flex()

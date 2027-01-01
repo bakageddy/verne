@@ -8,7 +8,6 @@
 // table, `t` a table, `p` a probe or the panel.
 #![allow(clippy::many_single_char_names)]
 
-use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::{
     App, Bounds, Context, Entity, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
     Pixels, PlatformInput, Point, Window, point, px,
@@ -26,6 +25,7 @@ use crate::platform::Scripted;
 use crate::ui::main_view::MainView;
 use crate::ui::paged::RowSource as _;
 use crate::ui::shell::{Screen, Shell};
+use crate::ui::style;
 use crate::ui::views::{histogram::HistTable, instances::InstTable};
 use crate::ui::vtable::TableModel as _;
 
@@ -518,45 +518,96 @@ impl SelfCheck {
         }
     }
 
-    /// Switches the theme with its button and back; the tables must lay out in both.
+    /// Picks a theme in the theme button's menu (typing its name, as from the keyboard): the
+    /// palette in force must change, the choice reach the platform seam (never the config
+    /// file) and the histogram still lay out. Then opens the menu from the keyboard and goes
+    /// back to following the system.
+    #[allow(clippy::too_many_lines)] // one scripted step per arm
     pub(super) fn theme(
         &mut self,
         m: &Entity<MainView>,
         window: &mut Window,
         cx: &mut Context<Shell>,
     ) {
-        let dark = cx.theme().mode.is_dark();
-        let button = m.read(cx).theme_button.get();
+        const PICK: &str = "gruvbox-dark";
+        let open = m.read(cx).theme_menu_open();
+        let saved = || scripted(cx).and_then(|s| s.themes_saved.borrow().last().cloned());
         match self.vs.step {
-            0 | 2 => {
+            0 => {
                 if m.read(cx).queries_pending(cx) > 0 {
                     return;
                 }
-                let Some(b) = button else {
-                    let _ = self.timed_out("theme_button_switches_theme");
+                let Some(b) = m.read(cx).theme_button.get() else {
+                    let _ = self.timed_out("theme_menu_opens");
                     return;
                 };
-                if self.vs.step == 0 {
-                    self.vs.dark_before = Some(dark);
-                }
                 click(window, cx, b);
-                let next = self.vs.step + 1;
-                self.step_to(next);
+                self.step_to(1);
             }
             1 | 3 if self.in_step() < 3 => {}
             1 => {
-                self.check(
-                    "theme_button_switches_theme",
-                    self.vs.dark_before == Some(!dark),
-                    format!("dark before {:?}, now {dark}", self.vs.dark_before),
-                );
+                self.check("theme_menu_opens", open, String::new());
+                // "Gruvbox" alone would match the family's heading first.
+                let keys = [
+                    "g->g", "r->r", "u->u", "v->v", "b->b", "o->o", "x->x", "space-> ", "d->d",
+                    "enter",
+                ];
+                for k in keys {
+                    key(window, cx, k);
+                }
                 self.step_to(2);
             }
-            _ => {
+            2 | 4 if self.in_step() < 4 => {}
+            2 => {
+                let now = style::current_theme(cx);
+                let want = style::THEMES
+                    .iter()
+                    .find(|t| t.id == PICK)
+                    .map(|t| t.spec.canvas);
+                let changed = want.is_some_and(|c| style::pal(cx).canvas == style::hsla(c));
                 self.check(
-                    "theme_button_switches_back",
-                    self.vs.dark_before == Some(dark),
-                    String::new(),
+                    "theme_menu_picks_a_theme",
+                    now.id == PICK && changed && !open,
+                    format!("{} in force, menu open {open}", now.id),
+                );
+                let saved = saved();
+                self.check(
+                    "theme_picked_is_remembered_through_the_seam",
+                    saved.as_deref() == Some(PICK),
+                    format!("{saved:?}"),
+                );
+                let laid = super::verify(&self.probe_hist.borrow());
+                self.check(
+                    "tables_lay_out_in_the_picked_theme",
+                    laid.is_ok(),
+                    laid.err().unwrap_or_default(),
+                );
+                key(window, cx, "ctrl-shift-t");
+                self.step_to(3);
+            }
+            3 => {
+                self.check("theme_menu_opens_from_the_keyboard", open, String::new());
+                for k in ["f->f", "o->o", "l->l", "enter"] {
+                    key(window, cx, k);
+                }
+                self.step_to(4);
+            }
+            _ => {
+                let saved = saved();
+                let system = style::Choice::System.resolve(window.appearance());
+                let back = style::theme_choice(cx) == style::Choice::System
+                    && style::current_theme(cx).id == style::THEMES[system].id
+                    && saved.as_deref() == Some(style::SYSTEM_ID);
+                self.check(
+                    "theme_menu_follows_the_system_again",
+                    back,
+                    format!("{} in force, saved {saved:?}", style::current_theme(cx).id),
+                );
+                let laid = super::verify(&self.probe_hist.borrow());
+                self.check(
+                    "tables_lay_out_after_switching_back",
+                    laid.is_ok(),
+                    laid.err().unwrap_or_default(),
                 );
                 self.vs = State::default();
                 m.update(cx, |v, cx| v.set_tab(TAB_DOMINATORS, window, cx));

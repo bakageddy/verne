@@ -188,6 +188,12 @@ The desktop app is `verne-app`: `just app` opens the start screen (with a file d
 platform and a GPU that GPUI can use (Vulkan on Linux). If no frame appears within 8 seconds it
 says why and, when `VK_ICD_FILENAMES` is set, restarts once without it.
 
+The theme button in the top bar opens a menu of colour themes: Verne (the default, which follows
+the system's light or dark appearance), Gruvbox, GitHub, Everforest, One, Rosé Pine and Classic.
+A pick applies at once and is remembered as `theme = "<id>"` in the config file (`verne config`
+shows it; `theme = "system"` or no key follows the system). Figures and addresses are set in
+the bundled Geist Mono.
+
 The app's views are listed in a sidebar (overview, leak report, system properties, histogram,
 dominator tree, top consumers, big drops, unreachable objects, collections, arrays, duplicate
 strings, find strings, waste in char arrays, threads, GC roots, class loaders, duplicate
@@ -300,3 +306,6 @@ at your option.
 Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in
 this project by you, as defined in the Apache-2.0 license, shall be dual licensed as above,
 without any additional terms or conditions.
+
+The desktop app bundles the Geist Mono font under the SIL Open Font License 1.1
+([crates/verne-app/assets/fonts/geist-mono/OFL.txt](crates/verne-app/assets/fonts/geist-mono/OFL.txt)).

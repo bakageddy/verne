@@ -57,13 +57,16 @@ use ui::shell::Shell;
 
 const USAGE: &str = "usage: verne-app [<dump.hprof>]
        verne-app --selfcheck | --selfcheck-views | --selfcheck-errors <dump.hprof> [--in-memory]
-       verne-app --shots <dump.hprof>   (prints SHOT lines, waits for a line on stdin at each)";
+       verne-app --shots <dump.hprof> [--theme <id>]   (prints SHOT lines, waits for a line on
+                                                    stdin at each; --theme: every stop in it)";
 
 struct Args {
     dump: Option<PathBuf>,
     selfcheck: Option<selfcheck::Mode>,
     /// Hidden: index in memory, both stages at once, with no index folder (the browser's way).
     in_memory: bool,
+    /// `--theme <id>` of the screenshot tour.
+    theme: Option<ui::style::Choice>,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -71,10 +74,22 @@ fn parse_args() -> Result<Args, String> {
         dump: None,
         selfcheck: None,
         in_memory: false,
+        theme: None,
     };
-    for a in std::env::args_os().skip(1) {
+    let mut it = std::env::args_os().skip(1);
+    while let Some(a) = it.next() {
         match a.to_str() {
             Some("--in-memory") => args.in_memory = true,
+            Some("--theme") => {
+                let id = it
+                    .next()
+                    .and_then(|v| v.into_string().ok())
+                    .unwrap_or_default();
+                match ui::style::Choice::parse(Some(&id)) {
+                    Ok(c) => args.theme = Some(c),
+                    Err(_) => return Err(format!("no theme is called {id:?}\n{USAGE}")),
+                }
+            }
             Some("--selfcheck") => args.selfcheck = Some(selfcheck::Mode::Tables),
             Some("--selfcheck-views") => args.selfcheck = Some(selfcheck::Mode::Views),
             Some("--selfcheck-errors") => args.selfcheck = Some(selfcheck::Mode::Errors),
@@ -84,6 +99,9 @@ fn parse_args() -> Result<Args, String> {
             _ if args.dump.is_none() => args.dump = Some(PathBuf::from(a)),
             _ => return Err(USAGE.into()),
         }
+    }
+    if args.theme.is_some() && args.selfcheck != Some(selfcheck::Mode::Shots) {
+        return Err(format!("--theme is an option of --shots\n{USAGE}"));
     }
     if args.selfcheck.is_some() && args.dump.is_none() {
         return Err(format!("--selfcheck needs a dump\n{USAGE}"));
@@ -108,6 +126,14 @@ fn main() {
     let selfcheck = mode.is_some();
     let dump = args.dump;
     let in_memory = args.in_memory;
+    let shots_theme = args.theme;
+    // The theme the config file names; automated runs start in the system's (or the tour's).
+    let (theme, theme_note) = if selfcheck {
+        (shots_theme.unwrap_or_default(), None)
+    } else {
+        let config = verne_store::config::Config::load().unwrap_or_default();
+        ui::style::configured_theme(config.theme.as_deref())
+    };
 
     let app = gpui_kit::application();
     metrics::mark("platform_created");
@@ -115,7 +141,8 @@ fn main() {
         metrics::mark("event_loop_started");
         gpui_kit::init(cx);
         metrics::mark("kit_initialized");
-        ui::style::install_themes(cx);
+        ui::style::register_fonts(cx);
+        ui::style::install_themes(theme, theme_note, cx);
         metrics::mark("ui_font_picked");
         ui::style::warm_first_font(cx);
         ui::vtable::bind_keys(cx);
@@ -141,10 +168,10 @@ fn main() {
         // seam, and its copies never reach the user's clipboard: both go through `Scripted`.
         open::IN_MEMORY.store(in_memory, Ordering::Relaxed);
         let dump = if selfcheck {
-            cx.set_global(selfcheck::scripted(
-                dump,
-                mode.unwrap_or(selfcheck::Mode::Tables),
-            ));
+            cx.set_global(platform::Scripted {
+                shots_theme,
+                ..selfcheck::scripted(dump, mode.unwrap_or(selfcheck::Mode::Tables))
+            });
             None
         } else {
             dump
@@ -155,6 +182,10 @@ fn main() {
         metrics::mark("window_requested");
         let task = gpui_kit::open_window(opts, cx, move |window, cx| {
             metrics::mark("window_created");
+            // The window knows the system's appearance better than the app does on Linux.
+            if theme == ui::style::Choice::System {
+                ui::style::apply_theme(theme, window.appearance(), cx);
+            }
             cx.new(|cx| {
                 let mut shell = Shell::new(started, check);
                 if let Some(p) = pending {
