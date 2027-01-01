@@ -13,6 +13,9 @@ publish = false
 # Every external dependency is declared here once; crates refer to it with `workspace = true`.
 [workspace.dependencies]
 verne-hprof = { path = "crates/verne-hprof" }
+verne-store = { path = "crates/verne-store" }
+libc = "0.2.192"
+thiserror = "2.0.29"
 
 [workspace.lints.rust]
 unsafe_code = "deny"
