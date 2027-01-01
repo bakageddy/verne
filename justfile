@@ -33,3 +33,7 @@ ci: fmt-check clippy test wasm-check
 # Time the scan and pass 1 on a real dump (path from VERNE_SAMPLE_DUMP unless given).
 bench-scan dump=env("VERNE_SAMPLE_DUMP"):
     cargo run --release -p verne-cli -- debug scan "{{ dump }}"
+
+# Build the fixture heap dumps (JDK 21) into target/fixtures and check them.
+fixtures *args:
+    java fixtures/Generate.java {{ args }}
