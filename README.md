@@ -57,6 +57,17 @@ Not built yet: the browser build (a feasibility spike is on the `web-spike` bran
 file-backed mode for dumps much larger than memory, and packaging. `docs/mat-parity.md`
 compares the features with Eclipse MAT's.
 
+Known limits:
+
+- The desktop app can keep several hundred megabytes after the collection and string views
+  have run on a large dump (about 700 MB measured on a 46-million-object dump); the cause is
+  not yet found.
+- `verne path --all` for a set of objects searches the whole heap from the GC roots: seconds
+  on a large dump, tens of seconds on a busy machine.
+- Cancelling an index build takes effect at the next stage boundary inside the dominator
+  computation, which can be a few seconds on a large dump.
+- macOS and Windows builds are compiled and linted in CI but have not been run.
+
 ## Speed
 
 Measured on one 2.7 GB dump (46.2 million objects, 134 million references) on a Ryzen 7 8840HS
