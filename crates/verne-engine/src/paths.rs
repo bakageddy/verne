@@ -68,6 +68,72 @@ pub const LEAK_EXCLUDES: &[&str] = &[
 /// MAT's path excludes; [`Excludes::new`] builds them.
 pub type MatExcludes<'v, 'a> = Excludes<'v, 'a>;
 
+/// A class pattern that is a plain name: letters, digits, `_`, `\.` (a dot), `\$` (a dollar
+/// sign) and `.` (as in any regular expression, one character of any kind, `None` here).
+/// `None` for a pattern with anything else, which has to run as a regular expression.
+fn plain_name(pattern: &str) -> Option<Vec<Option<u8>>> {
+    let mut out = Vec::with_capacity(pattern.len());
+    let mut bytes = pattern.bytes();
+    while let Some(b) = bytes.next() {
+        out.push(match b {
+            b'.' => None,
+            b'\\' => match bytes.next() {
+                Some(c @ (b'.' | b'$')) => Some(c),
+                _ => return None,
+            },
+            b'_' => Some(b),
+            _ if b.is_ascii_alphanumeric() => Some(b),
+            _ => return None,
+        });
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// Whether the whole of `name` matches a [`plain_name`] pattern.
+fn plain_matches(pattern: &[Option<u8>], name: &str) -> bool {
+    let mut chars = name.chars();
+    for p in pattern {
+        match (p, chars.next()) {
+            (_, None) => return false,
+            (Some(b), Some(c)) if c != char::from(*b) => return false,
+            _ => {}
+        }
+    }
+    chars.next().is_none()
+}
+
+/// Gives every class the bits of its superclasses: `mask[c]` starts as the entries that name
+/// class `c` and ends as those that name it or an ancestor. Each class is resolved once.
+fn inherit(classes: &verne_index::ClassTable, mask: &mut [u64]) {
+    let parent = |c: usize| {
+        let info = classes.get(u32::try_from(c).ok()?)?;
+        info.super_index
+            .filter(|_| info.super_address != 0)
+            .map(|s| s as usize)
+    };
+    let mut done = vec![false; mask.len()];
+    let mut chain: Vec<usize> = Vec::new();
+    for c in 0..mask.len() {
+        // Up to the first ancestor already resolved (or the top); the bound guards a cycle.
+        let mut top = Some(c);
+        while let Some(x) = top {
+            if done.get(x).copied().unwrap_or(true) || chain.len() > mask.len() {
+                break;
+            }
+            chain.push(x);
+            top = parent(x);
+        }
+        let mut bits = top.and_then(|x| mask.get(x).copied()).unwrap_or(0);
+        while let Some(x) = chain.pop() {
+            if let (Some(m), Some(d)) = (mask.get_mut(x), done.get_mut(x)) {
+                *m |= bits;
+                bits = *m;
+                *d = true;
+            }
+        }
+    }
+}
+
 /// References left out of paths: an exclude list (see the module documentation).
 pub struct Excludes<'v, 'a> {
     objects: Objects<'v, 'a>,
@@ -130,23 +196,30 @@ impl<'v, 'a> Excludes<'v, 'a> {
                 ),
                 None => (*entry, None),
             };
-            let pattern = crate::pattern::Pattern::whole(class.trim())?;
-            let named: Vec<u32> = (0..n)
-                .filter(|&c| {
-                    classes
-                        .get(c)
-                        .is_some_and(|i| pattern.is_match(i.name.as_str()))
-                })
-                .collect();
-            for c in 0..n {
-                if named.iter().any(|&w| objects.is_subclass(c, w))
-                    && let Some(m) = mask.get_mut(c as usize)
-                {
+            // The classes the entry names. Nearly every entry is a plain class name; those
+            // are compared directly, and only other patterns run as regular expressions.
+            let class = class.trim();
+            let plain = plain_name(class);
+            let pattern = match plain {
+                Some(_) => None,
+                None => Some(crate::pattern::Pattern::whole(class)?),
+            };
+            for (c, m) in (0..n).zip(mask.iter_mut()) {
+                let Some(name) = classes.get(c).map(|i| i.name.as_str()) else {
+                    continue;
+                };
+                let named = match (&plain, &pattern) {
+                    (Some(p), _) => plain_matches(p, name),
+                    (None, Some(p)) => p.is_match(name),
+                    (None, None) => false,
+                };
+                if named {
                     *m |= 1 << e;
                 }
             }
             fields.push(list);
         }
+        inherit(classes, &mut mask);
         Ok(Self {
             objects,
             fields,
@@ -618,6 +691,59 @@ mod tests {
     use super::{Excludes, PathFilter};
     use crate::objects::{DumpReader, Objects};
     use crate::testheap::{C_OBJECT, TestHeap};
+
+    #[test]
+    fn plain_class_patterns_match_as_their_regular_expressions() {
+        use super::{plain_matches, plain_name};
+        use crate::pattern::Pattern;
+        let names = [
+            "java.lang.ref.WeakReference",
+            "java.lang.ref.WeakReferenceX",
+            "javaXlangXrefXWeakReference",
+            "java.lang.ref.Weak",
+            "java.util.HashMap$Node",
+            "java.util.HashMapXNode",
+            "a.b",
+            "aXb",
+            "a_b1",
+            "\u{e4}.b",
+            "a.\u{4e16}",
+            "a",
+            "",
+        ];
+        let plain = [
+            "java.lang.ref.WeakReference",
+            r"java\.lang\.ref\.WeakReference",
+            r"java.util.HashMap\$Node",
+            "a.b",
+            r"a\.b",
+            "a_b1",
+            "..b",
+            "a",
+        ];
+        for pattern in plain {
+            let fast = plain_name(pattern).unwrap();
+            let regex = Pattern::whole(pattern).unwrap();
+            for name in names {
+                assert_eq!(
+                    plain_matches(&fast, name),
+                    regex.is_match(name),
+                    "{pattern:?} on {name:?}"
+                );
+            }
+        }
+        // Anything else is left to the regular expression.
+        for pattern in [
+            "java.util.HashMap$Node",
+            ".*Reference",
+            "a|b",
+            "a[]",
+            r"a\d",
+            "",
+        ] {
+            assert!(plain_name(pattern).is_none(), "{pattern:?}");
+        }
+    }
 
     #[test]
     fn exclude_lists_match_classes_subclasses_fields_and_statics() {
