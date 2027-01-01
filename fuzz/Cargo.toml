@@ -1,0 +1,56 @@
+# Fuzz targets (cargo-fuzz, nightly). A workspace of its own, excluded from the product
+# workspace, so libFuzzer and the harness never leak into the product's dependencies.
+[package]
+name = "verne-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "MIT OR Apache-2.0"
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+members = [".", "harness"]
+
+[dependencies]
+libfuzzer-sys = "0.4.13"
+verne-fuzz-harness = { path = "harness" }
+
+[[bin]]
+name = "records"
+path = "fuzz_targets/records.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sub_records"
+path = "fuzz_targets/sub_records.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "walker"
+path = "fuzz_targets/walker.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "front"
+path = "fuzz_targets/front.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "index"
+path = "fuzz_targets/index.rs"
+test = false
+doc = false
+bench = false
+
+[profile.release]
+debug = 1

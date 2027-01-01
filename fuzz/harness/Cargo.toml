@@ -1,0 +1,13 @@
+[package]
+name = "verne-fuzz-harness"
+description = "Checks, seed dumps and the structure-aware mutator behind verne's fuzz targets."
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+verne-hprof = { path = "../../crates/verne-hprof", features = ["testkit"] }
+verne-index = { path = "../../crates/verne-index" }
+verne-store = { path = "../../crates/verne-store" }
+verne-graph = { path = "../../crates/verne-graph" }
