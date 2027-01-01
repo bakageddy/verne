@@ -5,6 +5,7 @@ use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::SystemTime;
 
 /// Errors from storage operations.
 #[derive(Debug, thiserror::Error)]
@@ -140,11 +141,12 @@ pub struct FileSource {
     #[cfg(not(any(unix, windows)))]
     file: std::sync::Mutex<File>,
     len: u64,
+    modified: Option<SystemTime>,
     path: PathBuf,
 }
 
 impl FileSource {
-    /// Opens `path` read-only. The length is taken once, at open.
+    /// Opens `path` read-only. The length and modification time are taken once, at open.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
         let path = path.as_ref().to_path_buf();
         let open_err = |source| StoreError::Open {
@@ -152,15 +154,23 @@ impl FileSource {
             source,
         };
         let file = File::open(&path).map_err(open_err)?;
-        let len = file.metadata().map_err(open_err)?.len();
+        let meta = file.metadata().map_err(open_err)?;
+        let len = meta.len();
+        let modified = meta.modified().ok();
         Ok(Self {
             #[cfg(any(unix, windows))]
             file,
             #[cfg(not(any(unix, windows)))]
             file: std::sync::Mutex::new(file),
             len,
+            modified,
             path,
         })
+    }
+
+    /// Modification time of the file when it was opened, where the platform reports one.
+    pub fn modified(&self) -> Option<SystemTime> {
+        self.modified
     }
 
     pub fn path(&self) -> &Path {

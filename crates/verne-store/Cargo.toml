@@ -10,6 +10,7 @@ publish.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 toml.workspace = true
+xxhash-rust.workspace = true
 
 # OS config and cache directories; there are none in the browser.
 [target.'cfg(not(target_family = "wasm"))'.dependencies]

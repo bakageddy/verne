@@ -10,11 +10,13 @@
 pub mod config;
 pub mod cpu;
 mod element;
+mod fingerprint;
 pub mod hint;
 mod huge;
 pub mod mem;
 mod source;
 
 pub use element::{Element, ElementType, as_bytes, as_bytes_mut, from_bytes, from_bytes_mut};
+pub use fingerprint::{EDGE_BYTES, Fingerprint, INDEX_FORMAT_VERSION, unix_nanos};
 pub use huge::{Backing, HugePageArray, Zeroable};
 pub use source::{DumpSource, FileSource, MemorySource, StoreError};
