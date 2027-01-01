@@ -10,7 +10,7 @@ use crate::adapter::{DOM_ROOT, DomNode, Heap};
 use crate::format::{group_digits, percent};
 use crate::ui::paged::RowSource;
 use crate::ui::tree_table::TreeSource;
-use crate::ui::vtable::{ColumnSpec, Row};
+use crate::ui::vtable::{ColumnSpec, Row, Target};
 
 /// Histogram columns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -162,6 +162,15 @@ impl RowSource for Histogram {
     fn row_of_key(&self, key: u32) -> Option<u64> {
         self.order.iter().position(|&c| c == key).map(|p| p as u64)
     }
+
+    /// A class row stands for its class object (class index = id of the class object).
+    fn target(&self, row: u64) -> Option<Target> {
+        let c = self.class_at(row)?;
+        Some(Target {
+            object: c,
+            class: Some(c),
+        })
+    }
 }
 
 /// The dominator tree.
@@ -171,6 +180,7 @@ pub(crate) struct Dominators {
 
 impl TreeSource for Dominators {
     type Node = DomNode;
+    type Kids = Vec<DomNode>;
 
     fn columns(&self) -> Vec<ColumnSpec> {
         vec![
@@ -208,6 +218,10 @@ impl TreeSource for Dominators {
             percent(retained, h.reachable_bytes()).into(),
         ];
         Row::from(cells)
+    }
+
+    fn target(&self, node: DomNode) -> Option<Target> {
+        (node != DOM_ROOT).then(|| crate::objects::target_of(&self.heap, node))
     }
 }
 

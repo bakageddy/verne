@@ -1,9 +1,12 @@
 //! `verne-app --selfcheck <dump>`: drives the real app for a few seconds without anyone
-//! watching. It opens the dump, waits for the index, scrolls and sorts and filters the
-//! histogram, expands the largest dominator a few levels, and checks every frame that the rows
-//! laid out are the right ones at the right pixels (from the rows' own layout bounds, as the
-//! spike's bench did). It prints one JSON object and exits 0 when every check passed, 1 when one
-//! failed.
+//! watching. It opens the dump from the start screen, waits for the index, scrolls, sorts,
+//! filters, resizes and copies from the histogram, switches the theme, expands the largest
+//! dominator a few levels, and checks every frame that the rows laid out are the right ones at
+//! the right pixels (from the rows' own layout bounds, as the spike's bench did).
+//! `--selfcheck-views` drives the object views instead ([`views`]). Either prints one JSON
+//! object and exits 0 when every check passed, 1 when one failed.
+
+mod views;
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -21,11 +24,22 @@ use crate::metrics::{self, quantile};
 use crate::out;
 use crate::scroll::{Scroll, f64_of};
 use crate::ui::main_view::{
-    DomTable, HistTable, MainView, TAB_DOMINATORS, TAB_HISTOGRAM, TAB_LEAKS,
+    DomTable, HistTable, MainView, TAB_DOMINATORS, TAB_HISTOGRAM, TAB_INSTANCES, TAB_LEAKS,
 };
 use crate::ui::paged::RowSource as _;
 use crate::ui::shell::{Screen, Shell};
 use crate::ui::vtable::{Anchor, LayoutProbe, ROW_H, TableModel as _};
+
+/// What a self-check run drives (each stays under the time limit on a large dump).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Mode {
+    /// The start screen, the histogram and the dominator tree (scrolling, input, sorting,
+    /// filtering, the theme), and the leak report.
+    Tables,
+    /// The object views: instances, the object panel, the path to GC roots, dominator tree
+    /// navigation, the history and the threads.
+    Views,
+}
 
 /// Exit status of the process, set by [`SelfCheck::finish`].
 pub(crate) static EXIT_CODE: AtomicI32 = AtomicI32::new(0);
@@ -40,6 +54,7 @@ const FILTER: &str = "java.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
+    Open,
     Indexing,
     Settle,
     HistSweep,
@@ -47,10 +62,17 @@ enum Phase {
     HistInput,
     HistSort,
     HistFilter,
+    HistUi,
+    HistSortAll,
+    Theme,
     DomLoad,
     DomExpand,
     DomSweep,
     DomAnchor,
+    Instances,
+    Panel,
+    Reveal,
+    Threads,
     Leaks,
     Done,
 }
@@ -58,7 +80,7 @@ enum Phase {
 impl Phase {
     fn group(self) -> &'static str {
         match self {
-            Self::Indexing => "indexing",
+            Self::Open | Self::Indexing => "indexing",
             Self::Settle => "idle",
             Self::HistSweep | Self::HistPaging | Self::HistInput | Self::DomSweep => "scrolling",
             _ => "other",
@@ -71,7 +93,14 @@ struct Sample {
     phase: Phase,
     group: &'static str,
     interval: f64,
+    /// The frame's CPU time less the self-check's own script and checks (which run inside
+    /// the frame: some walk millions of objects).
     cpu: f64,
+    /// Time the self-check's script took inside the frame.
+    script: f64,
+    timing: crate::metrics::FrameTiming,
+    /// Whether the window had focus when the frame was drawn (GPUI limits unfocused windows).
+    active: bool,
 }
 
 /// What a checked frame showed.
@@ -153,6 +182,7 @@ struct Expansion {
 }
 
 pub(crate) struct SelfCheck {
+    mode: Mode,
     started: Instant,
     phase: Phase,
     n: u64,
@@ -166,6 +196,15 @@ pub(crate) struct SelfCheck {
     frames_checked: u64,
     probe_hist: Rc<RefCell<LayoutProbe>>,
     probe_dom: Rc<RefCell<LayoutProbe>>,
+    probe_inst: Rc<RefCell<LayoutProbe>>,
+    probe_leak: Rc<RefCell<LayoutProbe>>,
+    vs: views::State,
+    /// The instance table drawn last frame.
+    drawn_table: Option<gpui_kit::EntityId>,
+    /// Milliseconds the script took in the last frame.
+    last_script: f64,
+    /// Frames the tab in `drawn` has been drawn in a row.
+    tab_frames: u64,
     /// Which table was drawn last frame (a tab index).
     drawn: Option<usize>,
     prev_vis: Option<Vis>,
@@ -180,7 +219,94 @@ pub(crate) struct SelfCheck {
     saved: (u64, f64, Option<u64>),
     unfiltered: u64,
     anchor_node: Option<(DomNode, u64, DomNode)>,
+    power: PowerSeen,
     pub done: bool,
+}
+
+/// The power and thermal states GPUI reported during the run (both can limit the frame rate).
+#[derive(Debug, Default)]
+struct PowerSeen {
+    power: Vec<&'static str>,
+    thermal: Vec<&'static str>,
+}
+
+impl PowerSeen {
+    fn note(&mut self, cx: &App) {
+        let p = match cx.power_mode() {
+            gpui_kit::PowerMode::LowPower => "low_power",
+            gpui_kit::PowerMode::Balanced => "balanced",
+            gpui_kit::PowerMode::HighPower => "high_power",
+            gpui_kit::PowerMode::Unknown => "unknown",
+        };
+        let t = match cx.thermal_state() {
+            gpui_kit::ThermalState::Nominal => "nominal",
+            gpui_kit::ThermalState::Fair => "fair",
+            gpui_kit::ThermalState::Serious => "serious",
+            gpui_kit::ThermalState::Critical => "critical",
+        };
+        if !self.power.contains(&p) {
+            self.power.push(p);
+        }
+        if !self.thermal.contains(&t) {
+            self.thermal.push(t);
+        }
+    }
+}
+
+/// Why frames arrived at the pace they did: GPUI's own limits (unfocused window, thermal
+/// pressure; the app turns the power-saver limit off) or the compositor's frame callbacks.
+fn pacing(samples: &[Sample], power: &PowerSeen) -> Value {
+    let mut all: Vec<f64> = samples.iter().map(|x| x.interval).collect();
+    all.sort_by(f64::total_cmp);
+    let interval = |active: bool| {
+        let mut v: Vec<f64> = samples
+            .iter()
+            .filter(|s| s.group == "scrolling" && s.active == active)
+            .map(|s| s.interval)
+            .collect();
+        v.sort_by(f64::total_cmp);
+        (v.len(), quantile(&v, 0.5))
+    };
+    let (n_active, active_ms) = interval(true);
+    let (n_inactive, inactive_ms) = interval(false);
+    let median = quantile(&all, 0.5).unwrap_or(0.0);
+    let thermal = power
+        .thermal
+        .iter()
+        .any(|t| matches!(*t, "serious" | "critical"));
+    let diagnosis = if median > 200.0 {
+        format!(
+            "frames arrived every {median:.0} ms (median): the window was probably hidden or the \
+             screen locked, so the compositor throttled it; rerun with the window visible"
+        )
+    } else if let Some(a) = active_ms.filter(|&a| a > 20.0) {
+        if thermal {
+            format!("focused frames every {a:.1} ms under thermal pressure (GPUI's thermal limit)")
+        } else {
+            format!(
+                "focused frames every {a:.1} ms with no GPUI limit in force: the compositor \
+                 delivered fewer frame callbacks"
+            )
+        }
+    } else if n_active == 0 && inactive_ms.is_some_and(|i| i > 20.0) {
+        format!(
+            "the window never had focus while scrolling: GPUI limits unfocused windows to 30 Hz \
+             (inactive_frame_interval), so frames came every {:.1} ms",
+            inactive_ms.unwrap_or(0.0)
+        )
+    } else {
+        "frames at the display's rate".to_owned()
+    };
+    json!({
+        "diagnosis": diagnosis,
+        "median_interval_ms": round3(median),
+        "scrolling_frames_focused": n_active,
+        "scrolling_interval_ms_focused_p50": active_ms.map(round3),
+        "scrolling_frames_unfocused": n_inactive,
+        "scrolling_interval_ms_unfocused_p50": inactive_ms.map(round3),
+        "power_modes_seen": power.power,
+        "thermal_states_seen": power.thermal,
+    })
 }
 
 fn view(shell: &Shell) -> Option<Entity<MainView>> {
@@ -240,14 +366,21 @@ fn round3(x: f64) -> f64 {
 }
 
 impl SelfCheck {
-    pub(crate) fn new(started: Instant) -> Self {
+    pub(crate) fn new(mode: Mode, started: Instant, before_main: Option<f64>) -> Self {
+        let mut fields = Map::new();
+        fields.insert(
+            "ms_from_process_start_to_main".into(),
+            json!(before_main.map(round3)),
+        );
+        fields.insert("mode".into(), json!(format!("{mode:?}")));
         Self {
+            mode,
             started,
-            phase: Phase::Indexing,
+            phase: Phase::Open,
             n: 0,
             phase_start: Instant::now(),
             last_group: None,
-            last_phase: Phase::Indexing,
+            last_phase: Phase::Open,
             samples: Vec::new(),
             checks: Vec::new(),
             errors: Vec::new(),
@@ -255,9 +388,15 @@ impl SelfCheck {
             frames_checked: 0,
             probe_hist: Rc::default(),
             probe_dom: Rc::default(),
+            probe_inst: Rc::default(),
+            probe_leak: Rc::default(),
+            vs: views::State::default(),
+            tab_frames: 0,
+            last_script: 0.0,
+            drawn_table: None,
             drawn: None,
             prev_vis: None,
-            fields: Map::new(),
+            fields,
             rss_before: None,
             rss_index: None,
             rss_idle: None,
@@ -268,6 +407,7 @@ impl SelfCheck {
             saved: (0, 0.0, None),
             unfiltered: 0,
             anchor_node: None,
+            power: PowerSeen::default(),
             done: false,
         }
     }
@@ -281,7 +421,13 @@ impl SelfCheck {
     }
 
     fn next(&mut self, p: Phase) {
-        self.phase = p;
+        // The views run goes from the filled histogram to the object views; the tables run
+        // from the dominator tree to the leak report.
+        self.phase = match (self.mode, p) {
+            (Mode::Views, Phase::HistSweep) => Phase::Instances,
+            (Mode::Tables, Phase::Instances) => Phase::Leaks,
+            _ => p,
+        };
         self.n = 0;
         self.phase_start = Instant::now();
         self.prev_vis = None;
@@ -306,24 +452,34 @@ impl SelfCheck {
             return;
         }
         // 1. The previous frame: its timing and, if it drew a table, its layout.
-        if let (Some((interval, cpu)), Some(group)) = (shell.clock.borrow().last, self.last_group) {
+        shell.clock.borrow_mut().detailed = true;
+        if let (Some(ft), Some(group)) = (shell.clock.borrow().last, self.last_group) {
             self.samples.push(Sample {
                 phase: self.last_phase,
                 group,
-                interval,
-                cpu,
+                interval: ft.interval,
+                cpu: (ft.cpu - self.last_script).max(0.0),
+                script: self.last_script,
+                timing: ft,
+                active: window.is_window_active(),
             });
         }
+        self.power.note(cx);
         let main = view(shell);
         let vis = match (&main, self.drawn) {
             (Some(m), Some(tab)) => self.verify_drawn(m, tab, cx),
             _ => None,
         };
         // 2. The script.
+        let script_start = Instant::now();
         let t = self.phase_start.elapsed().as_secs_f64();
         let n = self.n;
         self.n += 1;
+        if let Some(m) = &main {
+            self.attach_probes(m, cx);
+        }
         match (self.phase, main) {
+            (Phase::Open, _) => self.open(shell, window, cx),
             (Phase::Indexing, main) => self.indexing(shell, main.as_ref(), window, cx),
             (_, None) => {
                 self.check(
@@ -339,10 +495,17 @@ impl SelfCheck {
             (Phase::HistInput, Some(m)) => self.hist_input(&m, n, vis, window, cx),
             (Phase::HistSort, Some(m)) => self.hist_sort(&m, n, cx),
             (Phase::HistFilter, Some(m)) => self.hist_filter(&m, n, window, cx),
+            (Phase::HistUi, Some(m)) => self.hist_ui(&m, window, cx),
+            (Phase::HistSortAll, Some(m)) => self.hist_sort_all(&m, window, cx),
+            (Phase::Theme, Some(m)) => self.theme(&m, window, cx),
             (Phase::DomLoad, Some(m)) => self.dom_load(&m, window, cx),
             (Phase::DomExpand, Some(m)) => self.dom_expand(&m, cx),
             (Phase::DomSweep, Some(m)) => self.dom_sweep(&m, t, vis, cx),
             (Phase::DomAnchor, Some(m)) => self.dom_anchor(&m, n, cx),
+            (Phase::Instances, Some(m)) => self.instances(&m, window, cx),
+            (Phase::Panel, Some(m)) => self.panel(&m, window, cx),
+            (Phase::Reveal, Some(m)) => self.reveal(&m, window, cx),
+            (Phase::Threads, Some(m)) => self.threads(&m, window, cx),
             (Phase::Leaks, Some(m)) => self.leaks(&m, n, window, cx),
             (Phase::Done, _) => {}
         }
@@ -350,9 +513,20 @@ impl SelfCheck {
             self.finish(shell, "completed", cx);
             return;
         }
+        self.last_script = script_start.elapsed().as_secs_f64() * 1e3;
         self.last_group = Some(self.phase.group());
         self.last_phase = self.phase;
-        self.drawn = view(shell).map(|m| m.read(cx).tab);
+        let drawn = view(shell).map(|m| m.read(cx).tab);
+        // A tab whose table was replaced (a new instance list) starts over too.
+        let table = view(shell).and_then(|m| m.read(cx).instances.as_ref().map(Entity::entity_id));
+        let same_table = table == self.drawn_table;
+        self.drawn_table = table;
+        self.tab_frames = if drawn == self.drawn && same_table {
+            self.tab_frames + 1
+        } else {
+            0
+        };
+        self.drawn = drawn;
     }
 
     fn verify_drawn(&mut self, m: &Entity<MainView>, tab: usize, cx: &App) -> Option<Vis> {
@@ -360,6 +534,12 @@ impl SelfCheck {
         let res = match tab {
             TAB_HISTOGRAM if mv.tab == tab => verify(&self.probe_hist.borrow()),
             TAB_DOMINATORS if mv.tab == tab => verify(&self.probe_dom.borrow()),
+            TAB_INSTANCES if mv.tab == tab && mv.instances.is_some() => {
+                verify(&self.probe_inst.borrow())
+            }
+            TAB_LEAKS if mv.tab == tab && matches!(mv.leak, Some(Ok(_))) => {
+                verify(&self.probe_leak.borrow())
+            }
             _ => return None,
         };
         self.frames_checked += 1;
@@ -367,6 +547,8 @@ impl SelfCheck {
             Ok(v) => Some(v),
             // The first frames of a tab lay out before its height is known.
             Err(_) if self.n < 3 && matches!(self.phase, Phase::Settle | Phase::DomLoad) => None,
+            // A tab's first frames, before its body height is known.
+            Err(_) if self.tab_frames < 3 => None,
             Err(e) => {
                 self.error_frames += 1;
                 if self.errors.len() < 20 {
@@ -716,8 +898,7 @@ impl SelfCheck {
                     count == self.unfiltered,
                     format!("{count} of {}", self.unfiltered),
                 );
-                m.update(cx, |v, cx| v.set_tab(TAB_DOMINATORS, window, cx));
-                self.next(Phase::DomLoad);
+                self.next(Phase::HistUi);
             }
         }
     }
@@ -931,13 +1112,13 @@ impl SelfCheck {
                     }
                     _ => {
                         self.check("dominator_anchor_kept", true, "too few rows to test".into());
-                        self.next(Phase::Leaks);
+                        self.next(Phase::Instances);
                     }
                 }
             }
             _ => {
                 let Some((node, target, sel)) = self.anchor_node else {
-                    self.next(Phase::Leaks);
+                    self.next(Phase::Instances);
                     return;
                 };
                 let t = d.read(cx);
@@ -945,7 +1126,7 @@ impl SelfCheck {
                     t.model.pending == 0 && t.model.row(target).is_some_and(|r| !r.loading);
                 if !loaded {
                     if self.timed_out("dominator_anchor_kept") {
-                        self.next(Phase::Leaks);
+                        self.next(Phase::Instances);
                     }
                     return;
                 }
@@ -956,7 +1137,7 @@ impl SelfCheck {
                     now == Some(node) && now_sel == Some(sel) && t.scroll.first > 20,
                     format!("first row now {}", t.scroll.first),
                 );
-                self.next(Phase::Leaks);
+                self.next(Phase::Instances);
             }
         }
     }
@@ -994,7 +1175,7 @@ impl SelfCheck {
             }
             return;
         };
-        let lines = leak.as_ref().map_or(0, Vec::len);
+        let lines = if leak.is_ok() { mv.leak_lines } else { 0 };
         let secs = mv.leak_seconds;
         if n == 0 || mv.tab != TAB_LEAKS {
             m.update(cx, |v, cx| v.set_tab(TAB_LEAKS, window, cx));
@@ -1006,6 +1187,12 @@ impl SelfCheck {
         self.field("leak_report_s", json!(secs.map(round3)));
         self.field("leak_report_lines", json!(lines));
         self.check("leak_report_built", lines > 0, format!("{lines} lines"));
+        let first = self.probe_leak.borrow().rows.first().map(|r| r.0);
+        self.check(
+            "leak_report_drawn_as_a_table",
+            first.is_some(),
+            format!("first row drawn {first:?}"),
+        );
         self.next(Phase::Done);
     }
 
@@ -1062,25 +1249,16 @@ impl SelfCheck {
             && self.errors.is_empty()
             && self.error_frames == 0
             && self.checks.iter().all(|c| c.1);
-        // Wayland compositors slow a hidden window (screen locked or blanked, other workspace)
-        // to about one frame a second; the script advances per frame, so it then times out.
-        let mut intervals: Vec<f64> = self.samples.iter().map(|x| x.interval).collect();
-        intervals.sort_by(f64::total_cmp);
-        let pacing = quantile(&intervals, 0.5).filter(|&p| p > 200.0).map(|p| {
-            format!(
-                "frames arrived every {p:.0} ms (median): the window was probably hidden or the \
-                 screen locked, so the compositor throttled it; rerun with the window visible"
-            )
-        });
         let value = json!({
             "status": status,
-            "frame_pacing_warning": pacing,
+            "frame_pacing": pacing(&self.samples, &self.power),
             "all_ok": all_ok,
             "restarted_without_vk_icd_filenames": crate::gpu::is_retry(),
             "ms_spent_before_restart": u64::try_from(crate::gpu::time_before_retry().as_millis()).unwrap_or(u64::MAX),
             "load_average_start": self.load_start,
             "load_average_end": metrics::load_average(),
             "time_to_first_frame_ms": clock.first_paint.map(|d| round3(d.as_secs_f64() * 1e3)),
+            "startup_ms_since_main": metrics::marks().into_iter().map(|(k, v)| json!([k, round3(v)])).collect::<Vec<_>>(),
             "run_ms": round3(self.started.elapsed().as_secs_f64() * 1e3),
             "frame_cpu_ms": {
                 "all": stats(&self.samples, None, |s| s.cpu),
@@ -1090,6 +1268,7 @@ impl SelfCheck {
                 "other": stats(&self.samples, Some("other"), |s| s.cpu),
             },
             "frame_cpu_ms_p99_by_phase": self.by_phase(),
+            "slow_frames": self.samples.iter().enumerate().filter(|(_, s)| s.cpu > 50.0).take(20).map(|(i, s)| json!({"frame": i, "phase": format!("{:?}", s.phase), "cpu_ms": round3(s.cpu), "selfcheck_script_ms": round3(s.script), "layout_prepaint_ms": round3(s.timing.layout), "ui_thread_on_cpu_ms": s.timing.on_cpu.map(round3), "ui_thread_waiting_for_cpu_ms": s.timing.runqueue.map(round3), "interval_ms": round3(s.interval)})).collect::<Vec<_>>(),
             "frame_interval_ms": {
                 "all": stats(&self.samples, None, |s| s.interval),
                 "indexing": stats(&self.samples, Some("indexing"), |s| s.interval),

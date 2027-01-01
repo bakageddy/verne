@@ -10,7 +10,10 @@
 use std::path::PathBuf;
 
 use rayon::prelude::*;
-use verne_engine::{HeapView, Options, Stacks, TextReport, ThreadNames, analyze, thread_objects};
+use verne_engine::{
+    DumpReader, HeapView, MatExcludes, Objects, Options, Report, Stacks, TextReport, ThreadNames,
+    analyze, analyze_with, thread_objects,
+};
 use verne_index::verne_graph::VIRTUAL_ROOT;
 use verne_index::{FrontOptions, HeapIndex, IndexOptions, Scan, build_index, scan};
 use verne_store::DumpSource;
@@ -142,6 +145,9 @@ impl Heap {
     }
 
     /// The leak report as text (seconds of work on a large dump: run it in the background).
+    // Superseded by `with_report`; kept while the staged-index branch reshapes this file, so
+    // this branch's edits here stay additive. Remove after both are merged.
+    #[allow(dead_code)]
     pub(crate) fn leak_report(&self) -> anyhow::Result<String> {
         let view = HeapView::from_index(&self.index)?;
         let threads = thread_objects(&view);
@@ -157,6 +163,46 @@ impl Heap {
             &Options::default(),
         );
         Ok(TextReport::new(&report).to_string())
+    }
+
+    /// The engine's borrowed view of the index, for the views that read references, the
+    /// dominator tree and sizes directly.
+    pub(crate) fn heap_view(&self) -> Option<HeapView<'_>> {
+        self.view()
+    }
+
+    /// The dump's stack metadata (frames, traces), borrowed.
+    pub(crate) fn stacks(&self) -> Stacks<'_> {
+        Stacks::from_scan(&self.scan)
+    }
+
+    /// Builds the leak report with `opts` (paths to GC roots as `verne report` finds them) and
+    /// hands it to `f` with the view and the thread
+    /// names it used (seconds of work on a large dump: run it in the background). The report
+    /// borrows the index, so `f` takes out what outlives it.
+    pub(crate) fn with_report<R>(
+        &self,
+        opts: &Options,
+        f: impl FnOnce(&mut Report<'_>, &HeapView<'_>, &ThreadNames) -> R,
+    ) -> anyhow::Result<R> {
+        let view = HeapView::from_index(&self.index)?;
+        let threads = thread_objects(&view);
+        let mut buf = Vec::new();
+        let names = ThreadNames::resolve(&threads, |id| match self.index.address_of(id) {
+            Some(a) => self.index.thread_name(&*self.src, &self.scan, a, &mut buf),
+            None => Ok(None),
+        })?;
+        // Paths to GC roots leave out weak, soft and phantom referents as Eclipse MAT does
+        // (and `verne report`), which needs the objects' fields from the dump.
+        let index_view = self.index.view(&self.scan.strings)?;
+        let reader = DumpReader::new(&index_view, &*self.src);
+        let filter = MatExcludes::new(Objects::new(&index_view, &reader));
+        let stacks = Some(Stacks::from_scan(&self.scan));
+        let mut report = analyze_with(&view, stacks, &names, &filter, opts);
+        if let Some(e) = filter.take_error() {
+            return Err(e.into());
+        }
+        Ok(f(&mut report, &view, &names))
     }
 
     // ---- classes ----

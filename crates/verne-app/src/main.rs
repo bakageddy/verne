@@ -4,7 +4,10 @@
 //! ```text
 //! verne-app                      start screen (file dialog)
 //! verne-app <dump.hprof>         open a dump directly
-//! verne-app --selfcheck <dump>   scripted run with checks, one JSON object on stdout
+//! verne-app --selfcheck <dump>   scripted run of the tables, one JSON object on stdout
+//! verne-app --selfcheck-views <dump>
+//!                                scripted run of the object views (instances, object panel,
+//!                                path, dominator navigation, history, threads)
 //! ```
 //!
 //! Layout: [`scroll`], [`paging`] and [`lazy_tree`] are the widgets' logic without GPUI (tested
@@ -24,6 +27,7 @@ mod format;
 mod gpu;
 mod lazy_tree;
 mod metrics;
+mod objects;
 mod out;
 mod paging;
 mod platform;
@@ -41,28 +45,30 @@ use gpui_kit::{AppContext as _, Bounds, TitlebarOptions, WindowBounds, WindowOpt
 use selfcheck::SelfCheck;
 use ui::shell::Shell;
 
-const USAGE: &str = "usage: verne-app [<dump.hprof>] | --selfcheck <dump.hprof>";
+const USAGE: &str =
+    "usage: verne-app [<dump.hprof>] | --selfcheck <dump.hprof> | --selfcheck-views <dump.hprof>";
 
 struct Args {
     dump: Option<PathBuf>,
-    selfcheck: bool,
+    selfcheck: Option<selfcheck::Mode>,
 }
 
 fn parse_args() -> Result<Args, String> {
     let mut args = Args {
         dump: None,
-        selfcheck: false,
+        selfcheck: None,
     };
     for a in std::env::args_os().skip(1) {
         match a.to_str() {
-            Some("--selfcheck") => args.selfcheck = true,
+            Some("--selfcheck") => args.selfcheck = Some(selfcheck::Mode::Tables),
+            Some("--selfcheck-views") => args.selfcheck = Some(selfcheck::Mode::Views),
             Some("-h" | "--help") => return Err(USAGE.into()),
             Some(s) if s.starts_with('-') => return Err(format!("unknown option {s}\n{USAGE}")),
             _ if args.dump.is_none() => args.dump = Some(PathBuf::from(a)),
             _ => return Err(USAGE.into()),
         }
     }
-    if args.selfcheck && args.dump.is_none() {
+    if args.selfcheck.is_some() && args.dump.is_none() {
         return Err(format!("--selfcheck needs a dump\n{USAGE}"));
     }
     Ok(args)
@@ -70,6 +76,9 @@ fn parse_args() -> Result<Args, String> {
 
 fn main() {
     let started = Instant::now();
+    metrics::set_start(started);
+    // Before `main`: loading and linking the binary (10 ms resolution).
+    let before_main = metrics::ms_since_process_start();
     let args = match parse_args() {
         Ok(a) => a,
         Err(e) => {
@@ -78,57 +87,83 @@ fn main() {
         }
     };
     gpu::watch(started);
-    let selfcheck = args.selfcheck;
+    let mode = args.selfcheck;
+    let selfcheck = mode.is_some();
     let dump = args.dump;
 
-    gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
-        .run(move |cx| {
-            gpui_kit::init(cx);
-            ui::vtable::bind_keys(cx);
-            let bounds = Bounds::centered(None, size(px(1280.), px(820.)), cx);
-            let opts = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                titlebar: Some(TitlebarOptions {
-                    title: Some("verne".into()),
-                    ..Default::default()
-                }),
-                app_id: Some(verne_store::config::APP_ID.into()),
+    let app = gpui_kit::application();
+    metrics::mark("platform_created");
+    app.with_assets(gpui_kit::assets::Assets).run(move |cx| {
+        metrics::mark("event_loop_started");
+        gpui_kit::init(cx);
+        metrics::mark("kit_initialized");
+        ui::style::pick_ui_font(cx);
+        metrics::mark("ui_font_picked");
+        ui::style::warm_first_font(cx);
+        ui::vtable::bind_keys(cx);
+        ui::main_view::bind_keys(cx);
+        ui::shell::bind_keys(cx);
+        let bounds = Bounds::centered(None, size(px(1280.), px(820.)), cx);
+        let opts = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: Some(TitlebarOptions {
+                title: Some("verne".into()),
                 ..Default::default()
-            };
-            let check = selfcheck.then(|| SelfCheck::new(started));
-            let task = gpui_kit::open_window(opts, cx, move |window, cx| {
-                cx.new(|cx| {
-                    let mut shell = Shell::new(started, check);
-                    if let Some(path) = dump {
-                        shell.open(path, window, cx);
-                    }
-                    shell
-                })
+            }),
+            app_id: Some(verne_store::config::APP_ID.into()),
+            // GPUI halves the frame rate (to 30 Hz) while the system's power profile is
+            // "power-saver". The app only draws on demand (input, data arriving), so the
+            // saving is small and scrolling at half the display rate is not: draw at the
+            // display's rate. Unfocused windows keep GPUI's 30 Hz limit.
+            low_power_frame_interval: None,
+            ..Default::default()
+        };
+        let check = mode.map(|m| SelfCheck::new(m, started, before_main));
+        // The self-check opens the dump through the start screen's button and the file dialog
+        // seam, and its copies never reach the user's clipboard: both go through `Scripted`.
+        let dump = if selfcheck {
+            cx.set_global(platform::Scripted {
+                dialog_answer: dump,
+                ..platform::Scripted::default()
             });
-            cx.spawn(async move |cx| {
-                let (window, shell) = task.await?;
-                if selfcheck {
-                    // No automated run outlives the hard limit on someone's desktop.
-                    cx.background_executor()
-                        .timer(
-                            selfcheck::HARD_LIMIT
-                                .saturating_sub(gpu::time_before_retry())
-                                .saturating_sub(started.elapsed()),
-                        )
-                        .await;
-                    let _ = cx.update_window(window, |_, _, cx| {
-                        shell.update(cx, |s, cx| {
-                            if let Some(mut sc) = s.selfcheck.take() {
-                                sc.finish(s, "timeout", cx);
-                            }
-                        });
-                    });
-                    selfcheck::exit_soon();
+            None
+        } else {
+            dump
+        };
+        metrics::mark("window_requested");
+        let task = gpui_kit::open_window(opts, cx, move |window, cx| {
+            metrics::mark("window_created");
+            cx.new(|cx| {
+                let mut shell = Shell::new(started, check);
+                if let Some(path) = dump {
+                    shell.open(path, window, cx);
                 }
-                anyhow::Ok(())
+                shell
             })
-            .detach();
         });
+        cx.spawn(async move |cx| {
+            let (window, shell) = task.await?;
+            if selfcheck {
+                // No automated run outlives the hard limit on someone's desktop.
+                cx.background_executor()
+                    .timer(
+                        selfcheck::HARD_LIMIT
+                            .saturating_sub(gpu::time_before_retry())
+                            .saturating_sub(started.elapsed()),
+                    )
+                    .await;
+                let _ = cx.update_window(window, |_, _, cx| {
+                    shell.update(cx, |s, cx| {
+                        if let Some(mut sc) = s.selfcheck.take() {
+                            sc.finish(s, "timeout", cx);
+                        }
+                    });
+                });
+                selfcheck::exit_soon();
+            }
+            anyhow::Ok(())
+        })
+        .detach();
+    });
     std::process::exit(selfcheck::EXIT_CODE.load(Ordering::Acquire));
 }

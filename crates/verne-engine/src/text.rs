@@ -154,6 +154,13 @@ impl Display for At<'_, '_> {
     }
 }
 
+/// A frame as the text report writes it: `java.lang.Thread.run(Thread.java:1583)`.
+impl Display for Frame<'_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        At(self).fmt(f)
+    }
+}
+
 /// A list in words: `a, b and c`.
 fn list<T>(
     f: &mut Formatter<'_>,

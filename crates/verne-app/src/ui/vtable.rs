@@ -21,19 +21,35 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Bounds, ClipboardItem, Context, DragMoveEvent, Empty,
-    EventEmitter, FocusHandle, InteractiveElement as _, IntoElement, KeyBinding, MouseButton,
-    MouseDownEvent, ParentElement as _, Pixels, Render, ScrollEvent, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Window, actions, div, px,
+    AnyElement, App, AppContext as _, Bounds, Context, DragMoveEvent, Empty, EventEmitter,
+    FocusHandle, InteractiveElement as _, IntoElement, KeyBinding, MouseButton, MouseDownEvent,
+    ParentElement as _, Pixels, Render, ScrollEvent, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Window, actions, div, px,
 };
 
 use crate::format::group_digits;
+use crate::platform;
 use crate::scroll::Scroll;
+pub(crate) use crate::ui::style::ROW_H;
+use crate::ui::style::{DISCLOSURE_W, INDENT, MIN_COL_W, SCROLLBAR_W, STATUS_H};
 
 actions!(
     vtable,
     [
-        Up, Down, PageUp, PageDown, Home, End, Left, Right, Copy, Toggle
+        Up,
+        Down,
+        PageUp,
+        PageDown,
+        Home,
+        End,
+        Left,
+        Right,
+        Copy,
+        CopyRow,
+        Toggle,
+        Inspect,
+        ShowInDominatorTree,
+        ListInstances
     ]
 );
 
@@ -53,15 +69,14 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new("right", Right, ctx),
         KeyBinding::new("ctrl-c", Copy, ctx),
         KeyBinding::new("cmd-c", Copy, ctx),
+        KeyBinding::new("ctrl-shift-c", CopyRow, ctx),
         KeyBinding::new("enter", Toggle, ctx),
         KeyBinding::new("space", Toggle, ctx),
+        KeyBinding::new("ctrl-enter", Inspect, ctx),
+        KeyBinding::new("ctrl-d", ShowInDominatorTree, ctx),
+        KeyBinding::new("ctrl-i", ListInstances, ctx),
     ]);
 }
-
-pub(crate) const ROW_H: f64 = 26.0;
-const MIN_COL_W: f32 = 40.0;
-const SCROLLBAR_W: f32 = 12.0;
-const INDENT: f32 = 14.0;
 
 /// `x` pixels as GPUI's `f32` pixels. Every value passed is below the viewport size.
 #[allow(clippy::cast_possible_truncation)] // viewport-sized values; f32 is GPUI's unit
@@ -73,7 +88,10 @@ pub(crate) fn px64(x: f64) -> Pixels {
 pub(crate) struct ColumnSpec {
     pub name: SharedString,
     pub width: f32,
+    /// Right-aligned, in the monospace font, and sorted largest first on the first click.
     pub numeric: bool,
+    /// Text in the monospace font (report lines).
+    pub mono: bool,
 }
 
 impl ColumnSpec {
@@ -82,6 +100,7 @@ impl ColumnSpec {
             name: name.into(),
             width,
             numeric: false,
+            mono: false,
         }
     }
 
@@ -90,8 +109,39 @@ impl ColumnSpec {
             name: name.into(),
             width,
             numeric: true,
+            mono: true,
         }
     }
+
+    pub(crate) fn mono(name: &'static str, width: f32) -> Self {
+        Self {
+            name: name.into(),
+            width,
+            numeric: false,
+            mono: true,
+        }
+    }
+}
+
+/// The object a row stands for, which every view can select, inspect and navigate from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Target {
+    /// Object id (for a class, the id of its class object).
+    pub object: u32,
+    /// The class whose instances "list instances" shows: the class itself for a histogram row,
+    /// the object's class otherwise.
+    pub class: Option<u32>,
+}
+
+/// What to do with a row's object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ObjectAction {
+    /// The row became the selected one.
+    Select,
+    /// Open it in the object panel (double click, Ctrl+Enter).
+    Inspect,
+    ShowInDominatorTree,
+    ListInstances,
 }
 
 /// The formatted cells of one row.
@@ -131,6 +181,14 @@ pub(crate) trait TableModel: Sized + 'static {
     fn row_of_key(&self, _key: &[u32]) -> Option<u64> {
         None
     }
+    /// The object row `row` stands for, if any.
+    fn target(&self, _row: u64) -> Option<Target> {
+        None
+    }
+    /// Whether the rows are a tree (the context menu offers expand and collapse).
+    fn is_tree(&self) -> bool {
+        false
+    }
 }
 
 /// What the table reports to its owner.
@@ -138,6 +196,11 @@ pub(crate) trait TableModel: Sized + 'static {
 pub(crate) enum TableEvent {
     /// A header was clicked. The owner sorts; the table only shows the arrow.
     Sort { col: usize, descending: bool },
+    /// An action on a row's object (selection included).
+    Object {
+        action: ObjectAction,
+        target: Target,
+    },
 }
 
 /// Per-frame record of the rows laid out, for the self-check (no screenshots needed).
@@ -149,6 +212,11 @@ pub(crate) struct LayoutProbe {
     pub row_count: u64,
     pub body: Option<Bounds<Pixels>>,
     pub rows: Vec<(u64, Bounds<Pixels>)>,
+    /// Cells of the first row laid out, in column order.
+    pub first_row_cells: Vec<Bounds<Pixels>>,
+    /// Header cells, in column order.
+    pub header_cells: Vec<Bounds<Pixels>>,
+    pub thumb: Option<Bounds<Pixels>>,
     pub placeholders: u64,
 }
 
@@ -182,6 +250,8 @@ pub(crate) struct VTable<M: TableModel> {
     thumb_grab: f64,
     resize_start: (Pixels, f32),
     pub probe: Option<Rc<RefCell<LayoutProbe>>>,
+    /// The target last reported as selected (so a re-selection is not reported again).
+    reported: Option<Target>,
 }
 
 impl<M: TableModel> EventEmitter<TableEvent> for VTable<M> {}
@@ -206,6 +276,7 @@ impl<M: TableModel> VTable<M> {
             thumb_grab: 0.0,
             resize_start: (px(0.), 0.0),
             probe: None,
+            reported: None,
         }
     }
 
@@ -277,9 +348,37 @@ impl<M: TableModel> VTable<M> {
             return;
         }
         let row = row.min(count - 1);
-        self.selected = Some(row);
+        self.set_selected(row, cx);
         self.scroll.ensure_visible(row, count);
         cx.notify();
+    }
+
+    /// Marks `row` selected and reports its object if it changed.
+    fn set_selected(&mut self, row: u64, cx: &mut Context<Self>) {
+        self.selected = Some(row);
+        let target = self.model.target(row);
+        if let Some(t) = target
+            && self.reported != Some(t)
+        {
+            cx.emit(TableEvent::Object {
+                action: ObjectAction::Select,
+                target: t,
+            });
+        }
+        self.reported = target;
+    }
+
+    /// Runs `action` on the selected row's object.
+    pub(crate) fn act(&mut self, action: ObjectAction, row: Option<u64>, cx: &mut Context<Self>) {
+        let Some(row) = row.or(self.selected) else {
+            return;
+        };
+        if let Some(target) = self.model.target(row) {
+            cx.emit(TableEvent::Object { action, target });
+        } else {
+            self.status = "No object on this row".into();
+            cx.notify();
+        }
     }
 
     fn move_sel(&mut self, delta: i64, cx: &mut Context<Self>) {
@@ -292,10 +391,10 @@ impl<M: TableModel> VTable<M> {
         self.model.cells(row)?.get(col).cloned()
     }
 
-    fn copy_cell(&mut self, row: u64, col: usize, cx: &mut Context<Self>) {
+    pub(crate) fn copy_cell(&mut self, row: u64, col: usize, cx: &mut Context<Self>) {
         match self.cell_text(row, col) {
             Some(text) => {
-                cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
+                platform::copy_text(cx, text.to_string());
                 self.status =
                     format!("Copied row {} column {}", group_digits(row + 1), col + 1).into();
             }
@@ -304,14 +403,14 @@ impl<M: TableModel> VTable<M> {
         cx.notify();
     }
 
-    fn copy_row(&mut self, row: u64, cx: &mut Context<Self>) {
+    pub(crate) fn copy_row(&mut self, row: u64, cx: &mut Context<Self>) {
         if let Some(cells) = self.model.cells(row) {
             let text = cells
                 .iter()
                 .map(SharedString::as_ref)
                 .collect::<Vec<&str>>()
                 .join("\t");
-            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            platform::copy_text(cx, text);
             self.status = format!("Copied row {}", group_digits(row + 1)).into();
             cx.notify();
         }
@@ -331,6 +430,10 @@ impl<M: TableModel> VTable<M> {
     fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement + use<M> {
         let theme = cx.theme();
         let header_bounds = self.header_bounds.clone();
+        let probe = self.probe.clone();
+        if let Some(p) = &probe {
+            p.borrow_mut().header_cells.clear();
+        }
         h_flex()
             .id("vtable-header")
             .h(px64(ROW_H))
@@ -360,6 +463,9 @@ impl<M: TableModel> VTable<M> {
                     .cursor_pointer()
                     .hover(|s| s.bg(theme.table_hover))
                     .child(format!("{}{arrow}", col.name))
+                    .when_some(probe.clone(), |d, p| {
+                        d.on_prepaint(move |b, _, _| p.borrow_mut().header_cells.push(b))
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| this.header_click(ix, cx)))
                     .child(
                         div()
@@ -395,6 +501,7 @@ impl<M: TableModel> VTable<M> {
         if let Some(p) = &probe {
             let mut p = p.borrow_mut();
             p.rows.clear();
+            p.first_row_cells.clear();
             p.placeholders = 0;
             p.first = self.scroll.first;
             p.offset = self.scroll.offset;
@@ -414,12 +521,14 @@ impl<M: TableModel> VTable<M> {
                 .border_b_1()
                 .border_color(theme.table_row_border)
                 .when(r % 2 == 1, |d| d.bg(theme.tokens.table_even))
+                .when(!selected, |d| d.hover(|s| s.bg(theme.table_hover)))
                 .when(selected, |d| d.bg(theme.table_active))
                 .on_mouse_down(MouseButton::Right, {
                     let ctx_cell = self.ctx_cell.clone();
-                    cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                    cx.listener(move |this, _: &MouseDownEvent, window, cx| {
                         ctx_cell.set(Some((r, this.sel_col)));
-                        this.selected = Some(r);
+                        this.set_selected(r, cx);
+                        this.focus.focus(window, cx);
                         cx.notify();
                     })
                 });
@@ -445,10 +554,13 @@ impl<M: TableModel> VTable<M> {
                     })
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |this, _: &MouseDownEvent, window, cx| {
-                            this.selected = Some(r);
+                        cx.listener(move |this, e: &MouseDownEvent, window, cx| {
                             this.sel_col = c;
+                            this.set_selected(r, cx);
                             this.focus.focus(window, cx);
+                            if e.click_count == 2 {
+                                this.act(ObjectAction::Inspect, Some(r), cx);
+                            }
                             cx.notify();
                         }),
                     )
@@ -459,7 +571,16 @@ impl<M: TableModel> VTable<M> {
                         }),
                     );
                 if col.numeric {
-                    cell = cell.justify_end().font_family(mono.clone());
+                    cell = cell.justify_end();
+                }
+                if col.mono {
+                    cell = cell.font_family(mono.clone());
+                }
+                if i == 0
+                    && let Some(p) = &probe
+                {
+                    let p = p.clone();
+                    cell = cell.on_prepaint(move |b, _, _| p.borrow_mut().first_row_cells.push(b));
                 }
                 if c == 0
                     && let Some(t) = tree
@@ -475,7 +596,7 @@ impl<M: TableModel> VTable<M> {
                     cell = cell.child(div().w(px(indent)).flex_shrink_0()).child(
                         div()
                             .id("disclosure")
-                            .w(px(16.))
+                            .w(px(DISCLOSURE_W))
                             .flex_shrink_0()
                             .cursor_pointer()
                             .child(arrow)
@@ -483,7 +604,7 @@ impl<M: TableModel> VTable<M> {
                                 MouseButton::Left,
                                 cx.listener(move |this, _: &MouseDownEvent, _, cx| {
                                     cx.stop_propagation();
-                                    this.selected = Some(r);
+                                    this.set_selected(r, cx);
                                     this.toggle(r, cx);
                                 }),
                             ),
@@ -509,6 +630,7 @@ impl<M: TableModel> VTable<M> {
         let count = self.count();
         let (top, thumb_h) = self.scroll.thumb(self.scroll.viewport_h, count);
         let track_bounds = self.track_bounds.clone();
+        let probe = self.probe.clone();
         div()
             .id("vtable-track")
             .w(px(SCROLLBAR_W))
@@ -540,6 +662,10 @@ impl<M: TableModel> VTable<M> {
                     .h(px64(thumb_h))
                     .rounded_md()
                     .bg(theme.muted_foreground.opacity(0.5))
+                    .hover(|s| s.bg(theme.muted_foreground.opacity(0.8)))
+                    .when_some(probe, |d, p| {
+                        d.on_prepaint(move |b, _, _| p.borrow_mut().thumb = Some(b))
+                    })
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, e: &MouseDownEvent, _, cx| {
@@ -625,27 +751,53 @@ impl<M: TableModel> Render for VTable<M> {
             )
             .context_menu({
                 let entity = cx.entity();
-                move |menu, _, _| {
+                move |menu, _, cx| {
                     let Some((row, col)) = ctx_cell.get() else {
                         return menu;
                     };
-                    let (e1, e2, e3) = (entity.clone(), entity.clone(), entity.clone());
-                    menu.item(PopupMenuItem::label(format!(
-                        "Row {}",
-                        group_digits(row + 1)
-                    )))
-                    .item(PopupMenuItem::new("Copy cell").on_click(move |_, _, cx| {
-                        e1.update(cx, |t, cx| t.copy_cell(row, col, cx));
-                    }))
-                    .item(
-                        PopupMenuItem::new("Copy row (tab separated)")
-                            .on_click(move |_, _, cx| e2.update(cx, |t, cx| t.copy_row(row, cx))),
-                    )
-                    .item(
-                        PopupMenuItem::new("Expand / collapse").on_click(move |_, _, cx| {
-                            e3.update(cx, |t, cx| t.toggle(row, cx));
-                        }),
-                    )
+                    let (has_object, tree) = {
+                        let t = entity.read(cx);
+                        (t.model.target(row).is_some(), t.model.is_tree())
+                    };
+                    let e = entity.clone();
+                    let on = move |f: fn(&mut Self, u64, usize, &mut Context<Self>)| {
+                        let e = e.clone();
+                        move |_: &gpui_kit::ClickEvent, _: &mut Window, cx: &mut App| {
+                            e.update(cx, |t, cx| f(t, row, col, cx));
+                        }
+                    };
+                    let mut menu = menu
+                        .item(PopupMenuItem::label(format!(
+                            "Row {}",
+                            group_digits(row + 1)
+                        )))
+                        .item(PopupMenuItem::new("Copy cell").on_click(on(Self::copy_cell)))
+                        .item(
+                            PopupMenuItem::new("Copy row (tab separated)")
+                                .on_click(on(|t, r, _, cx| t.copy_row(r, cx))),
+                        );
+                    if has_object {
+                        menu = menu
+                            .item(PopupMenuItem::separator())
+                            .item(PopupMenuItem::new("Inspect object").on_click(on(
+                                |t, r, _, cx| t.act(ObjectAction::Inspect, Some(r), cx),
+                            )))
+                            .item(PopupMenuItem::new("Show in dominator tree").on_click(on(
+                                |t, r, _, cx| t.act(ObjectAction::ShowInDominatorTree, Some(r), cx),
+                            )))
+                            .item(
+                                PopupMenuItem::new("List instances of the class").on_click(on(
+                                    |t, r, _, cx| t.act(ObjectAction::ListInstances, Some(r), cx),
+                                )),
+                            );
+                    }
+                    if tree {
+                        menu = menu.item(PopupMenuItem::separator()).item(
+                            PopupMenuItem::new("Expand / collapse")
+                                .on_click(on(|t, r, _, cx| t.toggle(r, cx))),
+                        );
+                    }
+                    menu
                 }
             });
 
@@ -706,6 +858,20 @@ impl<M: TableModel> Render for VTable<M> {
                     this.copy_cell(r, c, cx);
                 }
             }))
+            .on_action(cx.listener(|this, _: &CopyRow, _, cx| {
+                if let Some(r) = this.selected {
+                    this.copy_row(r, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &Inspect, _, cx| {
+                this.act(ObjectAction::Inspect, None, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ShowInDominatorTree, _, cx| {
+                this.act(ObjectAction::ShowInDominatorTree, None, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ListInstances, _, cx| {
+                this.act(ObjectAction::ListInstances, None, cx);
+            }))
             .on_drag_move(cx.listener(|this, e: &DragMoveEvent<ThumbDrag>, _, cx| {
                 let t = this.track_bounds.get();
                 let track = f64::from(t.size.height);
@@ -739,7 +905,7 @@ impl<M: TableModel> Render for VTable<M> {
             )
             .child(
                 div()
-                    .h(px(22.))
+                    .h(px(STATUS_H))
                     .flex_shrink_0()
                     .px_2()
                     .text_xs()

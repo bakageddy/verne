@@ -11,7 +11,7 @@ use gpui_kit::{Context, SharedString};
 
 use crate::paging::{FetchStats, PageCache};
 use crate::platform;
-use crate::ui::vtable::{ColumnSpec, Row, RowKey, TableModel, VTable};
+use crate::ui::vtable::{ColumnSpec, Row, RowKey, TableModel, Target, VTable};
 
 /// Rows per page.
 pub(crate) const PAGE_ROWS: u64 = 64;
@@ -26,6 +26,10 @@ pub(crate) trait RowSource: Send + Sync + 'static {
     /// A stable id of the row (kept across sorts and filters).
     fn row_key(&self, row: u64) -> Option<u32>;
     fn row_of_key(&self, key: u32) -> Option<u64>;
+    /// The object row `row` stands for.
+    fn target(&self, _row: u64) -> Option<Target> {
+        None
+    }
 }
 
 pub(crate) struct PagedModel<S: RowSource> {
@@ -102,5 +106,9 @@ impl<S: RowSource> TableModel for PagedModel<S> {
             [k] => self.src.row_of_key(*k),
             _ => None,
         }
+    }
+
+    fn target(&self, row: u64) -> Option<Target> {
+        self.src.target(row)
     }
 }

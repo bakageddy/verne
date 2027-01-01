@@ -59,6 +59,7 @@ mod analyze;
 mod domtree;
 mod inspect;
 mod instances;
+mod navigate;
 mod objects;
 mod par;
 mod paths;
@@ -82,6 +83,7 @@ pub use inspect::{
     thread_name,
 };
 pub use instances::{ClassCount, InstanceOptions, InstancePage, classes_named, instances};
+pub use navigate::{dominator_chain, instances_of, root_kinds, sort_by_retained};
 pub use objects::{
     Body, DumpReader, Field, Fields, JavaString, Object, ObjectReader, Objects, QueryError,
     primitive_element,

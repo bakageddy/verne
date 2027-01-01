@@ -1,20 +1,21 @@
 //! The root view: the start screen, the indexing screen, then the main window.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gpui_kit::component::{
-    ActiveTheme as _,
+    ActiveTheme as _, ElementExt as _,
     button::{Button, ButtonVariants as _},
     h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render,
-    SharedString, Styled as _, Task, Window, canvas, div, px,
+    AnyElement, App, AppContext as _, Bounds, Context, Entity, InteractiveElement as _,
+    IntoElement, KeyBinding, ParentElement as _, Pixels, Render, SharedString, Styled as _, Task,
+    Window, actions, canvas, div, px,
 };
 
 use crate::adapter::{self, Heap, RunInfo};
@@ -23,6 +24,16 @@ use crate::metrics::FrameClock;
 use crate::platform;
 use crate::selfcheck::SelfCheck;
 use crate::ui::main_view::MainView;
+
+actions!(shell, [OpenDump]);
+
+/// Key bindings of the start screen (context `Shell`).
+pub(crate) fn bind_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("ctrl-o", OpenDump, Some("Shell")),
+        KeyBinding::new("cmd-o", OpenDump, Some("Shell")),
+    ]);
+}
 
 /// Stage starts reported by the indexing thread.
 #[derive(Debug, Default)]
@@ -49,6 +60,8 @@ pub(crate) struct Shell {
     /// When the index became ready (since process start).
     pub index_ready: Option<Duration>,
     pub started: Instant,
+    /// Where the start screen's open button was last painted (the self-check clicks it).
+    pub open_button: Rc<Cell<Option<Bounds<Pixels>>>>,
 }
 
 impl Shell {
@@ -59,6 +72,7 @@ impl Shell {
             selfcheck,
             index_ready: None,
             started,
+            open_button: Rc::default(),
         }
     }
 
@@ -110,7 +124,8 @@ impl Shell {
         .detach();
     }
 
-    fn pick(window: &mut Window, cx: &mut Context<Self>) {
+    /// Asks for a dump with the file dialog, then opens it.
+    pub(crate) fn pick(window: &mut Window, cx: &mut Context<Self>) {
         let picked = platform::pick_dump(cx);
         cx.spawn_in(window, async move |this, cx| {
             let res = picked.await;
@@ -128,7 +143,11 @@ impl Shell {
         .detach();
     }
 
-    fn render_start(error: Option<&SharedString>, cx: &mut Context<Self>) -> AnyElement {
+    fn render_start(
+        error: Option<&SharedString>,
+        button: Rc<Cell<Option<Bounds<Pixels>>>>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let theme = cx.theme();
         v_flex()
             .size_full()
@@ -142,16 +161,18 @@ impl Shell {
                 ),
             )
             .child(
-                Button::new("open")
-                    .primary()
-                    .label("Open heap dump...")
-                    .on_click(cx.listener(|_, _, window, cx| Self::pick(window, cx))),
+                div().on_prepaint(move |b, _, _| button.set(Some(b))).child(
+                    Button::new("open")
+                        .primary()
+                        .label("Open heap dump\u{2026}")
+                        .on_click(cx.listener(|_, _, window, cx| Self::pick(window, cx))),
+                ),
             )
             .child(
                 div()
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child("or run: verne-app <dump.hprof>"),
+                    .child("Ctrl+O, or run: verne-app <dump.hprof>"),
             )
             .children(error.map(|e| div().text_color(theme.danger).child(e.clone())))
             .into_any_element()
@@ -215,6 +236,11 @@ impl Shell {
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.clock.borrow_mut().render_start();
+        if self.clock.borrow().frames == 1 {
+            // After the first frame, so the warm-up does not hold the text system's lock
+            // while that frame lays out.
+            crate::ui::style::warm_fonts(cx);
+        }
         if let Some(mut sc) = self.selfcheck.take() {
             sc.on_frame(self, window, cx);
             self.selfcheck = Some(sc);
@@ -224,7 +250,7 @@ impl Render for Shell {
         let content = match &self.screen {
             Screen::Start { error } => {
                 let error = error.clone();
-                Self::render_start(error.as_ref(), cx)
+                Self::render_start(error.as_ref(), self.open_button.clone(), cx)
             }
             Screen::Indexing(ix) => {
                 // Keep the clock and the stage list moving.
@@ -236,10 +262,25 @@ impl Render for Shell {
         let clock = self.clock.clone();
         v_flex()
             .size_full()
+            .key_context("Shell")
+            .on_action(cx.listener(|this, _: &OpenDump, window, cx| {
+                if matches!(this.screen, Screen::Start { .. }) {
+                    Self::pick(window, cx);
+                }
+            }))
             .bg(theme.background)
             .text_color(theme.foreground)
             .child(div().flex_1().min_h_0().child(content))
             // Last child: its paint runs after everything above has painted.
-            .child(canvas(|_, _, _| {}, move |_, (), _, _| clock.borrow_mut().paint_end()).size_0())
+            .child(
+                canvas(
+                    {
+                        let clock = clock.clone();
+                        move |_, _, _| clock.borrow_mut().layout_end()
+                    },
+                    move |_, (), _, _| clock.borrow_mut().paint_end(),
+                )
+                .size_0(),
+            )
     }
 }
