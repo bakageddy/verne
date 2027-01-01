@@ -14,14 +14,14 @@ use super::write::{save_full, save_graph};
 use super::{DumpHeader, FullSummary, GraphSummary, IndexerMeta, stage_seconds};
 use crate::error::IndexError;
 use crate::index::{
-    FullStage, GraphStage, IndexOptions, StageTime, build_full_stage, build_graph_stage, names,
+    FullStage, GraphStage, IndexOptions, StageTime, build_full_stage, build_graph_stage,
 };
 use crate::scan::{Scan, scan};
 
 /// Where the stages' large arrays are built.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PlacementPolicy {
-    /// The measured best per array (see `docs/index-format.md`).
+    /// The measured best: file-backed (see `docs/index-format.md`, "Writing").
     #[default]
     Auto,
     /// Every array in RAM, written when its stage is done.
@@ -31,23 +31,17 @@ pub enum PlacementPolicy {
 }
 
 impl PlacementPolicy {
-    /// Placement of the array `name` when the stage `building` is the last one of this run.
-    fn place(self, name: &str, last: Stage) -> Placement {
+    /// Placement of every output array.
+    ///
+    /// `Auto` is the measured choice (see `docs/index-format.md`, "Writing"): every output
+    /// column is mapped from its file, in both stages. On the 2.7 GB dump this took the write
+    /// step from 0.6 to 1.2 s (built in RAM, then written) to 0.1 to 0.3 s, with the kernels
+    /// that write into the mappings no slower, and no array is ever held twice.
+    fn place(self) -> Placement {
         match self {
             Self::Ram => Placement::Ram,
-            Self::File => Placement::File,
-            Self::Auto => auto_placement(name, last),
+            Self::Auto | Self::File => Placement::File,
         }
-    }
-}
-
-/// The measured choice (see `docs/index-format.md`, "Writing").
-fn auto_placement(name: &str, last: Stage) -> Placement {
-    let graph_array = matches!(name, names::OUT_LOW | names::OUT_TARGETS | names::SHALLOW);
-    if graph_array && last == Stage::Graph {
-        Placement::File
-    } else {
-        Placement::Ram
     }
 }
 
@@ -266,7 +260,8 @@ fn build_into<S: DumpSource + ?Sized>(
     observe: &mut (dyn FnMut(&'static str) + Send),
     times: &mut Vec<StageTime>,
 ) -> Result<IndexerMeta, IndexError> {
-    let policy = move |name: &str| opts.placement.place(name, want);
+    let placement = opts.placement.place();
+    let policy = move |_: &str| placement;
     let out = Outputs::to_index(writer, &policy);
     let t = Instant::now();
     observe("scan");
@@ -325,7 +320,8 @@ fn upgrade<S: DumpSource + ?Sized>(
     let writer = IndexWriter::extend(&dir, opts.writer)?;
     let mut times = Vec::new();
     let result = (|| -> Result<IndexerMeta, IndexError> {
-        let policy = move |name: &str| opts.placement.place(name, Stage::Full);
+        let placement = opts.placement.place();
+        let policy = move |_: &str| placement;
         let out = Outputs::to_index(&writer, &policy);
         let t = Instant::now();
         let root_ids = idx.tables()?.roots.object_ids();
