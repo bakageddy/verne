@@ -5,6 +5,7 @@
 //! - This is the only crate that prints; all output goes through one output module.
 
 mod debug_graph;
+mod debug_index;
 mod debug_scan;
 mod output;
 mod rss;
@@ -60,6 +61,15 @@ enum DebugCommand {
         #[arg(long, default_value_t = verne_index::DEFAULT_PENDING_LIMIT)]
         pending_limit: u64,
     },
+    /// Run the whole in-memory index pipeline (front end, dominators, retained sizes) and
+    /// print timings, memory, counts and the largest retained objects and threads as JSON.
+    Index {
+        /// Path to the `.hprof` file (read only).
+        dump: PathBuf,
+        /// Worker threads (0 = one per physical core).
+        #[arg(long, default_value_t = 0)]
+        threads: usize,
+    },
 }
 
 /// Exit code for a failed command (usage errors exit with 2, from clap).
@@ -82,6 +92,7 @@ fn main() -> ExitCode {
             window,
             pending_limit,
         }),
+        Command::Debug(DebugCommand::Index { dump, threads }) => debug_index::run(&dump, threads),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
