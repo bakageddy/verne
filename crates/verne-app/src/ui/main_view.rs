@@ -926,6 +926,22 @@ impl MainView {
         cx.notify();
     }
 
+    /// Shows sizes in tables as exact bytes or in binary units: every table formats its rows
+    /// again.
+    pub(crate) fn set_binary_sizes(&mut self, on: bool, cx: &mut Context<Self>) {
+        crate::format::set_binary_sizes(on);
+        let tables: Vec<Rc<dyn AnyTable>> = self
+            .tabs
+            .iter()
+            .filter_map(|t| t.body.as_ref()?.table(cx))
+            .collect();
+        for t in tables {
+            t.reformat(cx);
+        }
+        self.panel.update(cx, |p, cx| p.reformat(cx));
+        cx.notify();
+    }
+
     fn open_menu(&mut self, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         let this = cx.entity().downgrade();
         let choice = self.theme_choice;
@@ -944,16 +960,26 @@ impl MainView {
                 ));
             }
             let this2 = this.clone();
-            menu.item(PopupMenuItem::separator()).item(
-                PopupMenuItem::new("Fold the sidebar")
-                    .checked(false)
-                    .on_click(move |_, _, cx| {
-                        let _ = this2.update(cx, |t, cx| {
-                            t.sidebar_open = !t.sidebar_open;
-                            cx.notify();
-                        });
-                    }),
-            )
+            let this3 = this.clone();
+            let binary = crate::format::binary_sizes();
+            menu.item(PopupMenuItem::separator())
+                .item(
+                    PopupMenuItem::new("Sizes in binary units (KiB, MiB)")
+                        .checked(binary)
+                        .on_click(move |_, _, cx| {
+                            let _ = this3.update(cx, |t, cx| t.set_binary_sizes(!binary, cx));
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new("Fold the sidebar")
+                        .checked(false)
+                        .on_click(move |_, _, cx| {
+                            let _ = this2.update(cx, |t, cx| {
+                                t.sidebar_open = !t.sidebar_open;
+                                cx.notify();
+                            });
+                        }),
+                )
         });
         let sub = cx.subscribe_in(&menu, window, |this, _, _: &DismissEvent, window, cx| {
             this.menu = None;

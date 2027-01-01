@@ -321,6 +321,8 @@ pub(crate) trait TableModel: Sized + 'static {
     fn sort_by(&mut self, _col: usize, _descending: bool, _cx: &mut Context<VTable<Self>>) -> bool {
         false
     }
+    /// Drops the formatted rows so they are formatted again (the size switch changed).
+    fn reformat(&mut self) {}
 }
 
 /// What the table reports to its owner.

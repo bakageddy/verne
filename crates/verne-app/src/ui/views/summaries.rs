@@ -57,7 +57,7 @@ fn sizes_columns(first: &'static str) -> Vec<ColumnSpec> {
 fn sizes(objects: u64, shallow: u64, retained: Option<u64>) -> Vec<Val> {
     vec![
         Val::Num(objects),
-        Val::Num(shallow),
+        Val::Bytes(shallow),
         Val::Maybe(retained),
         retained.map_or(Val::Blank, Val::Share),
     ]
@@ -186,7 +186,7 @@ fn build_class_loaders(heap: &Arc<Heap>, _: Arg) -> Result<Built, String> {
                                 Val::Text(l.name.unwrap_or_default().into()),
                                 Val::Num(l.classes),
                                 Val::Num(l.instances),
-                                Val::Num(l.instances_shallow_bytes),
+                                Val::Bytes(l.instances_shallow_bytes),
                             ],
                         )
                         .target(Some(object_target(q.index, l.loader.id)))
@@ -381,7 +381,7 @@ fn build_top_consumers(heap: &Arc<Heap>, _: Arg) -> Result<Built, String> {
                     vec![
                         Val::Num(p.objects),
                         Val::Blank,
-                        Val::Num(p.retained_bytes),
+                        Val::Bytes(p.retained_bytes),
                         Val::Share(p.retained_bytes),
                     ],
                 )
@@ -461,10 +461,10 @@ fn build_big_drops(heap: &Arc<Heap>, _: Arg) -> Result<Built, String> {
                     Name::Object(x.object),
                     None,
                     vec![
-                        Val::Num(x.retained_bytes),
+                        Val::Bytes(x.retained_bytes),
                         Val::Share(x.retained_bytes),
                         Val::Num(x.children),
-                        Val::Num(x.dominator_retained_bytes),
+                        Val::Bytes(x.dominator_retained_bytes),
                     ],
                 )
                 .target(Some(object_target(v, x.object)))
@@ -542,7 +542,7 @@ fn build_retained_set(heap: &Arc<Heap>, arg: Arg) -> Result<Built, String> {
                     Some(Kind::Class),
                     vec![
                         Val::Num(r.objects),
-                        Val::Num(r.shallow_bytes),
+                        Val::Bytes(r.shallow_bytes),
                         Val::Share(r.shallow_bytes),
                     ],
                 )
@@ -607,9 +607,9 @@ fn build_immediate_dominators(heap: &Arc<Heap>, arg: Arg) -> Result<Built, Strin
                     }),
                     vec![
                         Val::Num(r.dominators),
-                        Val::Num(r.dominators_shallow_bytes),
+                        Val::Bytes(r.dominators_shallow_bytes),
                         Val::Num(r.dominated),
-                        Val::Num(r.dominated_shallow_bytes),
+                        Val::Bytes(r.dominated_shallow_bytes),
                     ],
                 )
                 .target(r.class_id.map(class_target))

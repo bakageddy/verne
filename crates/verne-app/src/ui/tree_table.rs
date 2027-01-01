@@ -291,6 +291,13 @@ impl<S: TreeSource> TableModel for TreeModel<S> {
     fn target(&self, row: u64) -> Option<Target> {
         self.src.target(self.tree.row(row)?.node)
     }
+
+    fn reformat(&mut self) {
+        self.shown.clear();
+        self.shown_rows = 0..0;
+        self.in_flight.clear();
+        self.generation += 1;
+    }
 }
 
 impl<S: TreeSource> VTable<TreeModel<S>> {

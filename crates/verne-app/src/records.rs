@@ -13,7 +13,7 @@ use std::sync::Arc;
 use gpui_kit::SharedString;
 
 use crate::adapter::Heap;
-use crate::format::{group_digits, percent};
+use crate::format::{group_digits, percent, size};
 use crate::objects::{labelled, target_in};
 use crate::ui::style::Kind;
 use crate::ui::tree_table::TreeSource;
@@ -24,7 +24,9 @@ use crate::ui::vtable::{ColumnSpec, Row, Target};
 pub(crate) enum Val {
     Blank,
     Num(u64),
-    /// A size not known yet (retained sizes with the graph stage).
+    /// Bytes (exact or in binary units, as the size switch says).
+    Bytes(u64),
+    /// A size in bytes not known yet (retained sizes with the graph stage).
     Maybe(Option<u64>),
     /// The share of [`Records::total`] these bytes are.
     Share(u64),
@@ -35,7 +37,8 @@ impl Val {
     fn text(&self, total: u64) -> SharedString {
         match self {
             Self::Blank | Self::Maybe(None) => SharedString::default(),
-            Self::Num(n) | Self::Maybe(Some(n)) => group_digits(*n).into(),
+            Self::Num(n) => group_digits(*n).into(),
+            Self::Bytes(n) | Self::Maybe(Some(n)) => size(*n).into(),
             Self::Share(n) => percent(*n, total).into(),
             Self::Text(t) => t.clone(),
         }
@@ -50,7 +53,7 @@ impl Val {
 
     fn number(&self) -> u64 {
         match self {
-            Self::Num(n) | Self::Maybe(Some(n)) | Self::Share(n) => *n,
+            Self::Num(n) | Self::Bytes(n) | Self::Maybe(Some(n)) | Self::Share(n) => *n,
             _ => 0,
         }
     }
@@ -358,16 +361,15 @@ impl TreeSource for Records {
                             .and_then(|f| f.retained.get(id as usize).copied());
                         let mut cells = Vec::with_capacity(self.columns.len());
                         cells.push(l.into());
-                        cells.extend(self.obj_cols.iter().map(|c| {
-                            match c {
-                                ObjCol::Blank => SharedString::default(),
-                                ObjCol::Shallow => group_digits(shallow).into(),
-                                ObjCol::Retained => retained
-                                    .map_or_else(SharedString::default, |r| group_digits(r).into()),
-                                ObjCol::Share => retained.map_or_else(SharedString::default, |r| {
-                                    percent(r, self.total).into()
-                                }),
+                        cells.extend(self.obj_cols.iter().map(|c| match c {
+                            ObjCol::Blank => SharedString::default(),
+                            ObjCol::Shallow => size(shallow).into(),
+                            ObjCol::Retained => {
+                                retained.map_or_else(SharedString::default, |r| size(r).into())
                             }
+                            ObjCol::Share => retained.map_or_else(SharedString::default, |r| {
+                                percent(r, self.total).into()
+                            }),
                         }));
                         cells.resize(self.columns.len(), SharedString::default());
                         Row::from(cells).with_kind(k)

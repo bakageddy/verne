@@ -170,6 +170,21 @@ impl ObjectPanel {
         cx.notify();
     }
 
+    /// Formats the tables' rows again (the size switch changed).
+    pub(crate) fn reformat(&mut self, cx: &mut Context<Self>) {
+        use crate::ui::body::AnyTable as _;
+        for t in [&self.outgoing, &self.incoming].into_iter().flatten() {
+            t.reformat(cx);
+        }
+        if let Some(t) = &self.path {
+            t.reformat(cx);
+        }
+        if let Some(t) = &self.fields {
+            t.reformat(cx);
+        }
+        cx.notify();
+    }
+
     pub(crate) fn set_tab(&mut self, tab: PanelTab, cx: &mut Context<Self>) {
         self.tab = tab;
         self.load_tab(cx);

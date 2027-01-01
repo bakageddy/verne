@@ -2,6 +2,7 @@
 //! does), percentages, durations and human-readable sizes for the overview.
 
 use std::fmt::Write as _;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::scroll::f64_of;
 
@@ -24,6 +25,47 @@ pub(crate) fn percent(part: u64, whole: u64) -> String {
         return "0.00%".into();
     }
     format!("{:.2}%", 100.0 * f64_of(part) / f64_of(whole))
+}
+
+/// Whether tables show sizes in binary units (`1.5 MiB`) instead of exact bytes (the top bar
+/// menu's switch, kept for the session).
+static BINARY_SIZES: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn binary_sizes() -> bool {
+    BINARY_SIZES.load(Ordering::Relaxed)
+}
+
+pub(crate) fn set_binary_sizes(on: bool) {
+    BINARY_SIZES.store(on, Ordering::Relaxed);
+}
+
+/// A size in a table: exact bytes with grouped digits, or binary units when the switch says so.
+pub(crate) fn size(n: u64) -> String {
+    if binary_sizes() {
+        bytes(n)
+    } else {
+        group_digits(n)
+    }
+}
+
+/// A signed size difference in a table (`+1,024`, `-3.5 MiB`, `0`).
+pub(crate) fn signed_size(d: i64) -> String {
+    let sign = match d.signum() {
+        1 => "+",
+        -1 => "-",
+        _ => "",
+    };
+    format!("{sign}{}", size(d.unsigned_abs()))
+}
+
+/// A signed count difference (`+12`, `-1,024`, `0`).
+pub(crate) fn signed_count(d: i64) -> String {
+    let sign = match d.signum() {
+        1 => "+",
+        -1 => "-",
+        _ => "",
+    };
+    format!("{sign}{}", group_digits(d.unsigned_abs()))
 }
 
 /// `bytes` in binary units with one decimal (`1.5 GiB`), exact below 1 KiB.
@@ -74,5 +116,13 @@ mod tests {
         assert_eq!(bytes(3 << 30), "3.0 GiB");
         assert_eq!(seconds(0.0123), "0.012 s");
         assert_eq!(seconds(4.213), "4.21 s");
+    }
+
+    #[test]
+    fn signed_differences() {
+        assert_eq!(signed_count(0), "0");
+        assert_eq!(signed_count(-1234), "-1,234");
+        assert_eq!(signed_count(5), "+5");
+        assert_eq!(signed_size(i64::MIN).len(), 27);
     }
 }

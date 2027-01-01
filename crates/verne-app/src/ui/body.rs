@@ -148,6 +148,8 @@ pub(crate) trait AnyTable {
     /// Expands the first expandable row of the first screen (the shots tour, the
     /// self-check); `true` once it is expanded and the first rows are formatted.
     fn expand_first(&self, cx: &mut App) -> bool;
+    /// Formats the rows again (the size switch changed).
+    fn reformat(&self, cx: &mut App);
 }
 
 impl<M: TableModel> AnyTable for Entity<VTable<M>> {
@@ -212,6 +214,13 @@ impl<M: TableModel> AnyTable for Entity<VTable<M>> {
 
     fn probe(&self, cx: &App) -> Option<Rc<RefCell<LayoutProbe>>> {
         self.read(cx).probe.clone()
+    }
+
+    fn reformat(&self, cx: &mut App) {
+        self.update(cx, |t, cx| {
+            t.model.reformat();
+            cx.notify();
+        });
     }
 
     fn expand_first(&self, cx: &mut App) -> bool {
