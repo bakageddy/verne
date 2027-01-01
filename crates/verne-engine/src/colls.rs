@@ -819,42 +819,44 @@ impl<'o, 'v, 'a> ReadHeap<'o, 'v, 'a> {
                 if !self.load(address)? {
                     return Ok(true);
                 }
-                let d = self.data.clone();
-                let r = |fa: FieldAt| addr(fa.value(&d, id_size));
-                match inner {
-                    Small::Empty { .. } => {}
-                    Small::Singleton(e) => {
-                        return Ok(f(Member::Element(r(e))));
-                    }
-                    Small::SingletonMap(k, v) => {
-                        return Ok(f(Member::Entry {
-                            key: r(k),
-                            value: r(v),
-                        }));
-                    }
+                // The members' addresses first, then the calls.
+                let d = &self.data;
+                let r = |fa: FieldAt| addr(fa.value(d, id_size));
+                let element = |x: u64| Some(Member::Element(x));
+                let (members, times): ([Option<Member>; 2], i64) = match inner {
+                    Small::Empty { .. } => ([None, None], 0),
+                    Small::Singleton(e) => ([element(r(e)), None], 1),
+                    Small::SingletonMap(k, v) => (
+                        [
+                            Some(Member::Entry {
+                                key: r(k),
+                                value: r(v),
+                            }),
+                            None,
+                        ],
+                        1,
+                    ),
                     Small::Pair(a, b) => {
-                        for x in [r(a), r(b)] {
-                            if x != 0 && !f(Member::Element(x)) {
-                                return Ok(false);
-                            }
-                        }
+                        let (x, y) = (r(a), r(b));
+                        (
+                            [element(x).filter(|_| x != 0), element(y).filter(|_| y != 0)],
+                            1,
+                        )
                     }
                     Small::Pair12(a, b) => {
-                        let marker = self.layouts.empty_marker;
-                        if !f(Member::Element(r(a))) {
-                            return Ok(false);
-                        }
                         let y = r(b);
-                        if y != 0 && Some(y) != marker && !f(Member::Element(y)) {
-                            return Ok(false);
-                        }
+                        let second = y != 0 && Some(y) != self.layouts.empty_marker;
+                        ([element(r(a)), element(y).filter(|_| second)], 1)
                     }
-                    Small::Replicated { n, element } => {
-                        let n = int(n.value(&d, id_size)).unwrap_or(0);
-                        for _ in 0..n.max(0) {
-                            if !f(Member::Element(r(element))) {
-                                return Ok(false);
-                            }
+                    Small::Replicated { n, element: e } => (
+                        [element(r(e)), None],
+                        int(n.value(d, id_size)).unwrap_or(0).max(0),
+                    ),
+                };
+                for _ in 0..times {
+                    for m in members.into_iter().flatten() {
+                        if !f(m) {
+                            return Ok(false);
                         }
                     }
                 }

@@ -58,9 +58,10 @@ pub struct SystemProperties<'v> {
     pub entries: Vec<Property>,
 }
 
-fn text_of(item: &crate::contents::ContentItem<'_>) -> Option<(String, bool)> {
-    let s = item.object.as_ref()?.string.as_ref()?;
-    Some((s.text.clone(), s.complete))
+/// A string item's text, moved out of it.
+fn text_of(item: crate::contents::ContentItem<'_>) -> Option<(String, bool)> {
+    let s = item.object?.string?;
+    Some((s.text, s.complete))
 }
 
 /// The properties, or `None` when the dump has no `java.lang.System` with a readable
@@ -87,15 +88,17 @@ pub fn system_properties<'v>(
     let mut entries: Vec<Property> = members
         .into_iter()
         .map(|e| {
-            let key = e.key.as_ref().and_then(text_of);
-            let value = text_of(&e.value);
+            let key_address = e.key.as_ref().map_or(0, |k| k.address);
+            let value_address = e.value.address;
+            let key = e.key.and_then(text_of);
+            let value = text_of(e.value);
             let complete = key.as_ref().is_none_or(|k| k.1) && value.as_ref().is_none_or(|v| v.1);
             Property {
                 key: key.map(|k| k.0),
                 value: value.map(|v| v.0),
                 complete,
-                key_address: e.key.as_ref().map_or(0, |k| k.address),
-                value_address: e.value.address,
+                key_address,
+                value_address,
             }
         })
         .collect();
