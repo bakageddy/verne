@@ -405,6 +405,29 @@ enum Command {
         #[command(flatten)]
         query: QueryArgs,
     },
+    /// Two dumps of one program compared, the older one first (the baseline): the difference
+    /// of their histograms by class (or superclass, class loader, package), as Eclipse MAT's
+    /// "Compare Snapshots". Builds the graph stage of both if there is no index; retained
+    /// sizes need the full stage of both (--full builds what is missing).
+    #[command(after_help = cmd::EXIT_CODES_HELP)]
+    Diff {
+        /// The older dump (read only).
+        baseline: PathBuf,
+        /// The newer dump (read only).
+        dump: PathBuf,
+        #[command(flatten)]
+        diff: cmd::diff::DiffArgs,
+        /// Build the full stage of both dumps if it is missing.
+        #[arg(long)]
+        full: bool,
+        /// Worker threads, if an index has to be built.
+        #[arg(long)]
+        workers: Option<usize>,
+        #[command(flatten)]
+        read: ReadArgs,
+        #[command(flatten)]
+        common: CommonArgs,
+    },
     /// The indexes in the index root.
     #[command(subcommand)]
     Cache(CacheCommand),
@@ -1006,6 +1029,26 @@ fn main() -> ExitCode {
                     set: &set,
                     full: query.full,
                     threads: query.threads,
+                },
+            )
+        }),
+        Command::Diff {
+            baseline,
+            dump,
+            diff,
+            full,
+            workers,
+            read,
+            common,
+        } => read.context(&common).and_then(|ctx| {
+            cmd::diff::run(
+                &ctx,
+                &cmd::diff::Args {
+                    baseline: &baseline,
+                    dump: &dump,
+                    diff: &diff,
+                    full,
+                    workers,
                 },
             )
         }),

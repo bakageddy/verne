@@ -1,0 +1,306 @@
+//! `verne diff <baseline> <dump>`: two dumps of one program compared (the older one is the
+//! baseline). Objects cannot be matched between dumps, so the comparison is by class name
+//! (the histogram's difference, Eclipse MAT's "Compare Snapshots").
+
+use std::fmt::Write as _;
+use std::path::Path;
+
+use serde::Serialize;
+use verne_engine::{
+    DiffOptions, DiffRow, DiffSort, HistogramDiff, Pattern, SignedBytes, histogram_diff,
+};
+
+use super::histogram::GroupBy;
+use super::{CliError, Context, Needs, Opened};
+use crate::output::{self, Align, Format, Table};
+
+/// `--sort` of `verne diff`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum Sort {
+    /// Difference in shallow bytes, largest growth first.
+    Shallow,
+    /// Difference in objects.
+    Objects,
+    /// Difference in the retained lower bound (needs the full stage of both).
+    Retained,
+    /// Growth of shallow bytes relative to the baseline (new groups first).
+    Percent,
+}
+
+/// The options of `verne diff`.
+#[derive(Debug, Clone, clap::Args)]
+pub(crate) struct DiffArgs {
+    /// Show at most this many rows.
+    #[arg(long)]
+    pub(crate) limit: Option<usize>,
+    /// Order of the groups, largest growth first.
+    #[arg(long, value_enum, default_value_t = Sort::Shallow)]
+    pub(crate) sort: Sort,
+    /// Group the objects (superclass: a class's row counts its subclasses' objects too).
+    #[arg(long, value_enum, default_value_t = GroupBy::Class)]
+    pub(crate) group_by: GroupBy,
+    /// Only groups whose name matches this regular expression (anywhere in the name).
+    #[arg(long, value_name = "REGEX")]
+    pub(crate) filter: Option<String>,
+    /// Only groups whose difference in objects is at least this (may be negative).
+    #[arg(long, allow_negative_numbers = true)]
+    pub(crate) min_objects: Option<i64>,
+    /// Only groups whose difference in shallow bytes is at least this (may be negative).
+    #[arg(long, allow_negative_numbers = true)]
+    pub(crate) min_shallow: Option<i64>,
+    /// Only groups whose difference in retained bytes is at least this (may be negative;
+    /// needs the full stage of both).
+    #[arg(long, allow_negative_numbers = true)]
+    pub(crate) min_retained: Option<i64>,
+    /// Also list groups that did not change.
+    #[arg(long)]
+    pub(crate) all: bool,
+    /// Do not compute retained sizes.
+    #[arg(long)]
+    pub(crate) no_retained: bool,
+}
+
+pub(crate) struct Args<'a> {
+    pub(crate) baseline: &'a Path,
+    pub(crate) dump: &'a Path,
+    pub(crate) diff: &'a DiffArgs,
+    pub(crate) full: bool,
+    pub(crate) workers: Option<usize>,
+}
+
+fn usage(msg: &str) -> CliError {
+    CliError::Usage(msg.to_owned())
+}
+
+/// The first fields of every `verne diff` document.
+#[derive(Serialize)]
+struct Envelope<'a, T: Serialize> {
+    format: &'static str,
+    baseline: &'a Path,
+    dump: &'a Path,
+    baseline_stage: &'static str,
+    stage: &'static str,
+    #[serde(flatten)]
+    result: T,
+}
+
+impl DiffArgs {
+    /// What needs the full stage of both dumps, if anything.
+    fn needs_full(&self) -> Result<Option<&'static str>, CliError> {
+        let retained = self.sort == Sort::Retained || self.min_retained.is_some();
+        if self.no_retained && retained {
+            return Err(usage(
+                "--no-retained cannot be combined with retained sizes",
+            ));
+        }
+        if self.group_by == GroupBy::Superclass && retained {
+            return Err(usage("superclass groups overlap and have no retained size"));
+        }
+        Ok(if self.sort == Sort::Retained {
+            Some("sorting by retained size")
+        } else if self.min_retained.is_some() {
+            Some("--min-retained")
+        } else {
+            None
+        })
+    }
+}
+
+pub(crate) fn run(ctx: &Context, a: &Args<'_>) -> anyhow::Result<()> {
+    let d = a.diff;
+    let needs_full = d.needs_full()?;
+    let needs = match needs_full {
+        Some(what) => Needs::Full {
+            what,
+            build: a.full,
+        },
+        None if a.full => Needs::Full {
+            what: "diff",
+            build: true,
+        },
+        None => Needs::Graph,
+    };
+    let base = Opened::open(ctx, a.baseline, needs, a.workers)?;
+    let cur = Opened::open(ctx, a.dump, needs, a.workers)?;
+    histogram(ctx, a, base, cur)
+}
+
+fn histogram(ctx: &Context, a: &Args<'_>, base: &Opened, cur: &Opened) -> anyhow::Result<()> {
+    let d = a.diff;
+    let (bv, cv) = (base.index.view()?, cur.index.view()?);
+    let env = |format: &'static str| (format, base.stage(), cur.stage());
+    let filter = d.filter.as_deref().map(Pattern::find).transpose()?;
+    let h = histogram_diff(
+        &bv,
+        &cv,
+        &DiffOptions {
+            grouping: super::histogram::grouping(d.group_by),
+            sort: match d.sort {
+                Sort::Shallow => DiffSort::Shallow,
+                Sort::Objects => DiffSort::Objects,
+                Sort::Retained => DiffSort::Retained,
+                Sort::Percent => DiffSort::Percent,
+            },
+            filter: filter.as_ref(),
+            min_objects: d.min_objects,
+            min_shallow: d.min_shallow,
+            min_retained: d.min_retained,
+            retained: !d.no_retained,
+            changed_only: !d.all,
+        },
+    )?;
+    let (format, bs, cs) = env("verne-diff/1");
+    match ctx.format {
+        Format::Json => output::serialize(&Envelope {
+            format,
+            baseline: a.baseline,
+            dump: a.dump,
+            baseline_stage: bs,
+            stage: cs,
+            result: HistJson {
+                objects_counted: h.objects_counted,
+                grouping: h.grouping,
+                sort: d.sort_name(),
+                filter: d.filter.as_deref(),
+                retained: h.retained,
+                baseline_totals: h.baseline,
+                totals: h.current,
+                groups: h.groups,
+                matching_groups: h.rows.len() as u64,
+                rows: h
+                    .rows
+                    .get(..d.limit.unwrap_or(usize::MAX).min(h.rows.len()))
+                    .unwrap_or_default(),
+            },
+        }),
+        Format::Table => output::text(&histogram_table(&h, d.limit)),
+    }
+}
+
+impl DiffArgs {
+    fn sort_name(&self) -> &'static str {
+        match self.sort {
+            Sort::Shallow => "shallow",
+            Sort::Objects => "objects",
+            Sort::Retained => "retained",
+            Sort::Percent => "percent",
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct HistJson<'r, 'v> {
+    objects_counted: &'static str,
+    grouping: verne_engine::HistogramGrouping,
+    sort: &'static str,
+    filter: Option<&'r str>,
+    retained: bool,
+    baseline_totals: verne_engine::DiffTotals,
+    totals: verne_engine::DiffTotals,
+    groups: u64,
+    matching_groups: u64,
+    rows: &'r [DiffRow<'v>],
+}
+
+/// A signed count with separators (`+1,234`, `-5`, `0`).
+fn signed_count(n: i64) -> String {
+    let c = output::count(n.unsigned_abs());
+    match n {
+        0 => c,
+        n if n < 0 => format!("-{c}"),
+        _ => format!("+{c}"),
+    }
+}
+
+fn histogram_table(h: &HistogramDiff<'_>, limit: Option<usize>) -> String {
+    let matching = h.rows.len();
+    let rows = h
+        .rows
+        .get(..limit.unwrap_or(usize::MAX).min(matching))
+        .unwrap_or_default();
+    let mut cols = vec![
+        ("objects", Align::Right),
+        ("+/- objects", Align::Right),
+        ("shallow", Align::Right),
+        ("+/- shallow", Align::Right),
+        ("%", Align::Right),
+    ];
+    if h.retained {
+        cols.push((">= retained", Align::Right));
+        cols.push(("+/- retained", Align::Right));
+    }
+    cols.push((group_label(h.grouping), Align::Left));
+    let mut t = Table::new(&cols);
+    for r in rows {
+        let cur = r.current;
+        let mut cells = vec![
+            output::count(cur.map_or(0, |s| s.objects)),
+            signed_count(r.objects_delta),
+            output::count(cur.map_or(0, |s| s.shallow_bytes)),
+            signed_count(r.shallow_delta),
+            match r.shallow_growth_percent {
+                Some(p) => format!("{p:+.1}"),
+                None => "new".to_owned(),
+            },
+        ];
+        if h.retained {
+            cells.push(output::count(
+                cur.and_then(|s| s.retained_bytes).unwrap_or(0),
+            ));
+            cells.push(signed_count(r.retained_delta.unwrap_or(0)));
+        }
+        let mut label = match h.grouping {
+            verne_engine::HistogramGrouping::Package if r.label.is_empty() => {
+                "(no package)".to_owned()
+            }
+            _ => r.label.to_owned(),
+        };
+        if r.current.is_none() {
+            label.push_str(" (gone)");
+        }
+        let defs = r.current.or(r.baseline).map_or(1, |s| s.definitions);
+        if defs > 1 {
+            let _ = write!(label, " ({defs} definitions)");
+        }
+        cells.push(label);
+        t.row(cells);
+    }
+    let mut s = t.render();
+    let _ = writeln!(
+        s,
+        "\n{} of {} changed groups shown ({} in either dump); objects {} -> {} ({}), \
+         shallow {} -> {} ({})",
+        rows.len(),
+        output::count(matching as u64),
+        output::count(h.groups),
+        output::count(h.baseline.objects),
+        output::count(h.current.objects),
+        signed_count(delta(h.current.objects, h.baseline.objects)),
+        output::bytes(h.baseline.shallow_bytes),
+        output::bytes(h.current.shallow_bytes),
+        SignedBytes(delta(h.current.shallow_bytes, h.baseline.shallow_bytes)),
+    );
+    s.push_str(if h.objects_counted == "reachable" {
+        "reachable objects only (both dumps have the full stage)\n"
+    } else {
+        "all objects, unreachable ones included (`--full` counts reachable objects and \
+         adds retained sizes)\n"
+    });
+    s
+}
+
+fn delta(c: u64, b: u64) -> i64 {
+    i64::try_from(c)
+        .unwrap_or(i64::MAX)
+        .saturating_sub(i64::try_from(b).unwrap_or(i64::MAX))
+}
+
+fn group_label(g: verne_engine::HistogramGrouping) -> &'static str {
+    use verne_engine::HistogramGrouping as G;
+    match g {
+        G::Class => "class",
+        G::Superclass => "class (with its subclasses)",
+        G::ClassLoader => "class loader (by class)",
+        G::Package => "package",
+    }
+}

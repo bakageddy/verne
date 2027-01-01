@@ -25,6 +25,11 @@ const S_FIELD: u64 = 0x50;
 
 /// Roots -> a -> b -> bytes; c -> d unreachable.
 fn small_dump() -> Vec<u8> {
+    small_dump_with(0)
+}
+
+/// [`small_dump`] with `extra` more `Node`s, each a GC root.
+fn small_dump_with(extra: u64) -> Vec<u8> {
     let mut b = HprofBuilder::new(IdSize::U8);
     for (serial, (c, n)) in (1u32..).zip([
         (C_OBJECT, "java/lang/Object"),
@@ -70,6 +75,11 @@ fn small_dump() -> Vec<u8> {
     b.instance(0x2_0400, 0, C_NODE, &[Value::Object(0)]);
     b.simple_root(GcRootKind::JniGlobal, 0x2_0000);
     b.simple_root(GcRootKind::StickyClass, C_NODE);
+    for i in 0..extra {
+        let a = 0x3_0000 + 0x100 * i;
+        b.instance(a, 0, C_NODE, &[Value::Object(0)]);
+        b.simple_root(GcRootKind::JniGlobal, a);
+    }
     b.end_segment().heap_dump_end();
     b.finish()
 }
@@ -592,6 +602,7 @@ fn json_matches_cli_json_md() {
         &["threads", d],
         &["threads", d, "worker"],
         &["report", d],
+        &["diff", d, d, "--all"],
         &["cache", "gc", "--max-size", "1GiB"],
     ] {
         formats.insert(cli_schema::validate(&e.json(args)));
@@ -599,7 +610,7 @@ fn json_matches_cli_json_md() {
     let rm = e.json(&["cache", "rm", "00000000000000000000000000000000"]);
     formats.insert(cli_schema::validate(&rm));
     // Every format of docs/cli-json.md and the report.
-    assert_eq!(formats.len(), 25, "{formats:?}");
+    assert_eq!(formats.len(), 26, "{formats:?}");
 }
 
 #[test]
@@ -994,4 +1005,131 @@ fn top_consumers_of_the_heap_and_a_set() {
     let out = e.run(&["top", d, "--format", "table"]);
     let text = String::from_utf8(out.stdout).unwrap();
     assert!(text.contains("biggest objects"), "{text}");
+}
+
+fn row<'a>(j: &'a Json, key: &str, label: &str) -> &'a Json {
+    j[key]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["label"] == label)
+        .unwrap_or_else(|| panic!("no {label} in {j}"))
+}
+
+#[test]
+fn diff_compares_two_dumps() {
+    let e = Env::new();
+    let base = e.dump_arg();
+    let newer = e.tmp.path().join("newer.hprof");
+    std::fs::write(&newer, small_dump_with(3)).unwrap();
+    let cur = newer.to_str().unwrap();
+
+    // Graph stage: every object, no retained sizes; builds both indexes.
+    let j = e.checked(&["diff", base, cur]);
+    assert_eq!(
+        (j["baseline_stage"].as_str(), j["stage"].as_str()),
+        (Some("graph"), Some("graph"))
+    );
+    assert_eq!(j["objects_counted"], "all");
+    assert_eq!(j["retained"], false);
+    let node = row(&j, "rows", "com.example.Node");
+    assert_eq!(node["objects_delta"], 3);
+    assert_eq!(node["baseline"]["objects"], 4);
+    assert!(node["retained_delta"].is_null());
+    assert_eq!(index_folders(&e.root()), 2);
+    // Unchanged classes are left out unless --all.
+    assert!(
+        j["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["objects_delta"] != 0 || r["shallow_delta"] != 0)
+    );
+    let all = e.checked(&["diff", base, cur, "--all"]);
+    assert!(all["matching_groups"].as_u64() > j["matching_groups"].as_u64());
+    let lim = e.checked(&["diff", base, cur, "--all", "--limit", "1"]);
+    assert_eq!(lim["rows"].as_array().unwrap().len(), 1);
+    let f = e.checked(&["diff", base, cur, "--all", "--filter", "^byte"]);
+    assert!(
+        f["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["label"].as_str().unwrap().starts_with("byte"))
+    );
+    let m = e.checked(&["diff", base, cur, "--min-objects", "1", "--sort", "objects"]);
+    assert_eq!(m["rows"].as_array().unwrap().len(), 1);
+    let neg = e.checked(&[
+        "diff",
+        cur,
+        base,
+        "--min-objects",
+        "-10",
+        "--min-shallow",
+        "-1000",
+    ]);
+    assert_eq!(row(&neg, "rows", "com.example.Node")["objects_delta"], -3);
+    for g in ["package", "loader", "superclass"] {
+        let x = e.checked(&[
+            "diff",
+            base,
+            cur,
+            "--group-by",
+            g,
+            "--all",
+            "--sort",
+            "percent",
+        ]);
+        assert_eq!(
+            x["grouping"],
+            if g == "loader" { "class_loader" } else { g }
+        );
+    }
+
+    // Retained sizes need the full stage of both.
+    for args in [
+        &["diff", base, cur, "--sort", "retained"][..],
+        &["diff", base, cur, "--min-retained", "1"],
+    ] {
+        assert_eq!(e.code(args), Some(5), "{args:?}");
+    }
+    let r = e.checked(&["diff", base, cur, "--full", "--sort", "retained"]);
+    assert_eq!(
+        (r["baseline_stage"].as_str(), r["stage"].as_str()),
+        (Some("full"), Some("full"))
+    );
+    assert_eq!(r["objects_counted"], "reachable");
+    let node = row(&r, "rows", "com.example.Node");
+    assert_eq!(node["objects_delta"], 3);
+    assert!(node["retained_delta"].as_i64().unwrap() > 0);
+    // Tables.
+    let out = e.run(&["diff", base, cur, "--format", "table"]);
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("com.example.Node") && text.contains("+3"),
+        "{text}"
+    );
+    // Failures.
+    let missing = e.tmp.path().join("missing.hprof");
+    let missing = missing.to_str().unwrap();
+    assert_eq!(e.code(&["diff", missing, cur]), Some(1));
+    assert_eq!(e.code(&["diff", base, missing]), Some(1));
+    assert_eq!(e.code(&["diff", base]), Some(2));
+    assert_eq!(
+        e.code(&["diff", base, cur, "--no-retained", "--sort", "retained"]),
+        Some(2)
+    );
+    assert_eq!(
+        e.code(&[
+            "diff",
+            base,
+            cur,
+            "--group-by",
+            "superclass",
+            "--min-retained",
+            "0"
+        ]),
+        Some(2)
+    );
 }

@@ -222,3 +222,31 @@ its first object is then the point and `linked_run` describes the list.
 | `instances` | integer | Instances not dominated by another instance of the class. |
 | `retained_bytes` | integer | What they retain together. |
 | `retained_percent` | number | As a share of the reachable heap. |
+
+## Rows of two-dump comparisons
+
+The rows of `verne diff` (`docs/cli-json.md`). Differences are the
+newer dump's figure minus the baseline's.
+
+### `DiffRow`
+
+One group of two dumps' histograms (a class, a superclass, a class loader's class, a package).
+
+| Field | Type | Meaning |
+|---|---|---|
+| `label` | string | The group's name (`""` for the default package). |
+| `baseline` | DiffSide or null | The group in the baseline; `null` when it is not there (a new group). |
+| `current` | DiffSide or null | The group in the newer dump; `null` when it is gone. |
+| `objects_delta` | integer | Objects: newer minus baseline (a missing side counts 0). |
+| `shallow_delta` | integer | Shallow bytes: newer minus baseline. |
+| `retained_delta` | integer or null | Retained lower bound: newer minus baseline; `null` without retained sizes. |
+| `shallow_growth_percent` | number or null | `shallow_delta` as a share of the baseline's shallow bytes; `null` when the baseline has none. |
+
+### `DiffSide`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `definitions` | integer | Classes (or loaders) of this name added up: above 1 for a class several loaders define, whose definitions are one row, as in MAT's delta histogram. |
+| `objects` | integer | Objects counted. |
+| `shallow_bytes` | integer | Their shallow sizes. |
+| `retained_bytes` | integer or null | The definitions' retained lower bounds added up (Eclipse MAT's minimum retained size); `null` without retained sizes. |

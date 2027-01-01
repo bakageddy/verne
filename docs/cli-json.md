@@ -313,6 +313,50 @@ the object (at most `--limit` roots).
 | `stage` | string ("full") | The index stage used. |
 | `thread` | Thread | The thread, `detailed`: its frames and what each holds. |
 
+## Two dumps
+
+`verne diff <baseline> <dump>` compares two dumps of one program, the older one first. Objects
+cannot be matched between dumps (the collector moves them), so rows are matched by name: class
+names (the classes of one name defined by several loaders are one row, as in Eclipse MAT's
+delta histogram; hidden classes without the address in their name), packages, loaders by their
+class name. Every
+difference is the newer dump's figure minus the baseline's. The documents start with `format`,
+`baseline` and `dump` (the paths as given), `baseline_stage` and `stage`. The row types
+`DiffRow` and `DiffSide` are defined in `docs/report-json.md`.
+
+### `Diff`
+
+`verne diff <baseline> <dump>`: the histograms' difference (Eclipse MAT's "Compare Snapshots").
+With the full stage of both dumps, the reachable objects and the retained lower bounds; with
+the graph stage of either, every object of both and no retained sizes. Unchanged groups are left
+out unless `--all`.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `format` | string ("verne-diff/1") | Version of this structure. |
+| `baseline` | string | The older dump's path. |
+| `dump` | string | The newer dump's path. |
+| `baseline_stage` | string ("graph", "full") | The baseline's index stage used. |
+| `stage` | string ("graph", "full") | The newer dump's index stage used. |
+| `objects_counted` | string ("all", "reachable") | `reachable` when both dumps have the full stage, else `all`. |
+| `grouping` | string ("class", "superclass", "class_loader", "package") | `--group-by`. |
+| `sort` | string ("shallow", "objects", "retained", "percent") | `--sort`: the difference in shallow bytes (default, MAT's), objects, retained bytes, or the growth in percent of the baseline's shallow bytes (new groups first). |
+| `filter` | string or null | `--filter`. |
+| `retained` | boolean | Whether the rows have retained sizes. |
+| `baseline_totals` | DiffTotals | The baseline, before the filters. |
+| `totals` | DiffTotals | The newer dump, before the filters. |
+| `groups` | integer | Groups in either dump. |
+| `matching_groups` | integer | Groups that pass the filters (`--filter`, `--min-objects`, `--min-shallow`, `--min-retained`, and without `--all` a change). |
+| `rows` | array of DiffRow | The groups, largest growth first, at most `--limit`. |
+
+### `DiffTotals`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `groups` | integer | Groups with objects (same-named classes counted once). |
+| `objects` | integer | Objects counted. |
+| `shallow_bytes` | integer | Their shallow sizes. |
+
 ## SQL
 
 ### `Sql`
