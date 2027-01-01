@@ -13,6 +13,8 @@ mod element;
 mod fingerprint;
 pub mod hint;
 mod huge;
+#[cfg(not(target_family = "wasm"))]
+pub mod index;
 pub mod mem;
 mod source;
 

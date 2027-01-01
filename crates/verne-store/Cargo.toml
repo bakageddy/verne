@@ -15,6 +15,10 @@ xxhash-rust.workspace = true
 # OS config and cache directories; there are none in the browser.
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 directories.workspace = true
+# Index files are mapped; the browser build has no index folder (OPFS comes later).
+memmap2.workspace = true
+# RawValue keeps the indexer's section of the metadata as text until the indexer reads it.
+serde_json = { workspace = true, features = ["raw_value"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc.workspace = true
