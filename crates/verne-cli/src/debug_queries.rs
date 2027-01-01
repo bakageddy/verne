@@ -186,7 +186,7 @@ pub(crate) fn run(ctx: &Context, a: &Args<'_>) -> anyhow::Result<()> {
     let f = view.full.as_ref().context("no full stage")?;
 
     // Per call: the view of an opened index, and a session's views.
-    let calls = 2000u32;
+    let calls = 20_000u32;
     let t = Instant::now();
     for _ in 0..calls {
         std::hint::black_box(index.view()?);
@@ -226,6 +226,23 @@ pub(crate) fn run(ctx: &Context, a: &Args<'_>) -> anyhow::Result<()> {
     open.insert(
         "array_lookup_ns".into(),
         json!(t.elapsed().as_secs_f64() * 1e9 / f64::from(calls * 10)),
+    );
+
+    let t = Instant::now();
+    for _ in 0..calls {
+        std::hint::black_box(view.classes.by_name("java.lang.String").next());
+    }
+    open.insert(
+        "class_by_name_us".into(),
+        json!(t.elapsed().as_secs_f64() * 1e6 / f64::from(calls)),
+    );
+    let t = Instant::now();
+    for _ in 0..calls {
+        std::hint::black_box(Objects::new(&view, &reader));
+    }
+    open.insert(
+        "objects_new_us".into(),
+        json!(t.elapsed().as_secs_f64() * 1e6 / f64::from(calls)),
     );
 
     let mut tb = Table {
@@ -317,12 +334,17 @@ pub(crate) fn run(ctx: &Context, a: &Args<'_>) -> anyhow::Result<()> {
         let ids = instances_of(&view, largest, true);
         Ok((ids.len() as u64, format!("{:016x}", fnv_ids(&ids))))
     })?;
-    let mut ids = instances_of(&view, largest, true);
+    // Each run sorts the instances in id order, as instances_of gives them (the copy into a
+    // buffer allocated once is timed too: a few milliseconds).
+    let by_id = instances_of(&view, largest, true);
+    let mut ids = by_id.clone();
     tb.time("sort_instances_by_retained", || {
+        ids.copy_from_slice(&by_id);
         sort_instances(&view, &mut ids, InstanceOrder::Retained, true);
         Ok((ids.len() as u64, format!("{:016x}", fnv_ids(&ids))))
     })?;
     tb.time("sort_instances_by_shallow", || {
+        ids.copy_from_slice(&by_id);
         sort_instances(&view, &mut ids, InstanceOrder::Shallow, true);
         Ok((ids.len() as u64, format!("{:016x}", fnv_ids(&ids))))
     })?;
@@ -594,6 +616,7 @@ pub(crate) fn run(ctx: &Context, a: &Args<'_>) -> anyhow::Result<()> {
         "classes": view.classes.len(),
         "largest_class": largest,
         "largest_class_instances": class_set.len(),
+        "largest_class_referrers": f.inbound_of(largest).len(),
         "biggest_object": biggest,
         "biggest_retains": heap.subtree_of(biggest),
         "loader": loader,
