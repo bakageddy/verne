@@ -608,6 +608,14 @@ fn json_matches_cli_json_md() {
         &["path", d, &holder],
         &["path", d, &format!("0x{LOCAL:x}")],
         &["path", d, &format!("0x{NAME:x}"), "--all"],
+        &[
+            "path",
+            d,
+            "--class",
+            "java.lang.Object",
+            "--subclasses",
+            "--all",
+        ],
         &["dominators", d],
         &["dominators", d, "--group-by", "package", "--depth", "2"],
         &["dominators", d, "--group-by", "loader"],
@@ -644,7 +652,7 @@ fn json_matches_cli_json_md() {
         formats.insert(cli_schema::validate(&c.json(args)));
     }
     // Every format of docs/cli-json.md and the report.
-    assert_eq!(formats.len(), 39, "{formats:?}");
+    assert_eq!(formats.len(), 40, "{formats:?}");
 }
 
 #[test]
@@ -729,6 +737,49 @@ fn queries_answer_about_objects() {
     assert_eq!(t["root_kind"], "java_frame");
     assert_eq!(t["frame"]["method"], "run");
     assert_eq!(t["frame"]["line"], 42);
+    // Paths to a set: the holder (under its class) and the local (under the thread, with the
+    // frame), each as long as its own path.
+    let local = format!("0x{LOCAL:x}");
+    let one = |o: &str| {
+        e.checked(&["path", d, o])["steps"]
+            .as_array()
+            .unwrap()
+            .len() as u64
+    };
+    let s = e.checked(&["path", d, "--object", &holder, "--object", &local, "--all"]);
+    assert_eq!(s["format"], "verne-set-paths/1");
+    assert_eq!(
+        (s["members"].as_u64(), s["reached"].as_u64()),
+        (Some(2), Some(2))
+    );
+    let nodes = s["nodes"].as_array().unwrap();
+    let tops: u64 = nodes
+        .iter()
+        .filter(|n| n["parent"].is_null())
+        .map(|n| n["members"].as_u64().unwrap())
+        .sum();
+    assert_eq!(tops, 2);
+    for (o, addr) in [(&holder, HOLDER), (&local, LOCAL)] {
+        let n = nodes
+            .iter()
+            .find(|n| n["object"]["address"] == addr)
+            .unwrap();
+        assert_eq!(n["member"], true);
+        assert_eq!(n["depth"].as_u64().unwrap() + 1, one(o), "{o}");
+    }
+    let n = nodes
+        .iter()
+        .find(|n| n["object"]["address"] == LOCAL)
+        .unwrap();
+    assert_eq!(n["frame"]["method"], "run");
+    let top = &nodes[usize::try_from(n["parent"].as_u64().unwrap()).unwrap()];
+    assert_eq!(top["thread"]["name"], "worker");
+    // A set needs --all and no object argument.
+    assert_eq!(e.code(&["path", d, "--object", &holder]), Some(2));
+    assert_eq!(
+        e.code(&["path", d, &holder, "--object", &local, "--all"]),
+        Some(2)
+    );
     let th = e.checked(&["threads", d, "worker"]);
     assert_eq!(
         th["thread"]["frames"][0]["objects"]
@@ -757,6 +808,14 @@ fn queries_answer_about_objects() {
         &["inspect", d, &holder][..],
         &["refs", d, &holder, "--in"],
         &["path", d, &format!("0x{LOCAL:x}"), "--all"],
+        &[
+            "path",
+            d,
+            "--class",
+            "java.lang.Object",
+            "--subclasses",
+            "--all",
+        ],
         &["dominators", d, "--group-by", "class"],
         &["instances", d, "com.example.Holder"],
         &["threads", d, "worker"],

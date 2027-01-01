@@ -193,16 +193,22 @@ enum Command {
         query: QueryArgs,
     },
     /// What keeps an object alive: the shortest path from a GC root (root kind, thread and
-    /// stack frame), or with --all the merged shortest paths from every root. Leaves out weak,
-    /// soft and phantom referents and Finalizer.unfinalized, as Eclipse MAT does by default.
-    /// Needs the full stage.
-    #[command(after_help = OBJECT_HELP)]
+    /// stack frame), or with --all the merged shortest paths from every root. With a set
+    /// (--object, --class, --loader, --ids-from) and --all, the shortest path to each member,
+    /// merged into one tree from the roots, as Eclipse MAT's Merge Shortest Paths to GC Roots.
+    /// Leaves out weak, soft and phantom referents and Finalizer.unfinalized, as Eclipse MAT
+    /// does by default. Needs the full stage.
+    #[command(after_help = SET_HELP)]
     Path {
         /// Path to the `.hprof` file (read only).
         dump: PathBuf,
-        /// The object: a decimal object id or a 0x address.
-        object: String,
-        /// The merged tree of shortest paths from every GC root that reaches the object.
+        /// The object: a decimal object id or a 0x address (or give a set).
+        #[arg(required_unless_present_any = ["objects", "classes", "loaders", "ids_from"])]
+        object: Option<String>,
+        #[command(flatten)]
+        set: cmd::select::SetArgs,
+        /// The merged tree of shortest paths from every GC root that reaches the object; for a
+        /// set, the merged tree of the members' shortest paths.
         #[arg(long)]
         all: bool,
         /// Also follow the referents of weak, soft and phantom references and the finalizer
@@ -214,9 +220,14 @@ enum Command {
         /// objects). Repeatable.
         #[arg(long, value_name = "CLASS[:FIELD,...]")]
         exclude: Vec<String>,
-        /// With --all: paths (GC roots) collected at most (0: all of them).
+        /// With --all: paths (GC roots) collected at most; for a set, the children listed per
+        /// node, most members first (0: all of them).
         #[arg(long, default_value_t = 100)]
         limit: usize,
+        /// For a set: nodes listed at most, in preorder, so the ones left out are the far ends
+        /// of paths and the branches to fewer members (0: all of them).
+        #[arg(long, default_value_t = 1000)]
+        nodes: usize,
         #[command(flatten)]
         query: QueryArgs,
     },
@@ -1056,21 +1067,25 @@ fn main() -> ExitCode {
         Command::Path {
             dump,
             object,
+            set,
             all,
             include_weak,
             exclude,
             limit,
+            nodes,
             query,
         } => query.context(Shape::Rows).and_then(|ctx| {
             cmd::path::run(
                 &ctx,
                 &cmd::path::Args {
                     dump: &dump,
-                    object: &object,
+                    object: object.as_deref(),
+                    set: &set,
                     all,
                     include_weak,
                     exclude: &exclude,
                     limit,
+                    nodes,
                     full: query.full,
                     threads: query.threads,
                 },

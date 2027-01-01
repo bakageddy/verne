@@ -60,7 +60,7 @@ Every command that lists rows follows one rule:
 |---|---|---|---|
 | `histogram`, `retained` | `classes` | `matching_groups` | `more` |
 | `refs` | `references` | `total` (referrers, with `--in`) | `more` |
-| `path` | `steps`; with `--all`, `nodes` | `paths` (with `--all`) | `truncated` (with `--all`) |
+| `path` | `steps`; with `--all`, `nodes` | `paths` (with `--all`); for a set, `reached` | `truncated` (with `--all`); for a set, `more` |
 | `dominators` | `rows`; with `--group-by`, `groups` | `children` (first level, objects) | `more` |
 | `instances` | `instances` | `total` | `more` |
 | `threads` | `threads`; for one thread, `thread.frames` | | |
@@ -271,6 +271,44 @@ the object (at most `--limit` roots).
 | `via` | Via or null | How it refers to its parent; `null` for the object. |
 | `root_kinds` | array of string | Kinds of its GC root records: non-empty exactly at the ends of paths. |
 | `thread` | PathThread or null | For a thread at the end of a path, how it holds the next object. |
+
+### `SetPaths`
+
+`verne path <dump> --all` with a set (`--object`, `--class`, `--loader`, `--ids-from`): the
+shortest path from a GC root to each member, merged into one tree from the roots (Eclipse MAT's
+"Merge Shortest Paths to GC Roots"). Each member's path is as long as the one `verne path` finds
+for it alone; where several roots are as near, the one with the lowest object id is taken.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `format` | string ("verne-set-paths/1") | Version of this structure. |
+| `dump` | string | The dump's path. |
+| `stage` | string ("full") | The index stage used. |
+| `set` | SetSummary | The set. |
+| `status` | string ("found", "search_limit", "not_found") | `found` when at least one member has a path. |
+| `excludes_weak_references` | boolean | As in `Path`. |
+| `members` | integer | Members of the set. |
+| `reached` | integer | Members with a path from a GC root. |
+| `roots` | integer | GC roots at the top of the tree (all of them, listed or not). |
+| `truncated` | boolean | Whether the search stopped at its limit with members left. |
+| `more` | boolean | Whether nodes were left out: a node has more children than `--limit`, or the tree more nodes than `--nodes`. |
+| `nodes` | array of SetPathNode | The tree in preorder: each root, then the objects it refers to on the way to members, most members first. |
+
+### `SetPathNode`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `parent` | integer or null | Position in `nodes` of the node that refers to it (one step nearer a root); `null` for a root. |
+| `depth` | integer | Steps from the root. |
+| `object` | Brief | The node's object. |
+| `via` | Via or null | How its parent refers to it; `null` for a root. |
+| `root_kinds` | array of string | Kinds of its GC root records: non-empty exactly for the roots. |
+| `thread` | PathThread or null | For a root that is a thread: its id and name (`root_kind` and `frame` null). |
+| `frame` | Frame or null | When its parent is a thread holding it in a frame's local variable: that frame. |
+| `member` | boolean | Whether it is a member of the set. |
+| `members` | integer | Members whose path runs through it, itself included. |
+| `members_shallow_bytes` | integer | Their shallow sizes added up. |
+| `members_retained_bytes` | integer | Their retained sizes added up (a member another one retains counts in both). |
 
 ### `Dominators`
 

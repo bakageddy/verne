@@ -170,8 +170,8 @@ pub use objects::{
 };
 pub use paths::{
     AllReferences, Excludes, FrameLookup, GcRootPath, LEAK_EXCLUDES, MatExcludes, MergedPaths,
-    PATH_EXCLUDES, PathFilter, PathNode, PathOptions, PathStep, PathThread, merged_paths,
-    path_search_visits, path_to_root,
+    PATH_EXCLUDES, PathFilter, PathNode, PathOptions, PathStep, PathThread, SetPathNode,
+    SetPathOptions, SetPaths, merged_paths, path_search_visits, path_to_root, set_paths,
 };
 pub use pattern::{JDK_CLASSES, Pattern};
 pub use refs::{
