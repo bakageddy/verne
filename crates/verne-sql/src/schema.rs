@@ -377,7 +377,7 @@ pub(crate) static STRING_COLUMNS: &[ColumnDoc] = &[
     col(
         "value",
         Utf8,
-        "Its text, cut at 1,024 characters (MAT's cut for labels, and what verne strings find \
+        "Its text, cut at 1,024 characters (MAT's cut for labels, and what verne find-strings \
          matches against): a text is cut when length > 1024. strings(0) has whole texts, \
          strings(n) cuts at n. Reading it costs a decode per row: a query that does not \
          select it does not decode any.",
@@ -734,8 +734,8 @@ pub static TABLES: &[TableDoc] = &[
     TableDoc {
         name: "system_properties",
         full: false,
-        doc: "The JVM's system properties (java.lang.System's props), as verne sysprops lists \
-              them, sorted by key.",
+        doc: "The JVM's system properties (java.lang.System's props), as verne system-properties \
+              lists them, sorted by key.",
         columns: PROPERTY_COLUMNS,
     },
     TableDoc {

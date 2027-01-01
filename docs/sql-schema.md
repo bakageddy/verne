@@ -181,7 +181,7 @@ Every java.lang.String whose characters can be read, with its text (all three la
 | id | INT UNSIGNED | no | graph | The java.lang.String. |
 | array_id | INT UNSIGNED | no | graph | The byte[] or char[] holding its characters (several strings can share one). |
 | length | BIGINT UNSIGNED | no | graph | Its length in characters (UTF-16 units, as String.length() counts them). |
-| value | VARCHAR | no | graph | Its text, cut at 1,024 characters (MAT's cut for labels, and what verne strings find matches against): a text is cut when length > 1024. strings(0) has whole texts, strings(n) cuts at n. Reading it costs a decode per row: a query that does not select it does not decode any. |
+| value | VARCHAR | no | graph | Its text, cut at 1,024 characters (MAT's cut for labels, and what verne find-strings matches against): a text is cut when length > 1024. strings(0) has whole texts, strings(n) cuts at n. Reading it costs a decode per row: a query that does not select it does not decode any. |
 
 ### collections
 
@@ -201,7 +201,7 @@ Every collection verne can read (the JDK's lists, sets, maps and queues, and obj
 
 ### system_properties
 
-The JVM's system properties (java.lang.System's props), as verne sysprops lists them, sorted by key.
+The JVM's system properties (java.lang.System's props), as verne system-properties lists them, sorted by key.
 
 | Column | Type | Null | Stage | Meaning |
 |---|---|---|---|---|
