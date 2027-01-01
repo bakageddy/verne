@@ -49,6 +49,26 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         run: just mat-check-test
 
+  # SQL (verne-sql and the CLI with its default `sql` feature) builds DataFusion, which takes
+  # minutes: one job, on Ubuntu only. The jobs above build everything else without it.
+  sql:
+    name: SQL (Ubuntu)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just
+
+      - name: Clippy and tests of verne-sql and the CLI with SQL
+        run: just sql-check
+
   # GitHub has no Fedora runner, so Fedora runs in a container on an Ubuntu host.
   fedora:
     name: Fedora

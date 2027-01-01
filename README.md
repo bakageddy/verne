@@ -23,6 +23,8 @@ Early, and moving. What exists today:
 - A leak report, `verne report` (suspects, accumulation points, paths to GC roots, threads).
 - Queries about single objects and classes: `verne inspect` (fields, statics, array elements),
   `refs`, `path` (from a GC root), `dominators`, `instances` and `threads`.
+- SQL over the index for agents and scripts: `verne sql <dump> "<query>"` and `verne schema`
+  (Apache DataFusion; the tables, functions and example queries are in `docs/sql-schema.md`).
 - Developer commands that run the pipeline and print timings and counts as JSON.
 - A first desktop app (GPUI): open a dump, watch it index, browse the class histogram, the
   dominator tree and the leak report.
@@ -55,6 +57,7 @@ cargo build --release
 ./target/release/verne index /path/to/dump.hprof           # the reference graph
 ./target/release/verne index --full /path/to/dump.hprof    # plus dominators and retained sizes
 ./target/release/verne histogram /path/to/dump.hprof --limit 20 --sort retained
+./target/release/verne sql /path/to/dump.hprof "SELECT class_name(class_id), count(*) FROM objects GROUP BY 1 ORDER BY 2 DESC LIMIT 10"
 ```
 
 `verne index` builds what is missing of the dump's index and reuses what exists, so a second
@@ -124,7 +127,8 @@ them, and `.gitignore` excludes dump and index files.
 | `crates/verne-graph` | Graph kernels on plain slices: DFS, Semi-NCA dominators, retained sizes, dominator order, transpose. |
 | `crates/verne-index` | The indexing pipeline: scan, address index, class table, reference graph, the full index, and its on-disk form. |
 | `crates/verne-engine` | Analyses over borrowed views of an index: the leak report, and per-object queries (decoding objects from the dump, references, paths, dominators, instances). |
-| `crates/verne-cli` | The `verne` binary. |
+| `crates/verne-sql` | SQL over an index (Apache DataFusion): tables whose columns point into the index's mappings, table and scalar functions, the schema document. |
+| `crates/verne-cli` | The `verne` binary (`verne sql` and `verne schema` behind the default `sql` feature). |
 | `crates/verne-app` | The `verne-app` desktop app (GPUI): row-index table and lazy tree-table widgets, histogram, dominator tree, leak report. Not built by `just ci`. |
 | `fixtures/` | Java programs that produce small heap dumps with known contents, under nine JVM configurations. |
 | `tools/mat-check` | Compares verne's results with Eclipse MAT's own index files for the same dump. |
@@ -133,11 +137,13 @@ them, and `.gitignore` excludes dump and index files.
 ## Development
 
 ```
-just ci          # format check, clippy with warnings as errors, tests, wasm32 build
+just ci          # format check, clippy with warnings as errors, tests, wasm32 build (no SQL)
+just sql-check   # clippy and tests of verne-sql and of the CLI with SQL (builds DataFusion)
 just fixtures    # generate the fixture dumps (needs JDK 21)
 cargo test -p verne-index --release --test fixtures -- --ignored
 cargo test -p verne-engine --release --test fixtures -- --ignored
 cargo test -p verne-engine --release --test query_fixtures -- --ignored
+just sql-fixtures   # the fixture questions through SQL
 just mat-check /path/to/dump.hprof   # needs MAT's index files next to the dump
 just app-check   # clippy and tests of the desktop app (needs the GUI libraries)
 just app-selfcheck /path/to/dump.hprof   # scripted app run with layout and data checks, JSON out
