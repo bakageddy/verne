@@ -311,6 +311,28 @@ enum Command {
         #[command(flatten)]
         query: QueryArgs,
     },
+    /// The GC roots by kind, then class: root records, distinct objects, shallow and (full
+    /// stage) retained sizes; with --kind, the objects of one kind, largest retained first.
+    #[command(after_help = cmd::EXIT_CODES_HELP)]
+    Roots {
+        /// Path to the `.hprof` file (read only).
+        dump: PathBuf,
+        /// List the objects of this kind (`jni_global`, `java_frame`, `sticky_class`,
+        /// `thread_object`, ...).
+        #[arg(long)]
+        kind: Option<String>,
+        /// Rows skipped (with --kind).
+        #[arg(long, default_value_t = 0)]
+        offset: u64,
+        /// Objects shown (with --kind), or classes per kind.
+        #[arg(long, default_value_t = 25)]
+        limit: usize,
+        /// Worker threads, if the index has to be built.
+        #[arg(long)]
+        threads: Option<usize>,
+        #[command(flatten)]
+        common: CommonArgs,
+    },
     /// The indexes in the index root.
     #[command(subcommand)]
     Cache(CacheCommand),
@@ -759,6 +781,25 @@ fn main() -> ExitCode {
                     limit,
                     full: query.full,
                     threads: query.threads,
+                },
+            )
+        }),
+        Command::Roots {
+            dump,
+            kind,
+            offset,
+            limit,
+            threads,
+            common,
+        } => common.context().and_then(|ctx| {
+            cmd::roots::run(
+                &ctx,
+                &cmd::roots::Args {
+                    dump: &dump,
+                    kind: kind.as_deref(),
+                    offset,
+                    limit,
+                    threads,
                 },
             )
         }),

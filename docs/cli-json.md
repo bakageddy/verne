@@ -586,6 +586,58 @@ the dominator tree while the dominator's class matches the skip pattern (Eclipse
 | `dominated` | integer | Members they dominate. |
 | `dominated_shallow_bytes` | integer | The members' shallow sizes. |
 
+### `Roots`
+
+`verne roots <dump>`: the GC roots by kind, then class (Eclipse MAT's "GC Roots"). Thread-scoped
+roots (Java frames, JNI locals, native stacks, thread blocks) count under their kinds too.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `format` | string ("verne-roots/1") | Version of this structure. |
+| `dump` | string | The dump's path. |
+| `stage` | string ("graph", "full") | The index stage used. |
+| `records` | integer | Root records, thread-scoped ones included. |
+| `objects` | integer | Distinct objects held by a root of any kind. |
+| `missing_objects` | integer | Root records whose object is not in the dump (dropped). |
+| `lost_thread_locals` | integer | Thread-scoped records whose thread object is not in the dump (dropped, as MAT). |
+| `synthesized_sticky_classes` | integer | Sticky-class roots added because the dump had none. |
+| `kinds` | array of RootKind | Most objects first. |
+
+### `RootKind`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `kind` | string | The root kind (`sticky_class`, `jni_global`, `java_frame`, `thread_object`, ...). |
+| `records` | integer | Root records of this kind. |
+| `objects` | integer | Distinct objects they hold. |
+| `shallow_bytes` | integer | Their shallow sizes. |
+| `retained_bytes` | integer or null | Their retained sizes added up (an object another root of the row dominates counts twice); `null` with the graph stage. |
+| `classes` | array of RootClass | By class, most objects first. |
+
+### `RootClass`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `class_id` | integer | The class. |
+| `class` | string | Its name. |
+| `objects` | integer | Distinct objects of this class held by roots of the kind. |
+| `shallow_bytes` | integer | Their shallow sizes. |
+| `retained_bytes` | integer or null | Their retained sizes added up; `null` with the graph stage. |
+
+### `RootObjects`
+
+`verne roots <dump> --kind <kind>`: the objects of one kind, a page at a time.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `format` | string ("verne-root-objects/1") | Version of this structure. |
+| `dump` | string | The dump's path. |
+| `stage` | string ("graph", "full") | The index stage used. |
+| `kind` | string | `--kind`. |
+| `total` | integer | Distinct objects held by roots of the kind. |
+| `offset` | integer | `--offset`. |
+| `objects` | array of Brief | Largest retained size first with the full stage, ascending id otherwise. |
+
 ### `SetSummary`
 
 The set of objects a command worked on: the union of its selectors, `--object <id|0xADDR>`,

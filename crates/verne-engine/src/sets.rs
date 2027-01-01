@@ -264,6 +264,41 @@ impl ObjectSet {
             .sum()
     }
 
+    /// Members `offset..offset + limit` in listing order: largest retained size first (then
+    /// ascending id) with the full stage, ascending id otherwise. Each worker keeps its best
+    /// `offset + limit`.
+    pub fn page(&self, view: &IndexView<'_>, offset: u64, limit: usize) -> Vec<u32> {
+        let skip = usize::try_from(offset).unwrap_or(usize::MAX);
+        let keep = skip.saturating_add(limit);
+        let Some(f) = view.full.as_ref() else {
+            return self.iter().skip(skip).take(limit).collect();
+        };
+        let parts = self.map_ranges(|it| {
+            let mut best = std::collections::BinaryHeap::new();
+            for id in it {
+                let r = f.retained.get(id as usize).copied().unwrap_or(0);
+                best.push(std::cmp::Reverse((r, std::cmp::Reverse(id))));
+                if best.len() > keep {
+                    best.pop();
+                }
+            }
+            best
+        });
+        let mut all: Vec<(u64, u32)> = parts
+            .into_iter()
+            .flat_map(|b| {
+                b.into_iter()
+                    .map(|std::cmp::Reverse((r, std::cmp::Reverse(id)))| (r, id))
+            })
+            .collect();
+        all.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        all.into_iter()
+            .skip(skip)
+            .take(limit)
+            .map(|e| e.1)
+            .collect()
+    }
+
     /// The union of two sets over the same universe.
     #[must_use]
     pub fn union(&self, other: &Self) -> Self {

@@ -14,6 +14,7 @@
 //! - [`dominators`]: the dominator tree, optionally grouped by class, loader or package.
 //! - [`instances`]: the objects of a class, largest retained first.
 //! - [`threads`] and [`thread`]: the report's thread section on its own.
+//! - [`gc_roots`]: the GC roots by kind and class.
 //! - [`histogram`]: objects, shallow and (lower-bound) retained bytes per class, superclass,
 //!   class loader or package, over the heap, a set or the unreachable objects.
 //! - [`immediate_dominators`]: who dominates the objects of a set, by class, skipping JDK
@@ -65,6 +66,7 @@
 
 mod analyze;
 mod domtree;
+mod gc_roots;
 mod histogram;
 mod immediate;
 mod inspect;
@@ -92,6 +94,7 @@ pub use analyze::{
     thread_objects, threads, threshold_bytes,
 };
 pub use domtree::{DomGroup, DomOptions, DomRow, DomTree, Grouping, dominators};
+pub use gc_roots::{GcRoots, RootClassRow, RootKindRow, gc_roots, root_objects};
 pub use histogram::{
     Histogram, HistogramGrouping, HistogramOptions, HistogramRow, HistogramScope, HistogramSort,
     histogram,

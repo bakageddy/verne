@@ -23,7 +23,7 @@ use std::path::PathBuf;
 use serde_json::Value as Json;
 use verne_engine::{
     Body, DumpReader, HistogramGrouping, HistogramOptions, HistogramScope, ObjectSet, Objects,
-    histogram, retained_set_of,
+    gc_roots, histogram, retained_set_of, root_objects,
 };
 use verne_hprof::Value;
 use verne_index::{HeapView, IndexOptions, build_index, scan};
@@ -202,6 +202,34 @@ fn check_variant(variant: &str) -> Option<usize> {
         );
         checks += 1;
     }
+    // Roots by kind against the index's records.
+    let roots = gc_roots(&view);
+    let records = (view.roots.entries.len() + view.roots.thread_locals.len()) as u64;
+    assert_eq!(roots.records, records, "{variant}");
+    assert_eq!(
+        roots.kinds.iter().map(|k| k.records).sum::<u64>(),
+        records,
+        "{variant}"
+    );
+    for k in &roots.kinds {
+        assert_eq!(
+            k.classes.iter().map(|c| c.objects).sum::<u64>(),
+            k.objects,
+            "{variant}"
+        );
+        assert_eq!(
+            root_objects(&view, k.kind).unwrap().len(),
+            k.objects,
+            "{variant}"
+        );
+    }
+    // The fixture's worker threads hold locals in Java frames.
+    let frames = roots.kinds.iter().find(|k| k.kind == "java_frame").unwrap();
+    assert!(
+        frames.classes.iter().any(|c| c.class == "fixture.Local"),
+        "{variant}"
+    );
+    checks += 3;
     Some(checks)
 }
 

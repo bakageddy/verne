@@ -570,6 +570,8 @@ fn json_matches_cli_json_md() {
         &["histogram", d, "--unreachable"],
         &["retained", d, "--class", "com.example.Holder"],
         &["immediate-dominators", d, "--class", "java.lang.String"],
+        &["roots", d],
+        &["roots", d, "--kind", "java_frame"],
         &["inspect", d, &holder],
         &["inspect", d, &holder_class],
         &["inspect", d, &thread],
@@ -593,7 +595,7 @@ fn json_matches_cli_json_md() {
     let rm = e.json(&["cache", "rm", "00000000000000000000000000000000"]);
     formats.insert(cli_schema::validate(&rm));
     // Every format of docs/cli-json.md and the report.
-    assert_eq!(formats.len(), 19, "{formats:?}");
+    assert_eq!(formats.len(), 21, "{formats:?}");
 }
 
 #[test]
@@ -908,4 +910,23 @@ fn immediate_dominators_of_sets() {
     ]);
     let text = String::from_utf8(out.stdout).unwrap();
     assert!(text.contains("dominator class"), "{text}");
+}
+
+#[test]
+fn roots_by_kind_and_of_one_kind() {
+    let e = Env::with(&query_dump());
+    let d = e.dump_arg();
+    let r = e.checked(&["roots", d]);
+    assert_eq!(r["stage"], "graph");
+    let kinds = r["kinds"].as_array().unwrap();
+    let records: u64 = kinds.iter().map(|k| k["records"].as_u64().unwrap()).sum();
+    assert_eq!(records, r["records"].as_u64().unwrap());
+    let frame = kinds.iter().find(|k| k["kind"] == "java_frame").unwrap();
+    let objs = e.checked(&["roots", d, "--kind", "java_frame"]);
+    assert_eq!(objs["total"], frame["objects"]);
+    assert_eq!(objs["objects"][0]["address"], LOCAL);
+    assert_eq!(e.code(&["roots", d, "--kind", "nope"]), Some(2));
+    let out = e.run(&["roots", d, "--format", "table"]);
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("java_frame"), "{text}");
 }

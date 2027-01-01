@@ -23,6 +23,7 @@ pub(crate) mod schema;
 #[cfg(feature = "sql")]
 pub(crate) mod sql;
 pub(crate) mod retained;
+pub(crate) mod roots;
 pub(crate) mod select;
 pub(crate) mod threads;
 
