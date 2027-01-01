@@ -23,7 +23,7 @@ const CLASS_CACHE: usize = 256;
 /// Options for [`pass1`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Pass1Options {
-    /// Worker threads. `0` means one per available core. Ignored without the `parallel` feature.
+    /// Worker threads. `0` means one per physical core. Ignored without the `parallel` feature.
     pub threads: usize,
     /// Read window per worker.
     pub window: u64,

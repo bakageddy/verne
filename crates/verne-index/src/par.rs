@@ -9,20 +9,16 @@
 
 use crate::error::IndexError;
 
-/// Number of workers for `requested` threads (`0` = one per available core) and `units` units.
+/// Number of workers for `requested` threads (`0` = one per physical core, see
+/// [`verne_store::cpu::physical_cores`]) and `units` units.
 #[cfg(feature = "parallel")]
 pub(crate) fn worker_count(requested: usize, units: usize) -> usize {
     let want = if requested == 0 {
-        available_cores()
+        verne_store::cpu::physical_cores()
     } else {
         requested
     };
     want.clamp(1, units.max(1))
-}
-
-#[cfg(feature = "parallel")]
-fn available_cores() -> usize {
-    std::thread::available_parallelism().map_or(1, std::num::NonZero::get)
 }
 
 /// Runs `work` on every unit index `0..units` and hands each result to `sink`, possibly from

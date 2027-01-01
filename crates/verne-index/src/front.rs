@@ -24,7 +24,9 @@ use crate::walk::{
 /// Options for [`build_raw_graph`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FrontOptions {
-    /// Worker threads (`0` = one per core). Ignored without the `parallel` feature.
+    /// Worker threads (`0` = one per physical core: the passes are bound by memory bandwidth,
+    /// so hardware threads beyond one per core do not help). Ignored without the `parallel`
+    /// feature.
     pub threads: usize,
     /// Read window per worker, in bytes.
     pub window: u64,
