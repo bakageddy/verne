@@ -309,3 +309,25 @@ Where is the object at address 0x7ff0012a8?
 ```sql
 SELECT * FROM objects WHERE id = address_to_id('0x7ff0012a8')
 ```
+
+## Two dumps
+
+`verne sql <dump> --attach base=<older.hprof> "<query>"` attaches another dump (repeatable, each under its own name: lowercase letters, digits and `_`). Its index is built to the main dump's stage, and if either has the full stage both are used with it, so the two count the same objects. Its tables are in the schema of that name (`base.objects`, `base.classes`, ...) and the main dump's stay unqualified; its functions are prefixed with the name and `_` (`base_class_name(id)`, `base_dominated(id)`, `base_instances_of(...)`), since DataFusion cannot qualify a table function with a schema (their error messages use the plain name). Object ids are positions in each dump and mean nothing in the other: match rows across dumps by class name (as Eclipse MAT's delta histogram does), never by id or address. `verne diff` answers the usual comparisons without SQL.
+
+Which classes grew most since the baseline (Eclipse MAT's delta histogram)?
+
+```sql
+WITH cur AS (SELECT name, sum(instances) AS n, sum(shallow_bytes) AS bytes FROM classes GROUP BY name), old AS (SELECT name, sum(instances) AS n, sum(shallow_bytes) AS bytes FROM base.classes GROUP BY name) SELECT coalesce(cur.name, old.name) AS class, CAST(coalesce(cur.n, 0) AS BIGINT) - CAST(coalesce(old.n, 0) AS BIGINT) AS objects, CAST(coalesce(cur.bytes, 0) AS BIGINT) - CAST(coalesce(old.bytes, 0) AS BIGINT) AS shallow FROM cur FULL JOIN old ON cur.name = old.name ORDER BY shallow DESC LIMIT 20
+```
+
+Which classes retain more than in the baseline (at least)? (full)
+
+```sql
+WITH cur AS (SELECT name, sum(retained_bytes) AS r FROM classes GROUP BY name), old AS (SELECT name, sum(retained_bytes) AS r FROM base.classes GROUP BY name) SELECT cur.name, CAST(cur.r AS BIGINT) - CAST(coalesce(old.r, 0) AS BIGINT) AS retained_growth FROM cur LEFT JOIN old ON cur.name = old.name ORDER BY retained_growth DESC LIMIT 20
+```
+
+What did the baseline's object 1234 dominate, by class? (full)
+
+```sql
+SELECT base_class_name(class_id) AS class, count(*) AS objects FROM base_dominated(1234) GROUP BY class_id ORDER BY objects DESC
+```

@@ -34,6 +34,9 @@ Early, and moving. What exists today:
   MAT's "Leak Suspects by Snapshot Comparison").
 - SQL over the index for agents and scripts: `verne sql <dump> "<query>"` and `verne schema`
   (Apache DataFusion; the tables, functions and example queries are in `docs/sql-schema.md`).
+  `--attach base=<older.hprof>` adds another dump's tables as `base.objects`, `base.classes`,
+  ... and its functions as `base_class_name(id)`, `base_dominated(id)`, ..., for comparisons
+  `verne diff` does not make.
 - Developer commands that run the pipeline and print timings and counts as JSON.
 - A first desktop app (GPUI): open a dump, watch it index, browse the class histogram, the
   dominator tree and the leak report.

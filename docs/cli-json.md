@@ -428,11 +428,20 @@ tables, columns and functions are in `docs/sql-schema.md` (`verne schema`).
 | `format` | string ("verne-sql/1") | Version of this structure. |
 | `dump` | string | The dump's path. |
 | `stage` | string ("graph", "full") | The index stage used. |
+| `attached` | array of SqlAttached or absent | Only with `--attach`: the other dumps, in order. |
 | `columns` | array of SqlColumn | The result's columns, in order. |
 | `rows` | array of map of any | One object per row: column name to value, in column order. Integers are numbers, NULL is `null`, lists are arrays; other types (timestamps, decimals) are their text. |
 | `row_count` | integer | Rows in `rows`. |
 | `truncated` | boolean | Whether the result had more rows than `limit` (they were not printed). |
 | `limit` | integer or null | The `--limit` applied; `null` with `--limit 0`. |
+
+### `SqlAttached`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `name` | string | The schema its tables are in, and the prefix of its functions. |
+| `dump` | string | Its path. |
+| `stage` | string ("graph", "full") | Its index stage (the main dump's). |
 
 ### `SqlColumn`
 
@@ -470,6 +479,7 @@ content as `docs/sql-schema.md` (which `--format table` prints).
 | `list_column` | SchemaListColumn | The column the table functions add to keep their rows' order. |
 | `functions` | array of SchemaFunction | Every table and scalar function. |
 | `examples` | array of SchemaExample | Example queries. |
+| `attach` | SchemaAttach | How `verne sql --attach` queries two dumps. |
 
 ### `SchemaTable`
 
@@ -515,6 +525,13 @@ content as `docs/sql-schema.md` (which `--format table` prints).
 | `question` | string | The question the query answers. |
 | `sql` | string | The query. |
 | `needs_full_stage` | boolean | Whether it needs the full stage. |
+
+### `SchemaAttach`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `rules` | string | How the attached dump's tables and functions are named, and how to match rows across dumps. |
+| `examples` | array of SchemaExample | Example queries over two dumps, the older one attached as `base`. |
 
 ## Index and settings
 

@@ -10,6 +10,9 @@
 //!   `verne schema` prints it, so the documentation is the implementation's.
 //! - Native only: not part of the wasm32 build.
 //!
+//! Another dump can be attached to a session ([`Sql::attach`]): its tables under a schema of
+//! their own, its functions prefixed with that name.
+//!
 //! Tables: `objects` and `all_objects` (scans over the object arrays), `refs` and `all_refs`
 //! (over the outbound and inbound graphs), and small tables built once from the decoded
 //! tables (`classes`, `gc_roots`, `threads`, `stack_frames`, `frame_locals`,
@@ -35,6 +38,12 @@ mod tables;
 
 use std::sync::Arc;
 
+use datafusion::arrow::datatypes::DataType;
+use datafusion::catalog::{MemorySchemaProvider, SchemaProvider as _, TableProvider};
+use datafusion::execution::FunctionRegistry as _;
+use datafusion::logical_expr::{
+    ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
+};
 use datafusion::prelude::SessionContext;
 
 /// Arrow, as `DataFusion` pins it (the batches [`Sql`] produces are of this version).
@@ -45,17 +54,15 @@ pub use session::{Options, Outcome, Query, QueryStream, Sink, Sql};
 use crate::heap::Heap;
 use crate::tables::{ObjectsTable, RefsTable, SmallTable};
 
-/// Registers every table and function of the schema on `ctx`.
-fn register(ctx: &SessionContext, heap: &Arc<Heap>) {
+/// Every table of the schema over `heap`, by name.
+fn tables(heap: &Arc<Heap>) -> Vec<(&'static str, Arc<dyn TableProvider>)> {
     let h = || Arc::clone(heap);
-    let add = |name: &str, t: Arc<dyn datafusion::catalog::TableProvider>| {
-        // Only fails on a name registered twice, which the fixed list below rules out.
-        let _ = ctx.register_table(name, t);
-    };
-    add("objects", Arc::new(ObjectsTable::table(h(), false)));
-    add("all_objects", Arc::new(ObjectsTable::table(h(), true)));
-    add("refs", Arc::new(RefsTable::new(h(), false)));
-    add("all_refs", Arc::new(RefsTable::new(h(), true)));
+    let mut list: Vec<(&'static str, Arc<dyn TableProvider>)> = vec![
+        ("objects", Arc::new(ObjectsTable::table(h(), false))),
+        ("all_objects", Arc::new(ObjectsTable::table(h(), true))),
+        ("refs", Arc::new(RefsTable::new(h(), false))),
+        ("all_refs", Arc::new(RefsTable::new(h(), true))),
+    ];
     let small: [(&'static str, tables::Builder); 9] = [
         ("classes", small::classes),
         ("gc_roots", small::gc_roots),
@@ -68,7 +75,86 @@ fn register(ctx: &SessionContext, heap: &Arc<Heap>) {
         ("summary", small::summary),
     ];
     for (name, build) in small {
-        add(name, Arc::new(SmallTable::new(h(), name, build)));
+        list.push((name, Arc::new(SmallTable::new(h(), name, build))));
+    }
+    list
+}
+
+/// Registers every table and function of the schema on `ctx`.
+fn register(ctx: &SessionContext, heap: &Arc<Heap>) {
+    for (name, t) in tables(heap) {
+        // Only fails on a name registered twice, which the fixed list rules out.
+        let _ = ctx.register_table(name, t);
     }
     functions::register(ctx, heap);
+}
+
+/// Registers the tables of another dump's `heap` under the schema `schema` of `ctx`, and its
+/// functions as `<schema>_<function>` (`DataFusion` looks table functions up by their first
+/// name only, so `schema.function(...)` cannot name them).
+fn register_attached(ctx: &SessionContext, schema: &str, heap: &Arc<Heap>) -> Result<(), Error> {
+    let catalog_name = ctx.state().config_options().catalog.default_catalog.clone();
+    let catalog = ctx.catalog(&catalog_name).ok_or_else(|| Error::Sql {
+        message: format!("no catalog {catalog_name}"),
+    })?;
+    if catalog.schema(schema).is_some() {
+        return Err(Error::Sql {
+            message: format!("a schema named {schema} exists already; attach under another name"),
+        });
+    }
+    let provider = Arc::new(MemorySchemaProvider::new());
+    for (name, t) in tables(heap) {
+        // Only fails on a name registered twice, which the fixed list rules out.
+        let _ = provider.register_table(name.to_owned(), t);
+    }
+    let _ = catalog.register_schema(schema, provider);
+    // The functions, bound to `heap`, built on a session of their own and moved over renamed.
+    let own = SessionContext::new();
+    functions::register(&own, heap);
+    for f in schema::FUNCTIONS {
+        let renamed = format!("{schema}_{}", f.name);
+        if f.table {
+            let t = own
+                .table_function(f.name)
+                .map_err(|e| Error::from_datafusion(&e, heap.stage()))?;
+            ctx.register_udtf(&renamed, Arc::clone(t.function()));
+        } else {
+            let udf = own
+                .udf(f.name)
+                .map_err(|e| Error::from_datafusion(&e, heap.stage()))?;
+            ctx.register_udf(ScalarUDF::new_from_impl(Renamed {
+                name: renamed,
+                inner: udf,
+            }));
+        }
+    }
+    Ok(())
+}
+
+/// A scalar function under another name (an attached dump's `<schema>_<function>`).
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Renamed {
+    name: String,
+    inner: Arc<ScalarUDF>,
+}
+
+impl ScalarUDFImpl for Renamed {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn signature(&self) -> &Signature {
+        self.inner.signature()
+    }
+
+    fn return_type(&self, args: &[DataType]) -> datafusion::common::Result<DataType> {
+        self.inner.return_type(args)
+    }
+
+    fn invoke_with_args(
+        &self,
+        args: ScalarFunctionArgs,
+    ) -> datafusion::common::Result<ColumnarValue> {
+        self.inner.invoke_with_args(args)
+    }
 }

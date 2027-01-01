@@ -155,6 +155,9 @@ pub struct Sql {
     rt: Option<Runtime>,
     ctx: SessionContext,
     heap: Arc<Heap>,
+    /// The dumps attached with [`Sql::attach`], by schema name (as many as the caller
+    /// attaches, a handful).
+    attached: Vec<(String, Arc<Heap>)>,
     partitions: usize,
     /// Dropped after the session (field order), so no spill file of a finished query outlives
     /// it.
@@ -224,9 +227,50 @@ impl Sql {
             rt: Some(rt),
             ctx,
             heap,
+            attached: Vec::new(),
             partitions,
             scratch,
         })
+    }
+
+    /// Attaches the index of another dump: its tables become `<name>.objects`,
+    /// `<name>.classes` and so on, and its functions `<name>_class_name(id)`,
+    /// `<name>_dominated(id)` and so on, next to the main dump's. `name` is a lowercase SQL
+    /// identifier (letters, digits, `_`, not starting with a digit) other than `public` and
+    /// `information_schema`, used once. `dump` is what that index was built from, for the
+    /// functions that read object contents.
+    pub fn attach(
+        &mut self,
+        name: &str,
+        index: Arc<StoredIndex>,
+        dump: Option<Arc<dyn verne_store::DumpSource>>,
+    ) -> Result<(), Error> {
+        let valid = name
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_lowercase() || b == b'_')
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+        if !valid || name == "public" || name == "information_schema" {
+            return Err(Error::Sql {
+                message: format!(
+                    "cannot attach a dump as {name:?}: the name must be a lowercase SQL \
+                     identifier (a-z, 0-9, _), not public or information_schema"
+                ),
+            });
+        }
+        let mut heap = Heap::open(index)?;
+        heap.dump = dump;
+        let heap = Arc::new(heap);
+        crate::register_attached(&self.ctx, name, &heap)?;
+        self.attached.push((name.to_owned(), heap));
+        Ok(())
+    }
+
+    /// The attached dumps' names and stages, in the order they were attached.
+    pub fn attached(&self) -> impl Iterator<Item = (&str, Stage)> {
+        self.attached.iter().map(|(n, h)| (n.as_str(), h.stage()))
     }
 
     /// The stages the index has.

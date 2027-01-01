@@ -5,6 +5,9 @@
 //! cut at `--limit` says so (on stderr, and in the JSON document). Errors are JSON on stderr
 //! with `--format json` or `ndjson`; a wrong query exits with code 2, and a query that needs
 //! the full stage on a graph-stage index with code 5.
+//!
+//! `--attach <name>=<other.hprof>` adds another dump's tables under the schema `<name>` and its
+//! functions as `<name>_<function>`; both dumps are used at the same stage.
 
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
@@ -57,6 +60,12 @@ pub(crate) struct Args {
     /// Stop the query after this many seconds.
     #[arg(long, value_name = "SECONDS", value_parser = parse_seconds)]
     timeout: Option<Duration>,
+    /// Attach another dump as NAME (repeatable): its tables become `NAME.objects`,
+    /// `NAME.classes` and so on, its functions `NAME_class_name(id)`, `NAME_dominated(id)` and
+    /// so on (`verne schema` explains). Its index is built to the main dump's stage; if one of the
+    /// two has the full stage, both are used with it.
+    #[arg(long, value_name = "NAME=DUMP", value_parser = parse_attach)]
+    attach: Vec<(String, PathBuf)>,
     /// Build the full stage first if the index lacks it (dominators, retained sizes,
     /// reachability).
     #[arg(long)]
@@ -83,6 +92,15 @@ fn parse_seconds(s: &str) -> Result<Duration, String> {
         Ok(Duration::from_secs_f64(v))
     } else {
         Err("must be a positive number of seconds".to_owned())
+    }
+}
+
+fn parse_attach(s: &str) -> Result<(String, PathBuf), String> {
+    match s.split_once('=') {
+        Some((name, path)) if !name.is_empty() && !path.is_empty() => {
+            Ok((name.to_owned(), PathBuf::from(path)))
+        }
+        _ => Err("expected NAME=PATH, as in base=older.hprof".to_owned()),
     }
 }
 
@@ -164,12 +182,36 @@ fn run(a: &Args, format: Format) -> anyhow::Result<()> {
         format: None,
     })?;
     let dump = Dump::open(&ctx, &a.dump, a.no_mmap)?;
+    let threads = ctx.threads(a.threads);
     let want = if a.full { Stage::Full } else { Stage::Graph };
-    let report = dump.ensure(want, false, ctx.threads(a.threads), PlacementPolicy::Auto)?;
+    let mut report = dump.ensure(want, false, threads, PlacementPolicy::Auto)?;
+    // The other dumps at the main dump's stage, and the main one at theirs if one has more.
+    let mut others = Vec::with_capacity(a.attach.len());
+    for (name, path) in &a.attach {
+        let other = Dump::open(&ctx, path, a.no_mmap)?;
+        let r = other.ensure(report.stage, false, threads, PlacementPolicy::Auto)?;
+        if r.stage == Stage::Full && report.stage != Stage::Full {
+            report = dump.ensure(Stage::Full, false, threads, PlacementPolicy::Auto)?;
+        }
+        others.push((name, other, r.dir));
+    }
     let index = Arc::new(StoredIndex::open(&report.dir)?);
     // The session reads object contents through the source the index was checked against.
     let Dump { path, src, .. } = dump;
-    let sql = open(&ctx, index, Arc::new(src), a.threads)?;
+    let mut sql = open(&ctx, index, Arc::new(src), a.threads)?;
+    let mut attached = Vec::with_capacity(others.len());
+    for (name, other, dir) in others {
+        let index = Arc::new(StoredIndex::open(&dir)?);
+        let Dump { path, src, .. } = other;
+        sql.attach(name, index, Some(Arc::new(src)))?;
+        attached.push(json!({
+            "name": name,
+            "dump": path.display().to_string(),
+        }));
+    }
+    for (row, (_, stage)) in attached.iter_mut().zip(sql.attached()) {
+        row["stage"] = json!(stage.name());
+    }
     let limit = (a.limit > 0).then_some(a.limit);
     let q = Query {
         max_rows: limit,
@@ -184,6 +226,9 @@ fn run(a: &Args, format: Format) -> anyhow::Result<()> {
     let mut writer = Writer::new(fmt, output::stdout())
         .with_field("dump", json!(path.display().to_string()))
         .with_field("stage", json!(sql.stage().name()));
+    if !attached.is_empty() {
+        writer = writer.with_field("attached", json!(attached));
+    }
     let outcome = sql.run(&sql_text, &q, &mut writer)?;
     writer.finish(&outcome, limit)?;
     if outcome.truncated {

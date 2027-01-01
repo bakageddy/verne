@@ -747,3 +747,99 @@ fn streams_work_from_another_executor() {
     let _ = v.len();
     let _ = batches[0].column(0).len();
 }
+
+#[test]
+fn an_attached_dump_has_its_own_schema_and_functions() {
+    // The baseline has 40 nodes, the newer dump 41 (both full and graph).
+    let newer = indexed(41);
+    for full in [true, false] {
+        let mut sql = newer.sql(full);
+        let base = Arc::new(small().stored(full));
+        let src = Arc::clone(&small().src) as Arc<dyn verne_store::DumpSource>;
+        sql.attach("base", base, Some(src)).unwrap();
+        assert_eq!(sql.attached().collect::<Vec<_>>(), [("base", sql.stage())]);
+        let count = |q: &str| numbers(&sql, q)[0];
+        assert_eq!(
+            count("SELECT count(*) FROM all_objects") - 1,
+            count("SELECT count(*) FROM base.all_objects")
+        );
+        // Every table is in the schema, with the main dump's columns.
+        for t in verne_sql::schema::TABLES {
+            if t.full && !full {
+                continue;
+            }
+            let cols = |schema: &str| {
+                query(
+                    &sql,
+                    &format!(
+                        "SELECT column_name, data_type FROM information_schema.columns \
+                         WHERE table_schema = '{schema}' AND table_name = '{}' \
+                         ORDER BY ordinal_position",
+                        t.name
+                    ),
+                )
+            };
+            assert_eq!(cols("base"), cols("public"), "{}", t.name);
+        }
+        // Functions answer about the attached dump.
+        let node = "com.example.Node";
+        let q =
+            format!("SELECT count(*) FROM base.objects WHERE base_class_name(class_id) = '{node}'");
+        assert_eq!(count(&q), 40);
+        let q = format!("SELECT count(*) FROM objects WHERE class_name(class_id) = '{node}'");
+        assert_eq!(count(&q), 41);
+        let id = count(&format!(
+            "SELECT min(id) FROM base.objects WHERE base_class_name(class_id) = '{node}'"
+        ));
+        assert_eq!(
+            count(&format!(
+                "SELECT base_address_to_id(base_id_to_address({id}))"
+            )),
+            id
+        );
+        assert_eq!(
+            count(&format!("SELECT count(*) FROM base_referents({id})")),
+            count(&format!(
+                "SELECT count(*) FROM base.refs WHERE src_id = {id}"
+            ))
+        );
+        if full {
+            let own = count(&format!(
+                "SELECT retained_size FROM base.objects WHERE id = {id}"
+            ));
+            let set = count(&format!(
+                "SELECT sum(shallow_size) FROM base_dominated({id})"
+            ));
+            assert_eq!(own, set);
+        } else {
+            assert!(matches!(
+                err(&sql, &format!("SELECT * FROM base_dominated({id})")),
+                Error::NeedsFull { .. }
+            ));
+        }
+        // The examples run, and the histogram difference is the added node.
+        for e in verne_sql::schema::ATTACH_EXAMPLES {
+            if e.full && !full {
+                continue;
+            }
+            let q = e.sql.replace("1234", &id.to_string());
+            let b = sql.collect(&q).unwrap_or_else(|x| panic!("{q}: {x}"));
+            assert!(common::len(&b) > 0, "{q}");
+        }
+        let first = &query(&sql, verne_sql::schema::ATTACH_EXAMPLES[0].sql)[0];
+        assert_eq!(first[0], node, "{first:?}");
+        assert_eq!(first[1], "1");
+    }
+    // Names that cannot be a schema, and a name used twice.
+    let mut sql = newer.sql(false);
+    for bad in ["", "Base", "1x", "a-b", "public", "information_schema"] {
+        let e = sql.attach(bad, Arc::new(small().stored(false)), None);
+        assert!(matches!(e, Err(Error::Sql { .. })), "{bad:?}");
+    }
+    sql.attach("old", Arc::new(small().stored(false)), None)
+        .unwrap();
+    assert!(matches!(
+        sql.attach("old", Arc::new(small().stored(false)), None),
+        Err(Error::Sql { .. })
+    ));
+}
