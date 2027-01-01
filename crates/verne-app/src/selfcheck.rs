@@ -335,6 +335,10 @@ pub(crate) struct SelfCheck {
     last_script: f64,
     /// Frames the tab in `drawn` has been drawn in a row.
     tab_frames: u64,
+    /// Whether the object panel was on screen at the last check, and the checks since that
+    /// changed (the view above it is laid out once more with its new height).
+    panel_seen: Option<bool>,
+    panel_frames: u64,
     /// Which table was drawn last frame (a tab index).
     drawn: Option<ViewKind>,
     prev_vis: Option<Vis>,
@@ -541,6 +545,8 @@ impl SelfCheck {
             ds: data::State::default(),
             cs: compare::State::default(),
             tab_frames: 0,
+            panel_seen: None,
+            panel_frames: 0,
             last_script: 0.0,
             drawn_table: None,
             drawn: None,
@@ -724,6 +730,13 @@ impl SelfCheck {
         if mv.active_kind() != Some(tab) {
             return None;
         }
+        let panel = mv.panel_visible(cx);
+        if self.panel_seen == Some(panel) {
+            self.panel_frames += 1;
+        } else {
+            self.panel_seen = Some(panel);
+            self.panel_frames = 0;
+        }
         let res = match tab {
             TAB_HISTOGRAM => verify(&self.probe_hist.borrow()),
             TAB_DOMINATORS if mv.dom_table(cx).is_some() => verify(&self.probe_dom.borrow()),
@@ -756,6 +769,9 @@ impl SelfCheck {
             }
             // A tab's first frames, before its body height is known.
             Err(_) if self.tab_frames < 3 => None,
+            // The frame the object panel appeared or went: the view was laid out for its
+            // old height and is laid out again in the next frame.
+            Err(_) if self.panel_frames < 2 => None,
             Err(e) => {
                 self.error_frames += 1;
                 if self.errors.len() < 20 {
@@ -941,13 +957,32 @@ impl SelfCheck {
             tab == Some(TAB_DOMINATORS),
             format!("tab {tab:?}"),
         );
+        // The first row's class stays at the top unless the full stage has none of it (the
+        // histogram then counts reachable objects only: a class whose objects are all
+        // unreachable leaves it), or the table's end keeps it from the top.
+        let first_row = first_class.and_then(|c| src.row_of_key(c));
+        let max_first = t.scroll.max_pos(t.count()).0;
+        let first_ok = match first_row {
+            Some(r) if r <= max_first => now_first == first_class,
+            Some(_) => t.scroll.first == max_first,
+            None => true,
+        };
+        let sel_ok = match sel_class.and_then(|c| src.row_of_key(c)) {
+            Some(_) => now_sel == sel_class,
+            None => true,
+        };
         self.check(
             "full_stage_keeps_the_histogram_selection_and_scroll",
-            now_sel == sel_class && now_first == first_class,
+            sel_ok && first_ok,
             format!(
-                "selection kept {}, first row kept {}",
+                "selection kept {}, first row kept {} (its class {} at the full stage)",
                 now_sel == sel_class,
-                now_first == first_class
+                now_first == first_class,
+                if first_row.is_some() {
+                    "still listed"
+                } else {
+                    "has no reachable objects"
+                }
             ),
         );
         self.check(
