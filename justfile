@@ -15,19 +15,36 @@ fmt:
 fmt-check:
     cargo fmt --all -- --check
 
-# Lint with warnings as errors (not the desktop app: CI runners have no GUI libraries).
-clippy:
-    cargo clippy --workspace --exclude verne-app --all-targets -- -D warnings
+# What `clippy` and `test` cover: everything but the desktop app (CI runners have no GUI
+# libraries; see `app-check`) and SQL (DataFusion takes minutes to build; see `sql-check`).
+# The CLI is built without its default `sql` feature, separately.
+no_sql := "--workspace --exclude verne-app --exclude verne-sql --exclude verne-cli"
 
-# Run all tests (not the desktop app; see `app-check`).
+# Lint with warnings as errors (not the desktop app, not SQL).
+clippy:
+    cargo clippy {{ no_sql }} --all-targets -- -D warnings
+    cargo clippy -p verne-cli --no-default-features --all-targets -- -D warnings
+
+# Run all tests (not the desktop app, not SQL).
 test:
-    cargo test --workspace --exclude verne-app
+    cargo test {{ no_sql }}
+    cargo test -p verne-cli --no-default-features
+
+# Lints and tests of SQL: verne-sql and the CLI with its default `sql` feature (builds
+# DataFusion; not part of `ci`).
+sql-check:
+    cargo clippy -p verne-sql -p verne-cli --all-targets -- -D warnings
+    cargo test -p verne-sql -p verne-cli
+
+# SQL questions on the fixture dumps (run `just fixtures` first).
+sql-fixtures:
+    cargo test -p verne-sql --release --test fixtures -- --ignored
 
 # Build the engine crates for wasm32 (single-threaded, no default features).
 wasm-check:
     cargo build --target wasm32-unknown-unknown --no-default-features {{ wasm_crates }}
 
-# Everything CI runs.
+# Everything CI runs on every platform (`sql-check` runs on Ubuntu as its own job).
 ci: fmt-check clippy test wasm-check
 
 # Time the scan and pass 1 on a real dump (path from VERNE_SAMPLE_DUMP unless given).
