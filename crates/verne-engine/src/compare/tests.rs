@@ -384,6 +384,18 @@ fn a_dump_against_itself_is_all_zeros() {
             .map(|n| n.current.unwrap().objects)
             .sum();
         assert_eq!(top, t.current_top_level);
+        let s = compare_suspects(
+            &v,
+            &v,
+            &heap,
+            &heap,
+            &ComparisonOptions {
+                threshold_percent: 0.0,
+                ..ComparisonOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(s.classes.is_empty() && s.dominators.is_empty());
         let names = ThreadNames::none();
         let th = thread_diff(&heap, &names, &heap, &names);
         assert!(th.rows.iter().all(|r| r.retained_delta == 0));
@@ -468,6 +480,58 @@ fn dominator_tree_by_class_and_threads() {
     assert_eq!(find("fresh").presence, Presence::New);
     assert_eq!(find("worker").presence, Presence::Gone);
     assert!(find("worker").current.is_none());
+
+    let s = compare_suspects(
+        &bv,
+        &cv,
+        &bh,
+        &ch,
+        &ComparisonOptions {
+            threshold_percent: 10.0,
+            ..ComparisonOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(s.classes[0].label, "com.example.Grow");
+    assert!(
+        s.classes
+            .iter()
+            .all(|r| r.retained_delta.unwrap() > signed_i(s.threshold_bytes))
+    );
+    let g = &s.dominators[0];
+    assert_eq!(g.node.label, "com.example.Grow");
+    assert_eq!(g.path[0], "com.example.Grow");
+    assert!(g.point_growth > 0);
+    assert!(g.accumulation.is_some());
+    assert!(
+        s.dominators
+            .iter()
+            .all(|n| n.node.retained_delta > signed_i(s.threshold_bytes))
+    );
+    assert!(
+        s.dominators
+            .iter()
+            .all(|n| n.node.label != "com.example.Gone")
+    );
+    for r in &s.classes {
+        schema::validate_type(&serde_json::to_value(r).unwrap(), "DiffRow");
+    }
+    for g in &s.dominators {
+        schema::validate_type(&serde_json::to_value(g).unwrap(), "GrownNode");
+    }
+    let text = ComparisonText(&s).to_string();
+    assert!(text.contains("com.example.Grow"), "{text}");
+    // Needs the full stage.
+    assert!(
+        compare_suspects(
+            &b.graph_view(),
+            &cv,
+            &bh,
+            &ch,
+            &ComparisonOptions::default()
+        )
+        .is_err()
+    );
 }
 
 #[test]

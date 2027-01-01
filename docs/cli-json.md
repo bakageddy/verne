@@ -26,7 +26,7 @@ Conventions:
   (`SqlError`).
 
 Types: `integer`, `number`, `string`, `boolean`; `scalar` is a number, boolean or string;
-`any` is any JSON value;
+`any` is any JSON value; `T or absent` is a field that is either `T` or not there at all;
 `string ("a", "b")` is one of those strings; a capitalised name is one of the object types
 below (or of `docs/report-json.md`); `array of T`; `map of T` is an object whose keys are
 names and whose values are `T`; `T or null`.
@@ -322,7 +322,8 @@ delta histogram; hidden classes without the address in their name), packages, lo
 class name, the path of class names in the class-grouped dominator tree, thread names. Every
 difference is the newer dump's figure minus the baseline's. The documents start with `format`,
 `baseline` and `dump` (the paths as given), `baseline_stage` and `stage`. The row types
-`DiffRow`, `DiffSide`, `DomDiffNode` and `DomSide` are defined in `docs/report-json.md`.
+`DiffRow`, `DiffSide`, `DomDiffNode` and `DomSide` are defined in `docs/report-json.md`, which
+uses them too.
 
 ### `Diff`
 

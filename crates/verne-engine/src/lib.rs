@@ -109,9 +109,10 @@ pub use analyze::{
 };
 pub use big_drops::{BigDrop, BigDrops, big_drops};
 pub use compare::{
-    DiffOptions, DiffRow, DiffSide, DiffSort, DiffTotals, DomDiff, DomDiffNode, DomDiffOptions,
-    DomSide, HistogramDiff, Presence, SignedBytes, ThreadDiff, ThreadDiffRow, ThreadSide,
-    dominator_diff, histogram_diff, thread_diff,
+    Comparison, ComparisonOptions, ComparisonText, DiffOptions, DiffRow, DiffSide, DiffSort,
+    DiffTotals, DomDiff, DomDiffNode, DomDiffOptions, DomSide, GrownNode, HistogramDiff, Presence,
+    SignedBytes, ThreadDiff, ThreadDiffRow, ThreadSide, compare_suspects, dominator_diff,
+    histogram_diff, thread_diff,
 };
 pub use domtree::{
     CHILD_CHECKPOINT, DomChildren, DomGroup, DomOptions, DomRow, DomTree, Grouping,

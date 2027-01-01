@@ -4,10 +4,13 @@
 //!
 //! - [`histogram_diff`]: the histograms' difference (Eclipse MAT's "Compare Snapshots").
 //! - [`dominator_diff`]: the class-grouped top of both dominator trees, matched by path.
+//! - [`compare_suspects`]: what grew by more than a threshold, with where it accumulates
+//!   (Eclipse MAT's "Find Leaks between Snapshots").
 //! - [`thread_diff`]: threads matched by name, with new and gone ones.
 
 mod dominators;
 mod histogram;
+mod suspects;
 mod threads;
 
 #[cfg(test)]
@@ -54,4 +57,5 @@ pub use dominators::{DomDiff, DomDiffNode, DomDiffOptions, DomSide, dominator_di
 pub use histogram::{
     DiffOptions, DiffRow, DiffSide, DiffSort, DiffTotals, HistogramDiff, histogram_diff,
 };
+pub use suspects::{Comparison, ComparisonOptions, ComparisonText, GrownNode, compare_suspects};
 pub use threads::{Presence, ThreadDiff, ThreadDiffRow, ThreadSide, thread_diff};

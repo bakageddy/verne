@@ -602,6 +602,7 @@ fn json_matches_cli_json_md() {
         &["threads", d],
         &["threads", d, "worker"],
         &["report", d],
+        &["report", d, "--baseline", d],
         &["diff", d, d, "--all"],
         &["diff", d, d, "--dominators", "--depth", "2"],
         &["diff", d, d, "--threads"],
@@ -1110,6 +1111,16 @@ fn diff_compares_two_dumps() {
     let top = row(&t, "nodes", "com.example.Node");
     assert_eq!(top["objects_delta"], 3);
     e.checked(&["diff", base, cur, "--threads"]);
+    let rep = e.checked(&["report", cur, "--baseline", base, "--threshold", "1"]);
+    assert_eq!(rep["format"], "verne-report/1");
+    assert_eq!(rep["comparison"]["baseline"], base);
+    assert_ne!(rep["comparison"]["dominators"].as_array().unwrap().len(), 0);
+    let plain = e.checked(&["report", cur]);
+    assert!(
+        plain.get("comparison").is_none(),
+        "no baseline, no comparison"
+    );
+
     // Tables.
     let out = e.run(&["diff", base, cur, "--format", "table"]);
     assert!(out.status.success());
@@ -1128,11 +1139,16 @@ fn diff_compares_two_dumps() {
             .contains("com.example.Node")
     );
     assert!(table(&["diff", base, cur, "--threads", "--format", "table"]).contains("threads"));
+    assert!(
+        table(&["report", cur, "--baseline", base, "--format", "table"])
+            .contains("GROWTH SINCE THE BASELINE")
+    );
     // Failures.
     let missing = e.tmp.path().join("missing.hprof");
     let missing = missing.to_str().unwrap();
     assert_eq!(e.code(&["diff", missing, cur]), Some(1));
     assert_eq!(e.code(&["diff", base, missing]), Some(1));
+    assert_eq!(e.code(&["report", cur, "--baseline", missing]), Some(1));
     assert_eq!(e.code(&["diff", base]), Some(2));
     assert_eq!(
         e.code(&["diff", base, cur, "--no-retained", "--sort", "retained"]),

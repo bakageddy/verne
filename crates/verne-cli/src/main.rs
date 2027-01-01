@@ -136,6 +136,12 @@ enum Command {
         /// ones; thread suspects always are).
         #[arg(long, default_value_t = 5)]
         detailed_threads: usize,
+        /// An older dump of the same program: adds a section naming the classes and
+        /// class-grouped dominator-tree nodes whose retained size grew by more than the
+        /// threshold (of the baseline's heap) since it, each with its accumulation point
+        /// (Eclipse MAT's "Leak Suspects by Snapshot Comparison").
+        #[arg(long, value_name = "OLDER.hprof")]
+        baseline: Option<PathBuf>,
         /// Worker threads, if the index has to be built.
         #[arg(long)]
         threads: Option<usize>,
@@ -767,6 +773,7 @@ fn main() -> ExitCode {
             dump,
             threshold,
             detailed_threads,
+            baseline,
             threads,
             read,
             common,
@@ -778,6 +785,7 @@ fn main() -> ExitCode {
                     threshold,
                     detailed_threads,
                     threads,
+                    baseline: baseline.as_deref(),
                 },
             )
         }),

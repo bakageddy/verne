@@ -27,6 +27,11 @@ Early, and moving. What exists today:
   `histogram` of a set by class, superclass, loader or package, `retained` (the exact retained
   set and size), `immediate-dominators`; and whole-heap listings `roots`, `loaders`,
   `duplicate-classes`, `big-drops` and `top`, as Eclipse MAT defines them.
+- Two dumps of one program compared (`verne diff <older> <newer>`): the histograms' difference
+  by class, superclass, loader or package (Eclipse MAT's "Compare Snapshots"), the class-grouped
+  dominator tree matched by class-name path (`--dominators`), threads matched by name
+  (`--threads`), and the leak report's growth section (`verne report <dump> --baseline <older>`,
+  MAT's "Leak Suspects by Snapshot Comparison").
 - SQL over the index for agents and scripts: `verne sql <dump> "<query>"` and `verne schema`
   (Apache DataFusion; the tables, functions and example queries are in `docs/sql-schema.md`).
 - Developer commands that run the pipeline and print timings and counts as JSON.
@@ -114,7 +119,20 @@ documented in `docs/report-json.md`.
 ./target/release/verne loaders /path/to/dump.hprof
 ./target/release/verne big-drops /path/to/dump.hprof
 ./target/release/verne top /path/to/dump.hprof
+./target/release/verne diff /path/to/older.hprof /path/to/newer.hprof [--group-by package] [--full]
+./target/release/verne diff /path/to/older.hprof /path/to/newer.hprof --dominators --depth 2
+./target/release/verne diff /path/to/older.hprof /path/to/newer.hprof --threads
+./target/release/verne report /path/to/newer.hprof --baseline /path/to/older.hprof
 ```
+
+`diff` compares two dumps of one program, the older one first. Objects cannot be matched
+between dumps (the collector moves them), so rows are matched by name: class names (same-named
+classes of several loaders are one row, as in MAT's delta histogram), packages, the path of
+class names in the class-grouped dominator tree, thread names. Differences are the newer dump's
+figures minus the older one's, largest growth first; unchanged groups are left out unless
+`--all`. With the full stage of both dumps the histograms count reachable objects and add
+retained lower bounds; `--dominators`, `--threads` and `report --baseline` need it (`--full`
+builds what is missing of both).
 
 The set commands take `--object <id|0xADDR>`, `--class <name>` (with `--subclasses`), `--loader
 <id|0xADDR>` and `--ids-from <file|->` (one id or address per line), repeatable; the set is their

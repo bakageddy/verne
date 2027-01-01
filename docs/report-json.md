@@ -19,7 +19,8 @@ Conventions:
 - Lists are sorted largest first unless stated.
 
 Types: `integer`, `number`, `string`, `boolean`; `string ("a", "b")` is one of those strings;
-a capitalised name is one of the object types below; `array of T`; `T or null`.
+a capitalised name is one of the object types below; `array of T`; `T or null`; `T or
+absent` is a field that is either `T` or not there at all.
 
 ### `Report`
 
@@ -36,6 +37,7 @@ The top level.
 | `threads` | array of Thread | Every thread object, largest retained size first. |
 | `top_classes` | array of ClassRetained | The classes whose instances retain most (instances inside another instance of the same class not counted again). |
 | `top_objects` | array of Object | The objects dominated only by the virtual root that retain most. |
+| `comparison` | Comparison or absent | Only with `--baseline <older.hprof>`: what grew since that dump. Without a baseline the key is absent and the report is unchanged. |
 
 ### `Options`
 
@@ -223,10 +225,52 @@ its first object is then the point and `linked_run` describes the list.
 | `retained_bytes` | integer | What they retain together. |
 | `retained_percent` | number | As a share of the reachable heap. |
 
+## Comparison with a baseline
+
+`verne report <dump> --baseline <older.hprof>` adds the field `comparison`, as Eclipse MAT's
+"Leak Suspects by Snapshot Comparison" (`leakhunter2`). Objects cannot be matched between two
+dumps, so the comparison is by class name: the class histograms' retained lower bounds, and the
+dominator tree grouped by class, matched by the path of class names from the top (hidden
+classes without the address in their name). A class or top-level node is listed when its
+retained size grew by more than `threshold_percent` (the report's `--threshold`) of the
+**baseline**'s reachable heap, as MAT measures the growth. Both dumps get the full stage.
+
+### `Comparison`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `baseline` | string | The older dump's path, as given. |
+| `options` | ComparisonOptions | The settings. |
+| `baseline_reachable_bytes` | integer | The baseline's reachable heap. |
+| `current_reachable_bytes` | integer | This dump's. |
+| `reachable_delta` | integer | This dump's minus the baseline's. |
+| `threshold_bytes` | integer | `threshold_percent` of the baseline's reachable heap, rounded up. |
+| `classes` | array of DiffRow | Classes whose retained lower bound grew by more than the threshold, largest growth first (same-named classes of several loaders are one row). |
+| `dominators` | array of GrownNode | Top-level class-grouped dominator-tree nodes that grew by more than the threshold, largest first. |
+
+### `ComparisonOptions`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `threshold_percent` | number | Growth listed, as a share of the baseline's reachable heap. |
+| `growth_ratio` | number | The descent to where a node's growth accumulates continues while the child node that grew most keeps at least this fraction of the growth (MAT's 0.7). |
+| `max_depth` | integer | Levels the descent goes at most. |
+| `max_rows` | integer | Most classes and most nodes listed. |
+
+### `GrownNode`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `node` | DomDiffNode | The top-level node that grew. |
+| `path` | array of string | Class names from the node down to where the growth accumulates. The descent takes the node's largest object in each dump as the same object while that object carries at least `growth_ratio` of the node's growth, and steps into the child node that grew most while it keeps that share. |
+| `point_growth` | integer | The growth the object reached carries (its retained size minus that of the largest object at the same path in the baseline), or the node's growth when no single object carries it. |
+| `fans_out_into` | string or null | The class of the child node that took the growth but over many objects, none carrying it alone: the growth spreads there. |
+| `accumulation` | Accumulation or null | The accumulation point, in this dump, of the object reached (as for a suspect); `null` when the node is not in this dump. |
+
 ## Rows of two-dump comparisons
 
-The rows of `verne diff` (`docs/cli-json.md`). Differences are the
-newer dump's figure minus the baseline's.
+The rows of `verne diff` (`docs/cli-json.md`), which the comparison above uses too. Differences
+are the newer dump's figure minus the baseline's.
 
 ### `DiffRow`
 
