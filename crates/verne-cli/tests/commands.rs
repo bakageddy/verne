@@ -572,6 +572,7 @@ fn json_matches_cli_json_md() {
         &["immediate-dominators", d, "--class", "java.lang.String"],
         &["roots", d],
         &["roots", d, "--kind", "java_frame"],
+        &["loaders", d],
         &["inspect", d, &holder],
         &["inspect", d, &holder_class],
         &["inspect", d, &thread],
@@ -595,7 +596,7 @@ fn json_matches_cli_json_md() {
     let rm = e.json(&["cache", "rm", "00000000000000000000000000000000"]);
     formats.insert(cli_schema::validate(&rm));
     // Every format of docs/cli-json.md and the report.
-    assert_eq!(formats.len(), 21, "{formats:?}");
+    assert_eq!(formats.len(), 22, "{formats:?}");
 }
 
 #[test]
@@ -929,4 +930,19 @@ fn roots_by_kind_and_of_one_kind() {
     let out = e.run(&["roots", d, "--format", "table"]);
     let text = String::from_utf8(out.stdout).unwrap();
     assert!(text.contains("java_frame"), "{text}");
+}
+
+#[test]
+fn loaders_list_what_they_defined() {
+    let e = Env::with(&query_dump());
+    let d = e.dump_arg();
+    let l = e.checked(&["loaders", d]);
+    let loaders = l["loaders"].as_array().unwrap();
+    assert_eq!(l["total"].as_u64(), Some(loaders.len() as u64));
+    let classes: u64 = loaders.iter().map(|x| x["classes"].as_u64().unwrap()).sum();
+    let info = e.json(&["info", d]);
+    assert_eq!(Some(classes), info["counts"]["classes"].as_u64());
+    let out = e.run(&["loaders", d, "--format", "table"]);
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("class loaders shown"), "{text}");
 }

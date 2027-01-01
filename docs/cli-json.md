@@ -638,6 +638,31 @@ roots (Java frames, JNI locals, native stacks, thread blocks) count under their 
 | `offset` | integer | `--offset`. |
 | `objects` | array of Brief | Largest retained size first with the full stage, ascending id otherwise. |
 
+### `Loaders`
+
+`verne loaders <dump>`: the class loaders (Eclipse MAT's "Class Loader Explorer"): the loaders of
+every class (the bootstrap loader is the synthetic system class loader object, address 0, as
+in MAT) and every instance of `java.lang.ClassLoader` and its subclasses. Most objects first.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `format` | string ("verne-loaders/1") | Version of this structure. |
+| `dump` | string | The dump's path. |
+| `stage` | string ("graph", "full") | The index stage used. |
+| `total` | integer | Loaders. |
+| `loaders` | array of Loader | At most `--limit`. |
+
+### `Loader`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `loader` | Brief | The loader object (its `retained_bytes` the loader's retained size). |
+| `name` | string or null | Its `name` field (JDK 9 and later), when set. |
+| `parent` | integer or null | Its `parent` field's object id, when set. |
+| `classes` | integer | Classes it defined. |
+| `instances` | integer | Objects of those classes (reachable ones with the full stage, as `histogram`). |
+| `instances_shallow_bytes` | integer | Their shallow sizes. |
+
 ### `SetSummary`
 
 The set of objects a command worked on: the union of its selectors, `--object <id|0xADDR>`,

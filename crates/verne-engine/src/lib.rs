@@ -15,6 +15,8 @@
 //! - [`instances`]: the objects of a class, largest retained first.
 //! - [`threads`] and [`thread`]: the report's thread section on its own.
 //! - [`gc_roots`]: the GC roots by kind and class.
+//! - [`class_loaders`], [`duplicate_classes`]: class loaders with what they defined, and
+//!   classes several loaders define.
 //! - [`histogram`]: objects, shallow and (lower-bound) retained bytes per class, superclass,
 //!   class loader or package, over the heap, a set or the unreachable objects.
 //! - [`immediate_dominators`]: who dominates the objects of a set, by class, skipping JDK
@@ -71,6 +73,7 @@ mod histogram;
 mod immediate;
 mod inspect;
 mod instances;
+mod loaders;
 mod navigate;
 mod objects;
 mod par;
@@ -106,6 +109,7 @@ pub use inspect::{
     thread_name,
 };
 pub use instances::{ClassCount, InstanceOptions, InstancePage, classes_named, instances};
+pub use loaders::{ClassDefinition, DuplicateClass, LoaderRow, class_loaders, duplicate_classes};
 pub use navigate::{dominator_chain, instances_of, root_kinds, sort_by_retained};
 pub use objects::{
     Body, DumpReader, Field, Fields, JavaString, Object, ObjectReader, Objects, QueryError,

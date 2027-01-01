@@ -333,6 +333,21 @@ enum Command {
         #[command(flatten)]
         common: CommonArgs,
     },
+    /// The class loaders: each loader object, its parent and name, the classes it defined and
+    /// the objects of those classes (Eclipse MAT's Class Loader Explorer).
+    #[command(after_help = cmd::EXIT_CODES_HELP)]
+    Loaders {
+        /// Path to the `.hprof` file (read only).
+        dump: PathBuf,
+        /// Show at most this many loaders.
+        #[arg(long)]
+        limit: Option<usize>,
+        /// Worker threads, if the index has to be built.
+        #[arg(long)]
+        threads: Option<usize>,
+        #[command(flatten)]
+        common: CommonArgs,
+    },
     /// The indexes in the index root.
     #[command(subcommand)]
     Cache(CacheCommand),
@@ -798,6 +813,21 @@ fn main() -> ExitCode {
                     dump: &dump,
                     kind: kind.as_deref(),
                     offset,
+                    limit,
+                    threads,
+                },
+            )
+        }),
+        Command::Loaders {
+            dump,
+            limit,
+            threads,
+            common,
+        } => common.context().and_then(|ctx| {
+            cmd::loaders::loaders(
+                &ctx,
+                &cmd::loaders::Args {
+                    dump: &dump,
                     limit,
                     threads,
                 },

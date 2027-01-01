@@ -15,6 +15,7 @@ pub(crate) mod index;
 pub(crate) mod info;
 pub(crate) mod inspect;
 pub(crate) mod instances;
+pub(crate) mod loaders;
 pub(crate) mod path;
 pub(crate) mod refs;
 pub(crate) mod report;
