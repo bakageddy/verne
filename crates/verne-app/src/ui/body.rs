@@ -61,6 +61,10 @@ pub(crate) enum BodyEvent {
     },
     /// Its busy state or its note changed (the tab and the status bar redraw).
     Changed,
+    /// A link to another view (the overview's).
+    Open(crate::ui::registry::ViewKind),
+    /// A link to "Compare with another dump…" (asks for the dump).
+    Compare,
 }
 
 impl From<TableEvent> for Option<BodyEvent> {

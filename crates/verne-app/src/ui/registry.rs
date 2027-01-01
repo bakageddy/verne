@@ -135,7 +135,8 @@ pub(crate) static VIEWS: [ViewSpec; 23] = [
         icon: IconName::LayoutDashboard,
         needs: Stage::Graph,
         takes: Takes::Nothing,
-        panel: false,
+        // A click on a slice of its pie shows that object.
+        panel: true,
         open: crate::ui::views::overview::open,
     },
     ViewSpec {

@@ -708,6 +708,10 @@ impl MainView {
                 self.on_object(From::Main, action, target, window, cx);
             }
             BodyEvent::Changed => cx.notify(),
+            BodyEvent::Open(kind) => {
+                self.open_view(kind, Arg::None, window, cx);
+            }
+            BodyEvent::Compare => Self::pick_baseline(window, cx),
         }
     }
 
