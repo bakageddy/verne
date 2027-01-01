@@ -34,7 +34,8 @@ pub use pass1::{
     SubRecordCounts, pass1,
 };
 pub use pass2::{
-    DEFAULT_PENDING_LIMIT, Pass2Input, Pass2Options, Pass2Stats, RawGraph, SHALLOW_OVERFLOW, pass2,
+    ClassHistogram, DEFAULT_PENDING_LIMIT, Pass2Input, Pass2Options, Pass2Stats, RawGraph,
+    SHALLOW_OVERFLOW, pass2,
 };
 pub use roots::{GcRootEntry, Roots, ThreadLocal};
 pub use scan::{Scan, Segment, StackTraceRef, StackTraces, StringTable, TagStats, scan};

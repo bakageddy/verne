@@ -249,6 +249,13 @@ fn check_variant(variant: &str) -> Vec<String> {
             (acc.0 + v.0, acc.1 + v.1)
         });
         let wi = exp["instances_in_dump"].as_u64().unwrap();
+        let hist: u64 = idx
+            .iter()
+            .map(|&c| fe.graph.histogram.instances[c as usize])
+            .sum();
+        if hist != wi {
+            fails.push(format!("{name}: histogram {hist} instances, expected {wi}"));
+        }
         let wr = exp["reachable_instances"].as_u64().unwrap();
         if (inst, reach) != (wi, wr) {
             fails.push(format!(

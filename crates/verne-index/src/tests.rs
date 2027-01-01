@@ -567,7 +567,33 @@ fn edges(fe: &FrontEnd, id: u32) -> Vec<u32> {
     fe.graph.outbound_slow(id).to_vec()
 }
 
+/// The histogram agrees with the graph: every object counted once under its first edge (its
+/// class), with its shallow size.
+fn check_histogram(fe: &FrontEnd) {
+    let g = &fe.graph;
+    let n = fe.classes.len();
+    let (mut count, mut bytes) = (vec![0u64; n], vec![0u64; n]);
+    for (id, w) in (0u32..).zip(g.offsets().windows(2)) {
+        let class = g.targets()[usize::try_from(w[0]).unwrap()] as usize;
+        let class = if id < fe.index.class_count() {
+            fe.classes.java_lang_class as usize
+        } else {
+            class
+        };
+        count[class] += 1;
+        bytes[class] += g.shallow_of(id).unwrap();
+    }
+    assert_eq!(g.histogram.instances, count);
+    assert_eq!(g.histogram.shallow_bytes, bytes);
+    assert_eq!(g.histogram.total_instances(), g.node_count());
+}
+
 fn assert_same_graph(a: &FrontEnd, b: &FrontEnd) {
+    check_histogram(a);
+    check_histogram(b);
+    assert_eq!(a.graph.histogram, b.graph.histogram);
+    assert_eq!(a.graph.unresolved_by_class, b.graph.unresolved_by_class);
+    assert_eq!(a.graph.stats.unresolved_refs, b.graph.stats.unresolved_refs);
     assert_eq!(a.graph.degree(), b.graph.degree());
     assert_eq!(a.graph.targets(), b.graph.targets());
     assert_eq!(a.graph.shallow(), b.graph.shallow());
@@ -691,6 +717,41 @@ fn edges_follow_mat_rules() {
             fe.graph.offsets().last().copied(),
             Some(fe.graph.edge_count())
         );
+    }
+}
+
+#[test]
+fn class_histogram_counts_every_object() {
+    for id in [IdSize::U4, IdSize::U8] {
+        for threads in [1, 4] {
+            let fe = build(graph_dump(id), &opts(threads));
+            check_histogram(&fe);
+            let h = &fe.graph.histogram;
+            let foo = class_named(&fe, "Foo");
+            let class = fe.classes.java_lang_class;
+            let loader = fe.classes.java_lang_class_loader;
+            let shallow = |addr| fe.graph.shallow_of(id_of(&fe, addr)).unwrap();
+            assert_eq!(h.instances[foo as usize], 3);
+            assert_eq!(
+                h.shallow_bytes[foo as usize],
+                shallow(FOO0) + shallow(FOO1) + shallow(FOO2)
+            );
+            assert_eq!(h.instances[class as usize], fe.classes.len() as u64);
+            // LOADER and the synthetic system class loader.
+            assert_eq!(h.instances[loader as usize], 2);
+            assert_eq!(
+                h.shallow_bytes[loader as usize],
+                shallow(LOADER) + fe.graph.shallow_of(fe.index.system_loader()).unwrap()
+            );
+            // Largest first; classes without instances are left out.
+            let top = h.top_by_shallow(100);
+            assert!(top.windows(2).all(|w| {
+                let (a, b) = (w[0] as usize, w[1] as usize);
+                (h.shallow_bytes[a], h.instances[a]) >= (h.shallow_bytes[b], h.instances[b])
+            }));
+            assert_eq!(top.len(), h.instances.iter().filter(|&&k| k > 0).count());
+            assert_eq!(h.top_by_shallow(2), top[..2]);
+        }
     }
 }
 

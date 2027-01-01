@@ -67,7 +67,7 @@ use verne_store::{DumpSource, HugePageArray};
 use crate::address::AddressIndex;
 use crate::classes::ClassTable;
 use crate::error::IndexError;
-use crate::par::run_units;
+use crate::par::run_units_keep;
 use crate::pass1::HeapLayout;
 use crate::roots::Roots;
 use crate::walk::{Unit, Visitor, Walker};
@@ -156,6 +156,61 @@ pub struct RawGraph {
     /// `(class index, references)`: unresolved references by the class of the object holding
     /// them, most references first (ties by class index).
     pub unresolved_by_class: Vec<(u32, u64)>,
+    pub histogram: ClassHistogram,
+}
+
+/// Objects and shallow bytes per class, over every object of the graph.
+///
+/// Indexed by class index. Class objects count as instances of `java.lang.Class` and the
+/// synthetic system class loader as one of `java.lang.ClassLoader`, so the instances add up to
+/// [`RawGraph::node_count`] and the bytes to the sum of the shallow sizes.
+///
+/// Pass 2 runs before reachability is known, so these counts include unreachable objects
+/// (garbage still in the dump). They are therefore not MAT's class histogram, which counts
+/// reachable objects only; they match it on a dump without garbage.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ClassHistogram {
+    /// Objects per class.
+    pub instances: Vec<u64>,
+    /// Sum of the objects' shallow sizes per class, in bytes.
+    pub shallow_bytes: Vec<u64>,
+}
+
+impl ClassHistogram {
+    fn from_pairs(pairs: &[[u64; 2]]) -> Self {
+        Self {
+            instances: pairs.iter().map(|p| p[0]).collect(),
+            shallow_bytes: pairs.iter().map(|p| p[1]).collect(),
+        }
+    }
+
+    /// The `n` classes with the most shallow bytes (then the most instances, then the lowest
+    /// class index), skipping classes without instances.
+    pub fn top_by_shallow(&self, n: usize) -> Vec<u32> {
+        let mut classes: Vec<u32> = (0u32..)
+            .zip(&self.instances)
+            .filter(|&(_, &k)| k > 0)
+            .map(|(c, _)| c)
+            .collect();
+        let key = |c: u32| {
+            let i = c as usize;
+            (
+                self.shallow_bytes.get(i).copied().unwrap_or(0),
+                self.instances.get(i).copied().unwrap_or(0),
+            )
+        };
+        classes.sort_unstable_by(|&a, &b| key(b).cmp(&key(a)).then(a.cmp(&b)));
+        classes.truncate(n);
+        classes
+    }
+
+    pub fn total_instances(&self) -> u64 {
+        self.instances.iter().sum()
+    }
+
+    pub fn total_shallow_bytes(&self) -> u64 {
+        self.shallow_bytes.iter().sum()
+    }
 }
 
 impl RawGraph {
@@ -403,6 +458,8 @@ struct P2<'c, 'w> {
     sink: &'c Sink,
     unit: usize,
     s: &'w mut Scratch,
+    /// This worker's `[objects, shallow bytes]` per class (merged after the pass).
+    hist: &'w mut [[u64; 2]],
     degree: &'w mut [u32],
     shallow: &'w mut [u32],
     overflow: Vec<(u32, u64)>,
@@ -470,6 +527,10 @@ impl P2<'_, '_> {
             return Err(IndexError::DumpChanged);
         };
         let local = u32::try_from(local).map_err(|_| IndexError::TooManyObjects)?;
+        if let Some(h) = self.hist.get_mut(class as usize) {
+            h[0] += 1;
+            h[1] += shallow;
+        }
         if let Ok(s) = u32::try_from(shallow)
             && s != SHALLOW_OVERFLOW
         {
@@ -948,51 +1009,59 @@ pub fn pass2<S: DumpSource + ?Sized>(
     let overflow = Mutex::new(Vec::new());
     let unresolved_by_class = Mutex::new(Vec::new());
     let unit_stats = Mutex::new(Pass2Stats::default());
-    let pass2_unit = |walker: &mut Walker, scratch: &mut Scratch, i: usize| {
-        let unit = input.units.get(i).ok_or(IndexError::Internal("unit"))?;
-        let (base_raw, d, s) = slots
-            .get(i)
-            .and_then(|m| m.lock().unwrap_or_else(PoisonError::into_inner).take())
-            .ok_or(IndexError::Internal("unit slot taken"))?;
-        let thread_cursor = ctx.roots.thread_ids.partition_point(|&t| t < base_raw);
-        let mut v = P2 {
-            ctx: &ctx,
-            sink: &sink,
-            unit: i,
-            s: scratch,
-            degree: d,
-            shallow: s,
-            overflow: Vec::new(),
-            base_raw,
-            next: 0,
-            open: None,
-            thread_cursor,
-            next_thread: u32::MAX,
-            last_class_id: 0,
-            last_class: u32::MAX,
-            flushed_class: u32::MAX,
-            unresolved_by_class: Vec::new(),
-            stats: Pass2Stats::default(),
+    let pass2_unit =
+        |walker: &mut Walker, scratch: &mut Scratch, hist: &mut Vec<[u64; 2]>, i: usize| {
+            let unit = input.units.get(i).ok_or(IndexError::Internal("unit"))?;
+            let (base_raw, d, s) = slots
+                .get(i)
+                .and_then(|m| m.lock().unwrap_or_else(PoisonError::into_inner).take())
+                .ok_or(IndexError::Internal("unit slot taken"))?;
+            let thread_cursor = ctx.roots.thread_ids.partition_point(|&t| t < base_raw);
+            let mut v = P2 {
+                ctx: &ctx,
+                sink: &sink,
+                unit: i,
+                s: scratch,
+                hist,
+                degree: d,
+                shallow: s,
+                overflow: Vec::new(),
+                base_raw,
+                next: 0,
+                open: None,
+                thread_cursor,
+                next_thread: u32::MAX,
+                last_class_id: 0,
+                last_class: u32::MAX,
+                flushed_class: u32::MAX,
+                unresolved_by_class: Vec::new(),
+                stats: Pass2Stats::default(),
+            };
+            v.set_next_thread();
+            let (r0, c0) = (walker.bytes_read, walker.read_calls);
+            walker.walk(src, ctx.id_size, unit.start, unit.end, &mut v)?;
+            v.finish()?;
+            v.stats.bytes_read = walker.bytes_read - r0;
+            v.stats.read_calls = walker.read_calls - c0;
+            let out = std::mem::take(&mut v.s.out);
+            let st = v.stats;
+            let of = std::mem::take(&mut v.overflow);
+            let ub = std::mem::take(&mut v.unresolved_by_class);
+            v.s.out = sink.finish(i, out);
+            Ok((st, of, ub))
         };
-        v.set_next_thread();
-        let (r0, c0) = (walker.bytes_read, walker.read_calls);
-        walker.walk(src, ctx.id_size, unit.start, unit.end, &mut v)?;
-        v.finish()?;
-        v.stats.bytes_read = walker.bytes_read - r0;
-        v.stats.read_calls = walker.read_calls - c0;
-        let out = std::mem::take(&mut v.s.out);
-        let st = v.stats;
-        let of = std::mem::take(&mut v.overflow);
-        let ub = std::mem::take(&mut v.unresolved_by_class);
-        v.s.out = sink.finish(i, out);
-        Ok((st, of, ub))
-    };
-    let threads = run_units(
+    let workers = run_units_keep(
         opts.threads,
         input.units.len(),
-        || (Walker::new(opts.window), Scratch::default()),
-        |(walker, scratch), i| {
-            let r = pass2_unit(walker, scratch, i);
+        || {
+            (
+                Walker::new(opts.window),
+                Scratch::default(),
+                vec![[0u64; 2]; class_count],
+            )
+        },
+        |(walker, scratch, hist), i| {
+            let r = pass2_unit(walker, scratch, hist, i);
             if r.is_err() {
                 sink.abort();
             }
@@ -1041,6 +1110,28 @@ pub fn pass2<S: DumpSource + ?Sized>(
         .get(classes.java_lang_class_loader)
         .map_or(0, |c| c.instance_shallow);
 
+    let threads = workers.len();
+    let mut hist = vec![[0u64; 2]; class_count];
+    for (_, _, h) in &workers {
+        for (a, b) in hist.iter_mut().zip(h) {
+            a[0] += b[0];
+            a[1] += b[1];
+        }
+    }
+    drop(workers);
+    if let Some(h) = hist.get_mut(classes.java_lang_class as usize) {
+        h[0] += class_count as u64;
+        h[1] += classes
+            .classes
+            .iter()
+            .map(|c| u64::from(c.class_shallow))
+            .sum::<u64>();
+    }
+    if let Some(h) = hist.get_mut(classes.java_lang_class_loader as usize) {
+        h[0] += 1;
+        h[1] += u64::from(*sys_s);
+    }
+
     let us = unit_stats
         .into_inner()
         .unwrap_or_else(PoisonError::into_inner);
@@ -1062,5 +1153,6 @@ pub fn pass2<S: DumpSource + ?Sized>(
         shallow_overflow,
         stats,
         unresolved_by_class,
+        histogram: ClassHistogram::from_pairs(&hist),
     })
 }
