@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use gpui_kit::SharedString;
 use verne_engine::{
-    AllReferences, InstanceOrder, MatExcludes, MergedPaths, ObjectBrief, Options, PathFilter,
+    AllReferences, Excludes, InstanceOrder, MergedPaths, ObjectBrief, Options, PathFilter,
     PathOptions, PathStatus, Query, RefCursor, Referrers, brief, dominator_chain, instances_of,
     merged_paths, path_to_root, root_kinds, sort_instances, thread_frame, threads, vias_to,
 };
@@ -508,7 +508,7 @@ impl PathTree {
             let heap_view = q.heap()?;
             let stacks = q.stacks;
             let frames = |th: u32, d: u32| thread_frame(heap_view, stacks, th, d);
-            let mat = MatExcludes::new(q.objects);
+            let mat = Excludes::new(q.objects);
             let filter: &dyn PathFilter = if include_weak { &AllReferences } else { &mat };
             let opts = PathOptions::default();
             let m = merged_paths(&q.objects, filter, !include_weak, &frames, object, &opts)?;
@@ -1092,12 +1092,13 @@ impl TableModel for Lines {
 }
 
 /// Builds the leak report's text (seconds of work on a large dump: run it in the background).
-/// Paths to GC roots leave out weak, soft and phantom referents as `verne report` does.
+/// Paths to GC roots leave out what MAT's leak report leaves out, as `verne report` does
+/// ([`Excludes::leak_suspects`]).
 pub(crate) fn leak_report(heap: &Heap) -> Result<Vec<SharedString>, String> {
     let names = heap.session.thread_names().map_err(|e| e.to_string())?;
     let r = heap.with(|q| -> Result<Vec<SharedString>, String> {
         let h = q.heap().map_err(|e| e.to_string())?;
-        let filter = MatExcludes::new(q.objects);
+        let filter = Excludes::leak_suspects(q.objects);
         let report =
             verne_engine::analyze_with(h, Some(q.stacks), names, &filter, &Options::default());
         if let Some(e) = filter.take_error() {
