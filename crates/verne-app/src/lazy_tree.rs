@@ -259,6 +259,29 @@ impl<N: Copy, L: ChildList<N>> LazyTree<N, L> {
         (0..n).find(|&i| list.at(i).is_some_and(&is))
     }
 
+    /// The expanded nodes below the root (the root itself left out), in no order.
+    pub(crate) fn expanded_nodes(&self) -> Vec<N> {
+        fn walk<N: Copy, L>(x: &Expanded<N, L>, out: &mut Vec<N>) {
+            for k in x.kids.values() {
+                out.push(k.node);
+                walk(k, out);
+            }
+        }
+        let mut out = Vec::new();
+        walk(&self.root, &mut out);
+        out
+    }
+
+    /// The node at child index `i` of the expanded node at `path`, if its list is there.
+    pub(crate) fn child_at(&self, path: &[u32], i: u32) -> Option<N> {
+        self.expanded_at(path)?.children.as_ref()?.at(i)
+    }
+
+    /// The number of children of the expanded node at `path`, once its list is there.
+    pub(crate) fn child_count(&self, path: &[u32]) -> Option<u64> {
+        Some(self.expanded_at(path)?.children.as_ref()?.count())
+    }
+
     /// Expands or collapses row `k`. `expandable` says whether a node has children at all.
     pub(crate) fn toggle(&mut self, k: u64, expandable: impl Fn(N) -> bool) -> Toggle<N> {
         let Some(row) = self.row(k) else {

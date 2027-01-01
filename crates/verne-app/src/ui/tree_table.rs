@@ -18,6 +18,9 @@ use crate::lazy_tree::{ChildList, Expanding, LazyTree, RowRef, Toggle};
 use crate::platform;
 use crate::ui::vtable::{Anchor, ColumnSpec, Row, RowKey, TableModel, Target, TreeInfo, VTable};
 
+/// Children of a list looked at for rows to expand again after a sort.
+const REEXPAND_SCAN: u64 = 50_000;
+
 /// Children lists at most this expensive are computed on the UI thread.
 pub(crate) const SYNC_COST: u64 = 1 << 16;
 
@@ -55,6 +58,14 @@ pub(crate) trait TreeSource: Send + Sync + 'static {
     {
         None
     }
+    /// Whether `other` has the same nodes in the same places (the same summary computed again
+    /// with more figures): then a table keeps its expanded rows when its source is replaced.
+    fn same_nodes(&self, _other: &Self) -> bool
+    where
+        Self: Sized,
+    {
+        false
+    }
 }
 
 pub(crate) struct TreeModel<S: TreeSource> {
@@ -69,6 +80,8 @@ pub(crate) struct TreeModel<S: TreeSource> {
     generation: u64,
     /// Background child computations not back yet.
     pub pending: usize,
+    /// Nodes expanded before a sort: expanded again as their parents' lists arrive.
+    reexpand: HashSet<S::Node>,
     /// A walk down to a node in progress ([`VTable::reveal`]).
     reveal: Option<Reveal<S::Node>>,
     /// How the last walk ended.
@@ -104,9 +117,26 @@ impl<S: TreeSource> TreeModel<S> {
             in_flight: HashSet::new(),
             generation: 0,
             pending: 0,
+            reexpand: HashSet::new(),
             reveal: None,
             revealed: None,
         }
+    }
+
+    /// Replaces the source with the same summary computed again: expansions, scroll and
+    /// selection stay when the nodes are the same; otherwise the tree starts again (the scroll
+    /// stays on the same row number).
+    pub(crate) fn refresh_source(&mut self, src: Arc<S>, cx: &mut Context<VTable<Self>>) {
+        if self.src.same_nodes(&src) {
+            self.set_source(src);
+            return;
+        }
+        let generation = self.generation + 1;
+        let expanded: HashSet<S::Node> = self.tree.expanded_nodes().into_iter().collect();
+        *self = Self::new(src);
+        self.generation = generation;
+        self.reexpand = expanded;
+        self.start(cx);
     }
 
     /// Replaces the source with one over the same nodes (the same tree with more data, as
@@ -145,7 +175,7 @@ impl<S: TreeSource> TreeModel<S> {
     fn expand(&mut self, e: Expanding<S::Node>, cx: &mut Context<VTable<Self>>) {
         if self.src.cost(e.node) <= SYNC_COST {
             let children = self.src.children(e.node);
-            self.filled(&e, children);
+            self.filled(&e, children, cx);
             return;
         }
         self.pending += 1;
@@ -156,16 +186,52 @@ impl<S: TreeSource> TreeModel<S> {
             let children = work.await;
             let _ = this.update(cx, |table, cx| {
                 table.model.pending -= 1;
-                table.mutate(Anchor::Keep, cx, |m, _| m.filled(&e, children));
+                table.mutate(Anchor::Keep, cx, |m, cx| m.filled(&e, children, cx));
                 table.continue_reveal(cx);
             });
         })
         .detach();
     }
 
-    fn filled(&mut self, e: &Expanding<S::Node>, children: S::Kids) {
-        if self.tree.fill(e, children).is_some() {
-            self.shown_rows = 0..0; // rows moved
+    fn filled(
+        &mut self,
+        e: &Expanding<S::Node>,
+        children: S::Kids,
+        cx: &mut Context<VTable<Self>>,
+    ) {
+        if self.tree.fill(e, children).is_none() {
+            return;
+        }
+        self.shown_rows = 0..0; // rows moved
+        if self.reexpand.is_empty() {
+            return;
+        }
+        // Children that were expanded before the sort open again (the first ones of a long
+        // list only: a sort of a huge list is not worth a walk of it).
+        let n = self
+            .tree
+            .child_count(&e.path)
+            .unwrap_or(0)
+            .min(REEXPAND_SCAN);
+        let mut path = e.path.clone();
+        for i in 0..u32::try_from(n).unwrap_or(u32::MAX) {
+            let Some(node) = self.tree.child_at(&e.path, i) else {
+                break;
+            };
+            if !self.reexpand.remove(&node) {
+                continue;
+            }
+            path.push(i);
+            if let Some(row) = self.tree.row_of_path(&path) {
+                let src = self.src.clone();
+                if let Toggle::Expanding(x) = self.tree.toggle(row, |n| src.expandable(n)) {
+                    self.expand(x, cx);
+                }
+            }
+            path.pop();
+            if self.reexpand.is_empty() {
+                break;
+            }
         }
     }
 }
@@ -208,10 +274,13 @@ impl<S: TreeSource> TableModel for TreeModel<S> {
         let Some(src) = self.src.sorted_by(col, descending) else {
             return false;
         };
-        // A new tree: the levels read so far are in the old order.
+        // A new tree: the levels read so far are in the old order. The rows expanded before
+        // open again as their parents' lists arrive.
         let generation = self.generation + 1;
+        let expanded: HashSet<S::Node> = self.tree.expanded_nodes().into_iter().collect();
         *self = Self::new(Arc::new(src));
         self.generation = generation;
+        self.reexpand = expanded;
         self.start(cx);
         true
     }

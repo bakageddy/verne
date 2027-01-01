@@ -392,6 +392,22 @@ impl TreeSource for Records {
         }
     }
 
+    fn same_nodes(&self, other: &Self) -> bool {
+        let same_name = |a: &Name, b: &Name| match (a, b) {
+            (Name::Text(x), Name::Text(y)) => x == y,
+            (Name::Class(x), Name::Class(y)) | (Name::Object(x), Name::Object(y)) => x == y,
+            _ => false,
+        };
+        self.sort == other.sort
+            && self.top == other.top
+            && self.recs.len() == other.recs.len()
+            && self
+                .recs
+                .iter()
+                .zip(other.recs.iter())
+                .all(|(a, b)| same_name(&a.name, &b.name))
+    }
+
     fn sorted_by(&self, col: usize, descending: bool) -> Option<Self> {
         Some(Self {
             heap: self.heap.clone(),

@@ -1,14 +1,22 @@
 //! A view over one engine summary ([`Records`]): computed on the background executor when the
 //! tab opens (and again when the full stage arrives, for views that show its sizes), then a
-//! table. Every summary view is a build function and a registry entry.
+//! table, with the summary's headline figures above it. A view may offer several modes (the
+//! collections view: by size, fill ratio, map collisions), one build each. Every summary view
+//! is a build function and a registry entry.
+//!
+//! The view shows its frame (the mode switch and the table's place) at once and a progress
+//! state where the table goes while it computes. When the full stage arrives the summary is
+//! computed again and its table keeps its scroll, selection, sort and expanded rows.
 
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
+use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, EventEmitter, IntoElement, Render, SharedString, Window,
-    div,
+    App, AppContext as _, Context, Entity, EventEmitter, IntoElement, ParentElement as _, Render,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 
 use crate::adapter::Heap;
@@ -17,9 +25,10 @@ use crate::platform;
 use crate::records::Records;
 use crate::ui::body::{AnyBody, AnyTable, Body, BodyEvent, DumpState, forward_objects};
 use crate::ui::registry::Arg;
-use crate::ui::tree_table::TreeModel;
-use crate::ui::views::Work;
-use crate::ui::vtable::{ObjectAction, VTable};
+use crate::ui::style::{StateTone, TEXT_SM, centred_state, pal, sp};
+use crate::ui::tree_table::{TreeModel, TreeSource as _};
+use crate::ui::views::{Figure, Work, chip, figures, toolbar};
+use crate::ui::vtable::{Anchor, ObjectAction, VTable};
 
 pub(crate) type RecTable = VTable<TreeModel<Records>>;
 
@@ -29,18 +38,58 @@ pub(crate) struct Built {
     pub status: String,
     /// What Enter and a double click do on a row (inspecting its object by default).
     pub default_action: Option<ObjectAction>,
+    /// Headline figures above the table (empty: none).
+    pub figures: Vec<Figure>,
+    /// Shown instead of the table, when the summary does not apply: a title and why.
+    pub instead: Option<(String, String)>,
 }
 
-/// Computes a summary (on the background executor).
-pub(crate) type Build = fn(&Arc<Heap>, Arg) -> Result<Built, String>;
+impl Built {
+    pub(crate) fn new(records: Records, status: String) -> Self {
+        Self {
+            records,
+            status,
+            default_action: None,
+            figures: Vec::new(),
+            instead: None,
+        }
+    }
+
+    pub(crate) fn action(mut self, a: ObjectAction) -> Self {
+        self.default_action = Some(a);
+        self
+    }
+
+    pub(crate) fn figures(mut self, f: Vec<Figure>) -> Self {
+        self.figures = f;
+        self
+    }
+}
+
+/// Computes a summary (on the background executor) in a mode (an index into the view's modes;
+/// 0 for views with one).
+pub(crate) type Build = fn(&Arc<Heap>, Arg, usize) -> Result<Built, String>;
+
+/// What the table shows, once built.
+pub(crate) struct Shown {
+    pub table: Entity<RecTable>,
+    pub figures: Vec<Figure>,
+    pub instead: Option<(String, String)>,
+}
 
 pub(crate) struct SummaryView {
-    pub table: Work<Entity<RecTable>>,
+    state: Entity<DumpState>,
+    pub table: Work<Shown>,
     what: &'static str,
     arg: Arg,
     build: Build,
+    /// The modes' labels (none or one: no switch).
+    modes: &'static [&'static str],
+    pub mode: usize,
     /// Bumped by each build: a build's result replaces the table only if it is the last one.
     generation: u64,
+    /// A build in flight whose result refreshes the table shown (the full stage arrived).
+    pub refreshing: bool,
 }
 
 /// Opens a summary view: `what` is what its waiting state says it computes.
@@ -51,28 +100,48 @@ pub(crate) fn open_with(
     build: Build,
     cx: &mut App,
 ) -> Rc<dyn AnyBody> {
+    open_modes(state, arg, what, build, &[], cx)
+}
+
+/// Opens a summary view with a mode switch.
+pub(crate) fn open_modes(
+    state: &Entity<DumpState>,
+    arg: Arg,
+    what: &'static str,
+    build: Build,
+    modes: &'static [&'static str],
+    cx: &mut App,
+) -> Rc<dyn AnyBody> {
     let heap = state.read(cx).heap.clone();
+    let state = state.clone();
     Rc::new(cx.new(|cx| {
         let mut v = SummaryView {
+            state,
             table: Work::running(what),
             what,
             arg,
             build,
+            modes,
+            mode: 0,
             generation: 0,
+            refreshing: false,
         };
-        v.start(heap, cx);
+        v.start(heap, false, cx);
         v
     }))
 }
 
 impl SummaryView {
-    fn start(&mut self, heap: Arc<Heap>, cx: &mut Context<Self>) {
+    /// Builds the summary in the background; `refresh` keeps the table shown and updates it in
+    /// place (same rows with more figures).
+    fn start(&mut self, heap: Arc<Heap>, refresh: bool, cx: &mut Context<Self>) {
         self.generation += 1;
+        self.refreshing = refresh;
         let generation = self.generation;
-        let (arg, build) = (self.arg, self.build);
+        let (arg, build, mode) = (self.arg, self.build, self.mode);
         let work = platform::background(cx, move || {
             let t = Instant::now();
-            let r = build(&heap, arg);
+            let r = build(&heap, arg, mode);
             (r, t.elapsed().as_secs_f64())
         });
         cx.spawn(async move |this, cx| {
@@ -81,26 +150,74 @@ impl SummaryView {
                 if this.generation != generation {
                     return;
                 }
-                this.table = match r {
-                    Ok(b) => {
-                        let table = cx.new(|cx| {
-                            let mut t = VTable::new(TreeModel::new(Arc::new(b.records)), cx);
-                            t.status = format!("{}, in {}", b.status, seconds(s)).into();
-                            if let Some(a) = b.default_action {
-                                t.default_action = a;
-                            }
-                            t
-                        });
-                        forward_objects(&table, cx).detach();
-                        Work::Done(table)
-                    }
-                    Err(e) => Work::Failed(e.into()),
-                };
+                this.refreshing = false;
+                this.arrived(r, s, refresh, cx);
                 cx.emit(BodyEvent::Changed);
                 cx.notify();
             });
         })
         .detach();
+        cx.emit(BodyEvent::Changed);
+        cx.notify();
+    }
+
+    fn arrived(&mut self, r: Result<Built, String>, s: f64, refresh: bool, cx: &mut Context<Self>) {
+        let b = match r {
+            Ok(b) => b,
+            Err(e) => {
+                self.table = Work::Failed(e.into());
+                return;
+            }
+        };
+        let status: SharedString = format!("{}, in {}", b.status, seconds(s)).into();
+        if refresh && let Work::Done(shown) = &mut self.table {
+            shown.figures = b.figures;
+            shown.instead = b.instead;
+            shown.table.update(cx, |t, cx| {
+                t.status = status;
+                let records = match t.sort {
+                    Some((c, d)) => b.records.sorted_by(c, d).unwrap_or(b.records),
+                    None => b.records,
+                };
+                t.mutate(Anchor::Keep, cx, |m, cx| {
+                    m.refresh_source(Arc::new(records), cx)
+                });
+            });
+            return;
+        }
+        let table = cx.new(|cx| {
+            let mut t = VTable::new(TreeModel::new(Arc::new(b.records)), cx);
+            t.status = status;
+            if let Some(a) = b.default_action {
+                t.default_action = a;
+            }
+            t
+        });
+        forward_objects(&table, cx).detach();
+        self.table = Work::Done(Shown {
+            table,
+            figures: b.figures,
+            instead: b.instead,
+        });
+    }
+
+    /// Switches to mode `m`: the summary is computed again.
+    pub(crate) fn set_mode(&mut self, m: usize, cx: &mut Context<Self>) {
+        if m == self.mode || m >= self.modes.len() {
+            return;
+        }
+        self.mode = m;
+        self.table = Work::running(self.what);
+        let heap = self.state.read(cx).heap.clone();
+        self.start(heap, false, cx);
+    }
+
+    pub(crate) fn modes(&self) -> &'static [&'static str] {
+        self.modes
+    }
+
+    pub(crate) fn table_entity(&self) -> Option<&Entity<RecTable>> {
+        self.table.done().map(|s| &s.table)
     }
 }
 
@@ -110,29 +227,78 @@ impl Body for SummaryView {
     fn table(&self) -> Option<Rc<dyn AnyTable>> {
         self.table
             .done()
-            .map(|t| Rc::new(t.clone()) as Rc<dyn AnyTable>)
+            .filter(|s| s.instead.is_none())
+            .map(|s| Rc::new(s.table.clone()) as Rc<dyn AnyTable>)
     }
 
     fn busy(&self, _cx: &App) -> Option<SharedString> {
+        if self.refreshing {
+            return Some(format!("{} with the retained sizes", self.what).into());
+        }
         self.table.busy()
     }
 
     fn set_heap(&mut self, heap: Arc<Heap>, _window: &mut Window, cx: &mut Context<Self>) {
-        // The sizes of the full stage: the summary again (its table shows until then).
-        if self.table.done().is_none() {
+        // The sizes of the full stage: the summary again, into the table shown.
+        let refresh = self.table.done().is_some();
+        if !refresh {
             self.table = Work::running(self.what);
         }
-        self.start(heap, cx);
+        self.start(heap, refresh, cx);
     }
 }
 
 impl Render for SummaryView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        match &self.table {
-            Work::Done(t) => t.clone().into_any_element(),
+        let p = pal(cx);
+        let modes = (self.modes.len() > 1).then(|| {
+            let chips = self.modes.iter().enumerate().map(|(i, &label)| {
+                chip(("mode", i), label, self.mode == i, cx)
+                    .on_click(cx.listener(move |this, _, _, cx| this.set_mode(i, cx)))
+            });
+            toolbar(cx)
+                .child(
+                    div()
+                        .text_size(px(TEXT_SM))
+                        .text_color(p.text_muted)
+                        .child("Show"),
+                )
+                .child(h_flex().gap(px(sp::XS)).children(chips))
+        });
+        let body = match &self.table {
+            Work::Done(s) => {
+                let main = match &s.instead {
+                    Some((title, why)) => centred_state(
+                        StateTone::Empty,
+                        title.clone(),
+                        Some(why.clone().into()),
+                        None,
+                        p,
+                    )
+                    .into_any_element(),
+                    None => s.table.clone().into_any_element(),
+                };
+                v_flex()
+                    .size_full()
+                    .when(!s.figures.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .flex_shrink_0()
+                                .px(px(sp::L))
+                                .py(px(sp::M))
+                                .child(figures(&s.figures, cx)),
+                        )
+                    })
+                    .child(div().flex_1().min_h_0().child(main))
+                    .into_any_element()
+            }
             w => w
                 .state(cx)
                 .map_or_else(|| div().into_any_element(), IntoElement::into_any_element),
-        }
+        };
+        v_flex()
+            .size_full()
+            .children(modes)
+            .child(div().flex_1().min_h_0().child(body))
     }
 }

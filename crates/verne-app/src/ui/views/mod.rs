@@ -12,15 +12,80 @@ pub(crate) mod threads;
 
 use std::time::Instant;
 
-use gpui_kit::component::h_flex;
+use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, Div, ElementId, InteractiveElement as _, ParentElement as _, SharedString, Stateful,
-    Styled as _, div, px,
+    App, Div, ElementId, FontWeight, InteractiveElement as _, ParentElement as _, SharedString,
+    Stateful, Styled as _, div, px,
 };
 
 use crate::format::seconds;
-use crate::ui::style::{RADIUS, StateTone, TEXT_SM, TOOLBAR_H, centred_state, pal, sp};
+use crate::ui::style::{
+    RADIUS, RADIUS_LG, StateTone, TEXT_MD, TEXT_SM, TOOLBAR_H, centred_state, pal, sp,
+};
+
+/// A headline figure over a view's table: what it is, its value, a line under it.
+#[derive(Debug, Clone)]
+pub(crate) struct Figure {
+    pub label: SharedString,
+    pub value: SharedString,
+    pub sub: SharedString,
+}
+
+impl Figure {
+    pub(crate) fn new(
+        label: impl Into<SharedString>,
+        value: impl Into<SharedString>,
+        sub: impl Into<SharedString>,
+    ) -> Self {
+        Self {
+            label: label.into(),
+            value: value.into(),
+            sub: sub.into(),
+        }
+    }
+}
+
+/// A row of headline figures, as compact tiles.
+pub(crate) fn figures(f: &[Figure], cx: &App) -> Div {
+    let p = pal(cx);
+    let mono = cx.theme().mono_font_family.clone();
+    h_flex()
+        .flex_wrap()
+        .gap(px(sp::M))
+        .children(f.iter().map(|f| {
+            v_flex()
+                .min_w(px(140.))
+                .px(px(sp::M))
+                .py(px(sp::S))
+                .gap(px(2.))
+                .rounded(px(RADIUS_LG))
+                .border_1()
+                .border_color(p.border)
+                .bg(p.surface)
+                .child(
+                    div()
+                        .text_size(px(TEXT_SM))
+                        .text_color(p.text_muted)
+                        .child(f.label.clone()),
+                )
+                .child(
+                    div()
+                        .text_size(px(TEXT_MD + 2.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .font_family(mono.clone())
+                        .child(f.value.clone()),
+                )
+                .when(!f.sub.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .text_size(px(TEXT_SM))
+                            .text_color(p.text_faint)
+                            .child(f.sub.clone()),
+                    )
+                })
+        }))
+}
 
 /// A view's toolbar: its filter and options, over its table.
 pub(crate) fn toolbar(cx: &App) -> Div {
