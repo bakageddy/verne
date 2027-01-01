@@ -4,7 +4,9 @@
 //! An object is found through the units: raw ids of non-class objects are in file order, and
 //! pass 1 counted the objects of every unit, so the unit holding raw id `x` is a binary search
 //! away. The unit is then walked one sub-record header at a time (payloads are skipped), so the
-//! cost is one read of at most the unit's length, whatever the objects in it.
+//! cost is one read of at most the unit's length, whatever the objects in it. When the source
+//! has the dump as a slice (mapped), the walk and the field reads use it directly and nothing is
+//! read or copied, except by [`HeapView::read_object`], whose contract is a copy into `buf`.
 
 use verne_hprof::{BasicType, SubRecord, SubRecordLen, SubRecords, Value, sub_record_len, sub_tag};
 use verne_store::DumpSource;
@@ -21,7 +23,8 @@ const WALK_WINDOW: u64 = 1 << 20;
 /// Longest string [`HeapView::string_value`] decodes, in characters.
 pub const MAX_STRING_CHARS: usize = 1024;
 
-/// The walk position inside a unit, with a window of bytes read ahead.
+/// The walk position inside a unit, with a window of bytes read ahead (unused when the source
+/// has a slice).
 struct Window {
     buf: Vec<u8>,
     start: u64,
@@ -30,13 +33,23 @@ struct Window {
 impl Window {
     /// The bytes at `pos..` that are in the window (refilling it at `pos` when fewer than
     /// `need` of them are), at most up to `end`.
-    fn at<S: DumpSource + ?Sized>(
-        &mut self,
-        src: &S,
+    fn at<'s, 'w, S: DumpSource + ?Sized>(
+        &'w mut self,
+        src: &'s S,
         pos: u64,
         need: u64,
         end: u64,
-    ) -> Result<&[u8], IndexError> {
+    ) -> Result<&'s [u8], IndexError>
+    where
+        'w: 's,
+    {
+        if let Some(all) = src.as_slice() {
+            return usize::try_from(pos)
+                .ok()
+                .zip(usize::try_from(end).ok())
+                .and_then(|(p, e)| all.get(p..e))
+                .ok_or(IndexError::DumpChanged);
+        }
         let have_end = self.start + self.buf.len() as u64;
         if pos < self.start || pos + need.min(end - pos) > have_end {
             let len = WALK_WINDOW.max(need).min(end - pos);
@@ -116,6 +129,31 @@ impl HeapView<'_> {
         Err(IndexError::DumpChanged)
     }
 
+    /// The sub-record of raw id `raw`, if it is an instance or array of at most
+    /// [`MAX_OBJECT_READ`] bytes: borrowed from the source's slice, else read into `buf`.
+    fn object_bytes<'b, S: DumpSource + ?Sized>(
+        &self,
+        src: &'b S,
+        raw: u32,
+        buf: &'b mut Vec<u8>,
+    ) -> Result<Option<&'b [u8]>, IndexError> {
+        if let Some(all) = src.as_slice() {
+            let Some((pos, len)) = self.locate_object(src, raw)? else {
+                return Ok(None);
+            };
+            if len > MAX_OBJECT_READ {
+                return Ok(None);
+            }
+            let bytes = usize::try_from(pos)
+                .ok()
+                .zip(usize::try_from(pos + len).ok())
+                .and_then(|(p, e)| all.get(p..e))
+                .ok_or(IndexError::DumpChanged)?;
+            return Ok(Some(bytes));
+        }
+        Ok(self.read_object(src, raw, buf)?.then_some(buf.as_slice()))
+    }
+
     /// Reads the sub-record of raw id `raw` into `buf` (reused across calls), if it is an
     /// instance or array of at most [`MAX_OBJECT_READ`] bytes. Returns whether it did.
     pub fn read_object<S: DumpSource + ?Sized>(
@@ -151,11 +189,12 @@ impl HeapView<'_> {
         let Some(raw) = self.address_index.raw_id(address) else {
             return Ok(None);
         };
-        if !self.read_object(src, raw, buf)? {
+        let Some(bytes) = self.object_bytes(src, raw, buf)? else {
             return Ok(None);
-        }
+        };
         let id_size = self.layout.id_size;
-        let Some(Ok((_, SubRecord::Instance(inst)))) = SubRecords::new(buf, id_size).next() else {
+        let Some(Ok((_, SubRecord::Instance(inst)))) = SubRecords::new(bytes, id_size).next()
+        else {
             return Ok(None);
         };
         let Some(mut class) = self.address_index.class_index(inst.class_id) else {
@@ -206,11 +245,11 @@ impl HeapView<'_> {
         let Some(raw) = self.address_index.raw_id(array) else {
             return Ok(None);
         };
-        if !self.read_object(src, raw, buf)? {
+        let Some(bytes) = self.object_bytes(src, raw, buf)? else {
             return Ok(None);
-        }
+        };
         let Some(Ok((_, SubRecord::PrimitiveArray(a)))) =
-            SubRecords::new(buf, self.layout.id_size).next()
+            SubRecords::new(bytes, self.layout.id_size).next()
         else {
             return Ok(None);
         };

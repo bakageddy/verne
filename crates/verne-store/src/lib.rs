@@ -29,5 +29,7 @@ pub use column::{Column, Outputs, Placement};
 pub use element::{Element, ElementType, as_bytes, as_bytes_mut, from_bytes, from_bytes_mut};
 pub use fingerprint::{EDGE_BYTES, Fingerprint, INDEX_FORMAT_VERSION, unix_nanos};
 pub use huge::{Backing, HugePageArray, Zeroable};
-pub use source::{DumpSource, FileSource, MemorySource, ReadMode, SourceStat, StoreError};
+pub use source::{
+    DumpSource, FileSource, MemorySource, PositionalOnly, ReadMode, SourceStat, StoreError,
+};
 pub use storage::{Borrowed, Item, Owned, Storage};

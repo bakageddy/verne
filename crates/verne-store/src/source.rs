@@ -164,7 +164,27 @@ impl<T: DumpSource + ?Sized> DumpSource for Box<T> {
     }
 }
 
-/// A dump held in memory (tests, wasm).
+/// Another source with its slice hidden: positional reads only, whatever `S` offers. For
+/// tests and tools that exercise the read-window paths (or compare them with the slice paths).
+#[derive(Debug, Clone, Default)]
+pub struct PositionalOnly<S>(pub S);
+
+impl<S: DumpSource> DumpSource for PositionalOnly<S> {
+    fn len(&self) -> u64 {
+        self.0.len()
+    }
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), StoreError> {
+        self.0.read_exact_at(offset, buf)
+    }
+    fn stat_now(&self) -> Result<Option<SourceStat>, StoreError> {
+        self.0.stat_now()
+    }
+    fn stat_at_open(&self) -> Option<SourceStat> {
+        self.0.stat_at_open()
+    }
+}
+
+/// A dump held in memory (tests, wasm). Offers its bytes as a slice.
 #[derive(Debug, Clone, Default)]
 pub struct MemorySource {
     data: Arc<[u8]>,
@@ -371,6 +391,11 @@ mod tests {
         let s = MemorySource::new(vec![1u8, 2, 3, 4, 5]);
         assert_eq!(s.len(), 5);
         assert_eq!(s.as_slice(), Some(&[1u8, 2, 3, 4, 5][..]));
+        let p = PositionalOnly(s.clone());
+        assert!(p.as_slice().is_none());
+        let mut b = [0u8; 2];
+        p.read_exact_at(1, &mut b).unwrap();
+        assert_eq!(b, [2, 3]);
         let mut b = [0u8; 2];
         s.read_exact_at(3, &mut b).unwrap();
         assert_eq!(b, [4, 5]);

@@ -14,7 +14,7 @@ use verne_index::{
     Scan, StaticValue, SubRecordCounts, UnitOptions, build_index, build_raw_graph, pass1,
     plan_units, scan,
 };
-use verne_store::{Backing, MemorySource};
+use verne_store::{Backing, DumpSource, MemorySource, PositionalOnly};
 
 fn u(n: usize) -> u64 {
     n as u64
@@ -451,9 +451,12 @@ fn reference(data: &[u8], s: &Scan) -> Option<Reference> {
     Some(r)
 }
 
-/// Pass 1 at several window sizes and unit cuts agrees with the parser.
+/// Pass 1 at several window sizes and unit cuts agrees with the parser, reading through the
+/// window (positional reads) and from the slice.
 pub fn walker(data: &[u8]) {
     let src = MemorySource::new(data.to_vec());
+    let read = PositionalOnly(&src);
+    let sources: [(&dyn DumpSource, &str); 2] = [(&read, "positional"), (&src, "slice")];
     let Ok(s) = scan(&src) else { return };
     let id = s.header.id_size;
     let want = reference(data, &s);
@@ -469,9 +472,12 @@ pub fn walker(data: &[u8]) {
         (4096, u64::MAX, 1, 700),
     ];
     let mut first_layout = None;
-    for (window, split_above, unit_target, fine_unit) in configs {
+    for ((window, split_above, unit_target, fine_unit), (from, how)) in configs
+        .into_iter()
+        .flat_map(|c| sources.map(|s| (c, s)))
+    {
         let units = plan_units(
-            &src,
+            from,
             id,
             &s.segments,
             &UnitOptions {
@@ -482,7 +488,7 @@ pub fn walker(data: &[u8]) {
         );
         let got = units.and_then(|units| {
             pass1(
-                &src,
+                from,
                 id,
                 units,
                 &Pass1Options {
@@ -495,7 +501,7 @@ pub fn walker(data: &[u8]) {
         let Some(r) = &want else {
             assert!(
                 got.is_err(),
-                "pass 1 accepted a body the parser rejects (window {window})"
+                "pass 1 accepted a body the parser rejects ({how}, window {window})"
             );
             continue;
         };
@@ -508,14 +514,18 @@ pub fn walker(data: &[u8]) {
         };
         let p = match got {
             Ok(p) => p,
-            Err(IndexError::SubRecordTooLarge { .. }) if r.longest_small > window => continue,
+            Err(IndexError::SubRecordTooLarge { .. })
+                if how == "positional" && r.longest_small > window =>
+            {
+                continue;
+            }
             Err(IndexError::DuplicateAddresses { .. }) if distinct < sorted.len() => continue,
-            Err(e) => panic!("pass 1 failed on a valid body (window {window}): {e}"),
+            Err(e) => panic!("pass 1 failed on a valid body ({how}, window {window}): {e}"),
         };
         assert_eq!(distinct, sorted.len(), "duplicate addresses accepted");
-        assert_eq!(p.counts, r.counts, "counts (window {window})");
-        assert_eq!(p.class_dumps, r.classes, "class dumps (window {window})");
-        assert_eq!(p.roots, r.roots, "roots (window {window})");
+        assert_eq!(p.counts, r.counts, "counts ({how}, window {window})");
+        assert_eq!(p.class_dumps, r.classes, "class dumps ({how}, window {window})");
+        assert_eq!(p.roots, r.roots, "roots ({how}, window {window})");
         assert_eq!(p.bitmap.iter().collect::<Vec<_>>(), sorted, "addresses");
         assert_eq!(p.instance_classes, r.instance_classes);
         assert_eq!(p.array_classes, r.array_classes);
@@ -539,10 +549,10 @@ pub fn walker(data: &[u8]) {
                 _ => merged.push((unit.segment, unit.start, unit.end)),
             }
         }
-        assert_eq!(merged, want_units, "units (window {window})");
+        assert_eq!(merged, want_units, "units ({how}, window {window})");
         match &first_layout {
             None => first_layout = Some(p.layout.clone()),
-            Some(l) => assert_eq!(&p.layout, l, "layout differs at window {window}"),
+            Some(l) => assert_eq!(&p.layout, l, "layout differs ({how}, window {window})"),
         }
     }
 }
@@ -607,19 +617,28 @@ fn same_graph(a: &FrontEnd, b: &FrontEnd) {
     assert_eq!(a.roots.entries, b.roots.entries);
 }
 
-/// `scan` and `build_raw_graph` on arbitrary bytes, at the default and the smallest window.
+/// `scan` and `build_raw_graph` on arbitrary bytes: from the slice, and through positional
+/// reads at the default and the smallest window.
 pub fn front(data: &[u8]) {
     let src = MemorySource::new(data.to_vec());
     let Ok(s) = scan(&src) else { return };
-    let big = build_raw_graph(
-        &src,
-        &s,
-        &FrontOptions {
-            threads: 1,
-            ..FrontOptions::default()
-        },
-    );
-    let small = build_raw_graph(&src, &s, &small_front());
+    let read = PositionalOnly(&src);
+    let default = FrontOptions {
+        threads: 1,
+        ..FrontOptions::default()
+    };
+    let sliced = build_raw_graph(&src, &s, &default);
+    let big = build_raw_graph(&read, &s, &default);
+    match (&sliced, &big) {
+        (Ok(a), Ok(b)) => {
+            same_graph(a, b);
+            assert_eq!(a.units, b.units, "units differ between slice and positional reads");
+        }
+        (Err(_), Err(_)) | (Ok(_), Err(IndexError::SubRecordTooLarge { .. })) => {}
+        (Ok(_), Err(e)) => panic!("only positional reads failed: {e}"),
+        (Err(e), Ok(_)) => panic!("only the slice failed: {e}"),
+    }
+    let small = build_raw_graph(&read, &s, &small_front());
     match (big, small) {
         (Ok(a), Ok(b)) => {
             check_front(&a);

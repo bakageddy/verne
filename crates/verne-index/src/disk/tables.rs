@@ -405,8 +405,10 @@ fn encode_pass2(e: &mut Enc, s: &Pass2Stats) {
         // Depends on scheduling; kept in meta.json instead, so the blob is the same on every
         // build of a dump.
         0,
-        s.bytes_read,
-        s.read_calls,
+        // Bytes read and read calls depend on how the dump was read (0 from a mapping), so
+        // they are not kept either: a mapped and a positional build give the same files.
+        0,
+        0,
         s.threads as u64,
     ] {
         e.u64(v);

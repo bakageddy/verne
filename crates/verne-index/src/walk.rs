@@ -1,6 +1,11 @@
-//! Walking heap dump bodies through a bounded read window.
+//! Walking heap dump bodies: straight out of the dump's bytes when the source has them as a
+//! slice (a mapped file, a dump in memory), else through a bounded read window.
 //!
-//! A unit (a whole `HEAP_DUMP_SEGMENT`, or a piece of a large body cut at a sub-record boundary)
+//! With a slice ([`DumpSource::as_slice`]) a unit is walked in one go with the zero-copy
+//! parser: every record body the visitors see borrows the dump's own bytes, and nothing is read
+//! or copied.
+//!
+//! Without one, a unit (a whole `HEAP_DUMP_SEGMENT`, or a piece of a large body cut at a sub-record boundary)
 //! is read into a reusable buffer of at most `window` bytes and walked with the zero-copy parser.
 //! A unit that fits is read with one call. Longer units are walked window by window: the partial
 //! sub-record at the end of a window starts the next one. A single sub-record larger than the
@@ -162,6 +167,9 @@ impl Walker {
         end: u64,
         v: &mut V,
     ) -> Result<(), IndexError> {
+        if let Some(all) = src.as_slice() {
+            return self.walk_bytes(unit_bytes(all, start, end)?, id_size, start, v);
+        }
         // Nothing in the buffer is valid for a new unit (another unit may have been read).
         self.buf_len = 0;
         self.next_split = start.saturating_add(self.split_every);
@@ -242,6 +250,41 @@ impl Walker {
         Ok(())
     }
 
+    /// Walks the whole sub-records of `data`, the bytes of a unit that starts at file offset
+    /// `start`.
+    fn walk_bytes<V: Visitor>(
+        &mut self,
+        data: &[u8],
+        id_size: IdSize,
+        start: u64,
+        v: &mut V,
+    ) -> Result<(), IndexError> {
+        self.next_split = start.saturating_add(self.split_every);
+        let mut splits = Splits {
+            base: start,
+            every: self.split_every,
+            next: &mut self.next_split,
+        };
+        let walked = match id_size {
+            IdSize::U8 => walk_slice::<8, V>(data, &mut splits, v),
+            IdSize::U4 => walk_slice::<4, V>(data, &mut splits, v),
+        };
+        match walked {
+            Ok(None) => Ok(()),
+            // A sub-record runs past the end of the unit: the body is truncated.
+            Ok(Some(at)) => {
+                let head = data.get(at..).unwrap_or_default();
+                let e = match SubRecords::new(head, id_size).next() {
+                    Some(Err(e)) => e,
+                    _ => verne_hprof::Error::new(ErrorKind::UnexpectedEof { needed: 1 }, 0),
+                };
+                Err(e.rebased(start.saturating_add(u64_of(at))).into())
+            }
+            Err(WalkError::Parse(e)) => Err(e.rebased(start).into()),
+            Err(WalkError::Visitor(e)) => Err(e),
+        }
+    }
+
     /// An instance or array larger than the window.
     fn large_object<S: DumpSource + ?Sized, V: Visitor>(
         &mut self,
@@ -308,6 +351,10 @@ impl Walker {
         out: &mut Vec<Unit>,
     ) -> Result<(), IndexError> {
         let end = seg.body_offset.saturating_add(seg.body_len);
+        if let Some(all) = src.as_slice() {
+            let body = unit_bytes(all, seg.body_offset, end)?;
+            return split_bytes(body, id_size, index, seg.body_offset, target, out);
+        }
         self.buf_len = 0;
         let mut pos = seg.body_offset;
         let mut unit_start = pos;
@@ -355,6 +402,67 @@ impl Walker {
         }
         Ok(())
     }
+}
+
+/// The bytes `start..end` of the dump `all`.
+fn unit_bytes(all: &[u8], start: u64, end: u64) -> Result<&[u8], IndexError> {
+    usize::try_from(start)
+        .ok()
+        .zip(usize::try_from(end).ok())
+        .and_then(|(s, e)| all.get(s..e))
+        .ok_or(IndexError::Store(verne_store::StoreError::OutOfRange {
+            offset: start,
+            len: end.saturating_sub(start),
+            source_len: u64_of(all.len()),
+        }))
+}
+
+/// [`Walker::split`] over the bytes of a body that starts at file offset `base`.
+fn split_bytes(
+    body: &[u8],
+    id_size: IdSize,
+    index: usize,
+    base: u64,
+    target: u64,
+    out: &mut Vec<Unit>,
+) -> Result<(), IndexError> {
+    let end = base.saturating_add(u64_of(body.len()));
+    let mut pos = base;
+    let mut unit_start = pos;
+    while pos < end {
+        let at = usize::try_from(pos - base).unwrap_or(usize::MAX);
+        let avail = body.get(at..).unwrap_or_default();
+        let n = match sub_record_len(avail, id_size).map_err(|e| e.rebased(pos))? {
+            SubRecordLen::Known(n) => n,
+            // Everything up to the end of the body is in hand, so it is truncated.
+            SubRecordLen::NeedBytes(n) => {
+                let e = verne_hprof::Error::new(ErrorKind::UnexpectedEof { needed: n }, pos);
+                return Err(e.into());
+            }
+        };
+        let next = pos.saturating_add(n);
+        if next > end {
+            let e = verne_hprof::Error::new(ErrorKind::UnexpectedEof { needed: n }, pos);
+            return Err(e.into());
+        }
+        pos = next;
+        if pos - unit_start >= target {
+            out.push(Unit {
+                segment: index,
+                start: unit_start,
+                end: pos,
+            });
+            unit_start = pos;
+        }
+    }
+    if pos > unit_start {
+        out.push(Unit {
+            segment: index,
+            start: unit_start,
+            end: pos,
+        });
+    }
+    Ok(())
 }
 
 /// Where [`walk_slice`] reports split points: `next` is an absolute file offset, `base` the

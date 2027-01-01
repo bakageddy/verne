@@ -4,7 +4,7 @@ use verne_hprof::testkit::{ClassDumpSpec, HprofBuilder};
 use verne_hprof::{
     BasicType, GcRoot, GcRootKind, IdSize, LoadClass, StackFrame, StartThread, Value, tag,
 };
-use verne_store::MemorySource;
+use verne_store::{MemorySource, PositionalOnly};
 
 use crate::address::{FragmentBuilder, FragmentMerger};
 use crate::*;
@@ -87,7 +87,7 @@ fn units_of(src: &MemorySource, s: &Scan) -> Vec<Unit> {
 fn scan_collects_metadata_and_segments() {
     for id in [IdSize::U4, IdSize::U8] {
         let data = metadata_dump(id);
-        let src = MemorySource::new(data.clone());
+        let src = PositionalOnly(MemorySource::new(data.clone()));
         let s = scan(&src).unwrap();
         assert_eq!(s.header.id_size, id);
         assert_eq!(s.file_len, u64::try_from(data.len()).unwrap());
@@ -107,6 +107,7 @@ fn scan_collects_metadata_and_segments() {
         assert_eq!(s.tags.count(tag::UTF8), 10_003);
         assert_eq!(s.tags.count(tag::HEAP_DUMP_SEGMENT), 3);
         assert!(s.read_calls >= 2);
+        assert_same_scan(&scan(&src.0).unwrap(), &s);
         for seg in &s.segments {
             let at = usize::try_from(seg.record_offset).unwrap();
             assert_eq!(data[at], tag::HEAP_DUMP_SEGMENT);
@@ -547,10 +548,32 @@ pub(crate) fn graph_dump(id: IdSize) -> Vec<u8> {
     b.finish()
 }
 
+/// `a` (from a slice) and `b` (from positional reads) describe the same dump.
+fn assert_same_scan(a: &Scan, b: &Scan) {
+    assert_eq!((a.bytes_read, a.read_calls), (0, 0));
+    let mut b = b.clone();
+    b.bytes_read = 0;
+    b.read_calls = 0;
+    assert_eq!(format!("{a:?}"), format!("{b:?}"));
+}
+
+/// The front end over `data`, built from the dump's bytes as a slice and again through
+/// positional reads with `opts.window`: the two must agree in everything.
 fn build(data: Vec<u8>, opts: &FrontOptions) -> FrontEnd<'static> {
     let src = MemorySource::new(data);
     let s = scan(&src).unwrap();
-    build_raw_graph(&src, &s, opts).unwrap()
+    let sliced = build_raw_graph(&src, &s, opts).unwrap();
+    let positional = PositionalOnly(src);
+    let ps = scan(&positional).unwrap();
+    assert_same_scan(&s, &ps);
+    let read = build_raw_graph(&positional, &ps, opts).unwrap();
+    assert_same_graph(&sliced, &read);
+    assert_eq!(sliced.units, read.units);
+    assert_eq!(sliced.unit_objects, read.unit_objects);
+    assert_eq!(sliced.layout, read.layout);
+    assert_eq!(read.graph.stats.bytes_read > 0, !sliced.units.is_empty());
+    assert_eq!(sliced.graph.stats.bytes_read, 0);
+    sliced
 }
 
 fn opts(threads: usize) -> FrontOptions {
@@ -1418,8 +1441,12 @@ fn walker_rejects_sub_records_longer_than_the_window() {
         window: MIN_WINDOW,
         ..Pass1Options::default()
     };
-    let err = pass1(&src, IdSize::U8, units_of(&src, &s), &opts).unwrap_err();
+    let read = PositionalOnly(src.clone());
+    let err = pass1(&read, IdSize::U8, units_of(&src, &s), &opts).unwrap_err();
     assert!(matches!(err, IndexError::SubRecordTooLarge { .. }), "{err}");
+    // A slice has no window.
+    let p = pass1(&src, IdSize::U8, units_of(&src, &s), &opts).unwrap();
+    assert_eq!(p.counts.class_dumps, 1);
 }
 
 #[test]
@@ -1456,17 +1483,15 @@ fn pass1_cuts_fine_units() {
         (4096, 1000),
         (1000, 4096),
     ] {
-        let p = pass1(
-            &src,
-            IdSize::U8,
-            coarse.clone(),
-            &Pass1Options {
-                window,
-                fine_unit,
-                ..Pass1Options::default()
-            },
-        )
-        .unwrap();
+        let opts = Pass1Options {
+            window,
+            fine_unit,
+            ..Pass1Options::default()
+        };
+        let p = pass1(&PositionalOnly(&src), IdSize::U8, coarse.clone(), &opts).unwrap();
+        let sliced = pass1(&src, IdSize::U8, coarse.clone(), &opts).unwrap();
+        assert_eq!(p.units, sliced.units, "{window} {fine_unit}");
+        assert_eq!(p.unit_objects, sliced.unit_objects, "{window} {fine_unit}");
         assert!(
             p.units.len() > 2 * coarse.len(),
             "{window} {fine_unit}: {} units",
@@ -1580,15 +1605,20 @@ fn walker_matches_parser() {
         let want = parser_log(&data);
         let src = MemorySource::new(data.clone());
         let s = scan(&src).unwrap();
-        for window in [DEFAULT_WINDOW, 4096, 1024] {
-            let mut w = crate::walk::Walker::with_splits(window, 700);
-            let mut got = Log::default();
-            for seg in &s.segments {
-                let end = seg.body_offset + seg.body_len;
-                w.walk(&src, s.header.id_size, seg.body_offset, end, &mut got)
-                    .unwrap();
+        let read = PositionalOnly(&src);
+        let sources: [(&dyn verne_store::DumpSource, &str); 2] =
+            [(&src, "slice"), (&read, "positional")];
+        for (from, how) in sources {
+            for window in [DEFAULT_WINDOW, 4096, 1024] {
+                let mut w = crate::walk::Walker::with_splits(window, 700);
+                let mut got = Log::default();
+                for seg in &s.segments {
+                    let end = seg.body_offset + seg.body_len;
+                    w.walk(from, s.header.id_size, seg.body_offset, end, &mut got)
+                        .unwrap();
+                }
+                assert_eq!(got, want, "{how}, window {window}");
             }
-            assert_eq!(got, want, "window {window}");
         }
     }
 }
@@ -1922,17 +1952,27 @@ pub(crate) fn thread_names_dump() -> Vec<u8> {
 #[allow(clippy::too_many_lines)]
 fn thread_names_are_read_back_from_the_dump() {
     let data = thread_names_dump();
-    let src = MemorySource::new(data);
+    let src = MemorySource::new(data.clone());
     let s = scan(&src).unwrap();
     let hi = build_index(&src, &s, &IndexOptions::default(), &mut |_| {}).unwrap();
-    let mut buf = Vec::new();
-    let mut name = |a: u64| hi.thread_name(&src, &s, a, &mut buf).unwrap();
-    assert_eq!(name(0x6_0000).as_deref(), Some("main-\u{e9}"));
-    assert_eq!(name(0x6_0100).as_deref(), Some("வேர்-根"));
-    assert_eq!(name(0x6_0200).as_deref(), Some("jdk8"));
-    assert_eq!(name(0x6_0300), None);
-    assert_eq!(name(0x4_0000), None, "not an instance");
-    assert_eq!(name(C_THREAD), None, "class objects have no record");
+    let read = PositionalOnly(&src);
+    let sources: [&dyn verne_store::DumpSource; 2] = [&src, &read];
+    for from in sources {
+        let mut buf = Vec::new();
+        let mut name = |a: u64| hi.thread_name(from, &s, a, &mut buf).unwrap();
+        assert_eq!(name(0x6_0000).as_deref(), Some("main-\u{e9}"));
+        assert_eq!(name(0x6_0100).as_deref(), Some("வேர்-根"));
+        assert_eq!(name(0x6_0200).as_deref(), Some("jdk8"));
+        assert_eq!(name(0x6_0300), None);
+        assert_eq!(name(0x4_0000), None, "not an instance");
+        assert_eq!(name(C_THREAD), None, "class objects have no record");
+        // `read_object` copies the record either way.
+        let raw = hi.address_index.raw_id(0x5_0000).unwrap();
+        let (pos, len) = hi.locate_object(from, &s, raw).unwrap().unwrap();
+        assert!(hi.read_object(from, &s, raw, &mut buf).unwrap());
+        let at = usize::try_from(pos).unwrap();
+        assert_eq!(buf, data[at..at + usize::try_from(len).unwrap()]);
+    }
 }
 
 #[test]
