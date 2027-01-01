@@ -1000,31 +1000,16 @@ pub fn pass2<'o, S: DumpSource + ?Sized>(
     let classes = input.classes;
     let index = input.index;
     let l = input.layout;
+    // The layouts are read where the class table keeps them; only the few per-class numbers
+    // the hot loop needs are gathered into one array (16 bytes per class).
     let hot = classes
         .classes
         .iter()
-        .enumerate()
-        .map(|(i, c)| {
-            let offs = classes.ref_offsets(u32::try_from(i).unwrap_or(u32::MAX));
-            (c, offs.len())
-        })
-        .scan(0u32, |start, (c, n)| {
-            let h = ClassHot {
-                ref_start: *start,
-                ref_len: u32::try_from(n).unwrap_or(0),
-                size: c.instance_shallow,
-                field_bytes: c.field_bytes,
-            };
-            *start += h.ref_len;
-            Some(h)
-        })
-        .collect();
-    let ref_arena: Vec<u32> = (0..classes.len())
-        .flat_map(|i| {
-            classes
-                .ref_offsets(u32::try_from(i).unwrap_or(u32::MAX))
-                .iter()
-                .copied()
+        .map(|c| ClassHot {
+            ref_start: c.ref_start,
+            ref_len: c.ref_len,
+            size: c.instance_shallow,
+            field_bytes: c.field_bytes,
         })
         .collect();
     let mut prim_class = [u32::MAX; 9];
@@ -1039,7 +1024,7 @@ pub fn pass2<'o, S: DumpSource + ?Sized>(
     let ctx = Ctx {
         index,
         hot,
-        ref_offsets: &ref_arena,
+        ref_offsets: &classes.ref_offsets,
         prim_class,
         id_size: l.id_size,
         pointer: u64::from(l.pointer_size),
