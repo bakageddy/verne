@@ -72,4 +72,7 @@ pub enum EngineError {
     },
     #[error(transparent)]
     Graph(#[from] verne_graph::GraphError),
+    /// The index has the graph stage only; the analyses need dominators.
+    #[error("the index has no full stage (dominators and retained sizes)")]
+    NoFullStage,
 }

@@ -116,7 +116,7 @@ fn per_s(n: u64, seconds: f64) -> Option<f64> {
     (seconds > 0.0).then(|| n as f64 / seconds)
 }
 
-fn counts_json(fe: &FrontEnd) -> Json {
+fn counts_json(fe: &FrontEnd<'_>) -> Json {
     let g = &fe.graph;
     let c = &fe.counts;
     let mut by_kind = Map::new();
@@ -158,7 +158,7 @@ fn counts_json(fe: &FrontEnd) -> Json {
     })
 }
 
-fn dropped_json(fe: &FrontEnd) -> Json {
+fn dropped_json(fe: &FrontEnd<'_>) -> Json {
     let st = &fe.graph.stats;
     json!({
         "null_instance_fields": st.null_fields,
@@ -181,7 +181,7 @@ const HISTOGRAM_TOP: usize = 20;
 
 /// The classes with the most shallow bytes. Counts include unreachable objects (pass 2 runs
 /// before reachability), so they are not MAT's histogram, which counts reachable objects only.
-fn histogram_json(fe: &FrontEnd) -> Json {
+fn histogram_json(fe: &FrontEnd<'_>) -> Json {
     let h = &fe.graph.histogram;
     let top: Vec<Json> = h
         .top_by_shallow(HISTOGRAM_TOP)
@@ -206,7 +206,7 @@ fn histogram_json(fe: &FrontEnd) -> Json {
 }
 
 /// Where the dropped references are: holder kind, address range, holding classes (top 10).
-fn unresolved_json(fe: &FrontEnd) -> Json {
+fn unresolved_json(fe: &FrontEnd<'_>) -> Json {
     let st = &fe.graph.stats;
     let by_class: Vec<Json> = fe
         .graph
@@ -242,7 +242,7 @@ fn write_u32s(path: &Path, values: impl Iterator<Item = u32>) -> anyhow::Result<
     Ok(n)
 }
 
-fn write_graph(dir: &Path, fe: &FrontEnd) -> anyhow::Result<Json> {
+fn write_graph(dir: &Path, fe: &FrontEnd<'_>) -> anyhow::Result<Json> {
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     let g = &fe.graph;
     let mut files = Map::new();

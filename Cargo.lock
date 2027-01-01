@@ -7259,6 +7259,8 @@ dependencies = [
  "clap",
  "serde",
  "serde_json",
+ "tempfile",
+ "thiserror 2.0.29",
  "verne-engine",
  "verne-hprof",
  "verne-index",
@@ -7272,6 +7274,7 @@ dependencies = [
  "rayon",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.29",
  "verne-graph",
  "verne-hprof",
@@ -7298,7 +7301,9 @@ name = "verne-index"
 version = "0.1.0"
 dependencies = [
  "rayon",
+ "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.29",
  "verne-graph",
  "verne-hprof",

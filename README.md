@@ -16,8 +16,10 @@ The name joins the Tamil *ver* and the Japanese *ne*. Both mean "root", as in GC
 
 Early, and moving. What exists today:
 
-- HPROF parsing, the object reference graph, the dominator tree and retained sizes, all computed
-  in memory.
+- HPROF parsing, the object reference graph, the dominator tree and retained sizes.
+- An on-disk index in two stages (the reference graph; then dominators and retained sizes on
+  request), reused across runs and opened without reading it (`docs/index-format.md`).
+- The commands `verne index`, `info`, `histogram`, `cache` and `config`.
 - Developer commands that run the pipeline and print timings and counts as JSON.
 - A leak report (suspects, accumulation points, paths to GC roots, threads), as text or JSON.
 - A first desktop app (GPUI): open a dump, watch it index, browse the class histogram, the
@@ -25,8 +27,7 @@ Early, and moving. What exists today:
 - Results identical to Eclipse MAT 1.17 on a 46-million-object dump: the same immediate
   dominator, retained size and class for every reachable object.
 
-Not built yet: the on-disk index (every run starts from zero), the stable command set, SQL and
-the browser build.
+Not built yet: `verne report` over the stored index, SQL and the browser build.
 
 ## Speed
 
@@ -48,6 +49,21 @@ is pinned in `rust-toolchain.toml`.
 
 ```
 cargo build --release
+./target/release/verne index /path/to/dump.hprof           # the reference graph
+./target/release/verne index --full /path/to/dump.hprof    # plus dominators and retained sizes
+./target/release/verne histogram /path/to/dump.hprof --limit 20 --sort retained
+```
+
+`verne index` builds what is missing of the dump's index and reuses what exists, so a second
+run does nothing. `verne histogram` counts every object with the graph stage only, and reachable
+objects with their classes' retained sizes once the full stage exists (as Eclipse MAT). `verne
+info` shows the header, counts and index state without building anything; `verne cache ls|rm|gc`
+manages the stored indexes and `verne config path|show` the settings. Results are a table on a
+terminal and JSON otherwise (`--format`); `verne --help` lists the exit codes. Indexes go under
+`--index-dir`, else `VERNE_INDEX_DIR`, else `index_dir` in the config file, else the OS cache
+directory, never next to the dump.
+
+```
 ./target/release/verne debug index /path/to/dump.hprof
 ```
 
@@ -64,8 +80,8 @@ threshold share of the heap), where each one's memory accumulates and what it is
 shortest path from a GC root that keeps it alive (with the thread and stack frame when a thread
 holds it), every thread with its retained size and the objects its frames hold, and the top
 consumers, under a one-paragraph verdict. `--format json` is for scripts and agents; its
-structure is documented in `docs/report-json.md`. It will become `verne report` once the index
-is stored on disk.
+structure is documented in `docs/report-json.md`. It will become `verne report`, reading the
+stored index.
 
 Two smaller developer commands exist: `verne debug graph` stops after the reference graph, and
 `verne debug scan` stops after the first pass over the file.
@@ -83,9 +99,9 @@ them, and `.gitignore` excludes dump and index files.
 | Path | What it is |
 |---|---|
 | `crates/verne-hprof` | HPROF parser over byte slices. No I/O, no dependencies, no unsafe code, no panics on malformed input. |
-| `crates/verne-store` | Storage: dump sources, huge-page arrays, prefetch hints, CPU topology. The only crate allowed to use `unsafe`. |
+| `crates/verne-store` | Storage: dump sources, huge-page arrays, index folders and their mapped arrays, prefetch hints, CPU topology. The only crate allowed to use `unsafe`. |
 | `crates/verne-graph` | Graph kernels on plain slices: DFS, Semi-NCA dominators, retained sizes, dominator order, transpose. |
-| `crates/verne-index` | The indexing pipeline: scan, address index, class table, reference graph, and the full in-memory index. |
+| `crates/verne-index` | The indexing pipeline: scan, address index, class table, reference graph, the full index, and its on-disk form. |
 | `crates/verne-engine` | Analyses over borrowed views of an index: the leak report. |
 | `crates/verne-cli` | The `verne` binary. |
 | `crates/verne-app` | The `verne-app` desktop app (GPUI): row-index table and lazy tree-table widgets, histogram, dominator tree, leak report. Not built by `just ci`. |

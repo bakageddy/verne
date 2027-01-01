@@ -15,7 +15,7 @@ use crate::*;
 const FIELDS: &[(u64, BasicType)] = &[(0x201, BasicType::Object), (0x202, BasicType::Int)];
 
 /// Strings big enough to cross the scan's 8 MiB read chunks, segments between metadata records.
-fn metadata_dump(id_size: IdSize) -> Vec<u8> {
+pub(crate) fn metadata_dump(id_size: IdSize) -> Vec<u8> {
     let mut b = HprofBuilder::new(id_size);
     let filler = "x".repeat(1000);
     for i in 0..10_000u64 {
@@ -296,6 +296,15 @@ impl Rng {
 }
 
 fn check_bitmap(sorted: &[u64], bm: &AddressBitmap) {
+    check_bitmap_any(sorted, bm);
+    check_bitmap_any(sorted, &bm.view());
+    // Stored without the alignment padding and read back: the same answers.
+    let stored = AddressBitmap::from_parts(bm.parts()).unwrap();
+    check_bitmap_any(sorted, &stored);
+    assert_eq!(stored.parts().bits, bm.parts().bits);
+}
+
+fn check_bitmap_any<S: verne_store::Storage>(sorted: &[u64], bm: &AddressBitmap<S>) {
     assert_eq!(bm.len() as usize, sorted.len());
     assert!(bm.iter().eq(sorted.iter().copied()));
     for (i, &a) in sorted.iter().enumerate() {
@@ -449,7 +458,7 @@ const FOO_FIELDS: &[(u64, BasicType)] = &[
 ];
 
 /// Classes in segment 1, objects in segment 2, roots in segment 3.
-fn graph_dump(id: IdSize) -> Vec<u8> {
+pub(crate) fn graph_dump(id: IdSize) -> Vec<u8> {
     let mut b = HprofBuilder::new(id);
     names(&mut b);
     let statics = [
@@ -538,7 +547,7 @@ fn graph_dump(id: IdSize) -> Vec<u8> {
     b.finish()
 }
 
-fn build(data: Vec<u8>, opts: &FrontOptions) -> FrontEnd {
+fn build(data: Vec<u8>, opts: &FrontOptions) -> FrontEnd<'static> {
     let src = MemorySource::new(data);
     let s = scan(&src).unwrap();
     build_raw_graph(&src, &s, opts).unwrap()
@@ -551,25 +560,25 @@ fn opts(threads: usize) -> FrontOptions {
     }
 }
 
-fn id_of(fe: &FrontEnd, addr: u64) -> u32 {
+fn id_of(fe: &FrontEnd<'_>, addr: u64) -> u32 {
     fe.index
         .raw_id(addr)
         .unwrap_or_else(|| panic!("no object at {addr:#x}"))
 }
 
-fn class_named(fe: &FrontEnd, name: &str) -> u32 {
+fn class_named(fe: &FrontEnd<'_>, name: &str) -> u32 {
     let found: Vec<u32> = fe.classes.by_name(name).collect();
     assert_eq!(found.len(), 1, "{name}: {found:?}");
     found[0]
 }
 
-fn edges(fe: &FrontEnd, id: u32) -> Vec<u32> {
+fn edges(fe: &FrontEnd<'_>, id: u32) -> Vec<u32> {
     fe.graph.outbound_slow(id).to_vec()
 }
 
 /// The histogram agrees with the graph: every object counted once under its first edge (its
 /// class), with its shallow size.
-fn check_histogram(fe: &FrontEnd) {
+fn check_histogram(fe: &FrontEnd<'_>) {
     let g = &fe.graph;
     let n = fe.classes.len();
     let (mut count, mut bytes) = (vec![0u64; n], vec![0u64; n]);
@@ -590,7 +599,7 @@ fn check_histogram(fe: &FrontEnd) {
     assert_eq!(g.histogram.total_instances(), g.node_count());
 }
 
-fn assert_same_graph(a: &FrontEnd, b: &FrontEnd) {
+fn assert_same_graph(a: &FrontEnd<'_>, b: &FrontEnd<'_>) {
     check_histogram(a);
     check_histogram(b);
     assert_eq!(a.graph.histogram, b.graph.histogram);
@@ -1057,7 +1066,7 @@ fn class_id_that_is_an_object_is_an_error() {
 // Address order, windows, units and threads.
 
 /// Many segments; with `descending`, each segment's objects lie below the previous one's.
-fn multi_segment_dump(descending: bool, segments: u64, per_segment: u64) -> Vec<u8> {
+pub(crate) fn multi_segment_dump(descending: bool, segments: u64, per_segment: u64) -> Vec<u8> {
     let mut b = HprofBuilder::new(IdSize::U8);
     names(&mut b);
     b.begin_segment();
@@ -1191,7 +1200,7 @@ fn graph_is_identical_across_threads_windows_and_units() {
 }
 
 /// Objects larger than any small window: a big byte[], a big Object[], a wide instance.
-fn large_objects_dump(legacy: bool) -> Vec<u8> {
+pub(crate) fn large_objects_dump(legacy: bool) -> Vec<u8> {
     let mut b = HprofBuilder::new(IdSize::U8);
     names(&mut b);
     b.utf8(0x99, "[B");
@@ -1280,7 +1289,7 @@ fn large_objects_dump(legacy: bool) -> Vec<u8> {
 
 /// An object array longer than pass 2's address batch, holding unresolved references on both
 /// sides of the batch boundaries, then an instance holding one.
-fn unresolved_dump() -> Vec<u8> {
+pub(crate) fn unresolved_dump() -> Vec<u8> {
     let mut b = HprofBuilder::new(IdSize::U8);
     names(&mut b);
     b.begin_segment();
@@ -1587,7 +1596,7 @@ fn walker_matches_parser() {
 // ---------------------------------------------------------------------------------------------
 // The full pipeline.
 
-fn index_of(data: &[u8], threads: usize) -> (FrontEnd, HeapIndex) {
+fn index_of(data: &[u8], threads: usize) -> (FrontEnd<'static>, HeapIndex) {
     let src = MemorySource::new(data.to_vec());
     let s = scan(&src).unwrap();
     let fe = build_raw_graph(&src, &s, &opts(threads)).unwrap();
@@ -1604,8 +1613,8 @@ fn index_of(data: &[u8], threads: usize) -> (FrontEnd, HeapIndex) {
 
 /// Checks every array of `hi` against the raw graph of `fe` with the naive dominator
 /// definition.
-#[allow(clippy::many_single_char_names)]
-fn check_index(fe: &FrontEnd, hi: &HeapIndex) {
+#[allow(clippy::many_single_char_names, clippy::too_many_lines)]
+fn check_index(fe: &FrontEnd<'_>, hi: &HeapIndex) {
     use verne_graph::reference::idom_naive;
     use verne_graph::{Csr, NONE, Offsets, VIRTUAL_ROOT};
 
@@ -1707,6 +1716,28 @@ fn check_index(fe: &FrontEnd, hi: &HeapIndex) {
         .sum();
     assert_eq!(top, reachable);
     assert_eq!(hi.roots.entries, fe.roots.entries);
+
+    // Per-class summaries: reachable histogram, and retained size of the instances that no
+    // instance of the same class dominates.
+    let classes = hi.classes.len();
+    let mut want_hist = vec![[0u64; 2]; classes];
+    let mut want_ret = vec![0u64; classes];
+    for &w in &reached {
+        let c = g.outbound_slow(w)[0];
+        want_hist[c as usize][0] += 1;
+        want_hist[c as usize][1] += g.shallow_of(w).unwrap();
+        let mut d = idom[w as usize].unwrap();
+        let mut covered = false;
+        while d != NONE {
+            covered |= g.outbound_slow(d)[0] == c;
+            d = idom[d as usize].unwrap();
+        }
+        if !covered {
+            want_ret[c as usize] += ret[w as usize];
+        }
+    }
+    assert_eq!(hi.reachable_histogram, want_hist);
+    assert_eq!(hi.class_retained, want_ret);
 }
 
 fn assert_same_index(a: &HeapIndex, b: &HeapIndex) {
@@ -1772,11 +1803,8 @@ fn full_pipeline_adds_the_size_of_huge_objects_to_their_dominators() {
     );
 }
 
-/// Threads named through `java.lang.String`: JDK 9+ LATIN1 and UTF16 `byte[]`, JDK 8 `char[]`,
-/// and a thread subclass whose own fields come first in the instance data.
-#[test]
 #[allow(clippy::too_many_lines)]
-fn thread_names_are_read_back_from_the_dump() {
+pub(crate) fn thread_names_dump() -> Vec<u8> {
     const S_NAME: u64 = 0x80;
     const S_VALUE: u64 = 0x81;
     const S_CODER: u64 = 0x82;
@@ -1885,7 +1913,15 @@ fn thread_names_are_read_back_from_the_dump() {
         b.root(&thread_root(GcRootKind::ThreadObject, t, serial, 0));
     }
     b.end_segment();
-    let data = b.finish();
+    b.finish()
+}
+
+/// Threads named through `java.lang.String`: JDK 9+ LATIN1 and UTF16 `byte[]`, JDK 8 `char[]`,
+/// and a thread subclass whose own fields come first in the instance data.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn thread_names_are_read_back_from_the_dump() {
+    let data = thread_names_dump();
     let src = MemorySource::new(data);
     let s = scan(&src).unwrap();
     let hi = build_index(&src, &s, &IndexOptions::default(), &mut |_| {}).unwrap();

@@ -53,8 +53,8 @@ fixtures *args:
 
 # Compare verne's dominators, retained sizes, classes and array sizes with MAT's index files
 # next to the dump (`<dump>.domIn.index` and friends). Prints counts only.
-mat-check dump=env("VERNE_SAMPLE_DUMP"):
-    cargo run --release --manifest-path tools/mat-check/Cargo.toml -- "{{ dump }}"
+mat-check dump=env("VERNE_SAMPLE_DUMP") *args:
+    cargo run --release --manifest-path tools/mat-check/Cargo.toml -- "{{ dump }}" {{ args }}
 
 # Lints and unit tests of the MAT cross-check tool (its own workspace, not part of `ci`).
 mat-check-test:

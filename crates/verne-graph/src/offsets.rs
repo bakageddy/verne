@@ -101,6 +101,11 @@ impl<L: AsRef<[u32]>, B: AsRef<[u64]>> Offsets<L, B> {
         self.base.as_ref()
     }
 
+    /// The parts as they are held.
+    pub fn parts(&self) -> (&L, &B) {
+        (&self.low, &self.base)
+    }
+
     /// Consumes the offsets, returning its parts.
     pub fn into_parts(self) -> (L, B) {
         (self.low, self.base)

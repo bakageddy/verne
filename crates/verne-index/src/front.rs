@@ -13,7 +13,9 @@ use crate::pass1::{
     DEFAULT_FINE_UNIT, HeapLayout, IdMap, IdSet, Pass1Options, SubRecordCounts,
     last_instance_sizes, pass1,
 };
-use crate::pass2::{DEFAULT_PENDING_LIMIT, Pass2Input, Pass2Options, RawGraph, pass2};
+use crate::pass2::{
+    DEFAULT_PENDING_LIMIT, Pass2Input, Pass2Options, Pass2Outputs, RawGraph, pass2,
+};
 use crate::perm::build_permutation;
 use crate::roots::Roots;
 use crate::scan::Scan;
@@ -73,7 +75,7 @@ impl StageTimes {
 
 /// Everything the front end produces.
 #[derive(Debug)]
-pub struct FrontEnd {
+pub struct FrontEnd<'o> {
     pub units: Vec<Unit>,
     /// Instances and arrays per unit (raw-id order within the non-class objects).
     pub unit_objects: Vec<u32>,
@@ -82,7 +84,7 @@ pub struct FrontEnd {
     pub classes: ClassTable,
     pub index: AddressIndex,
     pub roots: Roots,
-    pub graph: RawGraph,
+    pub graph: RawGraph<'o>,
     pub times: StageTimes,
     /// Workers used by pass 1.
     pub threads: usize,
@@ -94,13 +96,24 @@ fn seconds(t: Instant) -> f64 {
     t.elapsed().as_secs_f64()
 }
 
-/// Builds the raw graph of the dump that `scan` describes.
-#[allow(clippy::too_many_lines)]
+/// Builds the raw graph of the dump that `scan` describes, in RAM.
 pub fn build_raw_graph<S: DumpSource + ?Sized>(
     src: &S,
     scan: &Scan,
     opts: &FrontOptions,
-) -> Result<FrontEnd, IndexError> {
+) -> Result<FrontEnd<'static>, IndexError> {
+    build_raw_graph_to(src, scan, opts, &Pass2Outputs::RAM)
+}
+
+/// Builds the raw graph of the dump that `scan` describes, allocating the shallow sizes and
+/// edge targets through `out`.
+#[allow(clippy::too_many_lines)]
+pub fn build_raw_graph_to<'o, S: DumpSource + ?Sized>(
+    src: &S,
+    scan: &Scan,
+    opts: &FrontOptions,
+    out: &Pass2Outputs<'_, 'o>,
+) -> Result<FrontEnd<'o>, IndexError> {
     let id_size = scan.header.id_size;
     let mut times = StageTimes::default();
 
@@ -227,6 +240,7 @@ pub fn build_raw_graph<S: DumpSource + ?Sized>(
             window: opts.window,
             pending_limit: opts.pending_limit,
         },
+        out,
     )?;
     times.pass2 = seconds(t);
 

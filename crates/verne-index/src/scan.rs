@@ -9,7 +9,7 @@ use verne_hprof::{
     parse_end_thread, parse_header, parse_load_class, parse_record_header, parse_stack_frame,
     parse_stack_trace, parse_start_thread, parse_unload_class, parse_utf8, tag,
 };
-use verne_store::DumpSource;
+use verne_store::{Borrowed, DumpSource, Owned, Storage};
 
 use crate::error::IndexError;
 
@@ -74,50 +74,112 @@ impl TagStats {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct StrEntry {
-    id: u64,
-    start: usize,
-    len: usize,
-}
-
 /// `UTF8` records: one byte arena plus an id-sorted lookup table.
+///
+/// Owned when built by the scan, borrowed when read from an index (or through
+/// [`view`](StringTable::view)); see [`Storage`].
 #[derive(Debug, Clone, Default)]
-pub struct StringTable {
-    arena: Vec<u8>,
-    entries: Vec<StrEntry>,
+pub struct StringTable<S: Storage = Owned> {
+    arena: S::Arr<u8>,
+    /// String ids, ascending and distinct.
+    ids: S::Arr<u64>,
+    /// `[start, end)` of each id's bytes in `arena`.
+    spans: S::Arr<[u64; 2]>,
     duplicates: u64,
 }
 
 impl StringTable {
     fn push(&mut self, id: u64, bytes: &[u8]) {
-        let start = self.arena.len();
+        let start = self.arena.len() as u64;
         self.arena.extend_from_slice(bytes);
-        self.entries.push(StrEntry {
-            id,
-            start,
-            len: bytes.len(),
-        });
+        self.ids.push(id);
+        self.spans.push([start, self.arena.len() as u64]);
     }
 
     fn finish(&mut self) {
         // HotSpot writes ids in increasing order, so this is usually a no-op check.
-        if !self.entries.is_sorted_by_key(|e| e.id) {
-            self.entries.sort_by_key(|e| e.id);
+        if !self.ids.is_sorted() {
+            // Stable: the first definition of an id stays first.
+            let mut order: Vec<usize> = (0..self.ids.len()).collect();
+            order.sort_by_key(|&i| self.ids.get(i).copied().unwrap_or(0));
+            self.ids = order
+                .iter()
+                .filter_map(|&i| self.ids.get(i).copied())
+                .collect();
+            self.spans = order
+                .iter()
+                .filter_map(|&i| self.spans.get(i).copied())
+                .collect();
         }
-        let before = self.entries.len();
-        // Stable sort: the first definition of an id wins.
-        self.entries.dedup_by_key(|e| e.id);
-        self.duplicates = u64::try_from(before.saturating_sub(self.entries.len())).unwrap_or(0);
+        // The first definition of an id wins.
+        let before = self.ids.len();
+        let mut kept = 0usize;
+        for i in 0..before {
+            let (Some(&id), Some(&span)) = (self.ids.get(i), self.spans.get(i)) else {
+                break;
+            };
+            if kept > 0 && self.ids.get(kept - 1) == Some(&id) {
+                continue;
+            }
+            if let (Some(d), Some(sp)) = (self.ids.get_mut(kept), self.spans.get_mut(kept)) {
+                *d = id;
+                *sp = span;
+            }
+            kept += 1;
+        }
+        self.ids.truncate(kept);
+        self.spans.truncate(kept);
+        self.duplicates = u64::try_from(before - kept).unwrap_or(0);
         self.arena.shrink_to_fit();
-        self.entries.shrink_to_fit();
+        self.ids.shrink_to_fit();
+        self.spans.shrink_to_fit();
+    }
+
+    /// The table over borrowed arrays (nothing is copied).
+    pub fn view(&self) -> StringTable<Borrowed<'_>> {
+        StringTable {
+            arena: &self.arena,
+            ids: &self.ids,
+            spans: &self.spans,
+            duplicates: self.duplicates,
+        }
+    }
+}
+
+impl<'a> StringTable<Borrowed<'a>> {
+    /// A table over stored arrays: `ids` ascending, one `[start, end)` span per id into
+    /// `arena`. Fails if the lengths disagree; spans out of range read as missing strings.
+    pub fn from_parts(
+        arena: &'a [u8],
+        ids: &'a [u64],
+        spans: &'a [[u64; 2]],
+        duplicates: u64,
+    ) -> Result<Self, IndexError> {
+        if ids.len() != spans.len() {
+            return Err(IndexError::BadIndex("string table"));
+        }
+        Ok(Self {
+            arena,
+            ids,
+            spans,
+            duplicates,
+        })
+    }
+}
+
+impl<S: Storage> StringTable<S> {
+    /// The arrays to store: arena, ids, spans.
+    pub fn parts(&self) -> (&[u8], &[u64], &[[u64; 2]]) {
+        (self.arena.as_ref(), self.ids.as_ref(), self.spans.as_ref())
     }
 
     /// Raw (modified UTF-8) bytes of string `id`.
     pub fn get(&self, id: u64) -> Option<&[u8]> {
-        let i = self.entries.binary_search_by_key(&id, |e| e.id).ok()?;
-        let e = self.entries.get(i)?;
-        self.arena.get(e.start..e.start.checked_add(e.len)?)
+        let i = self.ids.as_ref().binary_search(&id).ok()?;
+        let [start, end] = *self.spans.as_ref().get(i)?;
+        self.arena
+            .as_ref()
+            .get(usize::try_from(start).ok()?..usize::try_from(end).ok()?)
     }
 
     /// String `id`, lossily decoded.
@@ -127,16 +189,16 @@ impl StringTable {
 
     /// Number of distinct string ids.
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.ids.as_ref().len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.ids.as_ref().is_empty()
     }
 
     /// Total bytes of string data.
     pub fn arena_bytes(&self) -> u64 {
-        u64::try_from(self.arena.len()).unwrap_or(u64::MAX)
+        u64::try_from(self.arena.as_ref().len()).unwrap_or(u64::MAX)
     }
 
     /// `UTF8` records whose id had already been defined (ignored).
@@ -144,20 +206,19 @@ impl StringTable {
         self.duplicates
     }
 
-    /// Heap bytes held by the table (arena plus lookup).
+    /// Bytes held by the table (arena plus lookup).
     pub fn heap_bytes(&self) -> u64 {
-        let entry = u64::try_from(size_of::<StrEntry>()).unwrap_or(0);
         self.arena_bytes()
-            .saturating_add(entry.saturating_mul(u64::try_from(self.entries.len()).unwrap_or(0)))
+            .saturating_add(24u64.saturating_mul(self.len() as u64))
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct TraceEntry {
-    serial: u32,
-    thread_serial: u32,
-    start: usize,
-    len: usize,
+pub(crate) struct TraceEntry {
+    pub(crate) serial: u32,
+    pub(crate) thread_serial: u32,
+    pub(crate) start: usize,
+    pub(crate) len: usize,
 }
 
 /// One stack trace, frames innermost first.
@@ -171,8 +232,8 @@ pub struct StackTraceRef<'a> {
 /// `STACK_TRACE` records with their frame ids in one arena.
 #[derive(Debug, Clone, Default)]
 pub struct StackTraces {
-    frame_ids: Vec<u64>,
-    traces: Vec<TraceEntry>,
+    pub(crate) frame_ids: Vec<u64>,
+    pub(crate) traces: Vec<TraceEntry>,
 }
 
 impl StackTraces {

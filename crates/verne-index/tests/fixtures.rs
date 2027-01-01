@@ -23,11 +23,13 @@ use std::path::PathBuf;
 
 use serde_json::Value as Json;
 use verne_hprof::{BasicType, SubRecord, SubRecords};
+use verne_index::disk::{BuildOptions, StoredIndex, ensure_index};
 use verne_index::verne_graph::{NONE, VIRTUAL_ROOT};
 use verne_index::{
     FrontEnd, FrontOptions, HeapIndex, IndexOptions, Scan, build_index, build_raw_graph, scan,
 };
-use verne_store::{DumpSource, FileSource};
+use verne_store::index::Stage;
+use verne_store::{DumpSource, FileSource, Fingerprint};
 
 const VARIANTS: [&str; 9] = [
     "g1",
@@ -50,7 +52,7 @@ fn fixture_dir() -> PathBuf {
 
 /// What the test needs beyond the graph, from a walk of the dump with the parser.
 struct Fixture {
-    fe: FrontEnd,
+    fe: FrontEnd<'static>,
     scan: Scan,
     offsets: Vec<u64>,
     /// Class index of every non-class object, from its first edge.
@@ -429,19 +431,40 @@ fn fixtures_match_expected() {
     assert!(fails.is_empty(), "{}", fails.join("\n"));
 }
 
-/// The full pipeline's view of a fixture, with the raw-id lookups of [`Fixture`].
+/// The full pipeline's view of a fixture, with the raw-id lookups of [`Fixture`]: the
+/// in-memory index, or an on-disk index built into a temporary folder and opened.
 struct Indexed {
     f: Fixture,
     hi: HeapIndex,
+    /// When set, the dominator checks read this index instead of `hi`.
+    stored: Option<(tempfile::TempDir, StoredIndex)>,
     /// (class name, `id` field) → raw ids.
     by_name_id: HashMap<(String, i32), Vec<u32>>,
 }
 
 impl Indexed {
-    fn load(path: &std::path::Path) -> Self {
+    fn load(path: &std::path::Path, on_disk: bool) -> Self {
         let f = Fixture::load(path);
         let src = FileSource::open(path).unwrap();
         let hi = build_index(&src, &f.scan, &IndexOptions::default(), &mut |_| {}).unwrap();
+        let stored = on_disk.then(|| {
+            let tmp = tempfile::tempdir().unwrap();
+            let fp = Fingerprint::of_file(&src).unwrap();
+            let dir = tmp.path().join(fp.folder_name());
+            ensure_index(
+                &src,
+                path,
+                &fp,
+                &dir,
+                Stage::Full,
+                false,
+                &BuildOptions::default(),
+                &mut |_| {},
+            )
+            .unwrap();
+            let idx = StoredIndex::open(&dir).unwrap();
+            (tmp, idx)
+        });
         let mut by_name_id: HashMap<(String, i32), Vec<u32>> = HashMap::new();
         for (&o, &id) in &f.ids {
             by_name_id
@@ -449,7 +472,57 @@ impl Indexed {
                 .or_default()
                 .push(o);
         }
-        Self { f, hi, by_name_id }
+        Self {
+            f,
+            hi,
+            stored,
+            by_name_id,
+        }
+    }
+
+    /// The opened on-disk index's borrowed view, if there is one.
+    fn disk(&self) -> Option<verne_index::HeapView<'_>> {
+        self.stored.as_ref().map(|(_, idx)| idx.view().unwrap())
+    }
+
+    fn is_reachable(&self, raw: u32) -> bool {
+        match self.disk() {
+            Some(v) => v.full.unwrap().is_reachable(raw),
+            None => self.hi.is_reachable(raw),
+        }
+    }
+
+    fn idom(&self, raw: u32) -> u32 {
+        match self.disk() {
+            Some(v) => v.full.unwrap().idom[raw as usize],
+            None => self.hi.idom[raw as usize],
+        }
+    }
+
+    fn subtree(&self, raw: u32) -> u32 {
+        match self.disk() {
+            Some(v) => v.full.unwrap().subtree[raw as usize],
+            None => self.hi.subtree[raw as usize],
+        }
+    }
+
+    /// Class names of the objects `raw` retains, counted.
+    fn retained_by_class(&self, raw: u32) -> BTreeMap<String, u64> {
+        let mut got: BTreeMap<String, u64> = BTreeMap::new();
+        let mut count = |set: &[u32], class_of: &dyn Fn(u32) -> Option<u32>| {
+            for &w in set {
+                let name = &self.hi.classes.get(class_of(w).unwrap()).unwrap().name;
+                *got.entry(name.clone()).or_default() += 1;
+            }
+        };
+        match self.disk() {
+            Some(v) => {
+                let set = v.full.as_ref().unwrap().retained_set(raw);
+                count(set, &|w| v.class_of(w));
+            }
+            None => count(self.hi.retained_set(raw), &|w| self.hi.class_of(w)),
+        }
+        got
     }
 
     fn by_id(&self, class: &str, id: i64) -> u32 {
@@ -539,15 +612,6 @@ impl Indexed {
         }
     }
 
-    fn class_name_of(&self, v: u32) -> &str {
-        &self
-            .hi
-            .classes
-            .get(self.hi.class_of(v).unwrap())
-            .unwrap()
-            .name
-    }
-
     /// Checks one object: immediate dominator and retained object count.
     fn check_object(
         &self,
@@ -557,13 +621,12 @@ impl Indexed {
         retained: Option<u64>,
         fails: &mut Vec<String>,
     ) {
-        let v = raw as usize;
-        if !self.hi.is_reachable(raw) {
+        if !self.is_reachable(raw) {
             fails.push(format!("{what}: unreachable"));
             return;
         }
         let want = self.expected_idom(raw, idom);
-        let got = self.hi.idom[v];
+        let got = self.idom(raw);
         if got != want {
             fails.push(format!(
                 "{what}: idom {}, expected {}",
@@ -572,7 +635,7 @@ impl Indexed {
             ));
         }
         if let Some(want) = retained {
-            let got = u64::from(self.hi.subtree[v]);
+            let got = u64::from(self.subtree(raw));
             if got != want {
                 fails.push(format!("{what}: retains {got} objects, expected {want}"));
             }
@@ -580,14 +643,15 @@ impl Indexed {
     }
 }
 
-/// Returns the failures and the number of objects checked.
-fn check_dominators(variant: &str) -> (Vec<String>, u64) {
+/// Returns the failures and the number of objects checked, reading the in-memory index or
+/// (`on_disk`) an on-disk index opened from its folder.
+fn check_dominators(variant: &str, on_disk: bool) -> (Vec<String>, u64) {
     let dir = fixture_dir();
     let expected: Json = serde_json::from_str(
         &std::fs::read_to_string(dir.join(format!("graph-{variant}.expected.json"))).unwrap(),
     )
     .unwrap();
-    let x = Indexed::load(&dir.join(format!("graph-{variant}.hprof")));
+    let x = Indexed::load(&dir.join(format!("graph-{variant}.hprof")), on_disk);
     let mut fails = Vec::new();
     let mut checked = 0u64;
 
@@ -623,13 +687,10 @@ fn check_dominators(variant: &str) -> (Vec<String>, u64) {
         );
         checked += 1;
         if let Some(rbc) = exp["retained_by_class"].as_object() {
-            let mut got: BTreeMap<&str, u64> = BTreeMap::new();
-            for &w in x.hi.retained_set(raw) {
-                *got.entry(x.class_name_of(w)).or_default() += 1;
-            }
-            let want: BTreeMap<&str, u64> = rbc
+            let got = x.retained_by_class(raw);
+            let want: BTreeMap<String, u64> = rbc
                 .iter()
-                .map(|(k, n)| (k.as_str(), n.as_u64().unwrap()))
+                .map(|(k, n)| (k.clone(), n.as_u64().unwrap()))
                 .collect();
             if got != want {
                 fails.push(format!(
@@ -639,6 +700,15 @@ fn check_dominators(variant: &str) -> (Vec<String>, u64) {
         }
     }
 
+    if let Some(v) = x.disk() {
+        let full = v.full.unwrap();
+        assert_eq!(full.reachable, x.hi.reachable, "{variant}");
+        assert_eq!(
+            full.unreachable_objects, x.hi.unreachable_objects,
+            "{variant}"
+        );
+        assert_eq!(full.unreachable_bytes, x.hi.unreachable_bytes, "{variant}");
+    }
     println!(
         "{variant:>10}: reachable {} unreachable {} ({} bytes) | checked {checked} objects, {} failures",
         x.hi.reachable,
@@ -654,10 +724,25 @@ fn check_dominators(variant: &str) -> (Vec<String>, u64) {
 fn fixture_dominators_match_expected() {
     let mut fails = Vec::new();
     for v in VARIANTS {
-        let (f, checked) = check_dominators(v);
+        let (f, checked) = check_dominators(v, false);
         assert!(checked > 0);
         for f in f {
             fails.push(format!("{v}: {f}"));
+        }
+    }
+    assert!(fails.is_empty(), "{}", fails.join("\n"));
+}
+
+/// The same expectations, read from each fixture's on-disk index after opening it.
+#[test]
+#[ignore = "needs the generated fixture dumps in target/fixtures"]
+fn fixture_dominators_match_expected_through_the_stored_index() {
+    let mut fails = Vec::new();
+    for v in VARIANTS {
+        let (f, checked) = check_dominators(v, true);
+        assert!(checked > 0);
+        for f in f {
+            fails.push(format!("{v} (stored): {f}"));
         }
     }
     assert!(fails.is_empty(), "{}", fails.join("\n"));

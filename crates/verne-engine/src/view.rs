@@ -115,6 +115,31 @@ impl<'a> HeapView<'a> {
         .checked()
     }
 
+    /// A view of any index with the full stage, through its borrowed view: an in-memory
+    /// [`HeapIndex`] (`HeapIndex::view`) or an opened on-disk index (`StoredIndex::view`),
+    /// whose arrays stay in their mappings.
+    pub fn from_view(v: &verne_index::HeapView<'a>) -> Result<Self, EngineError> {
+        let full = v.full.as_ref().ok_or(EngineError::NoFullStage)?;
+        Self {
+            outbound: v.outbound,
+            inbound: full.inbound,
+            shallow: v.shallow,
+            shallow_overflow: v.shallow_overflow,
+            idom: full.idom,
+            retained: full.retained,
+            subtree: full.subtree,
+            dom_pos: full.dom_pos,
+            dom_order: full.dom_order,
+            classes: v.classes,
+            roots: &v.roots.entries,
+            thread_locals: &v.roots.thread_locals,
+            reachable_bytes: full.reachable_bytes,
+            unreachable_objects: full.unreachable_objects,
+            unreachable_bytes: full.unreachable_bytes,
+        }
+        .checked()
+    }
+
     /// Checks that the arrays agree in length, so the analyses can index them.
     pub fn checked(self) -> Result<Self, EngineError> {
         let n = self.shallow.len();

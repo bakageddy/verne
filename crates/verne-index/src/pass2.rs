@@ -62,7 +62,7 @@ use std::collections::BTreeMap;
 use std::sync::{Condvar, Mutex, PoisonError};
 
 use verne_hprof::{BasicType, IdSize, IdSlice};
-use verne_store::{DumpSource, HugePageArray};
+use verne_store::{Backing, Borrowed, Column, DumpSource, HugePageArray, Outputs, Owned, Storage};
 
 use crate::address::AddressIndex;
 use crate::classes::ClassTable;
@@ -145,11 +145,11 @@ impl Pass2Stats {
 /// first-touch page faults about 500-fold; `targets` is allocated for an upper bound of the edge
 /// count and only its used prefix is exposed (untouched pages are never resident).
 #[derive(Debug)]
-pub struct RawGraph {
+pub struct RawGraph<'o> {
     degree: HugePageArray<u32>,
-    targets: HugePageArray<u32>,
+    targets: Column<'o, u32>,
     edges: usize,
-    shallow: HugePageArray<u32>,
+    shallow: Column<'o, u32>,
     /// `(raw id, size)` of objects of 4 GiB or more, ascending ids.
     pub shallow_overflow: Vec<(u32, u64)>,
     pub stats: Pass2Stats,
@@ -169,40 +169,69 @@ pub struct RawGraph {
 /// (garbage still in the dump). They are therefore not MAT's class histogram, which counts
 /// reachable objects only; they match it on a dump without garbage.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ClassHistogram {
+pub struct ClassHistogram<S: Storage = Owned> {
     /// `[objects, shallow bytes]` per class index: the merged per-worker arrays, kept as they
     /// are.
-    per_class: Vec<[u64; 2]>,
+    per_class: S::Arr<[u64; 2]>,
 }
 
 impl ClassHistogram {
+    /// The histogram over a borrowed array.
+    pub fn view(&self) -> ClassHistogram<Borrowed<'_>> {
+        ClassHistogram {
+            per_class: &self.per_class,
+        }
+    }
+}
+
+impl<'a> ClassHistogram<Borrowed<'a>> {
+    /// A histogram over a stored `[objects, shallow bytes]` array, one entry per class.
+    pub fn from_parts(per_class: &'a [[u64; 2]]) -> Self {
+        Self { per_class }
+    }
+}
+
+impl<S: Storage> ClassHistogram<S> {
+    /// `[objects, shallow bytes]` per class index.
+    pub fn as_slice(&self) -> &[[u64; 2]] {
+        self.per_class.as_ref()
+    }
+
     /// Number of classes (the class table's length).
     pub fn len(&self) -> usize {
-        self.per_class.len()
+        self.per_class.as_ref().len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.per_class.is_empty()
+        self.per_class.as_ref().is_empty()
     }
 
     /// Objects of class `class` (0 for an unknown index).
     pub fn instances(&self, class: u32) -> u64 {
-        self.per_class.get(class as usize).map_or(0, |e| e[0])
+        self.per_class
+            .as_ref()
+            .get(class as usize)
+            .map_or(0, |e| e[0])
     }
 
     /// Sum of the shallow sizes of class `class`'s objects, in bytes.
     pub fn shallow_bytes(&self, class: u32) -> u64 {
-        self.per_class.get(class as usize).map_or(0, |e| e[1])
+        self.per_class
+            .as_ref()
+            .get(class as usize)
+            .map_or(0, |e| e[1])
     }
 
     /// `(class index, objects, shallow bytes)` for every class, in class index order.
     pub fn iter(&self) -> impl Iterator<Item = (u32, u64, u64)> + '_ {
-        (0u32..).zip(&self.per_class).map(|(c, e)| (c, e[0], e[1]))
+        (0u32..)
+            .zip(self.per_class.as_ref())
+            .map(|(c, e)| (c, e[0], e[1]))
     }
 
     /// Classes with at least one object.
     pub fn classes_with_instances(&self) -> usize {
-        self.per_class.iter().filter(|e| e[0] > 0).count()
+        self.per_class.as_ref().iter().filter(|e| e[0] > 0).count()
     }
 
     /// The `n` classes with the most shallow bytes (then the most instances, then the lowest
@@ -220,15 +249,15 @@ impl ClassHistogram {
     }
 
     pub fn total_instances(&self) -> u64 {
-        self.per_class.iter().map(|e| e[0]).sum()
+        self.per_class.as_ref().iter().map(|e| e[0]).sum()
     }
 
     pub fn total_shallow_bytes(&self) -> u64 {
-        self.per_class.iter().map(|e| e[1]).sum()
+        self.per_class.as_ref().iter().map(|e| e[1]).sum()
     }
 }
 
-impl RawGraph {
+impl<'o> RawGraph<'o> {
     /// Out-degree per raw id.
     pub fn degree(&self) -> &[u32] {
         &self.degree
@@ -280,7 +309,7 @@ impl RawGraph {
 
     /// Takes the graph apart without copying: out-degrees, targets (exactly the used edges),
     /// shallow sizes, the shallow-size overflow list and the counters.
-    pub fn into_parts(self) -> RawGraphParts {
+    pub fn into_parts(self) -> RawGraphParts<'o> {
         let Self {
             degree,
             mut targets,
@@ -320,13 +349,13 @@ impl RawGraph {
 
 /// The pieces of a [`RawGraph`], from [`RawGraph::into_parts`].
 #[derive(Debug)]
-pub struct RawGraphParts {
+pub struct RawGraphParts<'o> {
     /// Out-degree per raw id.
     pub degree: HugePageArray<u32>,
     /// All adjacency lists concatenated, exactly the edge count long.
-    pub targets: HugePageArray<u32>,
+    pub targets: Column<'o, u32>,
     /// Shallow size per raw id ([`SHALLOW_OVERFLOW`] → `shallow_overflow`).
-    pub shallow: HugePageArray<u32>,
+    pub shallow: Column<'o, u32>,
     /// `(raw id, size)` of objects of 4 GiB or more, ascending ids.
     pub shallow_overflow: Vec<(u32, u64)>,
     pub stats: Pass2Stats,
@@ -416,16 +445,16 @@ struct Scratch {
 /// bounded: a worker whose unit would push it past [`Pass2Options::pending_limit`] waits (holding its own
 /// buffer) until the units before it are in. The worker holding the lowest unit never waits, so
 /// progress is guaranteed; an error in any unit releases all waiters ([`Sink::abort`]).
-struct Sink {
-    state: Mutex<SinkState>,
+struct Sink<'o> {
+    state: Mutex<SinkState<'o>>,
     advanced: Condvar,
     limit: usize,
 }
 
-struct SinkState {
+struct SinkState<'o> {
     next: usize,
     pending: BTreeMap<usize, Vec<u32>>,
-    targets: HugePageArray<u32>,
+    targets: Column<'o, u32>,
     len: usize,
     spare: Vec<Vec<u32>>,
     overflowed: bool,
@@ -434,7 +463,7 @@ struct SinkState {
     max_pending_bytes: usize,
 }
 
-impl SinkState {
+impl SinkState<'_> {
     fn append(&mut self, b: &[u32]) {
         let end = self.len + b.len();
         if let Some(dst) = self.targets.get_mut(self.len..end) {
@@ -453,8 +482,8 @@ impl SinkState {
     }
 }
 
-impl Sink {
-    fn lock(&self) -> std::sync::MutexGuard<'_, SinkState> {
+impl<'o> Sink<'o> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, SinkState<'o>> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -511,9 +540,9 @@ impl Sink {
     }
 }
 
-struct P2<'c, 'w> {
+struct P2<'c, 'w, 'o> {
     ctx: &'c Ctx<'c>,
-    sink: &'c Sink,
+    sink: &'c Sink<'o>,
     unit: usize,
     s: &'w mut Scratch,
     /// This worker's `[objects, shallow bytes]` per class (merged after the pass).
@@ -535,7 +564,7 @@ struct P2<'c, 'w> {
     stats: Pass2Stats,
 }
 
-impl P2<'_, '_> {
+impl P2<'_, '_, '_> {
     fn set_next_thread(&mut self) {
         self.next_thread = self
             .ctx
@@ -738,7 +767,7 @@ impl P2<'_, '_> {
     }
 }
 
-impl Visitor for P2<'_, '_> {
+impl Visitor for P2<'_, '_, '_> {
     fn class_dump(&mut self, _cd: &verne_hprof::ClassDump<'_>) -> Result<(), IndexError> {
         Ok(())
     }
@@ -893,6 +922,24 @@ pub struct Pass2Options {
     pub pending_limit: u64,
 }
 
+/// Where pass 2 puts the arrays it keeps: shallow sizes and edge targets, by name (the
+/// out-degrees are scratch and stay in RAM).
+#[derive(Debug, Clone, Copy)]
+pub struct Pass2Outputs<'a, 'o> {
+    pub out: &'a Outputs<'o>,
+    pub shallow: &'static str,
+    pub targets: &'static str,
+}
+
+impl Pass2Outputs<'_, '_> {
+    /// Everything in RAM.
+    pub const RAM: Pass2Outputs<'static, 'static> = Pass2Outputs {
+        out: &Outputs::RAM,
+        shallow: "shallow",
+        targets: "targets",
+    };
+}
+
 /// Default [`Pass2Options::pending_limit`]. On an idle machine far less is ever pending; under
 /// heavy contention (load 15 on 16 cores) an unbounded sink held 100-150 MB on the 2.7 GB dump.
 pub const DEFAULT_PENDING_LIMIT: u64 = 64 << 20;
@@ -944,11 +991,12 @@ fn class_edges(
 
 /// Stage 2 over all units.
 #[allow(clippy::too_many_lines, clippy::many_single_char_names)]
-pub fn pass2<S: DumpSource + ?Sized>(
+pub fn pass2<'o, S: DumpSource + ?Sized>(
     src: &S,
     input: &Pass2Input<'_>,
     opts: &Pass2Options,
-) -> Result<RawGraph, IndexError> {
+    out: &Pass2Outputs<'_, 'o>,
+) -> Result<RawGraph<'o>, IndexError> {
     let classes = input.classes;
     let index = input.index;
     let l = input.layout;
@@ -1005,9 +1053,9 @@ pub fn pass2<S: DumpSource + ?Sized>(
     let n = usize::try_from(index.len()).map_err(|_| IndexError::TooManyObjects)?;
     let class_count = classes.len();
     let mut degree = HugePageArray::<u32>::zeroed(n);
-    let mut shallow = HugePageArray::<u32>::zeroed(n);
+    let mut shallow = out.out.array::<u32>(out.shallow, n, Backing::HugePages)?;
     let cap = usize::try_from(input.edge_capacity).map_err(|_| IndexError::TooManyObjects)?;
-    let mut targets = HugePageArray::<u32>::zeroed(cap);
+    let mut targets = out.out.array::<u32>(out.targets, cap, Backing::HugePages)?;
     let mut class_targets = Vec::new();
     let mut stats = Pass2Stats::default();
     let (class_degree, rest_degree) = degree.split_at_mut(class_count);

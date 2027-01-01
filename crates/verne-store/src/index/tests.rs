@@ -350,3 +350,93 @@ fn opening_maps_nothing() {
         assert!(matches!(idx.array::<u32>("b"), Err(IndexError::Io { .. })));
     }
 }
+
+#[test]
+fn truncated_file_arrays_shrink_their_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = folder(&tmp);
+    let w = new_writer(&dir);
+    let mut a = w.array::<u32>("bound", 1 << 20).unwrap();
+    for (i, x) in a.iter_mut().take(1000).enumerate() {
+        *x = u32::try_from(i).unwrap();
+    }
+    a.truncate(1000);
+    assert_eq!(a.len(), 1000);
+    a.truncate(5000);
+    assert_eq!(a.len(), 1000);
+    drop(a);
+    let meta = w.finish(Stage::Graph, &()).unwrap();
+    assert_eq!(meta.array("bound").unwrap().len, 1000);
+    assert_eq!(
+        std::fs::metadata(dir.join("bound.bin")).unwrap().len(),
+        4000
+    );
+    let idx = Index::open(&dir).unwrap();
+    assert_eq!(idx.array::<u32>("bound").unwrap(), values_u32(1000));
+}
+
+fn values_u32(n: u32) -> Vec<u32> {
+    (0..n).collect()
+}
+
+#[test]
+fn large_arrays_are_written_in_parallel_parts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = folder(&tmp);
+    let w = new_writer(&dir);
+    // 80 MiB: three parts of at least 32 MiB each.
+    let data: Vec<u64> = (0..10u64 << 20)
+        .map(|i| i.wrapping_mul(0x9E37_79B9))
+        .collect();
+    w.write_array("big", &data).unwrap();
+    w.finish(Stage::Graph, &()).unwrap();
+    let idx = Index::open(&dir).unwrap();
+    assert_eq!(idx.array::<u64>("big").unwrap(), data.as_slice());
+}
+
+#[test]
+fn discarding_removes_the_whole_folder() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = folder(&tmp);
+    let w = new_writer(&dir);
+    w.write_array("a", &[1u32, 2]).unwrap();
+    w.finish(Stage::Graph, &()).unwrap();
+    let w = IndexWriter::extend(&dir, WriterOptions::default()).unwrap();
+    w.write_array("b", &[3u32]).unwrap();
+    w.discard().unwrap();
+    assert!(!dir.exists());
+    assert_eq!(std::fs::read_dir(dir.parent().unwrap()).unwrap().count(), 0);
+}
+
+#[test]
+fn outputs_place_columns_by_name() {
+    use crate::{Backing, Outputs, Placement};
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = folder(&tmp);
+    let w = new_writer(&dir);
+    let policy = |name: &str| {
+        if name.starts_with("f.") {
+            Placement::File
+        } else {
+            Placement::Ram
+        }
+    };
+    let out = Outputs::to_index(&w, &policy);
+    let mut f = out.array::<u32>("f.one", 10, Backing::Heap).unwrap();
+    let mut r = out.array::<u64>("r.two", 3, Backing::Heap).unwrap();
+    assert_eq!(f.placement(), Placement::File);
+    assert_eq!(r.placement(), Placement::Ram);
+    f[9] = 9;
+    r[2] = 7;
+    out.save("f.one", &f).unwrap();
+    out.save("r.two", &r).unwrap();
+    drop((f, r));
+    let ram = Outputs::ram()
+        .array::<u32>("f.one", 2, Backing::Heap)
+        .unwrap();
+    assert_eq!(ram.placement(), Placement::Ram);
+    w.finish(Stage::Graph, &()).unwrap();
+    let idx = Index::open(&dir).unwrap();
+    assert_eq!(idx.array::<u32>("f.one").unwrap()[9], 9);
+    assert_eq!(idx.array::<u64>("r.two").unwrap(), &[0, 0, 7]);
+}

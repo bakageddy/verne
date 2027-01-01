@@ -13,6 +13,8 @@
 
 mod address;
 mod classes;
+#[cfg(not(target_family = "wasm"))]
+pub mod disk;
 mod error;
 mod front;
 mod index;
@@ -23,29 +25,37 @@ mod pass2;
 mod perm;
 mod roots;
 mod scan;
+mod view;
 mod walk;
 
 #[cfg(test)]
 mod tests;
 
-pub use address::{AddressBitmap, AddressIndex, CHUNK_SHIFT, ClassAddressMap};
+pub use address::{
+    AddressBitmap, AddressBitmapParts, AddressIndex, AddressIndexParts, CHUNK_SHIFT,
+    ClassAddressMap,
+};
 pub use classes::{ClassInfo, ClassTable, display_name, primitive_array_name};
 pub use error::IndexError;
-pub use front::{FrontEnd, FrontOptions, StageTimes, build_raw_graph};
-pub use index::{Graph, HeapIndex, IndexOptions, StageTime, UnreachableClass, build_index};
+pub use front::{FrontEnd, FrontOptions, StageTimes, build_raw_graph, build_raw_graph_to};
+pub use index::{
+    FullStage, Graph, GraphInput, GraphStage, HeapIndex, IndexOptions, StageTime, UnreachableClass,
+    build_full_stage, build_graph_stage, build_index, names,
+};
 pub use object::{MAX_OBJECT_READ, MAX_STRING_CHARS};
 pub use pass1::{
     ClassDumpRecord, DEFAULT_FINE_UNIT, HeapLayout, Pass1, Pass1Options, RawRoot, StaticValue,
     SubRecordCounts, pass1,
 };
 pub use pass2::{
-    ClassHistogram, DEFAULT_PENDING_LIMIT, Pass2Input, Pass2Options, Pass2Stats, RawGraph,
-    RawGraphParts, SHALLOW_OVERFLOW, pass2,
+    ClassHistogram, DEFAULT_PENDING_LIMIT, Pass2Input, Pass2Options, Pass2Outputs, Pass2Stats,
+    RawGraph, RawGraphParts, SHALLOW_OVERFLOW, pass2,
 };
 pub use roots::{GcRootEntry, Roots, ThreadLocal};
 pub use scan::{Scan, Segment, StackTraceRef, StackTraces, StringTable, TagStats, scan};
 /// The graph kernels, re-exported for the types in [`HeapIndex`].
 pub use verne_graph;
+pub use view::{FullView, HeapView};
 pub use walk::{
     DEFAULT_SPLIT_ABOVE, DEFAULT_UNIT_TARGET, DEFAULT_WINDOW, MIN_WINDOW, Unit, UnitOptions,
     plan_units,
