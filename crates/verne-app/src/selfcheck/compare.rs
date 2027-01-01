@@ -49,6 +49,8 @@ impl SelfCheck {
     fn cs_step(&mut self, step: u32) {
         self.cs.step = step;
         self.cs.since = self.n;
+        // Each step's wait is timed from its start.
+        self.phase_start = Instant::now();
     }
 
     /// The engine's row count for comparison view `kind` (the rows the view lists).
@@ -219,20 +221,29 @@ impl SelfCheck {
                     sorted.is_some(),
                     format!("sort {sorted:?}"),
                 );
-                // A dominator node expands to its class path's next level.
-                if kind == ViewKind::DominatorDiff
-                    && let Some(t) = &t
-                {
-                    let before = t.count(cx);
-                    let expanded = t.expand_first(cx);
-                    self.check(
-                        "compare_dominatordiff_expands_a_node",
-                        expanded || before == 0,
-                        format!("{before} rows"),
-                    );
+                if kind == ViewKind::DominatorDiff {
+                    self.cs_step(5);
+                    return;
                 }
                 self.cs.view += 1;
                 self.cs_step(2);
+            }
+            // A dominator node expands to its class path's next level (over a few frames).
+            5 => {
+                let t = m.read(cx).table_of(ViewKind::DominatorDiff, cx);
+                let before = t.as_ref().map_or(0, |t| t.count(cx));
+                let expanded = t.as_ref().is_some_and(|t| t.expand_first(cx));
+                if expanded || before == 0 || self.timed_out("compare_dominatordiff_expands_a_node")
+                {
+                    let after = t.as_ref().map_or(0, |t| t.count(cx));
+                    self.check(
+                        "compare_dominatordiff_expands_a_node",
+                        expanded || before == 0,
+                        format!("{after} rows shown"),
+                    );
+                    self.cs.view += 1;
+                    self.cs_step(2);
+                }
             }
             6 => {
                 m.update(cx, |v, cx| v.close_baseline(window, cx));
