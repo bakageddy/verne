@@ -40,6 +40,12 @@ pub(crate) fn validate_json(value: &serde_json::Value) {
     check(value, "Report", "", &types);
 }
 
+/// Validates `value` against one documented type.
+#[allow(dead_code)] // not every user of this module checks single types
+pub(crate) fn validate_type(value: &serde_json::Value, ty: &str) {
+    check(value, ty, "", &documented_types());
+}
+
 fn check(
     v: &serde_json::Value,
     ty: &str,
@@ -89,14 +95,25 @@ fn check(
             let J::Object(m) = v else {
                 panic!("{path}: {v} is not an object ({name})");
             };
-            let got: Vec<&str> = m.keys().map(String::as_str).collect();
-            let mut want: Vec<&str> = fields.iter().map(|f| f.0.as_str()).collect();
+            // `T or absent`: the field may be missing.
+            let mut got: Vec<&str> = m.keys().map(String::as_str).collect();
+            got.sort_unstable();
+            let mut want: Vec<&str> = fields
+                .iter()
+                .filter(|f| !f.1.ends_with(" or absent") || m.contains_key(&f.0))
+                .map(|f| f.0.as_str())
+                .collect();
             want.sort_unstable();
-            let mut got_sorted = got.clone();
-            got_sorted.sort_unstable();
-            assert_eq!(got_sorted, want, "{path}: fields of {name}");
+            assert_eq!(got, want, "{path}: fields of {name}");
             for (field, t) in fields {
-                check(&m[field], t, &format!("{path}.{field}"), types);
+                if let Some(x) = m.get(field) {
+                    check(
+                        x,
+                        t.trim_end_matches(" or absent"),
+                        &format!("{path}.{field}"),
+                        types,
+                    );
+                }
             }
             true
         }
