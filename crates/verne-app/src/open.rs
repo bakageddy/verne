@@ -12,8 +12,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use verne_engine::Session;
-use verne_index::disk::{BuildOptions, BuildReport, StoredIndex, ensure_index};
-use verne_index::{FrontOptions, IndexError, IndexOptions};
+use verne_index::disk::{BuildOptions, BuildReport, StoredIndex, ensure_index_cancellable};
+use verne_index::{Cancel, FrontOptions, IndexError, IndexOptions};
 use verne_store::config::Config;
 use verne_store::index::{IndexError as StoreIndexError, IndexRoot, Stage};
 use verne_store::{DumpSource, Fingerprint, SourceStat, StoreError};
@@ -136,6 +136,9 @@ pub(crate) struct Request {
     /// Pretend the dump changed while it was indexed (self-check of that error).
     pub fake_change: bool,
     pub asked: Instant,
+    /// Set to stop the build (both stages share it): it returns `IndexError::Cancelled` and
+    /// leaves no partial index.
+    pub cancel: Cancel,
 }
 
 impl Request {
@@ -148,6 +151,7 @@ impl Request {
             hold_graph: None,
             fake_change: false,
             asked: Instant::now(),
+            cancel: Cancel::new(),
         }
     }
 }
@@ -182,6 +186,13 @@ fn open_source(req: &Request) -> anyhow::Result<Opened> {
         fingerprint,
         dir,
     })
+}
+
+/// Worker threads for the engine's queries over the whole heap (collections, strings): the
+/// config file's `threads`, else one per physical core. Read once.
+pub(crate) fn query_threads() -> usize {
+    static THREADS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *THREADS.get_or_init(|| Config::load().unwrap_or_default().threads().max(1))
 }
 
 /// Worker threads for building: the config file's `threads`, else one per physical core (so
@@ -243,7 +254,7 @@ pub(crate) fn open_graph(req: &Request, progress: &SharedProgress) -> anyhow::Re
     }
     let o = open_source(req)?;
     let mut first = true;
-    let report = ensure_index(
+    let report = ensure_index_cancellable(
         &*o.src,
         &req.path,
         &o.fingerprint,
@@ -259,6 +270,7 @@ pub(crate) fn open_graph(req: &Request, progress: &SharedProgress) -> anyhow::Re
                 g.wait();
             }
         },
+        &req.cancel,
     )?;
     let index = StoredIndex::open(&report.dir)?;
     let session = Session::stored(index, o.src.clone())?;
@@ -284,7 +296,7 @@ pub(crate) fn open_full(
         fingerprint: *fingerprint,
         dir: dir.clone(),
     };
-    let report = ensure_index(
+    let report = ensure_index_cancellable(
         &*src,
         &req.path,
         fingerprint,
@@ -295,6 +307,7 @@ pub(crate) fn open_full(
         &mut |stage| {
             Progress::push(progress, stage);
         },
+        &req.cancel,
     )?;
     let index = StoredIndex::open(&report.dir)?;
     let session = Session::stored(index, src)?;
@@ -310,11 +323,17 @@ fn open_in_memory(req: &Request, progress: &SharedProgress) -> anyhow::Result<He
     let src: Arc<dyn DumpSource> = Arc::from(platform::open_dump(&req.path, &config)?);
     Progress::push(progress, "scan");
     let t = Instant::now();
-    let scan = verne_index::scan(&*src)?;
+    let scan = verne_index::scan_cancellable(&*src, &req.cancel)?;
     let scan_seconds = t.elapsed().as_secs_f64();
-    let index = verne_index::build_index(&*src, &scan, &build_options().index, &mut |stage| {
-        Progress::push(progress, stage);
-    })?;
+    let index = verne_index::build_index_cancellable(
+        &*src,
+        &scan,
+        &build_options().index,
+        &mut |stage| {
+            Progress::push(progress, stage);
+        },
+        &req.cancel,
+    )?;
     let mut graph_times = vec![("scan".to_owned(), scan_seconds)];
     graph_times.extend(index.times.iter().map(|t| (t.stage.to_owned(), t.seconds)));
     let run = RunInfo {

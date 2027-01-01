@@ -89,6 +89,8 @@ pub(crate) struct Shell {
     pub failure_button: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// Bumped per dump opened: results for an older one are dropped.
     generation: u64,
+    /// Stops the build of the dump opened last (its graph or full stage).
+    building: Option<verne_index::Cancel>,
     /// The start screen's recent dumps: `None` until read (after the start screen shows).
     pub recents: Option<Vec<Recent>>,
     recents_loading: bool,
@@ -116,6 +118,7 @@ impl Shell {
             open_button: Rc::default(),
             failure_button: Rc::default(),
             generation: 0,
+            building: None,
             recents: None,
             recents_loading: false,
             recent_rows: Rc::default(),
@@ -166,6 +169,8 @@ impl Shell {
             progress,
             work,
         } = pending;
+        self.stop_building();
+        self.building = Some(req.cancel.clone());
         self.generation += 1;
         let generation = self.generation;
         self.index_ready = None;
@@ -220,7 +225,17 @@ impl Shell {
         if full {
             self.full_ready = self.index_ready;
         }
-        let view = cx.new(|cx| MainView::new(heap.clone(), window, cx));
+        let recent: Vec<std::path::PathBuf> = self
+            .recents
+            .iter()
+            .flatten()
+            .map(|r| r.path.clone())
+            .collect();
+        let view = cx.new(|cx| {
+            let mut v = MainView::new(heap.clone(), window, cx);
+            v.recent_dumps = recent;
+            v
+        });
         self.screen = Screen::Ready(view.clone());
         if !full {
             self.build_full(req, heap, view, window, cx);
@@ -310,6 +325,8 @@ impl Shell {
 
     /// Opens again after a locked index (keeps waiting if it is still locked).
     fn retry(&mut self, req: Request, window: &mut Window, cx: &mut Context<Self>) {
+        self.stop_building();
+        self.building = Some(req.cancel.clone());
         self.generation += 1;
         let generation = self.generation;
         let progress: SharedProgress = Arc::new(Mutex::new(Progress::default()));
@@ -358,17 +375,27 @@ impl Shell {
         .detach();
     }
 
-    /// Back to the start screen from the indexing screen: the build goes on in the background
-    /// (the index writer cannot be stopped midway) and its result is dropped.
+    /// Back to the start screen from the indexing screen: the build stops (within a step of
+    /// the dominator computation at worst) and leaves no partial index.
     pub(crate) fn cancel_indexing(&mut self, cx: &mut Context<Self>) {
         if matches!(self.screen, Screen::Indexing(_)) {
+            self.stop_building();
             self.generation += 1;
             self.go_start(None, cx);
         }
     }
 
+    /// Stops the build under way, if any (a finished one ignores it).
+    fn stop_building(&mut self) {
+        if let Some(c) = self.building.take() {
+            c.cancel();
+        }
+    }
+
     /// Shows the start screen, with its recent list read again.
     pub(crate) fn go_start(&mut self, error: Option<SharedString>, cx: &mut Context<Self>) {
+        // A dump closed while its full stage builds: that build stops too.
+        self.stop_building();
         self.screen = Screen::Start { error };
         self.recents = None;
         cx.notify();

@@ -115,4 +115,8 @@ impl<S: RowSource> TableModel for PagedModel<S> {
     fn target(&self, row: u64) -> Option<Target> {
         self.src.target(row)
     }
+
+    fn reformat(&mut self) {
+        self.cache.reset();
+    }
 }

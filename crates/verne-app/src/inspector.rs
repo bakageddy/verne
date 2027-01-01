@@ -51,7 +51,7 @@ pub(crate) struct Fields {
     pub error: Option<String>,
 }
 
-fn primitive(v: Value) -> String {
+pub(crate) fn primitive_text(v: Value) -> String {
     match v {
         Value::Object(a) => format!("{a:#x}"),
         Value::Boolean(b) => b.to_string(),
@@ -72,7 +72,7 @@ fn primitive(v: Value) -> String {
 /// The text of a value and the object it refers to.
 fn value_text(v: &ValueView<'_>) -> (String, Option<u32>) {
     match v {
-        ValueView::Primitive(p) => (primitive(*p), None),
+        ValueView::Primitive(p) => (primitive_text(*p), None),
         ValueView::Null => ("null".into(), None),
         ValueView::Object(b) => (brief_label(b), Some(b.id)),
         ValueView::Unresolved(a) => (format!("{a:#x} (not in the dump)"), None),

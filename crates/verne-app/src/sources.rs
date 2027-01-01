@@ -12,7 +12,7 @@ use verne_engine::{
 use verne_index::HeapView as IndexView;
 
 use crate::adapter::{DOM_ROOT, DomNode, Heap};
-use crate::format::{group_digits, percent};
+use crate::format::{group_digits, percent, size};
 use crate::lazy_tree::ChildList;
 use crate::objects::{size_cells, target_in};
 use crate::ui::paged::RowSource;
@@ -321,7 +321,7 @@ impl RowSource for Histogram {
         let kind = Some(self.kind());
         let row = |name: SharedString, objects: u64, shallow: u64, retained: Option<u64>| {
             let retained = match retained {
-                Some(r) => group_digits(r),
+                Some(r) => size(r),
                 // Not computed for this grouping, or not there yet.
                 None if full => String::new(),
                 None => "\u{2026}".to_owned(),
@@ -329,7 +329,7 @@ impl RowSource for Histogram {
             let cells: [SharedString; 5] = [
                 name,
                 group_digits(objects).into(),
-                group_digits(shallow).into(),
+                size(shallow).into(),
                 retained.into(),
                 percent(shallow, self.total).into(),
             ];

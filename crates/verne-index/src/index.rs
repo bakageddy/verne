@@ -30,9 +30,10 @@ use verne_graph::{
 use verne_store::{Backing, Column, DumpSource, Outputs};
 
 use crate::address::AddressIndex;
+use crate::cancel::{Cancel, catch_cancelled};
 use crate::classes::ClassTable;
 use crate::error::IndexError;
-use crate::front::{FrontEnd, FrontOptions, build_raw_graph_to};
+use crate::front::{FrontEnd, FrontOptions, build_raw_graph_in};
 use crate::pass1::{HeapLayout, SubRecordCounts};
 use crate::pass2::{ClassHistogram, Pass2Outputs, Pass2Stats, RawGraphParts, SHALLOW_OVERFLOW};
 use crate::roots::Roots;
@@ -463,10 +464,22 @@ pub fn build_index<S: DumpSource + ?Sized>(
     opts: &IndexOptions,
     observe: &mut (dyn FnMut(&'static str) + Send),
 ) -> Result<HeapIndex, IndexError> {
+    build_index_cancellable(src, scan, opts, observe, &Cancel::new())
+}
+
+/// [`build_index`], returning [`IndexError::Cancelled`] soon after `cancel` is set (see
+/// [`Cancel`] for where it is checked).
+pub fn build_index_cancellable<S: DumpSource + ?Sized>(
+    src: &S,
+    scan: &Scan,
+    opts: &IndexOptions,
+    observe: &mut (dyn FnMut(&'static str) + Send),
+    cancel: &Cancel,
+) -> Result<HeapIndex, IndexError> {
     let out = Outputs::ram();
-    let g = build_graph_stage(src, scan, opts, &out, observe)?;
+    let g = build_graph_stage_in(src, scan, opts, &out, observe, cancel)?;
     let root_ids = g.roots.object_ids();
-    let f = build_full_stage(&g.input(&root_ids)?, opts, &out, observe)?;
+    let f = build_full_stage_in(&g.input(&root_ids)?, opts, &out, observe, cancel)?;
     drop(root_ids);
     (observe)("done");
     Ok(HeapIndex::from_stages(g, f))
@@ -483,13 +496,26 @@ pub fn build_graph_stage<'w, S: DumpSource + ?Sized>(
     out: &Outputs<'w>,
     observe: &mut (dyn FnMut(&'static str) + Send),
 ) -> Result<GraphStage<'w>, IndexError> {
+    build_graph_stage_in(src, scan, opts, out, observe, &Cancel::new())
+}
+
+/// [`build_graph_stage`], stopping with [`IndexError::Cancelled`] once `cancel` is set.
+pub(crate) fn build_graph_stage_in<'w, S: DumpSource + ?Sized>(
+    src: &S,
+    scan: &Scan,
+    opts: &IndexOptions,
+    out: &Outputs<'w>,
+    observe: &mut (dyn FnMut(&'static str) + Send),
+    cancel: &Cancel,
+) -> Result<GraphStage<'w>, IndexError> {
     let mut clock = Clock {
         times: Vec::new(),
         current: None,
         observe,
     };
+    cancel.check()?;
     (clock.observe)("front");
-    let fe = build_raw_graph_to(
+    let fe = build_raw_graph_in(
         src,
         scan,
         &opts.front,
@@ -499,6 +525,7 @@ pub fn build_graph_stage<'w, S: DumpSource + ?Sized>(
             targets: names::OUT_TARGETS,
             checkpoints: names::OBJ_CHECKPOINTS,
         },
+        cancel,
     )?;
     let ft = fe.times;
     for (stage, seconds) in [
@@ -525,6 +552,7 @@ pub fn build_graph_stage<'w, S: DumpSource + ?Sized>(
     } = fe;
     let objects = index.len();
 
+    cancel.check()?;
     clock.start("offsets");
     let RawGraphParts {
         degree,
@@ -543,6 +571,8 @@ pub fn build_graph_stage<'w, S: DumpSource + ?Sized>(
         build_offsets(n, |i| degree[i], &mut low, &mut base)
     })??;
     drop(degree);
+    // `build_offsets` (about 0.2 s on 46 million objects) cannot be stopped inside.
+    cancel.check()?;
     let outbound = Graph {
         offsets: Offsets::from_parts(low, base)?,
         targets,
@@ -580,47 +610,71 @@ pub fn build_full_stage<'w>(
     out: &Outputs<'w>,
     observe: &mut (dyn FnMut(&'static str) + Send),
 ) -> Result<FullStage<'w>, IndexError> {
+    build_full_stage_in(g, opts, out, observe, &Cancel::new())
+}
+
+/// [`build_full_stage`], stopping with [`IndexError::Cancelled`] once `cancel` is set.
+///
+/// The kernels of [`dominance`] cannot be stopped inside; the flag is checked as each of their
+/// stages starts, and a set flag unwinds out of [`dominance`] (see
+/// [`Cancel::unwind_if_cancelled`]), so a cancel waits for at most one kernel stage.
+#[allow(clippy::too_many_lines)]
+pub(crate) fn build_full_stage_in<'w>(
+    g: &GraphInput<'_>,
+    opts: &IndexOptions,
+    out: &Outputs<'w>,
+    observe: &mut (dyn FnMut(&'static str) + Send),
+    cancel: &Cancel,
+) -> Result<FullStage<'w>, IndexError> {
+    cancel.check()?;
     let mut clock = Clock {
         times: Vec::new(),
         current: None,
         observe,
     };
-    let (dom, class_retained) = with_threads(opts.front.threads, || -> Result<_, GraphError> {
-        let mut stage_obs = |s: DominanceStage| {
-            if s != DominanceStage::Done {
-                clock.start(s.name());
-            }
-        };
-        let mut dom = dominance(
-            g.outbound,
-            g.shallow,
-            g.roots,
-            opts.backing,
-            opts.tuning,
-            out,
-            &DOMINANCE_NAMES,
-            &mut stage_obs,
-        )?;
-        clock.start("summary");
-        add_huge_objects(
-            g.shallow,
-            g.shallow_overflow,
-            &dom.idom,
-            &dom.dom_pos,
-            &mut dom.retained,
-        );
-        let classes = g.classes as usize;
-        let class_retained = group_retained(
-            &dom.dom_order,
-            &dom.dom_pos,
-            &dom.idom,
-            &dom.subtree,
-            &dom.retained,
-            classes,
-            |v| class_of(g.outbound, v),
-        )?;
-        Ok((dom, class_retained))
-    })??;
+    let kernels = catch_cancelled(|| {
+        with_threads(opts.front.threads, || -> Result<_, GraphError> {
+            let mut stage_obs = |s: DominanceStage| {
+                cancel.unwind_if_cancelled();
+                if s != DominanceStage::Done {
+                    clock.start(s.name());
+                }
+            };
+            let mut dom = dominance(
+                g.outbound,
+                g.shallow,
+                g.roots,
+                opts.backing,
+                opts.tuning,
+                out,
+                &DOMINANCE_NAMES,
+                &mut stage_obs,
+            )?;
+            clock.start("summary");
+            add_huge_objects(
+                g.shallow,
+                g.shallow_overflow,
+                &dom.idom,
+                &dom.dom_pos,
+                &mut dom.retained,
+            );
+            cancel.unwind_if_cancelled();
+            let classes = g.classes as usize;
+            let class_retained = group_retained(
+                &dom.dom_order,
+                &dom.dom_pos,
+                &dom.idom,
+                &dom.subtree,
+                &dom.retained,
+                classes,
+                |v| class_of(g.outbound, v),
+            )?;
+            Ok((dom, class_retained))
+        })
+    })?;
+    // Where panics abort the kernels cannot be left early; this is the first check after them.
+    cancel.check()?;
+    let (dom, class_retained) = kernels??;
     let Dominance {
         dfs,
         idom,
@@ -631,7 +685,7 @@ pub fn build_full_stage<'w>(
         in_offsets,
         in_sources,
     } = dom;
-    let sums = summarise(g.outbound, g.shallow, g.shallow_overflow, &dom_pos);
+    let sums = summarise(g.outbound, g.shallow, g.shallow_overflow, &dom_pos, cancel)?;
     let reachable_histogram = reachable_histogram(g.histogram, &sums.unreachable);
     clock.stop();
 
@@ -749,10 +803,14 @@ fn summarise(
     shallow: &[u32],
     overflow: &[(u32, u64)],
     dom_pos: &[u32],
-) -> Summary {
+    cancel: &Cancel,
+) -> Result<Summary, IndexError> {
     let mut per_class: BTreeMap<u32, (u64, u64)> = BTreeMap::new();
     let (mut unreachable_objects, mut unreachable_bytes, mut reachable_bytes) = (0u64, 0u64, 0u64);
     for (id, &pos) in (0u32..).zip(dom_pos) {
+        if id.is_multiple_of(SUMMARY_EVERY) {
+            cancel.check()?;
+        }
         let size = shallow_size(shallow, overflow, id).unwrap_or(0);
         if pos != NONE {
             reachable_bytes += size;
@@ -778,10 +836,13 @@ fn summarise(
             .cmp(&a.shallow_bytes)
             .then(a.class.cmp(&b.class))
     });
-    Summary {
+    Ok(Summary {
         unreachable,
         unreachable_objects,
         unreachable_bytes,
         reachable_bytes,
-    }
+    })
 }
+
+/// Objects between two cancel checks in [`summarise`].
+const SUMMARY_EVERY: u32 = 1 << 16;

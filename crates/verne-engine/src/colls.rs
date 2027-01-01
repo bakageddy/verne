@@ -583,6 +583,33 @@ impl<'o, 'v, 'a> ReadHeap<'o, 'v, 'a> {
         Ok(addr(self.field_of(address, name)?))
     }
 
+    /// The references in the fields named `names` of the instance at `address` (0 for null
+    /// and for a field it lacks), read with one load of the instance.
+    fn refs_of<const N: usize>(
+        &mut self,
+        address: u64,
+        names: [&'static str; N],
+    ) -> Result<[u64; N], QueryError> {
+        let mut out = [0u64; N];
+        let Some(class) = self.class_at(address) else {
+            return Ok(out);
+        };
+        let mut at = [None; N];
+        for (slot, name) in at.iter_mut().zip(names) {
+            *slot = self.field_named(class, name);
+        }
+        if at.iter().all(Option::is_none) || !self.load(address)? {
+            return Ok(out);
+        }
+        let id_size = self.id_size();
+        for (o, fa) in out.iter_mut().zip(at) {
+            if let Some(fa) = fa {
+                *o = addr(fa.value(&self.data, id_size));
+            }
+        }
+        Ok(out)
+    }
+
     /// Whether the object at `address` is a class or a plain `java.lang.Object` (where MAT's
     /// entry walk stops).
     fn is_end(&self, address: u64) -> bool {
@@ -1003,6 +1030,719 @@ impl Heap for ReadHeap<'_, '_, '_> {
             true
         })?;
         Ok(n)
+    }
+}
+
+/// Elements read at a time by a [`Slots`].
+const PIECE: usize = 1024;
+
+/// An object array read from any index on, a piece of [`PIECE`] elements at a time (never the
+/// whole array to get a few of them). A clone keeps the array and drops the piece read, so
+/// the positions a [`Walk`] remembers hold no elements.
+#[derive(Debug)]
+pub(crate) struct Slots {
+    /// The array (`None`: null or no object array, read as empty).
+    id: Option<u32>,
+    len: u64,
+    piece: Vec<u64>,
+    piece_at: u64,
+}
+
+impl Clone for Slots {
+    fn clone(&self) -> Self {
+        Self {
+            id: self.id,
+            len: self.len,
+            piece: Vec::new(),
+            piece_at: 0,
+        }
+    }
+}
+
+impl Slots {
+    fn none() -> Self {
+        Self {
+            id: None,
+            len: 0,
+            piece: Vec::new(),
+            piece_at: 0,
+        }
+    }
+
+    /// The object array at `address` (its header only is read).
+    fn new(h: &mut ReadHeap<'_, '_, '_>, address: u64) -> Result<Self, QueryError> {
+        let Some(id) = h.objects.id_at(address) else {
+            return Ok(Self::none());
+        };
+        let mut buf = std::mem::take(&mut h.buf);
+        let length = match h.objects.read(id, 0, &mut buf) {
+            Ok(o) => match o.body {
+                Body::ObjectArray { length, .. } => Some(length),
+                _ => None,
+            },
+            Err(QueryError::Undecodable(_)) => None,
+            Err(e) => {
+                h.buf = buf;
+                return Err(e);
+            }
+        };
+        h.buf = buf;
+        Ok(match length {
+            Some(len) => Self {
+                id: Some(id),
+                len,
+                piece: Vec::new(),
+                piece_at: 0,
+            },
+            None => Self::none(),
+        })
+    }
+
+    /// Element `i`; `None` past the end (or past what can be decoded).
+    fn get(&mut self, objects: &Objects<'_, '_>, i: u64) -> Result<Option<u64>, QueryError> {
+        let Some(id) = self.id else {
+            return Ok(None);
+        };
+        if i >= self.len {
+            return Ok(None);
+        }
+        if let Some(k) = i.checked_sub(self.piece_at)
+            && let Some(&e) = usize::try_from(k).ok().and_then(|k| self.piece.get(k))
+        {
+            return Ok(Some(e));
+        }
+        self.piece.clear();
+        self.piece_at = i;
+        let piece = &mut self.piece;
+        match objects.for_each_element(id, i, |_, a| {
+            piece.push(a);
+            piece.len() < PIECE
+        }) {
+            Ok(()) | Err(QueryError::Undecodable(_)) => {}
+            Err(e) => return Err(e),
+        }
+        if self.piece.is_empty() {
+            // Nothing decodes from here: the end.
+            self.len = i;
+            return Ok(None);
+        }
+        Ok(self.piece.first().copied())
+    }
+
+    fn heap_bytes(&self) -> usize {
+        self.piece.capacity() * std::mem::size_of::<u64>()
+    }
+}
+
+/// A position in the walk over one collection's members, in the order
+/// [`ReadHeap::members`] gives them, from which the walk goes on one member at a time
+/// ([`Walk::next`]). A clone is a checkpoint: it holds the position only (indexes, the
+/// node reached, the in-order stack of a tree), no elements read.
+#[derive(Debug, Clone)]
+pub(crate) enum Walk {
+    /// No (more) members.
+    Empty,
+    /// Slots `i..end` of an array, null ones included when `nulls` (array lists, sets over an
+    /// array, object arrays, sublists).
+    Slots {
+        a: Slots,
+        i: u64,
+        end: u64,
+        nulls: bool,
+    },
+    /// `size` slots of a ring from `first` (`ArrayDeque`): the `k`th is `(first + k) % len`.
+    Ring {
+        a: Slots,
+        first: u64,
+        k: u64,
+        size: u64,
+    },
+    /// Key and value pairs of slots; `j` is the next pair (`IdentityHashMap`).
+    Pairs { a: Slots, j: u64 },
+    /// Entry chains of a hash table: `b` is the next bucket, `node` the next node of the chain
+    /// of bucket `b - 1` (0: the chain is done), `steps` the nodes taken in that chain.
+    Chains {
+        a: Slots,
+        b: u64,
+        node: u64,
+        steps: u64,
+        limit: u64,
+        key: &'static str,
+        value: &'static str,
+    },
+    /// Segments of an old `ConcurrentHashMap`: `s` is the next segment, `inner` the walk in
+    /// segment `s - 1`.
+    Segments {
+        a: Slots,
+        s: u64,
+        inner: Option<Box<Walk>>,
+        depth: u32,
+    },
+    /// A linked list: the next node and the nodes taken.
+    Linked {
+        node: u64,
+        steps: u64,
+        limit: u64,
+        start: u64,
+        keep_nulls: bool,
+    },
+    /// An in-order walk of a tree: the nodes whose left side is done, and the next subtree.
+    Tree {
+        stack: Vec<u64>,
+        cur: u64,
+        steps: u64,
+    },
+    /// A skip list's base level: the next node.
+    Skip {
+        node: u64,
+        steps: u64,
+        key: &'static str,
+        value: &'static str,
+    },
+    /// The collection at `at` another refers to, its entries mapped to their keys (`keys`) or
+    /// values (`values`).
+    Map {
+        at: u64,
+        inner: Box<Walk>,
+        keys: bool,
+        values: bool,
+    },
+    /// Up to two members repeated: member `t % n` is next, of `total`.
+    Fixed {
+        members: [Member; 2],
+        n: u8,
+        t: u64,
+        total: u64,
+    },
+    /// An `EnumMap`'s values with their keys; `i` is the next slot.
+    EnumMap { keys: Slots, values: Slots, i: u64 },
+    /// A `RegularEnumSet`'s constants whose bit is set; `i` is the next constant.
+    EnumSet { a: Slots, bits: u64, i: u64 },
+}
+
+impl Walk {
+    /// The walk over the non-null elements of the object array at `address`.
+    pub(crate) fn array(h: &mut ReadHeap<'_, '_, '_>, address: u64) -> Result<Self, QueryError> {
+        let a = Slots::new(h, address)?;
+        Ok(Self::Slots {
+            end: a.len,
+            a,
+            i: 0,
+            nulls: false,
+        })
+    }
+
+    /// The walk over the members of collection `address` from the first, as
+    /// [`ReadHeap::members`] has them (`depth`: collections it is read through).
+    #[allow(clippy::too_many_lines)] // one arm per shape
+    pub(crate) fn start(
+        h: &mut ReadHeap<'_, '_, '_>,
+        address: u64,
+        depth: u32,
+    ) -> Result<Self, QueryError> {
+        let Some(class) = h.class_at(address) else {
+            return Ok(Self::Empty);
+        };
+        let Some(l @ Layout::Known { shape, name, kind }) = h.layouts.of(class).copied() else {
+            return Ok(Self::Empty);
+        };
+        let id_size = h.id_size();
+        let get =
+            |h: &mut ReadHeap<'_, '_, '_>, fa: FieldAt| -> Result<Option<Value>, QueryError> {
+                if !h.load(address)? {
+                    return Ok(None);
+                }
+                Ok(fa.value(&h.data, id_size))
+            };
+        let objects = u64::from(h.objects.view.objects);
+        Ok(match shape {
+            Shape::SizeArray { size, array } => {
+                let at = addr(get(h, array)?);
+                let n = match size {
+                    Some(s) => int(get(h, s)?),
+                    None => None,
+                };
+                let a = Slots::new(h, at)?;
+                match n {
+                    Some(n) => Self::Slots {
+                        end: u64::try_from(n).unwrap_or(0).min(a.len),
+                        a,
+                        i: 0,
+                        nulls: true,
+                    },
+                    None => Self::array(h, at)?,
+                }
+            }
+            Shape::SetN { array } => {
+                let at = addr(get(h, array)?);
+                Self::array(h, at)?
+            }
+            Shape::Circular { first, array, .. } => {
+                let size = match facts(h, address, &l) {
+                    Ok(x) => x.and_then(|x| x.size).unwrap_or(0),
+                    Err(Miss::Query(e)) => return Err(e),
+                    Err(Miss::NeedsRead) => 0,
+                };
+                let first = int(get(h, first)?).unwrap_or(0);
+                let at = addr(get(h, array)?);
+                Self::Ring {
+                    a: Slots::new(h, at)?,
+                    first: u64::try_from(first.max(0)).unwrap_or(0),
+                    k: 0,
+                    size: u64::try_from(size.max(0)).unwrap_or(0),
+                }
+            }
+            Shape::SubList { size, root, offset } => {
+                let n = int(get(h, size)?).unwrap_or(0);
+                let o = int(get(h, offset)?).unwrap_or(0);
+                let r = addr(get(h, root)?);
+                let data = h.ref_of(r, "elementData")?;
+                let a = Slots::new(h, data)?;
+                let lo = u64::try_from(o.max(0)).unwrap_or(0);
+                let hi = lo.saturating_add(u64::try_from(n.max(0)).unwrap_or(0));
+                Self::Slots {
+                    end: hi.min(a.len),
+                    a,
+                    i: lo,
+                    nulls: true,
+                }
+            }
+            Shape::Hash {
+                table, key, value, ..
+            } => {
+                let t = addr(get(h, table)?);
+                Self::Chains {
+                    a: Slots::new(h, t)?,
+                    b: 0,
+                    node: 0,
+                    steps: 0,
+                    limit: objects,
+                    key,
+                    value,
+                }
+            }
+            Shape::Segments { segments } => {
+                let segs = addr(get(h, segments)?);
+                Self::Segments {
+                    a: Slots::new(h, segs)?,
+                    s: 0,
+                    inner: None,
+                    depth,
+                }
+            }
+            Shape::Identity { table, .. } => {
+                let t = addr(get(h, table)?);
+                Self::Pairs {
+                    a: Slots::new(h, t)?,
+                    j: 0,
+                }
+            }
+            Shape::Linked { size, lead } => {
+                let limit = match size {
+                    Some((fa, None)) => int(get(h, fa)?),
+                    Some((fa, Some(n))) => {
+                        let inner = addr(get(h, fa)?);
+                        int(h.field_of(inner, n)?)
+                    }
+                    None => None,
+                }
+                .and_then(|s| u64::try_from(s).ok())
+                .unwrap_or(10_000_000);
+                let start = addr(get(h, lead.0)?);
+                let mut node = start;
+                if let Some(c) = h.class_at(node) {
+                    let n = h.objects.class_name(c);
+                    if matches!(
+                        n,
+                        "java.util.LinkedList$Entry"
+                            | "java.util.LinkedList$Link"
+                            | "java.util.concurrent.LinkedBlockingQueue$Node"
+                    ) || lead.1.is_some()
+                    {
+                        node = h.ref_of(node, "next")?;
+                    }
+                }
+                Self::Linked {
+                    node,
+                    steps: 0,
+                    limit,
+                    start,
+                    keep_nulls: name == "java.util.LinkedList",
+                }
+            }
+            Shape::Tree { root, .. } => Self::Tree {
+                stack: Vec::new(),
+                cur: addr(get(h, root)?),
+                steps: objects,
+            },
+            Shape::SkipList { head, key, value } => {
+                let hd = addr(get(h, head)?);
+                Self::Skip {
+                    node: h.ref_of(hd, "node")?,
+                    steps: objects,
+                    key,
+                    value,
+                }
+            }
+            Shape::Delegate { inner, via } => {
+                let a = addr(get(h, inner)?);
+                if a == 0 || depth > 8 {
+                    return Ok(Self::Empty);
+                }
+                let set = kind == crate::layouts::CollectionKind::Set;
+                Self::Map {
+                    at: a,
+                    inner: Box::new(Self::start(h, a, depth + 1)?),
+                    keys: via == Via::KeySet || (set && matches!(via, Via::Path | Via::TreeSet)),
+                    values: via == Via::Values,
+                }
+            }
+            Shape::SetFrom { inner, .. } | Shape::Small(inner) => {
+                if !h.load(address)? {
+                    return Ok(Self::Empty);
+                }
+                let d = &h.data;
+                let r = |fa: FieldAt| addr(fa.value(d, id_size));
+                let element = |x: u64| Some(Member::Element(x));
+                let (members, times): ([Option<Member>; 2], i64) = match inner {
+                    Small::Empty { .. } => ([None, None], 0),
+                    Small::Singleton(e) => ([element(r(e)), None], 1),
+                    Small::SingletonMap(k, v) => (
+                        [
+                            Some(Member::Entry {
+                                key: r(k),
+                                value: r(v),
+                            }),
+                            None,
+                        ],
+                        1,
+                    ),
+                    Small::Pair(a, b) => {
+                        let (x, y) = (r(a), r(b));
+                        (
+                            [element(x).filter(|_| x != 0), element(y).filter(|_| y != 0)],
+                            1,
+                        )
+                    }
+                    Small::Pair12(a, b) => {
+                        let y = r(b);
+                        let second = y != 0 && Some(y) != h.layouts.empty_marker;
+                        ([element(r(a)), element(y).filter(|_| second)], 1)
+                    }
+                    Small::Replicated { n, element: e } => (
+                        [element(r(e)), None],
+                        int(n.value(d, id_size)).unwrap_or(0).max(0),
+                    ),
+                };
+                let mut packed = [Member::Element(0); 2];
+                let mut n = 0u8;
+                for m in members.into_iter().flatten() {
+                    if let Some(slot) = packed.get_mut(usize::from(n)) {
+                        *slot = m;
+                        n += 1;
+                    }
+                }
+                Self::Fixed {
+                    members: packed,
+                    n,
+                    t: 0,
+                    total: u64::try_from(times)
+                        .unwrap_or(0)
+                        .saturating_mul(u64::from(n)),
+                }
+            }
+            Shape::EnumMap { values, .. } => {
+                let keys = h.ref_of(address, "keyUniverse")?;
+                let v = addr(get(h, values)?);
+                Self::EnumMap {
+                    keys: Slots::new(h, keys)?,
+                    values: Slots::new(h, v)?,
+                    i: 0,
+                }
+            }
+            Shape::EnumSet { bits, universe } => {
+                let b = match get(h, bits)? {
+                    Some(Value::Long(b)) => b.cast_unsigned(),
+                    _ => 0,
+                };
+                let u = addr(get(h, universe)?);
+                Self::EnumSet {
+                    a: Slots::new(h, u)?,
+                    bits: b,
+                    i: 0,
+                }
+            }
+            Shape::NoContent => Self::Empty,
+        })
+    }
+
+    /// The next member, or `None` at the end.
+    #[allow(clippy::too_many_lines)] // one arm per shape
+    pub(crate) fn next(
+        &mut self,
+        h: &mut ReadHeap<'_, '_, '_>,
+    ) -> Result<Option<Member>, QueryError> {
+        let objects = h.objects;
+        match self {
+            Self::Empty => {}
+            Self::Slots { a, i, end, nulls } => {
+                while *i < *end {
+                    let Some(e) = a.get(objects, *i)? else {
+                        *i = *end;
+                        break;
+                    };
+                    *i += 1;
+                    if *nulls || e != 0 {
+                        return Ok(Some(Member::Element(e)));
+                    }
+                }
+            }
+            Self::Ring { a, first, k, size } => {
+                if *k < *size && a.len > 0 {
+                    let at = first.wrapping_add(*k) % a.len;
+                    *k += 1;
+                    return Ok(Some(Member::Element(a.get(objects, at)?.unwrap_or(0))));
+                }
+            }
+            Self::Pairs { a, j } => {
+                while let Some(k) = a.get(objects, j.saturating_mul(2))? {
+                    let v = a.get(objects, j.saturating_mul(2) + 1)?.unwrap_or(0);
+                    *j += 1;
+                    if k != 0 || v != 0 {
+                        return Ok(Some(Member::Entry { key: k, value: v }));
+                    }
+                }
+            }
+            Self::Chains {
+                a,
+                b,
+                node,
+                steps,
+                limit,
+                key,
+                value,
+            } => loop {
+                if *node == 0 {
+                    let Some(head) = a.get(objects, *b)? else {
+                        break;
+                    };
+                    *b += 1;
+                    *node = head;
+                    *steps = 0;
+                    continue;
+                }
+                let e = *node;
+                if h.is_end(e) || *steps >= *limit {
+                    *node = 0;
+                    continue;
+                }
+                *steps += 1;
+                if let Some(c) = h.class_at(e)
+                    && h.objects.class_name(c) == "java.util.concurrent.ConcurrentHashMap$TreeBin"
+                {
+                    *node = h.ref_of(e, "first")?;
+                    continue;
+                }
+                let [k, v, next] = h.refs_of(e, [*key, *value, "next"])?;
+                *node = if next == e { 0 } else { next };
+                return Ok(Some(Member::Entry { key: k, value: v }));
+            },
+            Self::Segments { a, s, inner, depth } => loop {
+                if let Some(w) = inner {
+                    if let Some(m) = w.next(h)? {
+                        return Ok(Some(m));
+                    }
+                    *inner = None;
+                }
+                let Some(seg) = a.get(objects, *s)? else {
+                    break;
+                };
+                *s += 1;
+                if seg != 0 {
+                    *inner = Some(Box::new(Self::start(h, seg, *depth + 1)?));
+                }
+            },
+            Self::Linked {
+                node,
+                steps,
+                limit,
+                start,
+                keep_nulls,
+            } => {
+                while *node != 0 && *steps < *limit {
+                    *steps += 1;
+                    let cur = *node;
+                    let [element, data, item, next] =
+                        h.refs_of(cur, ["element", "data", "item", "next"])?;
+                    let item = [element, data, item]
+                        .into_iter()
+                        .find(|&x| x != 0)
+                        .unwrap_or(0);
+                    *node = if next == cur || next == *start {
+                        0
+                    } else {
+                        next
+                    };
+                    if item != 0 || *keep_nulls {
+                        return Ok(Some(Member::Element(item)));
+                    }
+                }
+            }
+            Self::Tree { stack, cur, steps } => {
+                if (*cur != 0 || !stack.is_empty()) && *steps > 0 {
+                    *steps -= 1;
+                    while *cur != 0 && *steps > 0 {
+                        *steps -= 1;
+                        stack.push(*cur);
+                        *cur = h.ref_of(*cur, "left")?;
+                    }
+                    if let Some(top) = stack.pop() {
+                        let [k, v, right] = h.refs_of(top, ["key", "value", "right"])?;
+                        *cur = right;
+                        return Ok(Some(Member::Entry { key: k, value: v }));
+                    }
+                    // A walk out of steps with an empty stack ends.
+                    *cur = 0;
+                }
+            }
+            Self::Skip {
+                node,
+                steps,
+                key,
+                value,
+            } => {
+                while *node != 0 && *steps > 0 {
+                    *steps -= 1;
+                    let cur = *node;
+                    let [k, v, next] = h.refs_of(cur, [*key, *value, "next"])?;
+                    *node = if next == cur { 0 } else { next };
+                    if k != 0 {
+                        return Ok(Some(Member::Entry { key: k, value: v }));
+                    }
+                }
+            }
+            Self::Map {
+                inner,
+                keys,
+                values,
+                ..
+            } => {
+                return Ok(inner.next(h)?.map(|m| match m {
+                    Member::Entry { key, .. } if *keys => Member::Element(key),
+                    Member::Entry { value, .. } if *values => Member::Element(value),
+                    _ => m,
+                }));
+            }
+            Self::Fixed {
+                members,
+                n,
+                t,
+                total,
+            } => {
+                if *t < *total {
+                    let m = members
+                        .get(usize::try_from(*t % u64::from(*n)).unwrap_or(0))
+                        .copied();
+                    *t += 1;
+                    return Ok(m);
+                }
+            }
+            Self::EnumMap { keys, values, i } => {
+                while let Some(value) = values.get(objects, *i)? {
+                    let at = *i;
+                    *i += 1;
+                    if value != 0 {
+                        let key = keys.get(objects, at)?.unwrap_or(0);
+                        return Ok(Some(Member::Entry { key, value }));
+                    }
+                }
+            }
+            Self::EnumSet { a, bits, i } => {
+                while *i < 64 {
+                    let Some(e) = a.get(objects, *i)? else {
+                        break;
+                    };
+                    let at = *i;
+                    *i += 1;
+                    if *bits >> at & 1 == 1 {
+                        return Ok(Some(Member::Element(e)));
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Whether the walk reads collection `address` through this one (this one's inner
+    /// collections, following the collections it reads another through).
+    pub(crate) fn reads(&self, address: u64) -> bool {
+        match self {
+            Self::Map { at, inner, .. } => *at == address || inner.reads(address),
+            _ => false,
+        }
+    }
+
+    /// Bytes this position holds beyond its own size.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        let boxed = |w: &Self| std::mem::size_of::<Self>() + w.heap_bytes();
+        match self {
+            Self::Slots { a, .. }
+            | Self::Ring { a, .. }
+            | Self::Pairs { a, .. }
+            | Self::Chains { a, .. }
+            | Self::EnumSet { a, .. } => a.heap_bytes(),
+            Self::Segments { a, inner, .. } => a.heap_bytes() + inner.as_deref().map_or(0, boxed),
+            Self::Tree { stack, .. } => stack.capacity() * std::mem::size_of::<u64>(),
+            Self::Map { inner, .. } => boxed(inner),
+            Self::EnumMap { keys, values, .. } => keys.heap_bytes() + values.heap_bytes(),
+            Self::Empty | Self::Linked { .. } | Self::Skip { .. } | Self::Fixed { .. } => 0,
+        }
+    }
+}
+
+/// A [`Heap`] that counts the members of some collections another way: `count` answers
+/// `Some(n)` for the ones it counts (the rest are counted by walking them, as a
+/// [`ReadHeap`] does).
+pub(crate) struct Counting<'h, 'o, 'v, 'a> {
+    pub(crate) heap: &'h mut ReadHeap<'o, 'v, 'a>,
+    pub(crate) count: &'h mut CountWith<'h, 'o, 'v, 'a>,
+}
+
+/// How a [`Counting`] heap counts: `Some(members)` of the collection at an address, or
+/// `None` to walk it.
+pub(crate) type CountWith<'c, 'o, 'v, 'a> =
+    dyn FnMut(&mut ReadHeap<'o, 'v, 'a>, u64) -> Result<Option<u64>, QueryError> + 'c;
+
+impl Heap for Counting<'_, '_, '_, '_> {
+    fn layouts(&self) -> &Layouts {
+        self.heap.layouts
+    }
+
+    fn class_at(&self, address: u64) -> Option<u32> {
+        self.heap.class_at(address)
+    }
+
+    fn value(&mut self, address: u64, f: FieldAt) -> Result<Option<Value>, Miss> {
+        self.heap.value(address, f)
+    }
+
+    fn named(&mut self, address: u64, name: &'static str) -> Result<Option<Value>, Miss> {
+        self.heap.named(address, name)
+    }
+
+    fn array(&mut self, address: u64) -> Result<Option<ArrayStats>, Miss> {
+        self.heap.array(address)
+    }
+
+    fn elements(&mut self, address: u64) -> Result<Vec<u64>, Miss> {
+        self.heap.elements(address)
+    }
+
+    fn count(&mut self, address: u64) -> Result<u64, Miss> {
+        match (self.count)(self.heap, address)? {
+            Some(n) => Ok(n),
+            None => self.heap.count(address),
+        }
     }
 }
 

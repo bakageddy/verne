@@ -12,6 +12,7 @@
 //! kernels together and returns the [`HeapIndex`] (object ids = raw ids).
 
 mod address;
+mod cancel;
 mod classes;
 #[cfg(not(target_family = "wasm"))]
 pub mod disk;
@@ -38,12 +39,13 @@ pub use address::{
     AddressBitmap, AddressBitmapParts, AddressIndex, AddressIndexParts, CHUNK_SHIFT,
     ClassAddressMap,
 };
+pub use cancel::Cancel;
 pub use classes::{ClassInfo, ClassTable, display_name, primitive_array_name};
 pub use error::IndexError;
 pub use front::{FrontEnd, FrontOptions, StageTimes, build_raw_graph, build_raw_graph_to};
 pub use index::{
     FullStage, Graph, GraphInput, GraphStage, HeapIndex, IndexOptions, StageTime, UnreachableClass,
-    build_full_stage, build_graph_stage, build_index, names,
+    build_full_stage, build_graph_stage, build_index, build_index_cancellable, names,
 };
 pub use limits::{MIN_SIZE_CAP, size_cap};
 pub use locate::{CHECKPOINT, ObjectLocator};
@@ -58,7 +60,9 @@ pub use pass2::{
 };
 pub use records::{ObjectRecord, RecordOptions, for_each_record};
 pub use roots::{GcRootEntry, Roots, ThreadLocal};
-pub use scan::{Scan, Segment, StackTraceRef, StackTraces, StringTable, TagStats, scan};
+pub use scan::{
+    Scan, Segment, StackTraceRef, StackTraces, StringTable, TagStats, scan, scan_cancellable,
+};
 /// The graph kernels, re-exported for the types in [`HeapIndex`].
 pub use verne_graph;
 pub use view::{FullView, HeapView};

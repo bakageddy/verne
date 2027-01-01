@@ -26,6 +26,7 @@ use gpui_kit::{
 };
 
 use crate::adapter::Heap;
+use crate::contents::Contents;
 use crate::format::{bytes, group_digits, percent};
 use crate::inspector::{Fields, RowKind};
 use crate::objects::{Dir, PathTree, RefTree, labelled, root_kinds_of};
@@ -39,6 +40,7 @@ use crate::ui::vtable::{Anchor, LayoutProbe, ObjectAction, TableEvent, Target, V
 pub(crate) type RefTable = VTable<TreeModel<RefTree>>;
 pub(crate) type PathTable = VTable<TreeModel<PathTree>>;
 pub(crate) type FieldTable = VTable<PagedModel<Fields>>;
+pub(crate) type ContentTable = VTable<PagedModel<Contents>>;
 
 /// The panel's tabs, in display order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,10 +49,18 @@ pub(crate) enum PanelTab {
     Incoming,
     Path,
     Fields,
+    /// A collection's members (offered only for collections verne reads).
+    Contents,
 }
 
 impl PanelTab {
-    pub(crate) const ALL: [Self; 4] = [Self::Outgoing, Self::Incoming, Self::Path, Self::Fields];
+    pub(crate) const ALL: [Self; 5] = [
+        Self::Outgoing,
+        Self::Incoming,
+        Self::Path,
+        Self::Fields,
+        Self::Contents,
+    ];
 
     fn label(self) -> &'static str {
         match self {
@@ -58,6 +68,7 @@ impl PanelTab {
             Self::Incoming => "Incoming references",
             Self::Path => "Paths from GC roots",
             Self::Fields => "Fields",
+            Self::Contents => "Contents",
         }
     }
 }
@@ -76,6 +87,11 @@ pub(crate) struct ObjectPanel {
     pub incoming: Option<Entity<RefTable>>,
     pub path: Option<Entity<PathTable>>,
     pub fields: Option<Entity<FieldTable>>,
+    /// The subject's members, when it is a collection.
+    pub contents: Option<Entity<ContentTable>>,
+    /// The collection read in the background: its id.
+    pub contents_pending: Option<u32>,
+    pub contents_summary: SharedString,
     /// Follow weak, soft and phantom references in the path search.
     pub include_weak: bool,
     /// The path search in flight: `(subject, include_weak)`.
@@ -91,6 +107,7 @@ pub(crate) struct ObjectPanel {
     subs: Vec<Subscription>,
     path_sub: Option<Subscription>,
     fields_sub: Option<Subscription>,
+    contents_sub: Option<Subscription>,
 }
 
 impl EventEmitter<PanelEvent> for ObjectPanel {}
@@ -105,6 +122,9 @@ impl ObjectPanel {
             incoming: None,
             path: None,
             fields: None,
+            contents: None,
+            contents_pending: None,
+            contents_summary: SharedString::default(),
             include_weak: false,
             path_pending: None,
             fields_pending: None,
@@ -115,6 +135,7 @@ impl ObjectPanel {
             subs: Vec::new(),
             path_sub: None,
             fields_sub: None,
+            contents_sub: None,
         }
     }
 
@@ -135,6 +156,10 @@ impl ObjectPanel {
         self.path_pending = None;
         self.fields = None;
         self.fields_pending = None;
+        // Read again with the new stage (the old one's index is let go).
+        self.contents = None;
+        self.contents_pending = None;
+        self.read_contents(cx);
         self.load_tab(cx);
         cx.notify();
     }
@@ -166,7 +191,68 @@ impl ObjectPanel {
         self.path_pending = None;
         self.fields = None;
         self.fields_pending = None;
+        self.contents = None;
+        self.contents_pending = None;
+        self.read_contents(cx);
         self.load_tab(cx);
+        cx.notify();
+    }
+
+    /// The tabs offered for the subject (Contents only for a collection).
+    pub(crate) fn tabs(&self) -> Vec<PanelTab> {
+        PanelTab::ALL
+            .into_iter()
+            .filter(|t| *t != PanelTab::Contents || self.contents.is_some())
+            .collect()
+    }
+
+    /// Reads whether the subject is a collection, and its header, in the background.
+    fn read_contents(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.subject else { return };
+        self.contents_pending = Some(id);
+        let heap = self.heap.clone();
+        let work = platform::background(cx, move || Contents::open(heap, id));
+        cx.spawn(async move |this, cx| {
+            let contents = work.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.contents_pending != Some(id) {
+                    return;
+                }
+                this.contents_pending = None;
+                if let Some(c) = contents {
+                    this.contents_summary = c.summary.clone();
+                    let table = cx.new(|cx| VTable::new(PagedModel::new(Arc::new(c)), cx));
+                    this.contents_sub =
+                        Some(cx.subscribe(&table, |_, _, e: &TableEvent, cx| cx.emit(*e)));
+                    this.contents = Some(table);
+                } else {
+                    this.contents = None;
+                    this.contents_sub = None;
+                    if this.tab == PanelTab::Contents {
+                        this.tab = PanelTab::Outgoing;
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Formats the tables' rows again (the size switch changed).
+    pub(crate) fn reformat(&mut self, cx: &mut Context<Self>) {
+        use crate::ui::body::AnyTable as _;
+        for t in [&self.outgoing, &self.incoming].into_iter().flatten() {
+            t.reformat(cx);
+        }
+        if let Some(t) = &self.path {
+            t.reformat(cx);
+        }
+        if let Some(t) = &self.fields {
+            t.reformat(cx);
+        }
+        if let Some(t) = &self.contents {
+            t.reformat(cx);
+        }
         cx.notify();
     }
 
@@ -205,6 +291,7 @@ impl ObjectPanel {
             PanelTab::Incoming => self.incoming.as_ref().map(|t| t.read(cx).focus.clone()),
             PanelTab::Path => self.path.as_ref().map(|t| t.read(cx).focus.clone()),
             PanelTab::Fields => self.fields.as_ref().map(|t| t.read(cx).focus.clone()),
+            PanelTab::Contents => self.contents.as_ref().map(|t| t.read(cx).focus.clone()),
         };
         if let Some(f) = focus {
             f.focus(window, cx);
@@ -514,10 +601,8 @@ impl Render for ObjectPanel {
                 .child("Select an object to see its references, its fields and its paths from GC roots.")
                 .into_any_element();
         };
-        let ix = PanelTab::ALL
-            .iter()
-            .position(|t| *t == self.tab)
-            .unwrap_or(0);
+        let tabs = self.tabs();
+        let ix = tabs.iter().position(|t| *t == self.tab).unwrap_or(0);
         let body: AnyElement = match self.tab {
             PanelTab::Outgoing => self
                 .outgoing
@@ -549,6 +634,26 @@ impl Render for ObjectPanel {
                     .child("Reading the object\u{2026}")
                     .into_any_element(),
             },
+            PanelTab::Contents => match &self.contents {
+                Some(t) => v_flex()
+                    .size_full()
+                    .child(
+                        div()
+                            .px(px(sp::L))
+                            .py(px(sp::S))
+                            .text_size(px(TEXT_SM))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(self.contents_summary.clone()),
+                    )
+                    .child(div().flex_1().min_h_0().child(t.clone()))
+                    .into_any_element(),
+                None => div()
+                    .p_4()
+                    .text_sm()
+                    .text_color(theme.muted_foreground)
+                    .child("Reading the collection\u{2026}")
+                    .into_any_element(),
+            },
         };
         v_flex()
             .size_full()
@@ -558,9 +663,9 @@ impl Render for ObjectPanel {
             .child(
                 TabBar::new("panel-tabs")
                     .selected_index(ix)
-                    .children(PanelTab::ALL.map(|t| Tab::new().label(t.label())))
+                    .children(tabs.iter().map(|t| Tab::new().label(t.label())))
                     .on_click(cx.listener(|this, ix: &usize, _, cx| {
-                        if let Some(&t) = PanelTab::ALL.get(*ix) {
+                        if let Some(&t) = this.tabs().get(*ix) {
                             this.set_tab(t, cx);
                         }
                     })),

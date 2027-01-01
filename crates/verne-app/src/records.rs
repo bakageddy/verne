@@ -13,7 +13,7 @@ use std::sync::Arc;
 use gpui_kit::SharedString;
 
 use crate::adapter::Heap;
-use crate::format::{group_digits, percent};
+use crate::format::{group_digits, percent, signed_count, signed_size, size};
 use crate::objects::{labelled, target_in};
 use crate::ui::style::Kind;
 use crate::ui::tree_table::TreeSource;
@@ -24,33 +24,48 @@ use crate::ui::vtable::{ColumnSpec, Row, Target};
 pub(crate) enum Val {
     Blank,
     Num(u64),
-    /// A size not known yet (retained sizes with the graph stage).
+    /// Bytes (exact or in binary units, as the size switch says).
+    Bytes(u64),
+    /// A size in bytes not known yet (retained sizes with the graph stage).
     Maybe(Option<u64>),
     /// The share of [`Records::total`] these bytes are.
     Share(u64),
     Text(SharedString),
+    /// A signed difference in counts (`+12`).
+    Delta(i64),
+    /// A signed difference in bytes.
+    DeltaBytes(i64),
+    /// A signed difference not known (retained sizes without the full stage on both sides).
+    MaybeDelta(Option<i64>),
 }
 
 impl Val {
     fn text(&self, total: u64) -> SharedString {
         match self {
-            Self::Blank | Self::Maybe(None) => SharedString::default(),
-            Self::Num(n) | Self::Maybe(Some(n)) => group_digits(*n).into(),
+            Self::Blank | Self::Maybe(None) | Self::MaybeDelta(None) => SharedString::default(),
+            Self::Num(n) => group_digits(*n).into(),
+            Self::Bytes(n) | Self::Maybe(Some(n)) => size(*n).into(),
             Self::Share(n) => percent(*n, total).into(),
             Self::Text(t) => t.clone(),
+            Self::Delta(d) => signed_count(*d).into(),
+            Self::DeltaBytes(d) | Self::MaybeDelta(Some(d)) => signed_size(*d).into(),
         }
     }
 
     fn cmp(&self, other: &Self) -> Ordering {
         match (self, other) {
             (Self::Text(a), Self::Text(b)) => a.cmp(b),
+            (
+                Self::Delta(a) | Self::DeltaBytes(a) | Self::MaybeDelta(Some(a)),
+                Self::Delta(b) | Self::DeltaBytes(b) | Self::MaybeDelta(Some(b)),
+            ) => a.cmp(b),
             _ => self.number().cmp(&other.number()),
         }
     }
 
     fn number(&self) -> u64 {
         match self {
-            Self::Num(n) | Self::Maybe(Some(n)) | Self::Share(n) => *n,
+            Self::Num(n) | Self::Bytes(n) | Self::Maybe(Some(n)) | Self::Share(n) => *n,
             _ => 0,
         }
     }
@@ -174,6 +189,22 @@ impl Records {
             sort: None,
             fixed_top: false,
         }
+    }
+
+    /// How many records there are (the self-check compares them with the engine's rows).
+    pub(crate) fn len(&self) -> usize {
+        self.recs.len()
+    }
+
+    /// The sum of the numbers in value column `col` (0: the column after the name).
+    pub(crate) fn sum(&self, col: usize) -> u64 {
+        self.recs
+            .iter()
+            .filter_map(|r| match r.vals.get(col)? {
+                Val::Num(n) | Val::Bytes(n) | Val::Share(n) | Val::Maybe(Some(n)) => Some(*n),
+                _ => None,
+            })
+            .sum()
     }
 
     /// A flat list: every record on the first level, in order.
@@ -358,16 +389,15 @@ impl TreeSource for Records {
                             .and_then(|f| f.retained.get(id as usize).copied());
                         let mut cells = Vec::with_capacity(self.columns.len());
                         cells.push(l.into());
-                        cells.extend(self.obj_cols.iter().map(|c| {
-                            match c {
-                                ObjCol::Blank => SharedString::default(),
-                                ObjCol::Shallow => group_digits(shallow).into(),
-                                ObjCol::Retained => retained
-                                    .map_or_else(SharedString::default, |r| group_digits(r).into()),
-                                ObjCol::Share => retained.map_or_else(SharedString::default, |r| {
-                                    percent(r, self.total).into()
-                                }),
+                        cells.extend(self.obj_cols.iter().map(|c| match c {
+                            ObjCol::Blank => SharedString::default(),
+                            ObjCol::Shallow => size(shallow).into(),
+                            ObjCol::Retained => {
+                                retained.map_or_else(SharedString::default, |r| size(r).into())
                             }
+                            ObjCol::Share => retained.map_or_else(SharedString::default, |r| {
+                                percent(r, self.total).into()
+                            }),
                         }));
                         cells.resize(self.columns.len(), SharedString::default());
                         Row::from(cells).with_kind(k)
@@ -388,6 +418,22 @@ impl TreeSource for Records {
             RNode::Obj { id, .. } => self.heap.with(|q| target_in(q, id)).ok(),
             RNode::Root => None,
         }
+    }
+
+    fn same_nodes(&self, other: &Self) -> bool {
+        let same_name = |a: &Name, b: &Name| match (a, b) {
+            (Name::Text(x), Name::Text(y)) => x == y,
+            (Name::Class(x), Name::Class(y)) | (Name::Object(x), Name::Object(y)) => x == y,
+            _ => false,
+        };
+        self.sort == other.sort
+            && self.top == other.top
+            && self.recs.len() == other.recs.len()
+            && self
+                .recs
+                .iter()
+                .zip(other.recs.iter())
+                .all(|(a, b)| same_name(&a.name, &b.name))
     }
 
     fn sorted_by(&self, col: usize, descending: bool) -> Option<Self> {

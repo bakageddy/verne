@@ -208,13 +208,17 @@ pub(crate) enum ObjectAction {
     RetainedSet,
     ImmediateDominators,
     PathsFromRoots,
+    /// The collection (or array) statistics of the class's instances.
+    Collections,
+    /// The strings with the same text as this one.
+    StringsWithText,
     CopyAddress,
     CopyClassName,
 }
 
 impl ObjectAction {
     /// The actions a row's menu offers, in order, with their labels and keys.
-    pub(crate) const MENU: [(Self, &'static str, Option<&'static str>); 8] = [
+    pub(crate) const MENU: [(Self, &'static str, Option<&'static str>); 10] = [
         (Self::Inspect, "Open in the object panel", Some("Enter")),
         (
             Self::ListInstances,
@@ -229,6 +233,12 @@ impl ObjectAction {
             Some("Ctrl+D"),
         ),
         (Self::PathsFromRoots, "Paths from GC roots", None),
+        (
+            Self::Collections,
+            "Collections or arrays of the class",
+            None,
+        ),
+        (Self::StringsWithText, "Strings with the same text", None),
         (Self::CopyAddress, "Copy address", None),
         (Self::CopyClassName, "Copy class name", None),
     ];
@@ -321,6 +331,8 @@ pub(crate) trait TableModel: Sized + 'static {
     fn sort_by(&mut self, _col: usize, _descending: bool, _cx: &mut Context<VTable<Self>>) -> bool {
         false
     }
+    /// Drops the formatted rows so they are formatted again (the size switch changed).
+    fn reformat(&mut self) {}
 }
 
 /// What the table reports to its owner.
@@ -804,7 +816,10 @@ impl<M: TableModel> VTable<M> {
                 .gap(px(sp::M))
                 .min_w_0()
                 .overflow_hidden()
-                .when_some(kind, |d, k| d.child(marker(k, p, mono)))
+                // Groups (sections, frames) have no marker: their names stand alone.
+                .when_some(kind.filter(|k| *k != Kind::Group), |d, k| {
+                    d.child(marker(k, p, mono))
+                })
                 .child(
                     div()
                         .min_w_0()

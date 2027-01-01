@@ -1100,7 +1100,7 @@ impl SelfCheck {
                     d.read(cx).focus.clone().focus(window, cx);
                 }
                 // Ctrl+<n> opens the sidebar's n-th view.
-                let n = crate::ui::registry::sidebar().position(|s| s.kind == TAB_THREADS);
+                let n = crate::ui::registry::sidebar(false).position(|s| s.kind == TAB_THREADS);
                 if let Some(k) = n.and_then(|n| VIEW_KEYS.get(n)) {
                     key(window, cx, k);
                 }

@@ -136,8 +136,8 @@ pub use compare::{
     histogram_diff, thread_diff,
 };
 pub use contents::{
-    CollectionContents, ContentEntry, ContentItem, NotACollection, collection_contents,
-    collection_members,
+    CONTENT_CHECKPOINT, CollectionContents, ContentCursor, ContentEntry, ContentItem,
+    NotACollection, RawMember, collection_contents, collection_members,
 };
 pub use domtree::{
     CHILD_CHECKPOINT, DomChildren, DomGroup, DomOptions, DomRow, DomTree, Grouping,

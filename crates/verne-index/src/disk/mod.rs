@@ -12,7 +12,9 @@ mod open;
 mod tables;
 mod write;
 
-pub use build::{BuildOptions, BuildReport, PlacementPolicy, ensure_index};
+pub use build::{
+    BuildOptions, BuildReport, PlacementPolicy, ensure_index, ensure_index_cancellable,
+};
 pub use open::{ClassSummary, StoredIndex};
 pub use tables::{FullTables, Tables};
 

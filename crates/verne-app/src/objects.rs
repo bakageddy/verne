@@ -16,7 +16,7 @@ use verne_engine::{
 use verne_index::verne_graph::NONE;
 
 use crate::adapter::Heap;
-use crate::format::{group_digits, percent};
+use crate::format::{group_digits, percent, size};
 use crate::lazy_tree::ChildList;
 use crate::sources::Window;
 use crate::ui::paged::RowSource;
@@ -95,13 +95,13 @@ pub(crate) fn size_cells(q: &Query<'_, '_>, id: u32, base: u64) -> [SharedString
         Some(f) => {
             let retained = f.retained.get(id as usize).copied().unwrap_or(0);
             [
-                group_digits(shallow).into(),
-                group_digits(retained).into(),
+                size(shallow).into(),
+                size(retained).into(),
                 percent(retained, base).into(),
             ]
         }
         None => [
-            group_digits(shallow).into(),
+            size(shallow).into(),
             "\u{2026}".into(),
             SharedString::default(),
         ],

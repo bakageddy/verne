@@ -172,13 +172,18 @@ The desktop app is `verne-app`: `just app` opens the start screen (with a file d
 platform and a GPU that GPUI can use (Vulkan on Linux). If no frame appears within 8 seconds it
 says why and, when `VK_ICD_FILENAMES` is set, restarts once without it.
 
-The app's views are listed in a sidebar (overview, leak report, histogram, dominator tree, top
-consumers, big drops, unreachable objects, threads, GC roots, class loaders, duplicate classes)
-and open as tabs; a row's menu (right click, the Menu key or Shift+F10) opens more for its class
+The app's views are listed in a sidebar (overview, leak report, system properties, histogram,
+dominator tree, top consumers, big drops, unreachable objects, collections, arrays, duplicate
+strings, find strings, waste in char arrays, threads, GC roots, class loaders, duplicate
+classes) and open as tabs; the collections and arrays views switch between MAT's groupings
+(by size, fill ratio, map collisions; by size, fill ratio, constant values); a row's menu (right click, the Menu key or Shift+F10) opens more for its class
 or object: its instances, retained set, immediate dominators, its place in the dominator tree,
 its paths from the GC roots. The object panel under a view offers the same actions as buttons.
 The start screen lists the dumps opened before (from the index folder) and takes a dropped
-`.hprof` file. Keys:
+`.hprof` file. The object panel shows a collection's members in a Contents tab. The
+menu's "Compare with another dump" opens a baseline (an earlier dump) with its own progress in
+the top bar; while it is open the sidebar lists the histogram, dominator tree and thread
+differences. The menu also switches sizes between exact bytes and binary units. Keys:
 
 | Keys | Where | What |
 |---|---|---|
@@ -233,6 +238,7 @@ just mat-check /path/to/dump.hprof   # needs MAT's index files next to the dump
 just app-check   # clippy and tests of the desktop app (needs the GUI libraries)
 just app-selfcheck /path/to/dump.hprof   # scripted app run with layout and data checks, JSON out
 just app-selfcheck-private /path/to/dump.hprof   # the same on a private X display (Xvfb)
+just app-selfcheck-private-compare /path/to/baseline.hprof /path/to/dump.hprof   # with the comparison views
 just app-shots   # the screenshot tour of the fixtures, both themes, into target/shots
 ```
 
