@@ -740,6 +740,56 @@ pub static EXAMPLES: &[Example] = &[
     },
 ];
 
+/// How `verne sql --attach` works, before its examples.
+pub const ATTACH_RULES: &str = "\
+`verne sql <dump> --attach base=<older.hprof> \"<query>\"` attaches another dump (repeatable, \
+each under its own name: lowercase letters, digits and `_`). Its index is built to the main \
+dump's stage, and if either has the full stage both are used with it, so the two count the \
+same objects. Its tables are in the schema of that name (`base.objects`, \
+`base.classes`, ...) and the main dump's stay unqualified; its functions are prefixed with \
+the name and `_` (`base_class_name(id)`, `base_dominated(id)`, `base_instances_of(...)`), \
+since DataFusion cannot qualify a table function with a schema (their error messages use the \
+plain name). Object ids are positions in \
+each dump and mean nothing in the other: match rows across dumps by class name (as Eclipse \
+MAT's delta histogram does), never by id or address. `verne diff` answers the usual \
+comparisons without SQL.";
+
+/// Example queries over two dumps, the older attached as `base` (each one is run by the
+/// tests).
+pub static ATTACH_EXAMPLES: &[Example] = &[
+    Example {
+        question: "Which classes grew most since the baseline, counting every object of the \
+                   dumps? (Eclipse MAT's delta histogram and verne diff count reachable objects \
+                   when both dumps have the full stage: use reachable_instances and \
+                   reachable_shallow_bytes for that.)",
+        sql: "WITH cur AS (SELECT name, sum(instances) AS n, sum(shallow_bytes) AS bytes \
+              FROM classes GROUP BY name), \
+              old AS (SELECT name, sum(instances) AS n, sum(shallow_bytes) AS bytes \
+              FROM base.classes GROUP BY name) \
+              SELECT coalesce(cur.name, old.name) AS class, \
+              CAST(coalesce(cur.n, 0) AS BIGINT) - CAST(coalesce(old.n, 0) AS BIGINT) AS objects, \
+              CAST(coalesce(cur.bytes, 0) AS BIGINT) - CAST(coalesce(old.bytes, 0) AS BIGINT) \
+              AS shallow FROM cur FULL JOIN old ON cur.name = old.name \
+              ORDER BY shallow DESC LIMIT 20",
+        full: false,
+    },
+    Example {
+        question: "Which classes retain more than in the baseline (at least)?",
+        sql: "WITH cur AS (SELECT name, sum(retained_bytes) AS r FROM classes GROUP BY name), \
+              old AS (SELECT name, sum(retained_bytes) AS r FROM base.classes GROUP BY name) \
+              SELECT cur.name, CAST(cur.r AS BIGINT) - CAST(coalesce(old.r, 0) AS BIGINT) \
+              AS retained_growth FROM cur LEFT JOIN old ON cur.name = old.name \
+              ORDER BY retained_growth DESC LIMIT 20",
+        full: true,
+    },
+    Example {
+        question: "What did the baseline's object 1234 dominate, by class?",
+        sql: "SELECT base_class_name(class_id) AS class, count(*) AS objects \
+              FROM base_dominated(1234) GROUP BY class_id ORDER BY objects DESC",
+        full: true,
+    },
+];
+
 /// A table's documentation by name.
 pub fn table(name: &str) -> Option<&'static TableDoc> {
     TABLES.iter().find(|t| t.name == name)
@@ -843,6 +893,18 @@ pub fn markdown() -> String {
             e.sql
         );
     }
+    s.push_str("\n## Two dumps\n\n");
+    s.push_str(ATTACH_RULES);
+    s.push('\n');
+    for e in ATTACH_EXAMPLES {
+        let _ = write!(
+            s,
+            "\n{}{}\n\n```sql\n{}\n```\n",
+            e.question,
+            if e.full { " (full)" } else { "" },
+            e.sql
+        );
+    }
     s
 }
 
@@ -880,5 +942,13 @@ pub fn json() -> Json {
             "sql": e.sql,
             "needs_full_stage": e.full,
         })).collect::<Vec<_>>(),
+        "attach": {
+            "rules": ATTACH_RULES,
+            "examples": ATTACH_EXAMPLES.iter().map(|e| json!({
+                "question": e.question,
+                "sql": e.sql,
+                "needs_full_stage": e.full,
+            })).collect::<Vec<_>>(),
+        },
     })
 }

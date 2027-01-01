@@ -155,7 +155,7 @@ pub(crate) struct Args<'a> {
     pub(crate) threads: Option<usize>,
 }
 
-fn grouping(g: GroupBy) -> HistogramGrouping {
+pub(crate) fn grouping(g: GroupBy) -> HistogramGrouping {
     match g {
         GroupBy::Class => HistogramGrouping::Class,
         GroupBy::Superclass => HistogramGrouping::Superclass,

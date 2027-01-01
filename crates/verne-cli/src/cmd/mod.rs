@@ -9,6 +9,7 @@
 pub(crate) mod big_drops;
 pub(crate) mod cache;
 pub(crate) mod config;
+pub(crate) mod diff;
 pub(crate) mod dominators;
 pub(crate) mod histogram;
 pub(crate) mod immediate;

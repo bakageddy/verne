@@ -136,6 +136,12 @@ enum Command {
         /// ones; thread suspects always are).
         #[arg(long, default_value_t = 5)]
         detailed_threads: usize,
+        /// An older dump of the same program: adds a section naming the classes and
+        /// class-grouped dominator-tree nodes whose retained size grew by more than the
+        /// threshold (of the baseline's heap) since it, each with its accumulation point
+        /// (Eclipse MAT's "Leak Suspects by Snapshot Comparison").
+        #[arg(long, value_name = "OLDER.hprof")]
+        baseline: Option<PathBuf>,
         /// Worker threads, if the index has to be built.
         #[arg(long)]
         threads: Option<usize>,
@@ -404,6 +410,31 @@ enum Command {
         set: cmd::select::SetArgs,
         #[command(flatten)]
         query: QueryArgs,
+    },
+    /// Two dumps of one program compared, the older one first (the baseline): the difference
+    /// of their histograms by class (or superclass, class loader, package), as Eclipse MAT's
+    /// "Compare Snapshots"; with --dominators the top of the dominator tree grouped by class,
+    /// matched by the path of class names; with --threads the threads matched by name. Builds
+    /// the graph stage of both if there is no index; retained sizes, --dominators and
+    /// --threads need the full stage of both (--full builds what is missing).
+    #[command(after_help = cmd::EXIT_CODES_HELP)]
+    Diff {
+        /// The older dump (read only).
+        baseline: PathBuf,
+        /// The newer dump (read only).
+        dump: PathBuf,
+        #[command(flatten)]
+        diff: cmd::diff::DiffArgs,
+        /// Build the full stage of both dumps if it is missing.
+        #[arg(long)]
+        full: bool,
+        /// Worker threads, if an index has to be built.
+        #[arg(long)]
+        workers: Option<usize>,
+        #[command(flatten)]
+        read: ReadArgs,
+        #[command(flatten)]
+        common: CommonArgs,
     },
     /// The indexes in the index root.
     #[command(subcommand)]
@@ -742,6 +773,7 @@ fn main() -> ExitCode {
             dump,
             threshold,
             detailed_threads,
+            baseline,
             threads,
             read,
             common,
@@ -753,6 +785,7 @@ fn main() -> ExitCode {
                     threshold,
                     detailed_threads,
                     threads,
+                    baseline: baseline.as_deref(),
                 },
             )
         }),
@@ -1006,6 +1039,26 @@ fn main() -> ExitCode {
                     set: &set,
                     full: query.full,
                     threads: query.threads,
+                },
+            )
+        }),
+        Command::Diff {
+            baseline,
+            dump,
+            diff,
+            full,
+            workers,
+            read,
+            common,
+        } => read.context(&common).and_then(|ctx| {
+            cmd::diff::run(
+                &ctx,
+                &cmd::diff::Args {
+                    baseline: &baseline,
+                    dump: &dump,
+                    diff: &diff,
+                    full,
+                    workers,
                 },
             )
         }),

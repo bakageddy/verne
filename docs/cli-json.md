@@ -26,7 +26,7 @@ Conventions:
   (`SqlError`).
 
 Types: `integer`, `number`, `string`, `boolean`; `scalar` is a number, boolean or string;
-`any` is any JSON value;
+`any` is any JSON value; `T or absent` is a field that is either `T` or not there at all;
 `string ("a", "b")` is one of those strings; a capitalised name is one of the object types
 below (or of `docs/report-json.md`); `array of T`; `map of T` is an object whose keys are
 names and whose values are `T`; `T or null`.
@@ -313,6 +313,107 @@ the object (at most `--limit` roots).
 | `stage` | string ("full") | The index stage used. |
 | `thread` | Thread | The thread, `detailed`: its frames and what each holds. |
 
+## Two dumps
+
+`verne diff <baseline> <dump>` compares two dumps of one program, the older one first. Objects
+cannot be matched between dumps (the collector moves them), so rows are matched by name: class
+names (the classes of one name defined by several loaders are one row, as in Eclipse MAT's
+delta histogram; hidden classes without the address in their name), packages, loaders by their
+class name, the path of class names in the class-grouped dominator tree, thread names. Every
+difference is the newer dump's figure minus the baseline's. The documents start with `format`,
+`baseline` and `dump` (the paths as given), `baseline_stage` and `stage`. The row types
+`DiffRow`, `DiffSide`, `DomDiffNode` and `DomSide` are defined in `docs/report-json.md`, which
+uses them too.
+
+### `Diff`
+
+`verne diff <baseline> <dump>`: the histograms' difference (Eclipse MAT's "Compare Snapshots").
+With the full stage of both dumps, the reachable objects and the retained lower bounds; with
+the graph stage of either, every object of both and no retained sizes. Unchanged groups are left
+out unless `--all`.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `format` | string ("verne-diff/1") | Version of this structure. |
+| `baseline` | string | The older dump's path. |
+| `dump` | string | The newer dump's path. |
+| `baseline_stage` | string ("graph", "full") | The baseline's index stage used. |
+| `stage` | string ("graph", "full") | The newer dump's index stage used. |
+| `objects_counted` | string ("all", "reachable") | `reachable` when both dumps have the full stage, else `all`. |
+| `grouping` | string ("class", "superclass", "class_loader", "package") | `--group-by`. |
+| `sort` | string ("shallow", "objects", "retained", "percent") | `--sort`: the difference in shallow bytes (default, MAT's), objects, retained bytes, or the growth in percent of the baseline's shallow bytes (new groups first). |
+| `filter` | string or null | `--filter`. |
+| `retained` | boolean | Whether the rows have retained sizes. |
+| `baseline_totals` | DiffTotals | The baseline, before the filters. |
+| `totals` | DiffTotals | The newer dump, before the filters. |
+| `groups` | integer | Groups in either dump. |
+| `matching_groups` | integer | Groups that pass the filters (`--filter`, `--min-objects`, `--min-shallow`, `--min-retained`, and without `--all` a change). |
+| `rows` | array of DiffRow | The groups, largest growth first, at most `--limit`. |
+
+### `DiffTotals`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `groups` | integer | Groups with objects (same-named classes counted once). |
+| `objects` | integer | Objects counted. |
+| `shallow_bytes` | integer | Their shallow sizes. |
+
+### `DiffDominators`
+
+`verne diff <baseline> <dump> --dominators [--depth N] [--limit N]`: the top of both dominator
+trees grouped by class (as `verne dominators --group-by class`), matched by the path of class
+names; per parent the `--limit` nodes that grew most, in preorder. Needs the full stage of both.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `format` | string ("verne-diff-dominators/1") | Version of this structure. |
+| `baseline` | string | The older dump's path. |
+| `dump` | string | The newer dump's path. |
+| `baseline_stage` | string ("full") | The baseline's index stage used. |
+| `stage` | string ("full") | The newer dump's index stage used. |
+| `baseline_top_level` | integer | Top-level objects of the baseline. |
+| `current_top_level` | integer | Of the newer dump. |
+| `baseline_reachable_bytes` | integer | The baseline's reachable heap. |
+| `current_reachable_bytes` | integer | The newer dump's. |
+| `nodes` | array of DomDiffNode | In preorder; siblings largest growth in retained size first. |
+
+### `DiffThreads`
+
+`verne diff <baseline> <dump> --threads`: the threads matched by name. Threads of one name are
+one row (their count and retained sizes added up). Needs the full stage of both.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `format` | string ("verne-diff-threads/1") | Version of this structure. |
+| `baseline` | string | The older dump's path. |
+| `dump` | string | The newer dump's path. |
+| `baseline_stage` | string ("full") | The baseline's index stage used. |
+| `stage` | string ("full") | The newer dump's index stage used. |
+| `baseline_threads` | integer | Thread objects in the baseline. |
+| `current_threads` | integer | In the newer dump. |
+| `matched` | integer | Names in both. |
+| `new` | integer | Names only in the newer dump. |
+| `gone` | integer | Names only in the baseline. |
+| `rows` | array of ThreadDiffRow | Largest growth first, at most `--limit`. |
+
+### `ThreadDiffRow`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `name` | string or null | The thread name; `null` for threads whose name could not be read (one row). |
+| `presence` | string ("both", "new", "gone") | In both dumps, only the newer one, or only the baseline. |
+| `baseline` | ThreadSide or null | In the baseline. |
+| `current` | ThreadSide or null | In the newer dump. |
+| `retained_delta` | integer | Retained bytes: newer minus baseline (a missing side counts 0). |
+
+### `ThreadSide`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `threads` | integer | Thread objects of this name. |
+| `retained_bytes` | integer | Their retained sizes added up. |
+| `largest` | integer | The id, in that dump, of the one that retains most. |
+
 ## SQL
 
 ### `Sql`
@@ -327,11 +428,20 @@ tables, columns and functions are in `docs/sql-schema.md` (`verne schema`).
 | `format` | string ("verne-sql/1") | Version of this structure. |
 | `dump` | string | The dump's path. |
 | `stage` | string ("graph", "full") | The index stage used. |
+| `attached` | array of SqlAttached or absent | Only with `--attach`: the other dumps, in order. |
 | `columns` | array of SqlColumn | The result's columns, in order. |
 | `rows` | array of map of any | One object per row: column name to value, in column order. Integers are numbers, NULL is `null`, lists are arrays; other types (timestamps, decimals) are their text. |
 | `row_count` | integer | Rows in `rows`. |
 | `truncated` | boolean | Whether the result had more rows than `limit` (they were not printed). |
 | `limit` | integer or null | The `--limit` applied; `null` with `--limit 0`. |
+
+### `SqlAttached`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `name` | string | The schema its tables are in, and the prefix of its functions. |
+| `dump` | string | Its path. |
+| `stage` | string ("graph", "full") | Its index stage (the main dump's). |
 
 ### `SqlColumn`
 
@@ -369,6 +479,7 @@ content as `docs/sql-schema.md` (which `--format table` prints).
 | `list_column` | SchemaListColumn | The column the table functions add to keep their rows' order. |
 | `functions` | array of SchemaFunction | Every table and scalar function. |
 | `examples` | array of SchemaExample | Example queries. |
+| `attach` | SchemaAttach | How `verne sql --attach` queries two dumps. |
 
 ### `SchemaTable`
 
@@ -414,6 +525,13 @@ content as `docs/sql-schema.md` (which `--format table` prints).
 | `question` | string | The question the query answers. |
 | `sql` | string | The query. |
 | `needs_full_stage` | boolean | Whether it needs the full stage. |
+
+### `SchemaAttach`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `rules` | string | How the attached dump's tables and functions are named, and how to match rows across dumps. |
+| `examples` | array of SchemaExample | Example queries over two dumps, the older one attached as `base`. |
 
 ## Index and settings
 

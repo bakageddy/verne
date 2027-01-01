@@ -16,7 +16,7 @@ use verne_index::{GcRootEntry, ThreadLocal};
 use verne_store::Backing;
 
 #[path = "../tests/schema/mod.rs"]
-mod schema;
+pub(crate) mod schema;
 
 use crate::totals::{breakdowns, class_totals_in, group_totals_in};
 use crate::{

@@ -5,8 +5,9 @@
 use std::path::Path;
 
 use verne_engine::{
-    DumpReader, Excludes, HeapView, Objects, Options, Stacks, TextReport, ThreadNames,
-    analyze_with, thread_name, thread_objects,
+    Comparison, ComparisonOptions, ComparisonText, DumpReader, Excludes, HeapView, Objects,
+    Options, Report, Stacks, TextReport, ThreadNames, analyze_with, compare_suspects, thread_name,
+    thread_objects,
 };
 
 use super::{Context, Needs, Opened};
@@ -17,6 +18,23 @@ pub(crate) struct Args<'a> {
     pub(crate) threshold: f64,
     pub(crate) detailed_threads: usize,
     pub(crate) threads: Option<usize>,
+    /// An older dump of the same program: adds what grew since it.
+    pub(crate) baseline: Option<&'a Path>,
+}
+
+/// The report with the comparison section (`comparison` in `docs/report-json.md`).
+#[derive(serde::Serialize)]
+struct WithBaseline<'r, 'a> {
+    #[serde(flatten)]
+    report: &'r Report<'a>,
+    comparison: BaselineSection<'r, 'a>,
+}
+
+#[derive(serde::Serialize)]
+struct BaselineSection<'r, 'a> {
+    baseline: &'r Path,
+    #[serde(flatten)]
+    comparison: &'r Comparison<'a>,
 }
 
 pub(crate) fn run(ctx: &Context, a: &Args<'_>) -> anyhow::Result<()> {
@@ -50,8 +68,46 @@ pub(crate) fn run(ctx: &Context, a: &Args<'_>) -> anyhow::Result<()> {
     if let Some(e) = filter.take_error() {
         return Err(e.into());
     }
+    let Some(baseline) = a.baseline else {
+        return match ctx.format {
+            Format::Json => output::serialize(&report),
+            Format::Table => output::text(&TextReport::new(&report)),
+        };
+    };
+    // The baseline needs the full stage too; like the report, build it when it is missing.
+    let b = Opened::open(
+        ctx,
+        baseline,
+        Needs::Full {
+            what: "report --baseline",
+            build: true,
+        },
+        a.threads,
+    )?;
+    let bv = b.index.view()?;
+    let bheap = HeapView::from_view(&bv)?;
+    let comparison = compare_suspects(
+        &bv,
+        &view,
+        &bheap,
+        &heap,
+        &ComparisonOptions {
+            threshold_percent: a.threshold,
+            ..ComparisonOptions::default()
+        },
+    )?;
     match ctx.format {
-        Format::Json => output::serialize(&report),
-        Format::Table => output::text(&TextReport::new(&report)),
+        Format::Json => output::serialize(&WithBaseline {
+            report: &report,
+            comparison: BaselineSection {
+                baseline,
+                comparison: &comparison,
+            },
+        }),
+        Format::Table => output::text(&format!(
+            "{}\n{}",
+            TextReport::new(&report),
+            ComparisonText(&comparison)
+        )),
     }
 }

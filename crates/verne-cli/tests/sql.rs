@@ -23,6 +23,11 @@ const S_FIELD: u64 = 0x50;
 
 /// Roots -> a -> b -> bytes; c -> d unreachable.
 fn small_dump() -> Vec<u8> {
+    small_dump_with(0)
+}
+
+/// The small dump with `extra` more rooted nodes.
+fn small_dump_with(extra: u64) -> Vec<u8> {
     let mut b = HprofBuilder::new(IdSize::U8);
     for (serial, (c, n)) in (1u32..).zip([
         (C_OBJECT, "java/lang/Object"),
@@ -68,6 +73,11 @@ fn small_dump() -> Vec<u8> {
     b.instance(0x2_0400, 0, C_NODE, &[Value::Object(0)]);
     b.simple_root(GcRootKind::JniGlobal, 0x2_0000);
     b.simple_root(GcRootKind::StickyClass, C_NODE);
+    for i in 0..extra {
+        let id = 0x3_0000 + 0x100 * i;
+        b.instance(id, 0, C_NODE, &[Value::Object(0)]);
+        b.simple_root(GcRootKind::JniGlobal, id);
+    }
     b.end_segment().heap_dump_end();
     b.finish()
 }
@@ -421,4 +431,73 @@ fn path_to_root_is_verne_path() {
             .collect();
         assert_eq!(got, want, "object {id}");
     }
+}
+
+#[test]
+fn attached_dumps_are_a_schema_of_their_own() {
+    let env = Env::new();
+    let older = env.tmp.path().join("older.hprof");
+    std::fs::write(&older, small_dump_with(0)).unwrap();
+    // The main dump: two more nodes.
+    std::fs::write(&env.dump, small_dump_with(2)).unwrap();
+    let attach = format!("base={}", older.display());
+    let q = "SELECT (SELECT count(*) FROM objects) AS now, \
+             (SELECT count(*) FROM base.objects) AS before, \
+             (SELECT count(*) FROM base.objects WHERE base_class_name(class_id) = \
+             'com.example.Node') AS nodes";
+    let j = env.json(&["--attach", &attach], q);
+    assert_eq!(cli_schema::validate(&j), "verne-sql/1");
+    let r = &j["rows"][0];
+    assert_eq!(
+        r["now"].as_u64().unwrap(),
+        r["before"].as_u64().unwrap() + 2
+    );
+    assert_eq!(r["nodes"], 4);
+    assert_eq!(j["attached"][0]["name"], "base");
+    assert_eq!(j["attached"][0]["stage"], "graph");
+    // Without --attach the key is absent.
+    assert!(env.json(&[], "SELECT 1 AS x").get("attached").is_none());
+    // The attached dump follows the main dump's stage, both ways.
+    let j = env.json(
+        &["--attach", &attach, "--full"],
+        "SELECT count(*) AS n FROM base_dominated(0)",
+    );
+    assert_eq!(
+        (j["stage"].as_str(), j["attached"][0]["stage"].as_str()),
+        (Some("full"), Some("full"))
+    );
+    let fresh = env.tmp.path().join("fresh.hprof");
+    std::fs::write(&fresh, small_dump_with(1)).unwrap();
+    let out = env.run(&[
+        "sql",
+        fresh.to_str().unwrap(),
+        "--format",
+        "json",
+        "--attach",
+        &attach,
+        "SELECT count(*) AS n FROM objects",
+    ]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let j: Json = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        (j["stage"].as_str(), j["attached"][0]["stage"].as_str()),
+        (Some("full"), Some("full"))
+    );
+    // Two attachments; a wrong name, a name used twice, a missing dump, no `=`.
+    let two = format!("other={}", older.display());
+    let j = env.json(
+        &["--attach", &attach, "--attach", &two],
+        "SELECT count(*) AS n FROM other.classes",
+    );
+    assert_eq!(j["attached"].as_array().unwrap().len(), 2);
+    let code = |a: &[&str]| env.sql(a, "SELECT 1").status.code();
+    let bad = format!("Base={}", older.display());
+    assert_eq!(code(&["--attach", &bad]), Some(2));
+    assert_eq!(code(&["--attach", &attach, "--attach", &attach]), Some(2));
+    assert_eq!(code(&["--attach", "base=/nonexistent/x.hprof"]), Some(1));
+    assert_eq!(code(&["--attach", "base"]), Some(2));
 }

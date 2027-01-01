@@ -19,6 +19,8 @@ import javax.tools.ToolProvider;
  *
  * <pre>
  * java fixtures/Generate.java [--out=target/fixtures] [--variants=g1,zgc] [--jobs=4] [--no-check]
+ *
+ * The opt-in variant g1-grow (only with --variants) is g1 with 5,000 more list items.
  * </pre>
  *
  * Compiles fixtures/src (the scenario), fixtures/plugin (classes for the second class loader)
@@ -34,6 +36,13 @@ public final class Generate {
     static final List<String> COMMON = List.of("-Xmx256m", "-Xms64m");
 
     /** Live dumps everywhere except Epsilon, which never collects (see fixtures/README.md). */
+    /**
+     * Built only when named in --variants: g1 with 5,000 more items in Roots.ITEMS (ids 10000
+     * to 14999), the newer dump of a known pair with graph-g1 (the baseline).
+     */
+    static final List<Variant> OPT_IN = List.of(
+            new Variant("g1-grow", true, false, List.of("-XX:+UseG1GC", "-Dfixture.extraItems=5000")));
+
     static final List<Variant> VARIANTS = List.of(
             new Variant("g1", true, false, List.of("-XX:+UseG1GC")),
             new Variant("serial", true, false, List.of("-XX:+UseSerialGC")),
@@ -78,6 +87,7 @@ public final class Generate {
         String java = Path.of(System.getProperty("java.home"), "bin", "java").toString();
         List<Variant> todo = new ArrayList<>();
         for (Variant v : VARIANTS) if (only == null || only.contains(v.name())) todo.add(v);
+        for (Variant v : OPT_IN) if (only != null && only.contains(v.name())) todo.add(v);
         if (only != null && todo.size() != only.size()) {
             throw new IllegalArgumentException("unknown variant in " + only);
         }

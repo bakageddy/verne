@@ -25,6 +25,8 @@
 //! - [`retained_set_of`]: what a set of objects keeps alive together, exactly.
 //! - [`top_consumers`]: the biggest objects, classes, loaders and packages at the top of the
 //!   dominator tree.
+//! - Two dumps compared ([`histogram_diff`], [`dominator_diff`], [`thread_diff`]): by class
+//!   name, class-name path in the dominator tree, or thread name.
 //! - [`ObjectSet`]: a set of objects (explicit ids, the instances of classes or of a class
 //!   loader's classes, a dominator subtree), the input and output of the set queries.
 //!
@@ -74,6 +76,7 @@
 
 mod analyze;
 mod big_drops;
+mod compare;
 mod domtree;
 mod gc_roots;
 mod histogram;
@@ -105,6 +108,12 @@ pub use analyze::{
     thread_objects, threads, threshold_bytes,
 };
 pub use big_drops::{BigDrop, BigDrops, big_drops};
+pub use compare::{
+    Comparison, ComparisonOptions, ComparisonText, DiffOptions, DiffRow, DiffSide, DiffSort,
+    DiffTotals, DomDiff, DomDiffNode, DomDiffOptions, DomSide, GrownNode, HistogramDiff, Presence,
+    SignedBytes, ThreadDiff, ThreadDiffRow, ThreadSide, compare_suspects, dominator_diff,
+    histogram_diff, thread_diff,
+};
 pub use domtree::{
     CHILD_CHECKPOINT, DomChildren, DomGroup, DomOptions, DomRow, DomTree, Grouping,
     dominator_chain, dominators,
