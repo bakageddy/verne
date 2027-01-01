@@ -557,6 +557,17 @@ fn json_matches_cli_json_md() {
         &["index", d, "--full"][..],
         &["info", d],
         &["histogram", d, "--sort", "retained"],
+        &["histogram", d, "--group-by", "superclass"],
+        &[
+            "histogram",
+            d,
+            "--group-by",
+            "loader",
+            "--class",
+            "java.lang.Object",
+            "--subclasses",
+        ],
+        &["histogram", d, "--unreachable"],
         &["inspect", d, &holder],
         &["inspect", d, &holder_class],
         &["inspect", d, &thread],
@@ -701,4 +712,120 @@ fn report_builds_the_full_stage() {
     let info = e.json(&["info", d]);
     assert_eq!(info["index"]["state"], "full");
     assert_eq!(info["header"]["written"], "1970-01-01T00:00:00.000Z");
+}
+
+#[test]
+fn histogram_of_sets_groupings_and_filters() {
+    let e = Env::new();
+    let d = e.dump_arg();
+    e.json(&["index", d, "--full"]);
+    let a = format!("0x{:x}", 0x2_0000);
+    let c = format!("0x{:x}", 0x2_0300);
+    // Graph-stage objects counted by set: an unreachable member counts too.
+    let h = e.checked(&["histogram", d, "--object", &a, "--object", &c]);
+    assert_eq!(h["objects_counted"], "set");
+    assert_eq!(h["set"]["objects"], 2);
+    assert_eq!(h["set"]["reachable_objects"], 1);
+    let node = class(&h, "com.example.Node");
+    assert_eq!(node["objects"], 2);
+    // Only the reachable member retains: itself, b and the bytes.
+    let whole = e.json(&["histogram", d]);
+    assert_eq!(
+        node["retained_bytes"],
+        class(&whole, "com.example.Node")["retained_bytes"]
+    );
+
+    // The same set from a file and from stdin.
+    let ids = e.tmp.path().join("ids.txt");
+    std::fs::write(&ids, format!("# two objects\n{a}\n\n{c}\n")).unwrap();
+    let f = e.json(&["histogram", d, "--ids-from", ids.to_str().unwrap()]);
+    assert_eq!(f["classes"], h["classes"]);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_verne"))
+        .args(["histogram", d, "--ids-from", "-", "--format", "json"])
+        .env("VERNE_INDEX_DIR", e.root())
+        .env("VERNE_CONFIG", e.tmp.path().join("none.toml"))
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write as _;
+        let mut stdin = child.stdin.take().unwrap();
+        writeln!(stdin, "{a}\n{c}").unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let piped: Json = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(piped["classes"], h["classes"]);
+
+    // Groupings add up to the whole.
+    let total = whole["totals"]["objects"].as_u64().unwrap();
+    for g in ["class", "loader", "package"] {
+        let h = e.checked(&["histogram", d, "--group-by", g]);
+        let sum: u64 = h["classes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["objects"].as_u64().unwrap())
+            .sum();
+        assert_eq!(sum, total, "{g}");
+    }
+    let sup = e.checked(&["histogram", d, "--group-by", "superclass"]);
+    assert_eq!(
+        class(&sup, "java.lang.Object")["objects"].as_u64(),
+        Some(total)
+    );
+    assert!(class(&sup, "java.lang.Object")["retained_bytes"].is_null());
+
+    // Filters.
+    let f = e.checked(&["histogram", d, "--filter", "^com\\.", "--min-objects", "2"]);
+    assert_eq!(f["matching_groups"], 1);
+    assert_eq!(f["classes"][0]["class"], "com.example.Node");
+    let un = e.checked(&["histogram", d, "--unreachable"]);
+    assert_eq!(un["totals"]["objects"], 2);
+
+    // Usage errors, unknown classes and objects.
+    assert_eq!(e.code(&["histogram", d, "--filter", "("]), Some(2));
+    assert_eq!(
+        e.code(&[
+            "histogram",
+            d,
+            "--group-by",
+            "superclass",
+            "--sort",
+            "retained"
+        ]),
+        Some(2)
+    );
+    assert_eq!(
+        e.code(&["histogram", d, "--class", "no.such.Class"]),
+        Some(1)
+    );
+    assert_eq!(e.code(&["histogram", d, "--object", "0x1"]), Some(1));
+    assert_eq!(
+        e.code(&["histogram", d, "--ids-from", "/no/such/file"]),
+        Some(1)
+    );
+
+    // Tables.
+    let out = e.run(&[
+        "histogram",
+        d,
+        "--class",
+        "com.example.Node",
+        "--format",
+        "table",
+    ]);
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("set: 2 objects"), "{text}");
+    assert!(text.contains("lower bound"), "{text}");
+}
+
+#[test]
+fn histogram_needs_the_full_stage_for_unreachable_objects() {
+    let e = Env::new();
+    let d = e.dump_arg();
+    assert_eq!(e.code(&["histogram", d, "--unreachable"]), Some(5));
+    let h = e.checked(&["histogram", d, "--unreachable", "--full"]);
+    assert_eq!(h["stage"], "full");
 }

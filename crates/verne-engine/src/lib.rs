@@ -14,6 +14,8 @@
 //! - [`dominators`]: the dominator tree, optionally grouped by class, loader or package.
 //! - [`instances`]: the objects of a class, largest retained first.
 //! - [`threads`] and [`thread`]: the report's thread section on its own.
+//! - [`histogram`]: objects, shallow and (lower-bound) retained bytes per class, superclass,
+//!   class loader or package, over the heap, a set or the unreachable objects.
 //! - [`ObjectSet`]: a set of objects (explicit ids, the instances of classes or of a class
 //!   loader's classes, a dominator subtree), the input and output of the set queries.
 //!
@@ -60,12 +62,14 @@
 
 mod analyze;
 mod domtree;
+mod histogram;
 mod inspect;
 mod instances;
 mod navigate;
 mod objects;
 mod par;
 mod paths;
+mod pattern;
 mod refs;
 mod report;
 mod sets;
@@ -83,6 +87,10 @@ pub use analyze::{
     thread_objects, threads, threshold_bytes,
 };
 pub use domtree::{DomGroup, DomOptions, DomRow, DomTree, Grouping, dominators};
+pub use histogram::{
+    Histogram, HistogramGrouping, HistogramOptions, HistogramRow, HistogramScope, HistogramSort,
+    histogram,
+};
 pub use inspect::{
     ArrayContents, CharText, ClassDetails, Dominator, Element, FieldDecl, FieldValue,
     InspectOptions, Inspection, ObjectBrief, ValueView, brief, inspect, kind_of, static_value,
@@ -98,6 +106,7 @@ pub use paths::{
     AllReferences, FrameLookup, GcRootPath, MatExcludes, MergedPaths, PathFilter, PathNode,
     PathOptions, PathStep, PathThread, merged_paths, path_to_root,
 };
+pub use pattern::{JDK_CLASSES, Pattern};
 pub use refs::{RefPage, Reference, Via, for_each_outgoing, incoming, outgoing};
 pub use report::{
     Accumulation, ChainLink, ClassRetained, ClassShare, FORMAT, Frame, FrameLocals, Group, JvmName,

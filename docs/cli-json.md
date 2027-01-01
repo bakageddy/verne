@@ -31,8 +31,8 @@ Types: `integer`, `number`, `string`, `boolean`; `scalar` is a number, boolean o
 below (or of `docs/report-json.md`); `array of T`; `map of T` is an object whose keys are
 names and whose values are `T`; `T or null`.
 
-The query commands (`inspect`, `refs`, `path`, `dominators`, `instances`, `threads`) start with
-the same three fields, `format`, `dump` (the path as given) and `stage` (`"graph"` or `"full"`,
+The query commands (`inspect`, `refs`, `path`, `dominators`, `instances`, `threads`, and the
+set and listing commands below) start with the same three fields, `format`, `dump` (the path as given) and `stage` (`"graph"` or `"full"`,
 the stage of the index used).
 
 ## Queries
@@ -497,36 +497,58 @@ content as `docs/sql-schema.md` (which `--format table` prints).
 
 ### `Histogram`
 
-`verne histogram <dump>`.
+`verne histogram <dump> [<selectors>]`: objects and bytes per class, superclass, class loader or
+package, over the heap, a set of objects (the selectors of `SetSummary`) or the unreachable
+objects (`--unreachable`).
 
 | Field | Type | Meaning |
 |---|---|---|
-| `format` | string ("verne-histogram/1") | Version of this structure. |
+| `format` | string ("verne-histogram/2") | Version of this structure. |
 | `dump` | string | The dump's path. |
 | `stage` | string ("graph", "full") | The index stage used. |
-| `objects_counted` | string ("all", "reachable") | As in `Instances`. |
+| `objects_counted` | string ("all", "reachable", "set", "unreachable") | `all`: every object (graph stage); `reachable`: the objects reachable from the GC roots (full stage, as Eclipse MAT counts); `set`: the set's members, reachable or not; `unreachable`: the objects no GC root keeps alive. |
 | `sort` | string ("shallow", "count", "retained") | `--sort`. |
-| `totals` | HistogramTotals | Over every class, before `--limit`. |
-| `classes` | array of HistogramClass | Largest first, at most `--limit`. |
+| `grouping` | string ("class", "superclass", "class_loader", "package") | `--group-by`. With `superclass`, a class's row counts its own objects and its subclasses', so rows overlap. |
+| `filter` | string or null | `--filter`: only groups whose name matches this regular expression (anywhere in the name). |
+| `set` | SetSummary or null | The set counted, when selectors were given. |
+| `totals` | HistogramTotals | Over every object counted, before the filters and `--limit`. |
+| `matching_groups` | integer | Groups that pass `--filter`, `--min-objects` and `--min-retained` (the rows before `--limit`). |
+| `classes` | array of HistogramClass | The groups, largest first, at most `--limit`. |
 
 ### `HistogramTotals`
 
 | Field | Type | Meaning |
 |---|---|---|
-| `classes` | integer | Classes with objects counted. |
+| `classes` | integer | Groups (classes by default) with objects counted. |
 | `objects` | integer | Objects counted. |
 | `shallow_bytes` | integer | Their shallow sizes. |
-| `unreachable_objects` | integer or null | Full stage: objects not counted. |
+| `unreachable_objects` | integer or null | Full stage: the heap's unreachable objects. |
 | `unreachable_bytes` | integer or null | Full stage: their bytes. |
 
 ### `HistogramClass`
 
 | Field | Type | Meaning |
 |---|---|---|
-| `class` | string | The class. |
+| `class` | string | The group's name: the class; the class loader's class; or the package (`""` for none). |
+| `key_id` | integer or null | The class id (class and superclass groups) or the loader's object id; `null` for packages. |
+| `parent_id` | integer or null | With `superclass`, the superclass's class id; otherwise `null`. |
 | `objects` | integer | Its objects counted. |
 | `shallow_bytes` | integer | Their shallow sizes. |
-| `retained_bytes` | integer or null | The class's retained size (full stage): a lower bound, the sum over instances that no other instance of the class dominates (Eclipse MAT's minimum retained size). |
+| `retained_bytes` | integer or null | The group's retained size (full stage): a lower bound, the sum over the group's reachable objects that no other object of the group dominates (Eclipse MAT's minimum retained size). For whole-heap classes it is stored; other groups and sets cost a pass. `null` with the graph stage, for superclass groups, for unreachable objects and with `--no-retained`. |
+
+### `SetSummary`
+
+The set of objects a command worked on: the union of its selectors, `--object <id|0xADDR>`,
+`--class <name>` (with `--subclasses`; the reachable instances when the index has the full
+stage, as the histogram counts them), `--loader <id|0xADDR>` (the instances of the classes
+that loader defined) and `--ids-from <file|->` (one id or `0x` address per line).
+
+| Field | Type | Meaning |
+|---|---|---|
+| `objects` | integer | Members. |
+| `reachable_objects` | integer or null | Members reachable from the GC roots (full stage). |
+| `shallow_bytes` | integer | The members' shallow sizes added up. |
+| `selectors` | array of string | The selectors as given (`object 123`, `class java.util.HashMap (with subclasses)`, `loader 0x7f00`, `ids-from ids.txt`). |
 
 ### `CacheList`
 

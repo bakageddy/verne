@@ -336,3 +336,55 @@ impl Rng {
         u32::try_from(self.next() % u64::from(n.max(1))).unwrap()
     }
 }
+
+/// A random heap: `n` objects of three classes (two reference fields each; two packages, two
+/// loaders) and `Object[]` arrays, random references, a few roots and a thread with locals.
+/// Returns the heap and the objects' addresses.
+pub(crate) fn random_heap(rng: &mut Rng, n: u32) -> (TestHeap, Vec<u64>) {
+    let mut h = TestHeap::new();
+    let lc = h.class("com.example.Loader", C_LOADER, &[]);
+    let classes = [
+        h.class("com.example.a.Alpha", C_OBJECT, &["x", "y"]),
+        h.class("com.example.a.Beta", C_OBJECT, &["x", "y"]),
+        h.class("com.example.b.Gamma", C_OBJECT, &["x", "y"]),
+    ];
+    // Addresses are handed out in order, so they are known before the objects are written.
+    let base = h.next;
+    let addr = |i: u32| base + 0x10 * (u64::from(i) + 1);
+    let mut addrs = Vec::new();
+    for i in 0..n {
+        let pick = |rng: &mut Rng| {
+            if rng.below(4) == 0 {
+                0
+            } else {
+                addr(rng.below(n))
+            }
+        };
+        let a = if rng.below(5) == 0 {
+            let len = rng.below(4);
+            let elems: Vec<u64> = (0..len).map(|_| pick(rng)).collect();
+            h.array(&elems)
+        } else {
+            let c = classes[rng.below(3) as usize];
+            let refs = [pick(rng), pick(rng)];
+            h.object(c, &refs)
+        };
+        assert_eq!(a, addr(i));
+        addrs.push(a);
+    }
+    let loader = h.object(lc, &[0]);
+    h.root(GcRootKind::JniGlobal, loader);
+    h.set_loader(classes[2], loader);
+    for _ in 0..=rng.below(3) {
+        let r = addrs[rng.below(n) as usize];
+        h.root(GcRootKind::JniGlobal, r);
+    }
+    if rng.below(2) == 0 {
+        h.thread(1);
+        for _ in 0..=rng.below(2) {
+            let r = addrs[rng.below(n) as usize];
+            h.local(1, r);
+        }
+    }
+    (h, addrs)
+}

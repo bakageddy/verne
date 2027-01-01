@@ -101,26 +101,45 @@ enum Command {
         #[command(flatten)]
         common: CommonArgs,
     },
-    /// Objects and bytes per class. Builds the graph stage if there is no index. With the
-    /// graph stage only, every object is counted, unreachable ones included; with the full
-    /// stage, reachable objects only (as Eclipse MAT) and each class's retained size.
-    #[command(after_help = cmd::EXIT_CODES_HELP)]
+    /// Objects and bytes per class, superclass, class loader or package, over the heap, a set
+    /// of objects (the selectors) or the unreachable objects. Builds the graph stage if there
+    /// is no index. With the graph stage only, every object is counted, unreachable ones
+    /// included; with the full stage, reachable objects only (as Eclipse MAT) and each
+    /// group's retained size, a lower bound: what the group's objects that no other object of
+    /// the group dominates retain (MAT's minimum retained size).
+    #[command(after_help = SET_HELP)]
     Histogram {
         /// Path to the `.hprof` file (read only).
         dump: PathBuf,
-        /// Show at most this many classes.
+        /// Show at most this many groups.
         #[arg(long)]
         limit: Option<usize>,
-        /// Order of the classes, largest first.
+        /// Order of the groups, largest first.
         #[arg(long, value_enum, default_value_t = cmd::histogram::Sort::Shallow)]
         sort: cmd::histogram::Sort,
-        /// Worker threads, if the index has to be built.
+        /// Group the objects (superclass: a class's row counts its subclasses' objects too).
+        #[arg(long, value_enum, default_value_t = cmd::histogram::GroupBy::Class)]
+        group_by: cmd::histogram::GroupBy,
+        /// Only groups whose name matches this regular expression (anywhere in the name).
+        #[arg(long, value_name = "REGEX")]
+        filter: Option<String>,
+        /// Only groups with at least this many objects.
+        #[arg(long, default_value_t = 0)]
+        min_objects: u64,
+        /// Only groups whose retained size (the lower bound) is at least this many bytes.
+        #[arg(long, default_value_t = 0)]
+        min_retained: u64,
+        /// The unreachable objects per class, as the full stage stores them.
         #[arg(long)]
-        threads: Option<usize>,
+        unreachable: bool,
+        /// Do not compute retained sizes (they cost a pass over the heap for groupings other
+        /// than classes).
+        #[arg(long)]
+        no_retained: bool,
         #[command(flatten)]
-        read: ReadArgs,
+        set: cmd::select::SetArgs,
         #[command(flatten)]
-        common: CommonArgs,
+        query: QueryArgs,
     },
     /// The leak report: suspects, where their memory accumulates, what keeps them alive,
     /// threads and the top consumers. Builds the full stage if it is missing. JSON:
@@ -319,6 +338,17 @@ address (0x...).
 Exit codes: 0 success, 1 failure, 2 wrong usage, 3 the dump changed, 4 the index is
 locked, 5 the command needs the full stage (pass --full to build it).";
 
+/// `--help` text of commands that take a set of objects.
+const SET_HELP: &str = "\
+Sets of objects: the union of every --object (id or 0x address), --class (reachable
+instances with the full stage; --subclasses for theirs too), --loader (the instances of
+the classes a loader defined) and --ids-from (a file, or - for stdin, with one id or
+0x address per line).
+
+Exit codes: 0 success, 1 failure (also unknown classes and objects), 2 wrong usage,
+3 the dump changed, 4 the index is locked, 5 the command needs the full stage (pass
+--full to build it).";
+
 #[derive(Debug, Subcommand)]
 enum CacheCommand {
     /// List the indexes, least recently used first.
@@ -510,18 +540,30 @@ fn main() -> ExitCode {
             dump,
             limit,
             sort,
-            threads,
-            read,
-            common,
-        } => common.context().and_then(|ctx| {
+            group_by,
+            filter,
+            min_objects,
+            min_retained,
+            unreachable,
+            no_retained,
+            set,
+            query,
+        } => query.context().and_then(|ctx| {
             cmd::histogram::run(
                 &ctx,
                 &cmd::histogram::Args {
                     dump: &dump,
                     limit,
                     sort,
-                    threads,
-                    no_mmap: read.no_mmap,
+                    group_by,
+                    filter: filter.as_deref(),
+                    min_objects,
+                    min_retained,
+                    unreachable,
+                    no_retained,
+                    set: &set,
+                    full: query.full,
+                    threads: query.threads,
                 },
             )
         }),
