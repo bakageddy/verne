@@ -11,11 +11,11 @@ use gpui_kit::component::theme::{Theme, ThemeMode};
 use gpui_kit::{App, Context, Window};
 
 use super::{Phase, SelfCheck};
+use super::{TAB_DOMINATORS, TAB_HISTOGRAM, TAB_LEAKS, TAB_OVERVIEW, TAB_THREADS};
 use crate::out;
 use crate::platform::Scripted;
-use crate::ui::main_view::{
-    MainView, TAB_DOMINATORS, TAB_HISTOGRAM, TAB_LEAKS, TAB_OVERVIEW, TAB_THREADS,
-};
+use crate::ui::main_view::MainView;
+
 use crate::ui::object_panel::PanelTab;
 use crate::ui::shell::{Screen, Shell};
 
@@ -199,7 +199,7 @@ impl SelfCheck {
             .try_global::<Scripted>()
             .and_then(|s| s.dialog_answer.clone());
         let tab = |m: Option<&gpui_kit::Entity<MainView>>,
-                   t: usize,
+                   t: crate::ui::registry::ViewKind,
                    window: &mut Window,
                    cx: &mut Context<Shell>| {
             if let Some(m) = m {
@@ -224,7 +224,7 @@ impl SelfCheck {
             "overview" => tab(main, TAB_OVERVIEW, window, cx),
             "dominator-tree" => {
                 tab(main, TAB_DOMINATORS, window, cx);
-                if let Some(d) = main.and_then(|m| m.read(cx).dom.clone()) {
+                if let Some(d) = main.and_then(|m| m.read(cx).dom_table(cx)) {
                     d.update(cx, |t, cx| {
                         t.toggle(0, cx);
                         t.select(1, cx);
@@ -233,7 +233,10 @@ impl SelfCheck {
             }
             "instances" => {
                 if let Some(m) = main {
-                    let class = m.read(cx).hist.read(cx).model.source().class_at(0);
+                    let class = m
+                        .read(cx)
+                        .hist_table(cx)
+                        .and_then(|h| h.read(cx).model.source().class_at(0));
                     if let Some(c) = class {
                         m.update(cx, |v, cx| v.list_instances(c, window, cx));
                     }
@@ -273,24 +276,24 @@ impl SelfCheck {
         cx: &mut Context<Shell>,
     ) -> bool {
         let mv = main.map(|m| m.read(cx));
-        let full = mv.is_some_and(|m| m.heap.has_full() && m.queries_pending == 0);
+        let full = mv.is_some_and(|m| m.heap(cx).has_full() && m.queries_pending(cx) == 0);
         match name {
             "start" => shell.open_button.get().is_some(),
             "indexing" => shell.showed_indexing,
             "graph-stage-histogram" | "graph-stage-dominator-tree-waiting" => {
-                mv.is_some_and(|m| m.queries_pending == 0)
+                mv.is_some_and(|m| m.queries_pending(cx) == 0)
             }
             "overview" | "histogram" => full,
             "dominator-tree" => {
                 full && mv
-                    .and_then(|m| m.dom.as_ref())
+                    .and_then(|m| m.dom_table(cx))
                     .is_some_and(|d| d.read(cx).model.pending == 0)
             }
             "instances" => {
                 let ok = full
-                    && mv.is_some_and(|m| m.instances.is_some() && m.instances_pending.is_none());
+                    && mv.is_some_and(|m| m.inst_table(cx).is_some() && !m.instances_pending(cx));
                 if ok
-                    && let Some(t) = mv.and_then(|m| m.instances.clone())
+                    && let Some(t) = mv.and_then(|m| m.inst_table(cx))
                     && t.read(cx).selected.is_none()
                 {
                     t.update(cx, |t, cx| t.select(0, cx));
@@ -308,8 +311,11 @@ impl SelfCheck {
                         .is_some_and(|t| !t.read(cx).model.revealing())
             }),
             "panel-fields" => mv.is_some_and(|m| m.panel.read(cx).fields.is_some()),
-            "threads" => mv.is_some_and(|m| matches!(m.threads, Some(Ok(_)))),
-            "leak-report" => mv.is_some_and(|m| m.leak.is_some()),
+            "threads" => mv.is_some_and(|m| m.threads_table(cx).is_some()),
+            "leak-report" => mv.is_some_and(|m| {
+                m.leak_view()
+                    .is_some_and(|l| l.read(cx).table.busy().is_none())
+            }),
             "error-unreadable" => matches!(shell.screen, Screen::Failed { .. }),
             _ => true,
         }

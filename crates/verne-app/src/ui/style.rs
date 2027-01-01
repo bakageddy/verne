@@ -1,4 +1,3 @@
-#![allow(dead_code)] // The shell (next commit) uses the rest of the design system.
 #![allow(clippy::unreadable_literal)] // colours read as #RRGGBB, as in a theme file
 //! The app's design system, in one place: the palette (dark and light, one accent, a few
 //! semantic colours), the spacing scale, the type scale and fonts, the fixed sizes of the
@@ -173,6 +172,7 @@ pub(crate) const LIGHT: Spec = Spec {
 
 /// One theme's colours, ready to draw with.
 #[derive(Debug, Clone, Copy)]
+#[allow(dead_code, reason = "TEMP: the leak report and grouping views use the rest")]
 pub(crate) struct Palette {
     pub dark: bool,
     pub canvas: Hsla,
@@ -443,7 +443,10 @@ pub(crate) fn system_mode(a: WindowAppearance) -> ThemeMode {
 
 /// Switches the theme (the menu's choice, or the system's appearance while none was made).
 pub(crate) fn set_mode(mode: ThemeMode, window: &mut Window, cx: &mut App) {
-    let fonts = (cx.theme().font_family.clone(), cx.theme().mono_font_family.clone());
+    let fonts = (
+        cx.theme().font_family.clone(),
+        cx.theme().mono_font_family.clone(),
+    );
     Theme::change(mode, Some(window), cx);
     // The theme file sets the same families; keep them if the kit reset them.
     Theme::update(cx, |t| {
@@ -522,6 +525,7 @@ fn warm(cx: &App, first: bool) {
 
 /// What a row stands for, shown as a small marker before its name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[allow(dead_code, reason = "TEMP: the grouped histogram uses packages")]
 pub(crate) enum Kind {
     Class,
     Instance,
@@ -558,6 +562,7 @@ impl Kind {
         }
     }
 
+    #[allow(dead_code, reason = "TEMP: the grouped histogram names its markers")]
     pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Class => "class",
@@ -596,7 +601,9 @@ pub(crate) fn marker(kind: Kind, p: &Palette, mono: &SharedString) -> Div {
         .flex()
         .items_center()
         .justify_center()
-        .when(kind != Kind::Group, |d| d.bg(c.opacity(if p.dark { 0.16 } else { 0.11 })))
+        .when(kind != Kind::Group, |d| {
+            d.bg(c.opacity(if p.dark { 0.16 } else { 0.11 }))
+        })
         .text_color(c)
         .font_family(mono.clone())
         .text_size(px(10.))
@@ -660,7 +667,11 @@ pub(crate) fn share_bar(fraction: f32, p: &Palette) -> Div {
 /// The fraction in a share cell (`"39.36%"`): the cells are formatted text, the bar is drawn
 /// from it. `None` for an empty cell.
 pub(crate) fn share_of(cell: &str) -> Option<f32> {
-    cell.trim_end_matches('%').trim().parse::<f32>().ok().map(|v| v / 100.0)
+    cell.trim_end_matches('%')
+        .trim()
+        .parse::<f32>()
+        .ok()
+        .map(|v| v / 100.0)
 }
 
 /// A section's heading: small capitals in the muted colour, as a code editor's panel titles.
@@ -709,7 +720,11 @@ pub(crate) fn centred_state(
         .child(
             div()
                 .text_size(px(TEXT_LG))
-                .text_color(if tone == StateTone::Failed { p.danger } else { p.text })
+                .text_color(if tone == StateTone::Failed {
+                    p.danger
+                } else {
+                    p.text
+                })
                 .child(title.into()),
         )
         .when_some(detail, |d, t| {
@@ -803,7 +818,11 @@ mod tests {
             for (name, t) in texts {
                 for g in grounds {
                     let c = contrast(t, g);
-                    assert!(c >= 4.5, "{name} {t:06x} on {g:06x}: {c:.2} (dark {})", s.dark);
+                    assert!(
+                        c >= 4.5,
+                        "{name} {t:06x} on {g:06x}: {c:.2} (dark {})",
+                        s.dark
+                    );
                 }
             }
             assert!(contrast(0xffffff, s.accent_strong) >= 4.5, "button text");

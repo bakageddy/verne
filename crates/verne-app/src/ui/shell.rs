@@ -534,7 +534,7 @@ impl Render for Shell {
             .size_full()
             .key_context("Shell")
             .on_action(cx.listener(|this, _: &OpenDump, window, cx| {
-                if matches!(this.screen, Screen::Start { .. }) {
+                if !matches!(this.screen, Screen::Indexing(_)) {
                     Self::pick(window, cx);
                 }
             }))

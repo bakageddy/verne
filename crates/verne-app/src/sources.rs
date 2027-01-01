@@ -14,8 +14,8 @@ use crate::format::{group_digits, percent};
 use crate::lazy_tree::ChildList;
 use crate::objects::{size_cells, target_in};
 use crate::ui::paged::RowSource;
-use crate::ui::tree_table::TreeSource;
 use crate::ui::style::Kind;
+use crate::ui::tree_table::TreeSource;
 use crate::ui::vtable::{ColumnSpec, Row, Target};
 
 /// Histogram columns.

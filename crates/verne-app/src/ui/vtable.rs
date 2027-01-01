@@ -28,10 +28,10 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext as _, Bounds, Context, DismissEvent, DragMoveEvent, Empty, Entity,
-    EventEmitter, FocusHandle, Focusable as _, FontWeight, InteractiveElement as _, IntoElement, KeyBinding,
-    MouseButton, MouseDownEvent, ParentElement as _, Pixels, Point, Render, ScrollEvent,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window, actions,
-    anchored, deferred, div, point, px,
+    EventEmitter, FocusHandle, Focusable as _, FontWeight, InteractiveElement as _, IntoElement,
+    KeyBinding, MouseButton, MouseDownEvent, ParentElement as _, Pixels, Point, Render,
+    ScrollEvent, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window,
+    actions, anchored, deferred, div, point, px,
 };
 
 use crate::format::group_digits;
@@ -216,10 +216,18 @@ impl ObjectAction {
     /// The actions a row's menu offers, in order, with their labels and keys.
     pub(crate) const MENU: [(Self, &'static str, Option<&'static str>); 8] = [
         (Self::Inspect, "Open in the object panel", Some("Enter")),
-        (Self::ListInstances, "List instances of the class", Some("Ctrl+I")),
+        (
+            Self::ListInstances,
+            "List instances of the class",
+            Some("Ctrl+I"),
+        ),
         (Self::RetainedSet, "Retained set", None),
         (Self::ImmediateDominators, "Immediate dominators", None),
-        (Self::ShowInDominatorTree, "Show in dominator tree", Some("Ctrl+D")),
+        (
+            Self::ShowInDominatorTree,
+            "Show in dominator tree",
+            Some("Ctrl+D"),
+        ),
         (Self::PathsFromRoots, "Paths from GC roots", None),
         (Self::CopyAddress, "Copy address", None),
         (Self::CopyClassName, "Copy class name", None),
@@ -614,7 +622,11 @@ impl<M: TableModel> VTable<M> {
 
     /// The items of `row`'s menu (`None` is a separator): the object actions when the row has
     /// an object, the copies, and expanding or collapsing a tree row.
-    pub(crate) fn menu_items(&self, row: u64, col: usize) -> Vec<Option<(SharedString, RowFn<Self>)>> {
+    pub(crate) fn menu_items(
+        &self,
+        row: u64,
+        col: usize,
+    ) -> Vec<Option<(SharedString, RowFn<Self>)>> {
         let mut items: Vec<Option<(SharedString, RowFn<Self>)>> = Vec::new();
         if self.model.target(row).is_some() {
             for (action, label, _) in ObjectAction::MENU {
@@ -638,7 +650,10 @@ impl<M: TableModel> VTable<M> {
         if let Some(t) = self.model.tree_info(row).filter(|t| t.expandable) {
             items.push(None);
             let label = if t.expanded { "Collapse" } else { "Expand" };
-            items.push(Some((label.into(), Rc::new(move |t, cx| t.toggle(row, cx)))));
+            items.push(Some((
+                label.into(),
+                Rc::new(move |t, cx| t.toggle(row, cx)),
+            )));
         }
         items
     }
@@ -823,7 +838,12 @@ impl<M: TableModel> VTable<M> {
     }
 
     #[allow(clippy::too_many_lines)] // one row builder: cells, disclosure, placeholders, probe
-    fn render_rows(&mut self, widths: &[f32], window: &Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn render_rows(
+        &mut self,
+        widths: &[f32],
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
         let rows = self.visible_rows();
         self.model.rows_needed(rows.clone(), cx);
         let p = pal(cx);
@@ -855,7 +875,9 @@ impl<M: TableModel> VTable<M> {
                 .relative()
                 .when(!selected, |d| d.hover(|s| s.bg(p.hover)))
                 .when(menu_row == Some(r) && !selected, |d| d.bg(p.hover))
-                .when(selected, |d| d.bg(if focused { p.selected } else { p.hover }))
+                .when(selected, |d| {
+                    d.bg(if focused { p.selected } else { p.hover })
+                })
                 .when(selected && focused, |d| {
                     d.child(
                         div()
@@ -1060,10 +1082,8 @@ impl<M: TableModel> Render for VTable<M> {
         };
         let right = format!(
             "{}{} rows",
-            self.selected.map_or_else(String::new, |s| format!(
-                "row {} of ",
-                group_digits(s + 1)
-            )),
+            self.selected
+                .map_or_else(String::new, |s| format!("row {} of ", group_digits(s + 1))),
             group_digits(count),
         );
 
@@ -1152,9 +1172,9 @@ impl<M: TableModel> Render for VTable<M> {
                     Some((r, t)) if t.expanded => this.toggle(r, cx),
                     Some((r, t)) if t.depth > 0 => {
                         // To the parent row.
-                        let parent = (0..r).rev().find(|&k| {
-                            this.model.tree_info(k).is_some_and(|i| i.depth < t.depth)
-                        });
+                        let parent = (0..r)
+                            .rev()
+                            .find(|&k| this.model.tree_info(k).is_some_and(|i| i.depth < t.depth));
                         if let Some(k) = parent {
                             this.select(k, cx);
                         }
@@ -1260,7 +1280,13 @@ impl<M: TableModel> Render for VTable<M> {
                     .bg(p.surface)
                     .border_t_1()
                     .border_color(p.border)
-                    .child(div().overflow_hidden().text_ellipsis().whitespace_nowrap().child(left))
+                    .child(
+                        div()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
+                            .child(left),
+                    )
                     .child(div().flex_shrink_0().whitespace_nowrap().child(right)),
             )
             .children(menu)

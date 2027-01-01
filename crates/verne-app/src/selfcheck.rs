@@ -15,6 +15,7 @@
 //! raises the time limit.
 
 mod errors;
+mod registry;
 mod shots;
 mod views;
 
@@ -37,9 +38,17 @@ use crate::open::Gate;
 use crate::out;
 use crate::platform::Scripted;
 use crate::scroll::{Scroll, f64_of};
-use crate::ui::main_view::{
-    DomTable, HistTable, MainView, TAB_DOMINATORS, TAB_HISTOGRAM, TAB_INSTANCES, TAB_LEAKS,
-};
+use crate::ui::main_view::MainView;
+use crate::ui::registry::ViewKind;
+use crate::ui::views::{dominators::DomTable, histogram::HistTable};
+
+/// The views the script drives.
+pub(crate) const TAB_OVERVIEW: ViewKind = ViewKind::Overview;
+pub(crate) const TAB_HISTOGRAM: ViewKind = ViewKind::Histogram;
+pub(crate) const TAB_DOMINATORS: ViewKind = ViewKind::Dominators;
+pub(crate) const TAB_INSTANCES: ViewKind = ViewKind::Instances;
+pub(crate) const TAB_THREADS: ViewKind = ViewKind::Threads;
+pub(crate) const TAB_LEAKS: ViewKind = ViewKind::LeakReport;
 use crate::ui::paged::RowSource as _;
 use crate::ui::shell::{Screen, Shell};
 use crate::ui::vtable::{Anchor, LayoutProbe, ROW_H, TableModel as _};
@@ -161,6 +170,10 @@ enum Phase {
     Reveal,
     Fields,
     Threads,
+    /// Every view of the registry, opened, scrolled, sorted.
+    Registry,
+    /// Row actions, history, tabs and the go-to box.
+    RowActions,
     Leaks,
     /// Opens the dump again: its index is there now.
     Reopen,
@@ -301,6 +314,7 @@ pub(crate) struct SelfCheck {
     probe_inst: Rc<RefCell<LayoutProbe>>,
     probe_leak: Rc<RefCell<LayoutProbe>>,
     vs: views::State,
+    rs: registry::State,
     /// The instance table drawn last frame.
     drawn_table: Option<gpui_kit::EntityId>,
     /// Milliseconds the script took in the last frame.
@@ -308,7 +322,7 @@ pub(crate) struct SelfCheck {
     /// Frames the tab in `drawn` has been drawn in a row.
     tab_frames: u64,
     /// Which table was drawn last frame (a tab index).
-    drawn: Option<usize>,
+    drawn: Option<ViewKind>,
     prev_vis: Option<Vis>,
     fields: Map<String, Value>,
     rss_before: Option<u64>,
@@ -508,6 +522,7 @@ impl SelfCheck {
             probe_inst: Rc::default(),
             probe_leak: Rc::default(),
             vs: views::State::default(),
+            rs: registry::State::default(),
             tab_frames: 0,
             last_script: 0.0,
             drawn_table: None,
@@ -547,7 +562,7 @@ impl SelfCheck {
         self.phase = match (self.mode, p) {
             (Mode::Views, Phase::HistSweep) => Phase::Instances,
             (Mode::Views, Phase::Staged) => Phase::WaitFull,
-            (Mode::Tables, Phase::Instances) => Phase::Leaks,
+            (Mode::Tables, Phase::Instances) => Phase::Registry,
             (Mode::Views, Phase::Reopen) => Phase::Done,
             (Mode::Errors, Phase::Indexing) => Phase::ErrLocked,
             _ => p,
@@ -640,6 +655,8 @@ impl SelfCheck {
             (Phase::Fields, Some(m)) => self.fields_tab(&m, window, cx),
             (Phase::Reveal, Some(m)) => self.reveal(&m, window, cx),
             (Phase::Threads, Some(m)) => self.threads(&m, window, cx),
+            (Phase::Registry, Some(m)) => self.registry(&m, window, cx),
+            (Phase::RowActions, Some(m)) => self.row_actions(&m, window, cx),
             (Phase::Leaks, Some(m)) => self.leaks(&m, n, window, cx),
             (Phase::Done, _) => {}
         }
@@ -650,9 +667,9 @@ impl SelfCheck {
         self.last_script = script_start.elapsed().as_secs_f64() * 1e3;
         self.last_group = Some(self.phase.group());
         self.last_phase = self.phase;
-        let drawn = view(shell).map(|m| m.read(cx).tab);
+        let drawn = view(shell).and_then(|m| m.read(cx).active_kind());
         // A tab whose table was replaced (a new instance list) starts over too.
-        let table = view(shell).and_then(|m| m.read(cx).instances.as_ref().map(Entity::entity_id));
+        let table = view(shell).and_then(|m| m.read(cx).inst_table(cx).map(|t| t.entity_id()));
         let same_table = table == self.drawn_table;
         self.drawn_table = table;
         self.tab_frames = if drawn == self.drawn && same_table {
@@ -663,15 +680,20 @@ impl SelfCheck {
         self.drawn = drawn;
     }
 
-    fn verify_drawn(&mut self, m: &Entity<MainView>, tab: usize, cx: &App) -> Option<Vis> {
+    fn verify_drawn(&mut self, m: &Entity<MainView>, tab: ViewKind, cx: &App) -> Option<Vis> {
         let mv = m.read(cx);
+        if mv.active_kind() != Some(tab) {
+            return None;
+        }
         let res = match tab {
-            TAB_HISTOGRAM if mv.tab == tab => verify(&self.probe_hist.borrow()),
-            TAB_DOMINATORS if mv.tab == tab && mv.dom.is_some() => verify(&self.probe_dom.borrow()),
-            TAB_INSTANCES if mv.tab == tab && mv.instances.is_some() => {
-                verify(&self.probe_inst.borrow())
-            }
-            TAB_LEAKS if mv.tab == tab && matches!(mv.leak, Some(Ok(_))) => {
+            TAB_HISTOGRAM => verify(&self.probe_hist.borrow()),
+            TAB_DOMINATORS if mv.dom_table(cx).is_some() => verify(&self.probe_dom.borrow()),
+            TAB_INSTANCES if mv.inst_table(cx).is_some() => verify(&self.probe_inst.borrow()),
+            TAB_LEAKS
+                if mv
+                    .leak_view()
+                    .is_some_and(|l| l.read(cx).table.done().is_some()) =>
+            {
                 verify(&self.probe_leak.borrow())
             }
             _ => return None,
@@ -738,10 +760,12 @@ impl SelfCheck {
         self.check("index_built", true, String::new());
         let ph = self.probe_hist.clone();
         m.update(cx, |v, cx| {
-            v.hist.update(cx, |t, _| t.probe = Some(ph));
             v.set_tab(TAB_HISTOGRAM, window, cx);
+            if let Some(h) = v.hist_table(cx) {
+                h.update(cx, |t, _| t.probe = Some(ph));
+            }
         });
-        let full_at_open = m.read(cx).heap.has_full();
+        let full_at_open = m.read(cx).heap(cx).has_full();
         self.field("full_stage_at_open", json!(full_at_open));
         if full_at_open {
             Self::release_gate(cx);
@@ -760,7 +784,7 @@ impl SelfCheck {
 
     /// Gives the dominator table its probe once it exists.
     fn attach_dom_probe(&self, m: &Entity<MainView>, cx: &mut Context<Shell>) {
-        if let Some(d) = m.read(cx).dom.clone()
+        if let Some(d) = m.read(cx).dom_table(cx)
             && d.read(cx).probe.is_none()
         {
             let pd = self.probe_dom.clone();
@@ -779,7 +803,9 @@ impl SelfCheck {
         window: &mut Window,
         cx: &mut Context<Shell>,
     ) {
-        let h = Self::hist(m, cx);
+        let Some(h) = self.hist_or_fail(m, cx) else {
+            return;
+        };
         let filled = {
             let p = self.probe_hist.borrow();
             p.placeholders == 0 && !p.rows.is_empty()
@@ -787,7 +813,7 @@ impl SelfCheck {
         if filled {
             self.note_histogram_drawn();
         }
-        if !(filled && m.read(cx).queries_pending == 0 && n >= 5) {
+        if !(filled && m.read(cx).queries_pending(cx) == 0 && n >= 5) {
             if self.timed_out("graph_stage_histogram_filled") {
                 Self::release_gate(cx);
                 self.next(Phase::Settle);
@@ -799,12 +825,14 @@ impl SelfCheck {
         let no_retained = h.read(cx).cell_text(0, 3).is_some_and(|c| c == "\u{2026}");
         self.check(
             "graph_stage_histogram_usable_before_the_full_stage",
-            !mv.heap.has_full() && count > 0 && no_retained && shell.full_ready.is_none(),
+            !mv.heap(cx).has_full() && count > 0 && no_retained && shell.full_ready.is_none(),
             format!("{count} classes, retained column pending {no_retained}"),
         );
         self.check(
             "graph_stage_full_views_wait",
-            mv.dom.is_none() && mv.threads.is_none() && mv.leak.is_none(),
+            mv.dom_table(cx).is_none()
+                && mv.threads_table(cx).is_none()
+                && mv.leak_view().is_none(),
             String::new(),
         );
         // A place to keep: scrolled and a row selected, on the dominator tab.
@@ -836,10 +864,12 @@ impl SelfCheck {
     ) {
         self.attach_dom_probe(m, cx);
         let mv = m.read(cx);
-        let ready = mv.heap.has_full()
-            && mv.queries_pending == 0
-            && mv.hist.read(cx).model.source().has_retained()
-            && mv.dom.as_ref().is_some_and(|d| d.read(cx).model.loaded());
+        let ready = mv.heap(cx).has_full()
+            && mv.queries_pending(cx) == 0
+            && mv
+                .hist_table(cx)
+                .is_some_and(|h| h.read(cx).model.source().has_retained())
+            && mv.dom_table(cx).is_some_and(|d| d.read(cx).model.loaded());
         if !ready {
             if self.timed_out("full_stage_fills_in") {
                 self.next(Phase::Settle);
@@ -857,17 +887,20 @@ impl SelfCheck {
             "full_ready_ms",
             json!(shell.full_ready.map(|d| round3(d.as_secs_f64() * 1e3))),
         );
-        let t = mv.hist.read(cx);
+        let Some(h) = mv.hist_table(cx) else {
+            return;
+        };
+        let t = h.read(cx);
         let src = t.model.source();
         let now_sel = t.selected.and_then(|r| src.class_at(r));
         let now_first = src.class_at(t.scroll.first);
-        let tab = mv.tab;
+        let tab = mv.active_kind();
         // The histogram tab is not on screen: its rows' values, not its drawn cells.
         let retained = src.values(t.scroll.first).is_some_and(|v| v.2.is_some());
         self.check(
             "full_stage_keeps_the_tab",
-            tab == TAB_DOMINATORS,
-            format!("tab {tab}"),
+            tab == Some(TAB_DOMINATORS),
+            format!("tab {tab:?}"),
         );
         self.check(
             "full_stage_keeps_the_histogram_selection_and_scroll",
@@ -886,10 +919,12 @@ impl SelfCheck {
         self.check("full_stage_fills_in", true, String::new());
         self.field("staged_opening_checked", json!(true));
         m.update(cx, |v, cx| {
-            v.hist.update(cx, |t, cx| {
-                t.scroll_to_row(0);
-                cx.notify();
-            });
+            if let Some(h) = v.hist_table(cx) {
+                h.update(cx, |t, cx| {
+                    t.scroll_to_row(0);
+                    cx.notify();
+                });
+            }
             v.set_tab(TAB_HISTOGRAM, window, cx);
         });
         self.next(Phase::Settle);
@@ -899,7 +934,7 @@ impl SelfCheck {
     fn wait_full(&mut self, shell: &Shell, m: &Entity<MainView>, cx: &mut Context<Shell>) {
         Self::release_gate(cx);
         self.attach_dom_probe(m, cx);
-        if !(m.read(cx).heap.has_full() && m.read(cx).queries_pending == 0) {
+        if !(m.read(cx).heap(cx).has_full() && m.read(cx).queries_pending(cx) == 0) {
             if self.timed_out("full_stage_built") {
                 self.next(Phase::Done);
             }
@@ -943,12 +978,17 @@ impl SelfCheck {
             }
             return;
         };
-        if m.read(cx).hist.read(cx).probe.is_none() {
+        if m.read(cx)
+            .hist_table(cx)
+            .is_none_or(|h| h.read(cx).probe.is_none())
+        {
             let ph = self.probe_hist.clone();
             ph.borrow_mut().rows.clear();
             m.update(cx, |v, cx| {
-                v.hist.update(cx, |t, _| t.probe = Some(ph));
                 v.set_tab(TAB_HISTOGRAM, window, cx);
+                if let Some(h) = v.hist_table(cx) {
+                    h.update(cx, |t, _| t.probe = Some(ph));
+                }
             });
             return;
         }
@@ -956,7 +996,7 @@ impl SelfCheck {
             let p = self.probe_hist.borrow();
             p.placeholders == 0 && !p.rows.is_empty()
         };
-        if !filled || m.read(cx).tab != TAB_HISTOGRAM {
+        if !filled || m.read(cx).active_kind() != Some(TAB_HISTOGRAM) {
             if self.timed_out("reopen_shows_data_at_once") {
                 self.next(Phase::Done);
             }
@@ -968,7 +1008,7 @@ impl SelfCheck {
         self.field("reopen_histogram_drawn_ms", json!(ms));
         self.check(
             "reopen_without_an_indexing_screen",
-            !shell.showed_indexing && m.read(cx).heap.has_full(),
+            !shell.showed_indexing && m.read(cx).heap(cx).has_full(),
             format!("histogram drawn {ms} ms after asking"),
         );
         self.next(Phase::Done);
@@ -995,25 +1035,38 @@ impl SelfCheck {
         if filled {
             self.note_histogram_drawn();
         }
-        let retained = mv.histogram_has_retained(cx) && mv.queries_pending == 0;
+        let retained = mv.histogram().is_some_and(|h| h.read(cx).has_retained(cx))
+            && mv.queries_pending(cx) == 0;
         if !(filled && retained && n >= 10) {
             if self.timed_out("histogram_filled_with_retained_sizes") {
                 self.next(Phase::HistSweep);
             }
             return;
         }
-        self.field("histogram_classes_shown", json!(mv.hist.read(cx).count()));
+        let shown = mv.hist_table(cx).map_or(0, |h| h.read(cx).count());
+        self.field("histogram_classes_shown", json!(shown));
         self.check("histogram_filled_with_retained_sizes", true, String::new());
         self.rss_idle = metrics::rss_bytes();
         self.next(Phase::HistSweep);
     }
 
-    fn hist(m: &Entity<MainView>, cx: &App) -> Entity<HistTable> {
-        m.read(cx).hist.clone()
+    fn hist(m: &Entity<MainView>, cx: &App) -> Option<Entity<HistTable>> {
+        m.read(cx).hist_table(cx)
+    }
+
+    /// The histogram's table, or a failed check and the end of the run (the script opened the
+    /// histogram and never closes it).
+    fn hist_or_fail(&mut self, m: &Entity<MainView>, cx: &App) -> Option<Entity<HistTable>> {
+        let h = Self::hist(m, cx);
+        if h.is_none() {
+            self.check("histogram_open", false, "no histogram tab".into());
+            self.next(Phase::Done);
+        }
+        h
     }
 
     fn dom(m: &Entity<MainView>, cx: &App) -> Option<Entity<DomTable>> {
-        m.read(cx).dom.clone()
+        m.read(cx).dom_table(cx)
     }
 
     fn hist_sweep(
@@ -1023,7 +1076,9 @@ impl SelfCheck {
         vis: Option<Vis>,
         cx: &mut Context<Shell>,
     ) {
-        let h = Self::hist(m, cx);
+        let Some(h) = self.hist_or_fail(m, cx) else {
+            return;
+        };
         if let (Some(v), Some(p)) = (vis, self.prev_vis)
             && v.first < p.first
         {
@@ -1070,7 +1125,9 @@ impl SelfCheck {
         vis: Option<Vis>,
         cx: &mut Context<Shell>,
     ) {
-        let h = Self::hist(m, cx);
+        let Some(h) = self.hist_or_fail(m, cx) else {
+            return;
+        };
         let (count, full) = {
             let t = h.read(cx);
             (t.count(), t.scroll.full_rows())
@@ -1113,7 +1170,9 @@ impl SelfCheck {
         window: &mut Window,
         cx: &mut Context<Shell>,
     ) {
-        let h = Self::hist(m, cx);
+        let Some(h) = self.hist_or_fail(m, cx) else {
+            return;
+        };
         let (count, first, offset, sel, full) = {
             let t = h.read(cx);
             (
@@ -1204,8 +1263,10 @@ impl SelfCheck {
     }
 
     fn hist_sort(&mut self, m: &Entity<MainView>, n: u64, cx: &mut Context<Shell>) {
-        let hist = Self::hist(m, cx);
-        let pending = m.read(cx).queries_pending;
+        let Some(hist) = self.hist_or_fail(m, cx) else {
+            return;
+        };
+        let pending = m.read(cx).queries_pending(cx);
         match n {
             0 => hist.update(cx, |tb, cx| tb.header_click(1, cx)), // Objects, descending
             _ if pending > 0 || n < 3 => {
@@ -1253,21 +1314,28 @@ impl SelfCheck {
                    text: &'static str,
                    window: &mut Window,
                    cx: &mut Context<Shell>| {
-            m.update(cx, |v, cx| {
-                v.filter.update(cx, |s, cx| s.set_value(text, window, cx));
-                text.clone_into(&mut v.query.filter);
-                v.requery(Anchor::Top, cx);
-            });
+            if let Some(h) = m.read(cx).histogram() {
+                h.update(cx, |v, cx| {
+                    v.filter.update(cx, |s, cx| s.set_value(text, window, cx));
+                    text.clone_into(&mut v.query.filter);
+                    v.requery(Anchor::Top, cx);
+                });
+            }
         };
-        let pending = m.read(cx).queries_pending;
-        let filtered = m.read(cx).query.filter == FILTER;
+        let pending = m.read(cx).queries_pending(cx);
+        let filtered = m
+            .read(cx)
+            .histogram()
+            .is_some_and(|h| h.read(cx).query.filter == FILTER);
         match n {
             0 => set(m, FILTER, window, cx),
             _ if pending > 0 || n < 3 => {
                 let _ = self.timed_out("histogram_filter");
             }
             _ if filtered => {
-                let h = Self::hist(m, cx);
+                let Some(h) = self.hist_or_fail(m, cx) else {
+                    return;
+                };
                 let t = h.read(cx);
                 let src = t.model.source();
                 let count = src.row_count();
@@ -1287,7 +1355,7 @@ impl SelfCheck {
                 self.n = 1;
             }
             _ => {
-                let count = Self::hist(m, cx).read(cx).count();
+                let count = Self::hist(m, cx).map_or(0, |h| h.read(cx).count());
                 self.check(
                     "histogram_filter_cleared",
                     count == self.unfiltered,
@@ -1578,17 +1646,21 @@ impl SelfCheck {
         window: &mut Window,
         cx: &mut Context<Shell>,
     ) {
-        let mv = m.read(cx);
-        let Some(leak) = &mv.leak else {
+        if n == 0 || m.read(cx).active_kind() != Some(TAB_LEAKS) {
+            m.update(cx, |v, cx| v.set_tab(TAB_LEAKS, window, cx));
+            return;
+        }
+        let Some(leak) = m.read(cx).leak_view() else {
+            return;
+        };
+        let (lines, secs, done) = {
+            let l = leak.read(cx);
+            (l.lines, l.seconds, l.table.busy().is_none())
+        };
+        if !done {
             if self.timed_out("leak_report_built") {
                 self.next(Phase::Done);
             }
-            return;
-        };
-        let lines = if leak.is_ok() { mv.leak_lines } else { 0 };
-        let secs = mv.leak_seconds;
-        if n == 0 || mv.tab != TAB_LEAKS {
-            m.update(cx, |v, cx| v.set_tab(TAB_LEAKS, window, cx));
             return;
         }
         if n < 5 {
@@ -1620,30 +1692,32 @@ impl SelfCheck {
         let mut tree = Map::new();
         if let Some(m) = view(shell) {
             let mv = m.read(cx);
-            if let Some(d) = &mv.dom {
+            if let Some(d) = mv.dom_table(cx) {
                 let (nodes, entries) = d.read(cx).model.stored();
                 tree.insert("expanded_nodes_stored".into(), json!(nodes));
                 tree.insert("child_list_entries_stored".into(), json!(entries));
             }
-            let h = mv.hist.read(cx);
-            let st = h.model.stats();
-            self.fields.insert(
-                "histogram_pages".into(),
-                json!({
-                    "requested": st.requested,
-                    "cancelled": st.cancelled,
-                    "stale_dropped": st.stale_dropped,
-                    "applied": st.applied,
-                    "cached_now": h.model.cached_pages(),
-                }),
-            );
+            if let Some(h) = mv.hist_table(cx) {
+                let h = h.read(cx);
+                let st = h.model.stats();
+                self.fields.insert(
+                    "histogram_pages".into(),
+                    json!({
+                        "requested": st.requested,
+                        "cancelled": st.cancelled,
+                        "stale_dropped": st.stale_dropped,
+                        "applied": st.applied,
+                        "cached_now": h.model.cached_pages(),
+                    }),
+                );
+            }
             self.fields
-                .insert("index_bytes".into(), json!(mv.heap.run.index_bytes));
+                .insert("index_bytes".into(), json!(mv.heap(cx).run.index_bytes));
             self.fields.insert(
                 "index_built_this_run".into(),
-                json!([mv.heap.run.built_graph, mv.heap.run.built_full]),
+                json!([mv.heap(cx).run.built_graph, mv.heap(cx).run.built_full]),
             );
-            let counts = mv.heap.counts();
+            let counts = mv.heap(cx).counts();
             self.fields.insert("objects".into(), json!(counts.objects));
         }
         tree.insert("expand_ms".into(), json!(self.expand_ms));

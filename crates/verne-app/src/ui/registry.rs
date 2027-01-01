@@ -1,0 +1,185 @@
+//! The one list of views. The sidebar, the tabs, the waiting states, the history, the shots
+//! tour and the self-check all go through [`VIEWS`]; adding a view is a data source, its
+//! [`crate::ui::body::Body`], and one entry here.
+//!
+//! A view is opened with an [`Arg`]: nothing (the sidebar's views, one tab each), or the
+//! class or object a row action was for (one tab per argument, titled after it). A view that
+//! needs the full stage opens at once and waits in its tab until the stage is there.
+
+use std::rc::Rc;
+
+use gpui_kit::component::IconName;
+use gpui_kit::{App, Entity, Window};
+
+use crate::ui::body::{AnyBody, DumpState};
+
+/// Every view the app has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum ViewKind {
+    Overview,
+    LeakReport,
+    Histogram,
+    Dominators,
+    Threads,
+    Instances,
+}
+
+/// The sidebar's groups, in order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Group {
+    Summary,
+    Memory,
+    Threads,
+}
+
+impl Group {
+    pub(crate) const ALL: [Self; 3] = [Self::Summary, Self::Memory, Self::Threads];
+
+    pub(crate) fn title(self) -> &'static str {
+        match self {
+            Self::Summary => "Summary",
+            Self::Memory => "Memory",
+            Self::Threads => "Threads",
+        }
+    }
+}
+
+/// Which index stage a view needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Stage {
+    /// Objects, references, classes and roots: there when the window opens.
+    Graph,
+    /// Dominators, retained sizes, inbound references: built after.
+    Full,
+}
+
+/// What a view is opened for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Arg {
+    None,
+    /// A class (its index, which is the id of its class object).
+    Class(u32),
+}
+
+/// What a view takes as its argument.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Takes {
+    Nothing,
+    Class,
+}
+
+/// Opens a view for `arg`: creates its body (its work starts in the background).
+pub(crate) type Open = fn(&Entity<DumpState>, Arg, &mut Window, &mut App) -> Rc<dyn AnyBody>;
+
+pub(crate) struct ViewSpec {
+    pub kind: ViewKind,
+    /// The sidebar's label, and the tab's title (with " of <argument>" after it).
+    pub title: &'static str,
+    /// Where the sidebar lists it; `None` for views opened from a row's actions.
+    pub group: Option<Group>,
+    pub icon: IconName,
+    pub needs: Stage,
+    pub takes: Takes,
+    /// Whether the object panel shows under it (views that list objects).
+    pub panel: bool,
+    pub open: Open,
+}
+
+pub(crate) static VIEWS: [ViewSpec; 6] = [
+    ViewSpec {
+        kind: ViewKind::Overview,
+        title: "Overview",
+        group: Some(Group::Summary),
+        icon: IconName::LayoutDashboard,
+        needs: Stage::Graph,
+        takes: Takes::Nothing,
+        panel: false,
+        open: crate::ui::views::overview::open,
+    },
+    ViewSpec {
+        kind: ViewKind::LeakReport,
+        title: "Leak report",
+        group: Some(Group::Summary),
+        icon: IconName::TriangleAlert,
+        needs: Stage::Full,
+        takes: Takes::Nothing,
+        panel: false,
+        open: crate::ui::views::leaks::open,
+    },
+    ViewSpec {
+        kind: ViewKind::Histogram,
+        title: "Histogram",
+        group: Some(Group::Memory),
+        icon: IconName::ChartPie,
+        needs: Stage::Graph,
+        takes: Takes::Nothing,
+        panel: true,
+        open: crate::ui::views::histogram::open,
+    },
+    ViewSpec {
+        kind: ViewKind::Dominators,
+        title: "Dominator tree",
+        group: Some(Group::Memory),
+        icon: IconName::Network,
+        needs: Stage::Full,
+        takes: Takes::Nothing,
+        panel: true,
+        open: crate::ui::views::dominators::open,
+    },
+    ViewSpec {
+        kind: ViewKind::Threads,
+        title: "Threads",
+        group: Some(Group::Threads),
+        icon: IconName::Cpu,
+        needs: Stage::Full,
+        takes: Takes::Nothing,
+        panel: true,
+        open: crate::ui::views::threads::open,
+    },
+    ViewSpec {
+        kind: ViewKind::Instances,
+        title: "Instances",
+        group: None,
+        icon: IconName::GalleryVerticalEnd,
+        needs: Stage::Graph,
+        takes: Takes::Class,
+        panel: true,
+        open: crate::ui::views::instances::open,
+    },
+];
+
+/// The spec of `kind`.
+pub(crate) fn spec(kind: ViewKind) -> &'static ViewSpec {
+    VIEWS.iter().find(|s| s.kind == kind).unwrap_or(&VIEWS[0])
+}
+
+/// The sidebar's views, in order, with their groups.
+pub(crate) fn sidebar() -> impl Iterator<Item = &'static ViewSpec> {
+    Group::ALL
+        .into_iter()
+        .flat_map(|g| VIEWS.iter().filter(move |s| s.group == Some(g)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_kind_has_one_spec() {
+        for (i, s) in VIEWS.iter().enumerate() {
+            assert!(
+                VIEWS[i + 1..].iter().all(|o| o.kind != s.kind),
+                "{:?} twice",
+                s.kind
+            );
+            assert_eq!(spec(s.kind).kind, s.kind);
+        }
+    }
+
+    #[test]
+    fn views_opened_for_an_argument_are_not_in_the_sidebar() {
+        for s in &VIEWS {
+            assert_eq!(s.group.is_none(), s.takes != Takes::Nothing, "{:?}", s.kind);
+        }
+    }
+}
