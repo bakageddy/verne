@@ -9,13 +9,21 @@ publish.workspace = true
 [dependencies]
 serde.workspace = true
 thiserror.workspace = true
+toml.workspace = true
+
+# OS config and cache directories; there are none in the browser.
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+directories.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc.workspace = true
 
-# sysctlbyname for the physical core count.
+# sysctlbyname for the physical core count and memory size.
 [target.'cfg(target_os = "macos")'.dependencies]
 libc.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true

@@ -7,6 +7,7 @@
 //! - Offsets and lengths are `u64` in every public signature (wasm32 is a target).
 //! - It must build for `wasm32-unknown-unknown` with no default features.
 
+pub mod config;
 pub mod cpu;
 mod element;
 pub mod hint;

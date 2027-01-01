@@ -19,11 +19,14 @@ verne-index = { path = "crates/verne-index" }
 verne-graph = { path = "crates/verne-graph", default-features = false }
 anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive"] }
+directories = "6.0.0"
 libc = "0.2.192"
 rayon = "1.12.0"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.158"
+tempfile = "3.27.0"
 thiserror = "2.0.29"
+toml = { version = "1.2.3", default-features = false, features = ["std", "parse", "serde"] }
 
 [workspace.lints.rust]
 unsafe_code = "deny"
