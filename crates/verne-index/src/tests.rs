@@ -1929,3 +1929,27 @@ fn placeholder_sized_from_a_bogus_instance_size_stays_small() {
         assert!(fields <= file_len / 4 + 6, "{fields} placeholder fields");
     }
 }
+
+#[test]
+fn address_gcd_does_not_depend_on_unit_cuts() {
+    // Found by fuzzing: pass 1 stopped refining the GCD once it reached 8 or below, so
+    // `address_gcd` depended on the order the addresses came in, and so on the unit cuts.
+    let mut b = HprofBuilder::new(IdSize::U4);
+    b.begin_segment();
+    for a in [0x100u64, 0x108, 0x10c, 0x200, 0x204] {
+        b.primitive_array(a, 0, BasicType::Byte, &[Value::Byte(1)]);
+    }
+    let src = MemorySource::new(b.finish());
+    let s = scan(&src).unwrap();
+    let mut seen = Vec::new();
+    for fine_unit in [DEFAULT_FINE_UNIT, 1] {
+        let opts = Pass1Options {
+            threads: 1,
+            fine_unit,
+            ..Pass1Options::default()
+        };
+        let p = pass1(&src, IdSize::U4, units_of(&src, &s), &opts).unwrap();
+        seen.push(p.layout.address_gcd);
+    }
+    assert_eq!(seen, [4, 4]);
+}

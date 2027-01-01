@@ -247,8 +247,9 @@ impl Gcd {
             self.reference = Some(a);
             return;
         };
-        // Once at 8 or below the clamped result is 8 whatever follows (MAT stops there too).
-        if self.g != 0 && self.g <= 8 {
+        // 1 divides everything. (Stopping at 8 or below, where the clamped alignment is fixed,
+        // would leave `address_gcd` depending on the visiting order, so on the unit cuts.)
+        if self.g == 1 {
             return;
         }
         let d = a.abs_diff(r);
@@ -265,7 +266,7 @@ impl Gcd {
     fn merge(&mut self, o: Self) {
         let Some(r) = o.reference else { return };
         self.add(r);
-        if o.g != 0 && !(self.g != 0 && self.g <= 8) {
+        if o.g != 0 && self.g != 1 {
             self.g = gcd(self.g, o.g);
         }
     }
