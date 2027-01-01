@@ -262,7 +262,15 @@ pub fn constant_arrays(
             e.1 += b;
         }
     }
-    let mut rows: Vec<ConstantRow> = all
+    // Ties broken by the value's bits too: the map's order differs from run to run.
+    let mut groups: Vec<(ConstKey, (u64, u64))> = all.into_iter().collect();
+    groups.sort_by(|((ta, la, va), (_, sa)), ((tb, lb, vb), (_, sb))| {
+        sb.cmp(sa)
+            .then(ta.name().cmp(tb.name()))
+            .then(la.cmp(lb))
+            .then(va.cmp(vb))
+    });
+    let rows: Vec<ConstantRow> = groups
         .into_iter()
         .map(
             |((ty, length, bits), (objects, shallow_bytes))| ConstantRow {
@@ -274,12 +282,6 @@ pub fn constant_arrays(
             },
         )
         .collect();
-    rows.sort_by(|a, b| {
-        b.shallow_bytes
-            .cmp(&a.shallow_bytes)
-            .then(a.element.cmp(b.element))
-            .then(a.length.cmp(&b.length))
-    });
     Ok(ConstantArrays {
         counts,
         candidates,
