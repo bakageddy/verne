@@ -15,14 +15,15 @@ use std::time::Instant;
 
 use verne_graph::dominance::{Dominance, DominanceStage, dominance};
 use verne_graph::pipeline::OwnedOffsets;
-use verne_graph::{Csr, GraphError, NONE, Offsets, Tuning, VIRTUAL_ROOT, base_len, build_offsets};
+use verne_graph::{
+    Csr, GraphError, NONE, Offsets, Tuning, VIRTUAL_ROOT, base_len, build_offsets, with_threads,
+};
 use verne_store::{Backing, DumpSource, HugePageArray};
 
 use crate::address::AddressIndex;
 use crate::classes::ClassTable;
 use crate::error::IndexError;
 use crate::front::{FrontEnd, FrontOptions, build_raw_graph};
-use crate::par::with_pool;
 use crate::pass1::{HeapLayout, SubRecordCounts};
 use crate::pass2::{ClassHistogram, Pass2Stats, RawGraphParts, SHALLOW_OVERFLOW};
 use crate::roots::Roots;
@@ -32,7 +33,8 @@ use crate::walk::Unit;
 /// Options for [`build_index`].
 #[derive(Debug, Clone, Copy)]
 pub struct IndexOptions {
-    /// Front-end options. `front.threads` also sizes the kernels' pool (`0` = one per core).
+    /// Front-end options. `front.threads` also sizes the kernels' pool (`0` = one worker per
+    /// physical core, as in [`verne_graph::worker_threads`]).
     pub front: FrontOptions,
     /// Backing of the arrays the sequential kernels access at random (see
     /// [`verne_graph::dominance::dominance`]).
@@ -278,20 +280,36 @@ pub fn build_index<S: DumpSource + ?Sized>(
         unresolved_by_class,
         histogram,
     } = graph.into_parts();
-    let n = degree.len();
-    let mut low = HugePageArray::<u32>::with_backing(n + 1, opts.backing);
-    let mut base = vec![0u64; base_len(n)];
-    with_pool(opts.front.threads, || {
-        build_offsets(n, |i| degree[i], &mut low, &mut base)
-    })??;
-    drop(degree);
-    let outbound = Graph {
-        offsets: Offsets::from_parts(low, base)?,
-        targets,
-    };
     // The kernels take the root list as ids; one u32 per root record (thousands, not millions).
     let root_ids: Vec<u32> = roots.entries.iter().map(|r| r.object).collect();
 
+    // One pool for the offsets and every kernel (`0` = one worker per physical core).
+    let (outbound, dom) = with_threads(opts.front.threads, || -> Result<_, GraphError> {
+        let n = degree.len();
+        let mut low = HugePageArray::<u32>::with_backing(n + 1, opts.backing);
+        let mut base = vec![0u64; base_len(n)];
+        build_offsets(n, |i| degree[i], &mut low, &mut base)?;
+        drop(degree);
+        let outbound = Graph {
+            offsets: Offsets::from_parts(low, base)?,
+            targets,
+        };
+        let mut stage_obs = |s: DominanceStage| {
+            if s != DominanceStage::Done {
+                clock.start(s.name());
+            }
+        };
+        let dom = dominance(
+            outbound.csr()?,
+            &shallow,
+            &root_ids,
+            opts.backing,
+            opts.tuning,
+            &mut stage_obs,
+        )?;
+        Ok((outbound, dom))
+    })??;
+    drop(root_ids);
     let Dominance {
         dfs,
         idom,
@@ -301,22 +319,7 @@ pub fn build_index<S: DumpSource + ?Sized>(
         dom_order,
         in_offsets,
         in_sources,
-    } = with_pool(opts.front.threads, || {
-        let mut stage_obs = |s: DominanceStage| {
-            if s != DominanceStage::Done {
-                clock.start(s.name());
-            }
-        };
-        dominance(
-            outbound.csr()?,
-            &shallow,
-            &root_ids,
-            opts.backing,
-            opts.tuning,
-            &mut stage_obs,
-        )
-    })??;
-    drop(root_ids);
+    } = dom;
 
     clock.start("summary");
     add_huge_objects(&shallow, &shallow_overflow, &idom, &mut retained);

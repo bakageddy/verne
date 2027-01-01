@@ -132,23 +132,3 @@ fn run_sequential<W, T>(
     }
     Ok(state)
 }
-
-/// Runs `f` on a pool of `threads` workers (`0` = rayon's global pool, one per core), so that
-/// the rayon-parallel code inside it uses that many threads. Without the `parallel` feature it
-/// just calls `f`.
-pub(crate) fn with_pool<R: Send>(
-    threads: usize,
-    f: impl FnOnce() -> R + Send,
-) -> Result<R, IndexError> {
-    #[cfg(feature = "parallel")]
-    if threads > 0 {
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(threads)
-            .thread_name(|i| format!("verne-kernel-{i}"))
-            .build()
-            .map_err(|e| IndexError::ThreadPool(e.to_string()))?;
-        return Ok(pool.install(f));
-    }
-    let _ = threads;
-    Ok(f())
-}
