@@ -1,0 +1,4 @@
+# Check out every text file with LF line endings on every platform.
+# rustfmt is configured for Unix newlines (rustfmt.toml), and Git for Windows would otherwise
+# convert files to CRLF on checkout, which makes `cargo fmt --check` fail there.
+* text=auto eol=lf
