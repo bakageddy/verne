@@ -98,6 +98,7 @@ pub(crate) fn run(ctx: &Context, a: &Args<'_>) -> anyhow::Result<()> {
     let full = idx.meta().full.as_ref();
     match ctx.format {
         Format::Json => output::json(&json!({
+            "format": "verne-histogram/1",
             "dump": dump.path.display().to_string(),
             "stage": idx.stage().name(),
             "objects_counted": scope,

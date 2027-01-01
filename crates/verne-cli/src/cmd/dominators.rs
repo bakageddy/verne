@@ -95,7 +95,7 @@ fn table(t: &DomTree<'_>) -> String {
             ("retained", Align::Right),
             ("%", Align::Right),
             ("shallow", Align::Right),
-            ("children", Align::Right),
+            ("objects", Align::Right),
             ("object", Align::Left),
         ]);
         for r in &t.rows {
@@ -103,7 +103,7 @@ fn table(t: &DomTree<'_>) -> String {
                 output::count(r.object.retained_bytes),
                 format!("{:.2}", r.object.retained_percent),
                 output::count(r.object.shallow_bytes),
-                output::count(r.children),
+                output::count(r.object.retained_objects),
                 format!("{}{}", indent(r.depth), object_ref(&r.object)),
             ]);
         }

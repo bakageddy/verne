@@ -28,6 +28,7 @@ pub(crate) fn run(ctx: &Context, path: &Path) -> anyhow::Result<()> {
     let index_bytes = idx.as_ref().map(|i| i.files().meta().array_bytes());
     match ctx.format {
         Format::Json => output::json(&json!({
+            "format": "verne-info/1",
             "dump": dump.path.display().to_string(),
             "size_bytes": dump.src.len(),
             "header": {

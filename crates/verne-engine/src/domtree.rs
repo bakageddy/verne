@@ -58,9 +58,8 @@ pub struct DomRow<'a> {
     pub parent: Option<u64>,
     /// 1 for the first level.
     pub depth: u32,
+    /// Its retained objects count itself, so it has children exactly when that is above 1.
     pub object: ObjectRef<'a>,
-    /// Objects it dominates immediately (its children, listed or not).
-    pub children: u64,
 }
 
 /// A group of sibling objects.
@@ -139,7 +138,6 @@ pub fn dominators<'a>(
                     parent,
                     depth,
                     object: ctx.object(v),
-                    children: view.children(v).count() as u64,
                 });
             }
             if depth >= opts.depth {

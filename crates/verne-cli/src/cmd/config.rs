@@ -12,7 +12,11 @@ pub(crate) fn path(ctx: &Context) -> anyhow::Result<()> {
     let p = ctx.config_path.as_ref().map(|p| p.display().to_string());
     let exists = ctx.config_path.as_ref().is_some_and(|p| p.is_file());
     match ctx.format {
-        Format::Json => output::json(&json!({ "path": p, "exists": exists })),
+        Format::Json => output::json(&json!({
+            "format": "verne-config-path/1",
+            "path": p,
+            "exists": exists,
+        })),
         Format::Table => output::text(&format!(
             "{}\n",
             p.unwrap_or_else(|| "(no config directory)".to_owned())
@@ -48,6 +52,7 @@ pub(crate) fn show(ctx: &Context) -> anyhow::Result<()> {
     };
     match ctx.format {
         Format::Json => output::json(&json!({
+            "format": "verne-config-show/1",
             "config_file": ctx.config_path.as_ref().map(|p| p.display().to_string()),
             "index_dir": ctx.root.dir().display().to_string(),
             "index_dir_from": root_source(ctx.root.source()),

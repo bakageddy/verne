@@ -228,13 +228,14 @@ pub(crate) enum Needs {
 
 impl Opened {
     /// Opens `path`'s index, building the graph stage if there is none (and the full stage when
-    /// asked to).
+    /// asked to). Leaked: a command runs once per process, and freeing the decoded tables and
+    /// unmapping the arrays at exit cost about as much as the query itself.
     pub(crate) fn open(
         ctx: &Context,
         path: &Path,
         needs: Needs,
         threads: Option<usize>,
-    ) -> anyhow::Result<Self> {
+    ) -> anyhow::Result<&'static Self> {
         let dump = Dump::open(ctx, path)?;
         let want = match needs {
             Needs::Full { build: true, .. } => Stage::Full,
@@ -247,7 +248,7 @@ impl Opened {
         {
             return Err(CliError::NeedsFull(what, path.display().to_string()).into());
         }
-        Ok(Self { dump, index })
+        Ok(Box::leak(Box::new(Self { dump, index })))
     }
 
     pub(crate) fn stage(&self) -> &'static str {

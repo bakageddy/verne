@@ -64,6 +64,7 @@ pub(crate) fn ls(ctx: &Context) -> anyhow::Result<()> {
     let total: u64 = list.iter().map(|i| i.bytes).sum();
     match ctx.format {
         Format::Json => output::json(&json!({
+            "format": "verne-cache-ls/1",
             "root": ctx.root.dir().display().to_string(),
             "bytes": total,
             "indexes": list.iter().map(info_json).collect::<Vec<_>>(),
@@ -99,7 +100,11 @@ pub(crate) fn rm(ctx: &Context, names: &[String], all: bool) -> anyhow::Result<(
         }
     }
     match ctx.format {
-        Format::Json => output::json(&json!({ "removed": removed, "missing": missing })),
+        Format::Json => output::json(&json!({
+            "format": "verne-cache-rm/1",
+            "removed": removed,
+            "missing": missing,
+        })),
         Format::Table => {
             let mut s = String::new();
             for n in &removed {
@@ -124,6 +129,7 @@ pub(crate) fn gc(ctx: &Context, max_size: u64) -> anyhow::Result<()> {
     }
     match ctx.format {
         Format::Json => output::json(&json!({
+            "format": "verne-cache-gc/1",
             "max_bytes": max_size,
             "removed": ev.removed.iter().map(info_json).collect::<Vec<_>>(),
             "skipped": ev.skipped.iter().map(|(i, e)| json!({
