@@ -9,6 +9,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui_kit::{App, ClipboardItem, Global, PathPromptOptions, Task};
+use verne_store::config::Config;
 use verne_store::{DumpSource, FileSource};
 
 use crate::open::Gate;
@@ -60,9 +61,10 @@ pub(crate) fn background<T: Send + 'static>(
     cx.background_executor().spawn(async move { f() })
 }
 
-/// Opens a dump for reading. The file is never written.
-pub(crate) fn open_dump(path: &Path) -> anyhow::Result<Box<dyn DumpSource>> {
-    Ok(Box::new(FileSource::open(path)?))
+/// Opens a dump for reading, mapped unless the config file says `mmap = false`. The file is
+/// never written.
+pub(crate) fn open_dump(path: &Path, config: &Config) -> anyhow::Result<Box<dyn DumpSource>> {
+    Ok(Box::new(FileSource::open_with(path, config.read_mode())?))
 }
 
 /// Shows the system file dialog; resolves to the chosen file (`None` when cancelled).

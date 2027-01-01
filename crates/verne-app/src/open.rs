@@ -160,7 +160,8 @@ struct Opened {
 }
 
 fn open_source(req: &Request) -> anyhow::Result<Opened> {
-    let src: Arc<dyn DumpSource> = Arc::from(platform::open_dump(&req.path)?);
+    let config = Config::load()?;
+    let src: Arc<dyn DumpSource> = Arc::from(platform::open_dump(&req.path, &config)?);
     let src: Arc<dyn DumpSource> = if req.fake_change {
         Arc::new(Changing(src))
     } else {
@@ -173,7 +174,7 @@ fn open_source(req: &Request) -> anyhow::Result<Opened> {
     let fingerprint = Fingerprint::compute(&*src, modified)?;
     let root = match &req.root {
         Some(r) => IndexRoot::new(r),
-        None => IndexRoot::resolve(None, &Config::load()?)?,
+        None => IndexRoot::resolve(None, &config)?,
     };
     let dir = root.folder(&fingerprint);
     Ok(Opened {
@@ -305,7 +306,8 @@ pub(crate) fn open_full(
 
 /// Scans and indexes the dump in memory, both stages at once (no index folder).
 fn open_in_memory(req: &Request, progress: &SharedProgress) -> anyhow::Result<Heap> {
-    let src: Arc<dyn DumpSource> = Arc::from(platform::open_dump(&req.path)?);
+    let config = Config::load()?;
+    let src: Arc<dyn DumpSource> = Arc::from(platform::open_dump(&req.path, &config)?);
     Progress::push(progress, "scan");
     let t = Instant::now();
     let scan = verne_index::scan(&*src)?;
