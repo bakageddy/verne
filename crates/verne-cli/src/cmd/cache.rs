@@ -63,12 +63,15 @@ pub(crate) fn ls(ctx: &Context) -> anyhow::Result<()> {
     let list = ctx.root.list()?;
     let total: u64 = list.iter().map(|i| i.bytes).sum();
     match ctx.format {
-        Format::Json => output::json(&json!({
-            "format": "verne-cache-ls/1",
-            "root": ctx.root.dir().display().to_string(),
-            "bytes": total,
-            "indexes": list.iter().map(info_json).collect::<Vec<_>>(),
-        })),
+        Format::Json => ctx.list_json(
+            &json!({
+                "format": "verne-cache-ls/1",
+                "root": ctx.root.dir().display().to_string(),
+                "bytes": total,
+                "indexes": list.iter().map(info_json).collect::<Vec<_>>(),
+            }),
+            &["indexes"],
+        ),
         Format::Table => {
             let mut s = format!("root  {}\n", ctx.root.dir().display());
             if list.is_empty() {

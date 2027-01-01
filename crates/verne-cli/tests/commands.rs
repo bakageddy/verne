@@ -608,6 +608,14 @@ fn json_matches_cli_json_md() {
         &["path", d, &holder],
         &["path", d, &format!("0x{LOCAL:x}")],
         &["path", d, &format!("0x{NAME:x}"), "--all"],
+        &[
+            "path",
+            d,
+            "--class",
+            "java.lang.Object",
+            "--subclasses",
+            "--all",
+        ],
         &["dominators", d],
         &["dominators", d, "--group-by", "package", "--depth", "2"],
         &["dominators", d, "--group-by", "loader"],
@@ -644,7 +652,7 @@ fn json_matches_cli_json_md() {
         formats.insert(cli_schema::validate(&c.json(args)));
     }
     // Every format of docs/cli-json.md and the report.
-    assert_eq!(formats.len(), 39, "{formats:?}");
+    assert_eq!(formats.len(), 40, "{formats:?}");
 }
 
 #[test]
@@ -729,7 +737,54 @@ fn queries_answer_about_objects() {
     assert_eq!(t["root_kind"], "java_frame");
     assert_eq!(t["frame"]["method"], "run");
     assert_eq!(t["frame"]["line"], 42);
+    // Paths to a set: the holder (under its class) and the local (under the thread, with the
+    // frame), each as long as its own path.
+    let local = format!("0x{LOCAL:x}");
+    let one = |o: &str| {
+        e.checked(&["path", d, o])["steps"]
+            .as_array()
+            .unwrap()
+            .len() as u64
+    };
+    let s = e.checked(&["path", d, "--object", &holder, "--object", &local, "--all"]);
+    assert_eq!(s["format"], "verne-set-paths/1");
+    assert_eq!(
+        (s["members"].as_u64(), s["reached"].as_u64()),
+        (Some(2), Some(2))
+    );
+    let nodes = s["nodes"].as_array().unwrap();
+    let tops: u64 = nodes
+        .iter()
+        .filter(|n| n["parent"].is_null())
+        .map(|n| n["members"].as_u64().unwrap())
+        .sum();
+    assert_eq!(tops, 2);
+    for (o, addr) in [(&holder, HOLDER), (&local, LOCAL)] {
+        let n = nodes
+            .iter()
+            .find(|n| n["object"]["address"] == addr)
+            .unwrap();
+        assert_eq!(n["member"], true);
+        assert_eq!(n["depth"].as_u64().unwrap() + 1, one(o), "{o}");
+    }
+    let n = nodes
+        .iter()
+        .find(|n| n["object"]["address"] == LOCAL)
+        .unwrap();
+    assert_eq!(n["frame"]["method"], "run");
+    let top = &nodes[usize::try_from(n["parent"].as_u64().unwrap()).unwrap()];
+    assert_eq!(top["thread"]["name"], "worker");
+    // A set needs --all and no object argument.
+    assert_eq!(e.code(&["path", d, "--object", &holder]), Some(2));
+    assert_eq!(
+        e.code(&["path", d, &holder, "--object", &local, "--all"]),
+        Some(2)
+    );
     let th = e.checked(&["threads", d, "worker"]);
+    // This thread class declares no fields: the attributes are there, null.
+    for f in ["tid", "daemon", "priority", "state", "context_class_loader"] {
+        assert!(th["thread"].get(f).is_some_and(Json::is_null), "{f}");
+    }
     assert_eq!(
         th["thread"]["frames"][0]["objects"]
             .as_array()
@@ -747,6 +802,81 @@ fn queries_answer_about_objects() {
     let out = e.run(&["instances", d, "no.such.Class", "--format", "json"]);
     assert_eq!(out.status.code(), Some(1));
 
+    // --filter and --min-retained, as the histogram's: counts are of the rows kept.
+    let holders = class(&h, "com.example.Holder")["objects"].as_u64().unwrap();
+    let f = e.checked(&[
+        "instances",
+        d,
+        "java.lang.Object",
+        "--subclasses",
+        "--filter",
+        "Holder$",
+    ]);
+    assert_eq!(f["total"].as_u64().unwrap(), holders);
+    assert_eq!(f["filter"], "Holder$");
+    for c in f["classes"].as_array().unwrap() {
+        assert!(c["class"].as_str().unwrap().ends_with("Holder"));
+    }
+    let all = e.checked(&[
+        "instances",
+        d,
+        "java.lang.Object",
+        "--subclasses",
+        "--limit",
+        "0",
+    ]);
+    let min = all["instances"][0]["retained_bytes"].as_u64().unwrap();
+    let big = e.checked(&[
+        "instances",
+        d,
+        "java.lang.Object",
+        "--subclasses",
+        "--min-retained",
+        &min.to_string(),
+    ]);
+    let want = all["instances"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|i| i["retained_bytes"].as_u64().unwrap() >= min)
+        .count() as u64;
+    assert_eq!(big["total"].as_u64().unwrap(), want);
+    let top = e.checked(&["dominators", d, "--limit", "0"]);
+    let rows = top["rows"].as_array().unwrap();
+    let cut = rows[rows.len() / 2]["object"]["retained_bytes"]
+        .as_u64()
+        .unwrap();
+    let kept = e.checked(&[
+        "dominators",
+        d,
+        "--limit",
+        "0",
+        "--min-retained",
+        &cut.to_string(),
+    ]);
+    let want: Vec<&Json> = rows
+        .iter()
+        .filter(|r| r["object"]["retained_bytes"].as_u64().unwrap() >= cut)
+        .collect();
+    assert_eq!(
+        kept["rows"].as_array().unwrap().iter().collect::<Vec<_>>(),
+        want
+    );
+    assert_eq!(kept["children"].as_u64().unwrap(), want.len() as u64);
+    let by_name = e.checked(&["dominators", d, "--limit", "0", "--filter", "String"]);
+    let n = by_name["rows"].as_array().unwrap();
+    assert_ne!(n.len(), 0);
+    assert!(
+        n.iter()
+            .all(|r| r["object"]["class"].as_str().unwrap().contains("String"))
+    );
+    assert_eq!(by_name["children"].as_u64().unwrap(), n.len() as u64);
+    let g = e.checked(&["dominators", d, "--group-by", "class", "--filter", "String"]);
+    for x in g["groups"].as_array().unwrap() {
+        assert!(x["label"].as_str().unwrap().contains("String"));
+    }
+    assert_eq!(e.code(&["dominators", d, "--filter", "("]), Some(2));
+
     // Bad objects.
     assert_eq!(e.code(&["inspect", d, "0x1"]), Some(1));
     assert_eq!(e.code(&["inspect", d, "12345678"]), Some(1));
@@ -757,6 +887,14 @@ fn queries_answer_about_objects() {
         &["inspect", d, &holder][..],
         &["refs", d, &holder, "--in"],
         &["path", d, &format!("0x{LOCAL:x}"), "--all"],
+        &[
+            "path",
+            d,
+            "--class",
+            "java.lang.Object",
+            "--subclasses",
+            "--all",
+        ],
         &["dominators", d, "--group-by", "class"],
         &["instances", d, "com.example.Holder"],
         &["threads", d, "worker"],
@@ -974,6 +1112,27 @@ fn roots_by_kind_and_of_one_kind() {
     let objs = e.checked(&["roots", d, "--kind", "java_frame"]);
     assert_eq!(objs["total"], frame["objects"]);
     assert_eq!(objs["objects"][0]["address"], LOCAL);
+    // The local's thread and frame.
+    assert_eq!(frame["thread_scoped"], true);
+    assert_eq!(objs["thread_scoped"], true);
+    let held = &objs["thread_roots"][0];
+    assert_eq!(held["object"], objs["objects"][0]["id"]);
+    assert_eq!(held["thread_name"], "worker");
+    assert_eq!(held["frame_depth"], 0);
+    assert_eq!(held["frame"]["method"], "run");
+    let threads = e.checked(&["roots", d, "--kind", "thread_object"]);
+    assert_eq!(
+        threads["thread_roots"][0]["thread"],
+        threads["objects"][0]["id"]
+    );
+    let sticky = e.checked(&["roots", d, "--kind", "sticky_class"]);
+    assert_eq!(sticky["thread_scoped"], false);
+    assert_eq!(sticky["thread_roots"], serde_json::json!([]));
+    assert!(
+        kinds
+            .iter()
+            .any(|k| k["kind"] == "sticky_class" && k["thread_scoped"] == false)
+    );
     assert_eq!(e.code(&["roots", d, "--kind", "nope"]), Some(2));
     for cmd in ["roots", "loaders", "duplicate-classes"] {
         assert_eq!(e.code(&[cmd, d, "--no-mmap"]), Some(0), "{cmd}");
@@ -1548,4 +1707,256 @@ fn collection_commands_read_the_jdk_layouts() {
     assert_eq!(full["collections"], 6);
 
     assert_eq!(e.code(&["map-collisions", d, "--segments", "0"]), Some(2));
+}
+
+impl Env {
+    /// Runs a command with `--format <format>`, expecting success; stdout.
+    fn out(&self, args: &[&str], format: &str) -> String {
+        let mut a = args.to_vec();
+        a.extend(["--format", format]);
+        let out = self.run(&a);
+        assert!(
+            out.status.success(),
+            "{args:?} {format}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    }
+}
+
+/// The array at `path` in `j`.
+fn at<'a>(j: &'a Json, path: &[&str]) -> &'a Vec<Json> {
+    path.iter()
+        .fold(j, |v, k| &v[*k])
+        .as_array()
+        .unwrap_or_else(|| panic!("no rows at {path:?} in {j}"))
+}
+
+/// One list command: its arguments (with `--limit` if it takes one), where its rows are, and
+/// the field counting all of them (if it has one).
+struct ListCase<'a> {
+    args: Vec<&'a str>,
+    rows: &'a [&'a str],
+    total: Option<&'a str>,
+    limit: bool,
+}
+
+/// The rule of `docs/cli-json.md` ("Rows, limits and formats"), for every command that lists
+/// rows: `--limit 0` shows them all, `ndjson` prints the JSON's rows one per line, `csv` a
+/// header and a line per row; a cut list says there are more. Commands that print one
+/// document reject `ndjson` and `csv`.
+#[test]
+fn every_list_follows_the_rule_for_rows_limits_and_formats() {
+    let e = Env::with(&query_dump());
+    let d = e.dump_arg();
+    e.json(&["index", d, "--full"]);
+    let holder = format!("0x{HOLDER:x}");
+    let c = Env::with(&collections_dump());
+    let cd = c.dump_arg();
+    c.json(&["index", cd, "--full"]);
+    let list = format!("0x{LIST:x}");
+    let case = |args: &[&'static str], rows, total, limit| ListCase {
+        args: args.to_vec(),
+        rows,
+        total,
+        limit,
+    };
+    let mut cases: Vec<(&Env, ListCase<'_>)> = vec![
+        (
+            &e,
+            case(&["histogram"], &["classes"], Some("matching_groups"), true),
+        ),
+        (
+            &e,
+            case(
+                &["histogram", "--group-by", "package"],
+                &["classes"],
+                Some("matching_groups"),
+                true,
+            ),
+        ),
+        (
+            &e,
+            case(
+                &["retained", "--class", "java.lang.Object", "--subclasses"],
+                &["classes"],
+                Some("matching_groups"),
+                true,
+            ),
+        ),
+        (&e, case(&["dominators"], &["rows"], Some("children"), true)),
+        (
+            &e,
+            case(
+                &["dominators", "--group-by", "class"],
+                &["groups"],
+                None,
+                true,
+            ),
+        ),
+        (
+            &e,
+            case(
+                &["instances", "java.lang.Object", "--subclasses"],
+                &["instances"],
+                Some("total"),
+                true,
+            ),
+        ),
+        (&e, case(&["threads"], &["threads"], None, false)),
+        (
+            &e,
+            case(&["threads", "worker"], &["thread", "frames"], None, false),
+        ),
+        (
+            &e,
+            case(
+                &[
+                    "immediate-dominators",
+                    "--class",
+                    "java.lang.Object",
+                    "--subclasses",
+                    "--no-skip",
+                ],
+                &["classes"],
+                Some("matching_classes"),
+                true,
+            ),
+        ),
+        (&e, case(&["roots"], &["kinds"], None, true)),
+        (
+            &e,
+            case(
+                &["roots", "--kind", "sticky_class"],
+                &["objects"],
+                Some("total"),
+                true,
+            ),
+        ),
+        (&e, case(&["loaders"], &["loaders"], Some("total"), true)),
+        (
+            &e,
+            case(&["duplicate-classes"], &["classes"], Some("total"), true),
+        ),
+        (
+            &e,
+            case(&["big-drops", "--threshold", "0"], &["drops"], None, false),
+        ),
+        (&e, case(&["cache", "ls"], &["indexes"], None, false)),
+        (
+            &c,
+            case(&["duplicate-strings"], &["rows"], Some("groups"), true),
+        ),
+        (
+            &c,
+            case(&["find-strings", "."], &["page"], Some("matches"), true),
+        ),
+        (
+            &c,
+            case(&["char-array-waste"], &["rows"], Some("arrays"), true),
+        ),
+        (&c, case(&["system-properties"], &["entries"], None, false)),
+        (
+            &c,
+            case(&["collections-by-size"], &["rows"], Some("total"), true),
+        ),
+        (&c, case(&["collection-fill"], &["rows"], None, false)),
+        (&c, case(&["map-collisions"], &["rows"], None, false)),
+        (
+            &c,
+            case(&["arrays-by-size"], &["rows"], Some("total"), true),
+        ),
+        (&c, case(&["array-fill"], &["rows"], None, false)),
+        (
+            &c,
+            case(&["constant-arrays"], &["rows"], Some("total"), true),
+        ),
+    ];
+    // The commands that take an object or two dumps.
+    let refs = vec!["refs", d, holder.as_str()];
+    let path = vec!["path", d, holder.as_str()];
+    let paths = vec!["path", d, holder.as_str(), "--all"];
+    let diff = vec!["diff", d, d, "--all"];
+    let diff_dom = vec!["diff", d, d, "--dominators", "--depth", "2"];
+    let diff_threads = vec!["diff", d, d, "--threads"];
+    let coll = vec!["collection", cd, list.as_str()];
+    for (env, args, rows, total, limit) in [
+        (&e, refs, &["references"][..], Some("total"), true),
+        (&e, path, &["steps"], None, false),
+        (&e, paths, &["nodes"], None, true),
+        (&e, diff, &["rows"], Some("matching_groups"), true),
+        (&e, diff_dom, &["nodes"], None, true),
+        (&e, diff_threads, &["rows"], Some("total"), true),
+        (&c, coll, &["members"], None, true),
+    ] {
+        cases.push((
+            env,
+            ListCase {
+                args,
+                rows,
+                total,
+                limit,
+            },
+        ));
+    }
+    let mut checked = std::collections::BTreeSet::new();
+    for (env, case) in &cases {
+        // The dump after the command's name, unless the case names it (path, diff, refs).
+        let mut args = case.args.clone();
+        let dump = env.dump_arg();
+        if !args.contains(&dump) && args[0] != "cache" {
+            args.insert(1, dump);
+        }
+        if case.limit {
+            args.extend(["--limit", "0"]);
+        }
+        let j = env.json(&args);
+        let rows = at(&j, case.rows);
+        if let Some(t) = case.total {
+            assert_eq!(rows.len() as u64, j[t].as_u64().unwrap(), "{args:?}: {t}");
+        }
+        if j.get("more").is_some() {
+            assert_eq!(j["more"], false, "{args:?}: all rows shown");
+        }
+        let nd = env.out(&args, "ndjson");
+        let lines: Vec<Json> = nd
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(&lines, rows, "{args:?}: ndjson is the rows");
+        let csv = env.out(&args, "csv");
+        assert_eq!(csv.lines().count(), rows.len() + 1, "{args:?}: csv");
+        // One row fewer than all of them: the list says more follow (not for limits per
+        // parent in a tree, nor on the paths of `path --all`).
+        let per_parent =
+            args[0] == "dominators" || args[0] == "path" || args.contains(&"--dominators");
+        if case.limit && !per_parent && rows.len() > 1 && j.get("more").is_some() {
+            let mut cut = args.clone();
+            let n = (rows.len() - 1).to_string();
+            *cut.last_mut().unwrap() = &n;
+            let j = env.json(&cut);
+            assert_eq!(at(&j, case.rows).len(), rows.len() - 1, "{cut:?}");
+            assert_eq!(j["more"], true, "{cut:?}");
+        }
+        checked.insert(args[0]);
+    }
+    assert_eq!(checked.len(), 25, "{checked:?}");
+    // Documents reject the rows alone.
+    for args in [
+        &["inspect", d, &holder][..],
+        &["info", d],
+        &["index", d],
+        &["report", d],
+        &["top", d],
+        &["config", "show"],
+    ] {
+        for f in ["ndjson", "csv"] {
+            let mut a = args.to_vec();
+            a.extend(["--format", f]);
+            let out = e.run(&a);
+            assert_eq!(out.status.code(), Some(2), "{a:?}");
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(err.contains("table or json"), "{a:?}: {err}");
+        }
+    }
 }

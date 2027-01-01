@@ -1,13 +1,16 @@
 //! The string commands (Eclipse MAT's "Java Basics" queries on strings):
 //! `duplicate-strings`, `find-strings` and `char-array-waste`, over the heap or a set.
 
+// Short names for the arguments, the opened dump and its query, as in every command.
+#![allow(clippy::many_single_char_names)]
+
 use std::fmt::Write as _;
 use std::path::Path;
 
 use serde_json::{Value as Json, json};
 use verne_engine::{
-    CharArrayWaste, DumpReader, DuplicateStrings, FoundStrings, Objects, Pattern, StringsIn,
-    char_array_waste, duplicate_strings, find_strings,
+    CharArrayWaste, DuplicateStrings, FoundStrings, Pattern, StringsIn, char_array_waste,
+    duplicate_strings, find_strings,
 };
 
 use super::select::{SetArgs, SetSummary, summary_line};
@@ -51,23 +54,39 @@ pub(crate) fn run(ctx: &Context, a: &Args<'_>) -> anyhow::Result<()> {
         Needs::Graph
     };
     let opened = Opened::open(ctx, a.dump, needs, a.threads)?;
-    let view = opened.index.view()?;
+    opened.with(|q| run_on(ctx, a, opened, q))
+}
+
+fn run_on(
+    ctx: &Context,
+    a: &Args<'_>,
+    opened: &Opened,
+    q: &verne_engine::Query<'_, '_>,
+) -> anyhow::Result<()> {
+    let view = q.index;
     let set = if a.set.is_empty() {
         None
     } else {
-        Some(a.set.resolve(&view)?)
+        Some(a.set.resolve(view)?)
     };
-    let summary = set.as_ref().map(|s| a.set.summary(&view, s));
+    let summary = set.as_ref().map(|s| a.set.summary(view, s));
     let scope = set.as_ref().map_or(StringsIn::Heap, StringsIn::Set);
-    let reader = DumpReader::new(&view, &opened.dump.src);
-    let objects = Objects::new(&view, &reader);
+    let objects = q.objects;
     let threads = ctx.threads(a.threads);
     let reachable_only = view.full.is_some();
     let (format, result, text) = match a.query {
         Query::Duplicates { min_count, limit } => {
-            let r = duplicate_strings(&objects, scope, min_count, limit, a.chars, threads)?;
+            let r = duplicate_strings(
+                &objects,
+                scope,
+                min_count,
+                super::limit(limit),
+                a.chars,
+                threads,
+            )?;
             let mut v = serde_json::to_value(&r)?;
             v["min_count"] = json!(min_count.max(2));
+            v["more"] = json!((r.rows.len() as u64) < r.groups);
             ("verne-duplicate-strings/1", v, duplicates_table(&r))
         }
         Query::Find {
@@ -81,15 +100,18 @@ pub(crate) fn run(ctx: &Context, a: &Args<'_>) -> anyhow::Result<()> {
             } else {
                 Pattern::find(pattern)?
             };
+            let limit = super::limit(limit);
             let r = find_strings(&objects, scope, &p, offset, limit, a.chars, threads)?;
             let mut v = serde_json::to_value(&r)?;
             v["pattern"] = json!(pattern);
             v["whole"] = json!(whole);
+            v["more"] = json!(offset.saturating_add(r.page.len() as u64) < r.matches);
             ("verne-find-strings/1", v, found_table(&r))
         }
         Query::Waste { min_waste, limit } => {
-            let r = char_array_waste(&objects, scope, min_waste, limit, threads)?;
-            let v = serde_json::to_value(&r)?;
+            let r = char_array_waste(&objects, scope, min_waste, super::limit(limit), threads)?;
+            let mut v = serde_json::to_value(&r)?;
+            v["more"] = json!((r.rows.len() as u64) < r.arrays);
             ("verne-char-array-waste/1", v, waste_table(&r))
         }
     };
@@ -104,7 +126,11 @@ pub(crate) fn run(ctx: &Context, a: &Args<'_>) -> anyhow::Result<()> {
             if let Json::Object(r) = result {
                 m.extend(r);
             }
-            output::json(&Json::Object(m))
+            let rows = match a.query {
+                Query::Find { .. } => "page",
+                Query::Duplicates { .. } | Query::Waste { .. } => "rows",
+            };
+            ctx.list_json(&Json::Object(m), &[rows])
         }
         Format::Table => {
             let mut s = header(summary.as_ref(), reachable_only);

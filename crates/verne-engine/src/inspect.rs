@@ -543,6 +543,132 @@ pub fn static_value(ty: BasicType, bits: u64) -> Value {
     }
 }
 
+/// A thread's state, as `java.lang.Thread.State` names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ThreadState {
+    New,
+    Runnable,
+    Blocked,
+    Waiting,
+    TimedWaiting,
+    Terminated,
+}
+
+impl ThreadState {
+    /// The JDK's name: `RUNNABLE`, `TIMED_WAITING`, ...
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::New => "NEW",
+            Self::Runnable => "RUNNABLE",
+            Self::Blocked => "BLOCKED",
+            Self::Waiting => "WAITING",
+            Self::TimedWaiting => "TIMED_WAITING",
+            Self::Terminated => "TERMINATED",
+        }
+    }
+
+    /// The state of a `threadStatus` value (JVMTI state bits), as the JDK's
+    /// `VM.toThreadState` reads it.
+    pub const fn of_status(status: i32) -> Self {
+        if status & 0x0004 != 0 {
+            Self::Runnable
+        } else if status & 0x0400 != 0 {
+            Self::Blocked
+        } else if status & 0x0010 != 0 {
+            Self::Waiting
+        } else if status & 0x0020 != 0 {
+            Self::TimedWaiting
+        } else if status & 0x0002 != 0 {
+            Self::Terminated
+        } else if status & 0x0001 == 0 {
+            Self::New
+        } else {
+            Self::Runnable
+        }
+    }
+}
+
+/// An object named by its id and class.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct ClassedRef<'v> {
+    pub id: u32,
+    pub class: &'v str,
+}
+
+/// What a thread object says of the thread; each `None` when the dump's `Thread` class has no
+/// such field (or the value is not of the expected type).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct ThreadAttributes<'v> {
+    /// `Thread.tid`, the id `Thread.getId()` returns.
+    pub tid: Option<i64>,
+    pub daemon: Option<bool>,
+    pub priority: Option<i32>,
+    /// From `threadStatus`.
+    pub state: Option<ThreadState>,
+    /// `Thread.contextClassLoader`; `None` too when it is null.
+    pub context_class_loader: Option<ClassedRef<'v>>,
+}
+
+/// The attributes of thread object `id`. Since JDK 19 `daemon`, `priority` and `threadStatus`
+/// are fields of the thread's `holder` (a `java.lang.Thread$FieldHolder`); before, of the
+/// thread itself. Both layouts are read.
+pub fn thread_attributes<'v>(
+    objects: &Objects<'v, '_>,
+    id: u32,
+) -> Result<ThreadAttributes<'v>, QueryError> {
+    let mut out = ThreadAttributes {
+        tid: None,
+        daemon: None,
+        priority: None,
+        state: None,
+        context_class_loader: None,
+    };
+    let mut holder = 0u64;
+    let mut loader = 0u64;
+    let mut buf = Vec::new();
+    let o = objects.read(id, 0, &mut buf)?;
+    let Body::Instance(fields) = o.body else {
+        return Ok(out);
+    };
+    let take =
+        |f: &crate::objects::Field<'_>, out: &mut ThreadAttributes<'v>| match (f.name, f.value) {
+            (b"daemon", Value::Boolean(b)) => out.daemon = Some(b),
+            (b"priority", Value::Int(p)) => out.priority = Some(p),
+            (b"threadStatus", Value::Int(s)) => out.state = Some(ThreadState::of_status(s)),
+            _ => {}
+        };
+    for f in fields {
+        if objects.class_name(f.declared_in) != "java.lang.Thread" {
+            continue;
+        }
+        match (f.name, f.value) {
+            (b"tid", Value::Long(t)) => out.tid = Some(t),
+            (b"holder", Value::Object(a)) => holder = a,
+            (b"contextClassLoader", Value::Object(a)) => loader = a,
+            _ => take(&f, &mut out),
+        }
+    }
+    if let Some(h) = objects.id_at(holder) {
+        let o = objects.read(h, 0, &mut buf)?;
+        if let Body::Instance(fields) = o.body {
+            for f in fields {
+                if objects.class_name(f.declared_in) == "java.lang.Thread$FieldHolder" {
+                    take(&f, &mut out);
+                }
+            }
+        }
+    }
+    out.context_class_loader = objects.id_at(loader).map(|l| ClassedRef {
+        id: l,
+        class: objects
+            .view
+            .class_of(l)
+            .map_or("?", |c| objects.class_name(c)),
+    });
+    Ok(out)
+}
+
 /// The name of thread object `id` (its `java.lang.Thread.name`), if it can be read.
 pub fn thread_name(objects: &Objects<'_, '_>, id: u32) -> Result<Option<String>, QueryError> {
     let mut buf = Vec::new();
@@ -564,5 +690,121 @@ pub fn thread_name(objects: &Objects<'_, '_>, id: u32) -> Result<Option<String>,
             .string(s, verne_index::MAX_STRING_CHARS)?
             .map(|s| s.text)),
         None => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod thread_tests {
+    #![allow(clippy::unwrap_used)]
+
+    use verne_hprof::{BasicType, Value};
+
+    use super::{ThreadState, thread_attributes};
+    use crate::objects::{DumpReader, Objects};
+    use crate::testheap::{C_LOADER, C_OBJECT, C_THREAD, TestHeap};
+
+    #[test]
+    fn states_are_read_as_the_jdk_reads_them() {
+        assert_eq!(ThreadState::of_status(0), ThreadState::New);
+        assert_eq!(ThreadState::of_status(0x0005), ThreadState::Runnable);
+        assert_eq!(ThreadState::of_status(0x0401), ThreadState::Blocked);
+        assert_eq!(ThreadState::of_status(0x0191), ThreadState::Waiting);
+        assert_eq!(ThreadState::of_status(0x01a1), ThreadState::TimedWaiting);
+        assert_eq!(ThreadState::of_status(0x0002), ThreadState::Terminated);
+        assert_eq!(ThreadState::of_status(0x0001), ThreadState::Runnable);
+        for s in [ThreadState::New, ThreadState::TimedWaiting] {
+            assert_eq!(serde_json::to_value(s).unwrap(), s.name());
+        }
+    }
+
+    #[test]
+    fn attributes_of_both_thread_layouts() {
+        // Before JDK 19: the fields are the thread's.
+        let mut h = TestHeap::new();
+        h.set_fields(
+            C_THREAD,
+            &[
+                ("tid", BasicType::Long),
+                ("priority", BasicType::Int),
+                ("daemon", BasicType::Boolean),
+                ("threadStatus", BasicType::Int),
+                ("contextClassLoader", BasicType::Object),
+            ],
+        );
+        let loader = h.object(C_LOADER, &[0]);
+        let t = h.typed_object(
+            C_THREAD,
+            &[
+                Value::Long(7),
+                Value::Int(5),
+                Value::Boolean(true),
+                Value::Int(0x0191),
+                Value::Object(loader),
+            ],
+        );
+        let bare = h.typed_object(
+            C_THREAD,
+            &[
+                Value::Long(8),
+                Value::Int(1),
+                Value::Boolean(false),
+                Value::Int(0),
+                Value::Object(0),
+            ],
+        );
+        let built = h.build();
+        let v = built.view();
+        let reader = DumpReader::new(&v, &built.src);
+        let objects = Objects::new(&v, &reader);
+        let a = thread_attributes(&objects, built.id(t)).unwrap();
+        assert_eq!(
+            (a.tid, a.priority, a.daemon, a.state),
+            (Some(7), Some(5), Some(true), Some(ThreadState::Waiting))
+        );
+        let l = a.context_class_loader.unwrap();
+        assert_eq!((l.id, l.class), (built.id(loader), "java.lang.ClassLoader"));
+        let b = thread_attributes(&objects, built.id(bare)).unwrap();
+        assert_eq!(b.state, Some(ThreadState::New));
+        assert_eq!(b.context_class_loader, None);
+
+        // JDK 19 and later: daemon, priority and status in the holder.
+        let mut h = TestHeap::new();
+        let fh = h.typed_class(
+            "java.lang.Thread$FieldHolder",
+            C_OBJECT,
+            &[
+                ("priority", BasicType::Int),
+                ("daemon", BasicType::Boolean),
+                ("threadStatus", BasicType::Int),
+            ],
+        );
+        h.set_fields(
+            C_THREAD,
+            &[
+                ("tid", BasicType::Long),
+                ("holder", BasicType::Object),
+                ("contextClassLoader", BasicType::Object),
+            ],
+        );
+        let holder = h.typed_object(
+            fh,
+            &[Value::Int(10), Value::Boolean(false), Value::Int(0x0005)],
+        );
+        let t = h.typed_object(
+            C_THREAD,
+            &[Value::Long(42), Value::Object(holder), Value::Object(0)],
+        );
+        let built = h.build();
+        let v = built.view();
+        let reader = DumpReader::new(&v, &built.src);
+        let objects = Objects::new(&v, &reader);
+        let a = thread_attributes(&objects, built.id(t)).unwrap();
+        assert_eq!(
+            (a.tid, a.priority, a.daemon, a.state),
+            (Some(42), Some(10), Some(false), Some(ThreadState::Runnable))
+        );
+        // Not a thread: nothing.
+        let n = thread_attributes(&objects, built.id(holder)).unwrap();
+        assert_eq!((n.tid, n.state), (None, None));
     }
 }

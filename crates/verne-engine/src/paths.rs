@@ -27,6 +27,7 @@ use crate::inspect::{ObjectBrief, brief, thread_name};
 use crate::objects::{Body, Objects, QueryError};
 use crate::refs::{Via, for_each_outgoing};
 use crate::report::{Frame, PathStatus};
+use crate::sets::ObjectSet;
 
 /// Which references a path to a GC root may use.
 pub trait PathFilter {
@@ -364,6 +365,13 @@ impl Seen {
         // Zeroed pages come from the allocator untouched: only the words the search sets are
         // ever written.
         Self(vec![0u64; objects.div_ceil(64)])
+    }
+
+    #[inline]
+    fn contains(&self, id: u32) -> bool {
+        self.0
+            .get(id as usize / 64)
+            .is_some_and(|w| w >> (id % 64) & 1 == 1)
     }
 
     /// Marks `id`; whether it was new.
@@ -848,6 +856,363 @@ pub fn merged_paths<'v, 's>(
     })
 }
 
+/// The search of [`set_paths`]: the shortest path from a GC root to every member of a set.
+///
+/// Breadth first from every GC root at once (the first layer, in id order) through outbound
+/// references, taking the steps the filter allows, until every member is reached (or `limit`
+/// objects are). Each object is reached on a shortest way from some root, and the queue is the
+/// way back; a shortest path meets no other root before its end, so each member's path is as
+/// long as the one [`shortest`] finds from it. (A search backwards from the members, as
+/// [`shortest`] does for one, gives each root its nearest member instead, and a member
+/// another member refers to no path of its own.) Memory: two bits per object of the heap and
+/// 8 bytes per object visited.
+pub(crate) struct SetSearch {
+    pub(crate) status: PathStatus,
+    /// Whether the search stopped at `limit` with members left (they may have paths).
+    pub(crate) truncated: bool,
+    /// Each object visited with the entry it was reached from ([`NONE`] for a root).
+    queue: Vec<Entry>,
+    /// The members reached, in the order reached, each with its entry.
+    pub(crate) members: Vec<(u32, u32)>,
+    /// The members, one bit each (a set's own test is a binary search when it is a list).
+    is_member: Seen,
+}
+
+impl SetSearch {
+    pub(crate) fn run(
+        outbound: Csr<'_>,
+        roots: &RootSet,
+        filter: &dyn PathFilter,
+        members: &ObjectSet,
+        limit: usize,
+    ) -> Self {
+        let n = outbound.num_nodes();
+        let mut is_member = Seen::new(n);
+        let mut left = 0u64;
+        for m in members {
+            if m as usize >= n {
+                break;
+            }
+            if is_member.insert(m) {
+                left += 1;
+            }
+        }
+        let mut seen = Seen::new(n);
+        let mut queue: Vec<Entry> = Vec::with_capacity(roots.ids.len());
+        for &r in &roots.ids {
+            if seen.insert(r) {
+                queue.push(Entry {
+                    node: r,
+                    from: NONE,
+                });
+            }
+        }
+        let mut found = Vec::new();
+        let mut truncated = false;
+        let mut head = 0usize;
+        'search: while let Some(&Entry { node: u, .. }) = queue.get(head) {
+            let at = u32::try_from(head).unwrap_or(NONE);
+            head += 1;
+            if is_member.contains(u) {
+                found.push((u, at));
+                left -= 1;
+                if left == 0 {
+                    break;
+                }
+            }
+            for &v in outbound.targets_of(u) {
+                if seen.contains(v) || !filter.allows(u, v) {
+                    continue;
+                }
+                if queue.len() >= limit {
+                    truncated = true;
+                    break 'search;
+                }
+                seen.insert(v);
+                queue.push(Entry { node: v, from: at });
+            }
+        }
+        let status = if !found.is_empty() {
+            PathStatus::Found
+        } else if truncated {
+            PathStatus::SearchLimit
+        } else {
+            PathStatus::NotFound
+        };
+        Self {
+            status,
+            truncated,
+            queue,
+            members: found,
+            is_member,
+        }
+    }
+
+    /// The path of member `entry`, root first.
+    #[cfg(test)]
+    pub(crate) fn path(&self, entry: u32) -> Vec<u32> {
+        let mut path = Vec::new();
+        let mut e = entry;
+        while let Some(x) = self.queue.get(e as usize) {
+            path.push(x.node);
+            e = x.from;
+        }
+        path.reverse();
+        path
+    }
+}
+
+/// Settings of [`set_paths`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SetPathOptions {
+    /// Objects the search may visit. The default, no limit, bounds the search by the heap:
+    /// 8 bytes per object reachable (about 370 MB on a 46-million-object heap, when members lie
+    /// in its far corners).
+    pub search_limit: usize,
+    /// Children listed per node, most members first.
+    pub children: usize,
+    /// Nodes listed at most (the tree is listed in preorder, so the ones left out are the
+    /// last: the far ends of paths, and branches to fewer members).
+    pub nodes: usize,
+    /// Characters of strings shown.
+    pub string_chars: usize,
+}
+
+impl Default for SetPathOptions {
+    fn default() -> Self {
+        Self {
+            search_limit: usize::MAX,
+            children: 100,
+            nodes: 1000,
+            string_chars: 80,
+        }
+    }
+}
+
+/// A node of the merged tree of the shortest paths from GC roots to the members of a set.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SetPathNode<'v, 's> {
+    /// Position of the node that refers to it (one step nearer a root); `None` for a root.
+    pub parent: Option<u64>,
+    /// Steps from the root (0 for a root).
+    pub depth: u64,
+    pub object: ObjectBrief<'v>,
+    /// How its parent refers to it (`None` for a root).
+    pub via: Option<Via<'v>>,
+    /// Kinds of its GC root records (non-empty exactly for the roots, at depth 0).
+    pub root_kinds: Vec<&'static str>,
+    /// For a root that is a thread, its name.
+    pub thread: Option<PathThread<'s>>,
+    /// When its parent is a thread holding it in a frame's local: that frame.
+    pub frame: Option<Frame<'s>>,
+    /// Whether it is a member of the set.
+    pub member: bool,
+    /// Members whose shortest path runs through it (itself included).
+    pub members: u64,
+    /// Their shallow sizes added up.
+    pub members_shallow_bytes: u64,
+    /// Their retained sizes added up.
+    pub members_retained_bytes: u64,
+}
+
+/// The merged shortest paths from GC roots to the members of a set (Eclipse MAT's "Merge
+/// Shortest Paths to GC Roots").
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SetPaths<'v, 's> {
+    /// `found` when at least one member has a path.
+    pub status: PathStatus,
+    pub excludes_weak_references: bool,
+    /// Members of the set.
+    pub members: u64,
+    /// Members with a path from a GC root.
+    pub reached: u64,
+    /// GC roots at the top of the tree.
+    pub roots: u64,
+    /// Whether the search stopped at its limit (paths may be longer than the shortest, and
+    /// members may lack one).
+    pub truncated: bool,
+    /// Whether nodes were left out: a node listed has more children than
+    /// [`SetPathOptions::children`], or the tree has more than [`SetPathOptions::nodes`].
+    pub more: bool,
+    /// The tree in preorder: each root, then the objects it refers to on the way to members,
+    /// most members first.
+    pub nodes: Vec<SetPathNode<'v, 's>>,
+}
+
+/// The merged tree of [`set_paths`]: the entries of the search on the members' ways back, in
+/// the order of the search (so a node comes after its parent), with what each leads to.
+struct SetTree {
+    /// Queue positions of the nodes, ascending; a node's slot is its position here.
+    entries: Vec<u32>,
+    /// Per slot: (members, their shallow bytes, their retained bytes), its subtree's.
+    sums: Vec<(u64, u64, u64)>,
+    /// (parent slot or [`NONE`], members, object, slot), by parent, then most members first,
+    /// then object id: each parent's children are a run.
+    kids: Vec<(u32, u64, u32, u32)>,
+}
+
+impl SetTree {
+    fn new(search: &SetSearch, view: &verne_index::HeapView<'_>, retained: &[u64]) -> Self {
+        let q = &search.queue;
+        let mut on = Seen::new(q.len());
+        let mut entries: Vec<u32> = Vec::new();
+        for &(_, e) in &search.members {
+            let mut x = e;
+            while (x as usize) < q.len() && on.insert(x) {
+                entries.push(x);
+                x = q.get(x as usize).map_or(NONE, |y| y.from);
+            }
+        }
+        drop(on);
+        entries.sort_unstable();
+        let slot = |e: u32| {
+            entries
+                .binary_search(&e)
+                .map_or(NONE, |s| u32::try_from(s).unwrap_or(NONE))
+        };
+        let parent: Vec<u32> = entries
+            .iter()
+            .map(|&e| q.get(e as usize).map_or(NONE, |y| slot(y.from)))
+            .collect();
+        let mut sums = vec![(0u64, 0u64, 0u64); entries.len()];
+        for &(m, e) in &search.members {
+            if let Some(t) = sums.get_mut(slot(e) as usize) {
+                t.0 += 1;
+                t.1 += view.shallow_of(m).unwrap_or(0);
+                t.2 += retained.get(m as usize).copied().unwrap_or(0);
+            }
+        }
+        // A child's slot is above its parent's: add the subtrees up from the last.
+        for c in (0..entries.len()).rev() {
+            let (Some(&p), Some(&add)) = (parent.get(c), sums.get(c)) else {
+                continue;
+            };
+            if let Some(t) = sums.get_mut(p as usize) {
+                t.0 += add.0;
+                t.1 += add.1;
+                t.2 += add.2;
+            }
+        }
+        let mut kids: Vec<(u32, u64, u32, u32)> = (0..entries.len())
+            .zip(&parent)
+            .map(|(c, &p)| {
+                let node = entries
+                    .get(c)
+                    .and_then(|&e| q.get(e as usize))
+                    .map_or(NONE, |y| y.node);
+                let members = sums.get(c).map_or(0, |t| t.0);
+                (p, members, node, u32::try_from(c).unwrap_or(NONE))
+            })
+            .collect();
+        kids.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)).then(a.2.cmp(&b.2)));
+        Self {
+            entries,
+            sums,
+            kids,
+        }
+    }
+
+    /// The children of slot `p` ([`NONE`]: the roots), most members first.
+    fn children(&self, p: u32) -> &[(u32, u64, u32, u32)] {
+        let lo = self.kids.partition_point(|x| x.0 < p);
+        let hi = self.kids.partition_point(|x| x.0 <= p);
+        self.kids.get(lo..hi).unwrap_or_default()
+    }
+
+    /// The object of slot `s`.
+    fn node(&self, search: &SetSearch, s: u32) -> u32 {
+        self.entries
+            .get(s as usize)
+            .and_then(|&e| search.queue.get(e as usize))
+            .map_or(NONE, |y| y.node)
+    }
+}
+
+/// The tree of the shortest paths from GC roots to every member of `members` (needs the full
+/// stage): each member's path is a shortest one, the paths merged where they share their
+/// beginning at a root. Each node counts the members it leads to and their sizes.
+pub fn set_paths<'v, 's>(
+    objects: &Objects<'v, '_>,
+    filter: &dyn PathFilter,
+    excludes_weak_references: bool,
+    frames: FrameLookup<'_, 's>,
+    members: &ObjectSet,
+    opts: &SetPathOptions,
+) -> Result<SetPaths<'v, 's>, QueryError> {
+    let view = objects.view;
+    let full = view.full.as_ref().ok_or(QueryError::NoFullStage)?;
+    let roots = RootSet::new(&view.roots.entries);
+    let search = SetSearch::run(view.outbound, &roots, filter, members, opts.search_limit);
+    let tree = SetTree::new(&search, view, full.retained);
+    let children = |p: u32| tree.children(p);
+    let top = children(NONE);
+    let node_of = |s: u32| tree.node(&search, s);
+    let reached = search.members.len() as u64;
+    let (status, truncated) = (search.status, search.truncated);
+    let mut more = top.len() > opts.children;
+    let mut nodes: Vec<SetPathNode<'v, 's>> = Vec::new();
+    // Preorder: (slot, parent (object, row), depth).
+    let mut stack: Vec<Pending> = top
+        .iter()
+        .take(opts.children)
+        .rev()
+        .map(|x| (x.3, None, 0))
+        .collect();
+    while let Some((s, parent, depth)) = stack.pop() {
+        if nodes.len() >= opts.nodes {
+            more = true;
+            break;
+        }
+        let id = node_of(s);
+        let via = match parent {
+            Some((p, _)) => via_to(objects, filter, p, id)?,
+            None => None,
+        };
+        let frame = match (parent, &via) {
+            (Some((p, _)), Some(Via::ThreadRoot { frame: Some(d), .. })) => frames(p, *d),
+            _ => None,
+        };
+        let (count, shallow, retained) = tree.sums.get(s as usize).copied().unwrap_or_default();
+        let at = nodes.len() as u64;
+        nodes.push(SetPathNode {
+            parent: parent.map(|p| p.1),
+            depth,
+            object: brief(objects, id, opts.string_chars)?,
+            via,
+            root_kinds: if parent.is_none() {
+                root_kinds(objects, id)
+            } else {
+                Vec::new()
+            },
+            thread: if parent.is_none() {
+                path_thread(objects, frames, id, None)?
+            } else {
+                None
+            },
+            frame,
+            member: search.is_member.contains(id),
+            members: count,
+            members_shallow_bytes: shallow,
+            members_retained_bytes: retained,
+        });
+        let kids = children(s);
+        more |= kids.len() > opts.children;
+        for x in kids.iter().take(opts.children).rev() {
+            stack.push((x.3, Some((id, at)), depth + 1));
+        }
+    }
+    Ok(SetPaths {
+        status,
+        excludes_weak_references,
+        members: members.len(),
+        reached,
+        roots: top.len() as u64,
+        truncated,
+        more,
+        nodes,
+    })
+}
+
 /// The searches as they were first written (hash maps for the visited objects and the way
 /// back, a binary search in the root list), kept to check the lean ones against.
 #[cfg(test)]
@@ -1127,6 +1492,172 @@ mod tests {
             targets.extend_from_slice(l);
         }
         (degree, targets)
+    }
+
+    /// The outbound graph of an inbound one (lists ascending).
+    fn transpose(degree: &[u32], targets: &[u32]) -> (Vec<u32>, Vec<u32>) {
+        let n = degree.len();
+        let mut lists: Vec<Vec<u32>> = vec![Vec::new(); n];
+        let mut at = 0usize;
+        for (v, &d) in degree.iter().enumerate() {
+            for &u in &targets[at..at + d as usize] {
+                lists[u as usize].push(u32::try_from(v).unwrap());
+            }
+            at += d as usize;
+        }
+        let degree = lists
+            .iter()
+            .map(|l| u32::try_from(l.len()).unwrap())
+            .collect();
+        (degree, lists.concat())
+    }
+
+    #[test]
+    fn set_search_finds_each_members_shortest_path() {
+        use super::{PathStatus, RootSet, SetSearch, shortest};
+        use crate::sets::ObjectSet;
+        use crate::testheap::Rng;
+        use verne_graph::{Csr, Offsets};
+        use verne_hprof::GcRootKind;
+        let mut rng = Rng(0x5E7_5EED);
+        for case in 0..400 {
+            let n = 1 + rng.below(if case % 10 == 0 { 2000 } else { 60 });
+            let (degree, targets) = random_inbound(&mut rng, n);
+            let offsets = Offsets::from_degrees(&degree).unwrap();
+            let inbound = Csr::new(offsets.view(), &targets).unwrap();
+            let (out_degree, out_targets) = transpose(&degree, &targets);
+            let out_offsets = Offsets::from_degrees(&out_degree).unwrap();
+            let outbound = Csr::new(out_offsets.view(), &out_targets).unwrap();
+            let entries: Vec<verne_index::GcRootEntry> = (0..rng.below(6))
+                .map(|_| verne_index::GcRootEntry {
+                    object: rng.below(n),
+                    kind: GcRootKind::JniGlobal,
+                    thread_serial: None,
+                    frame: None,
+                })
+                .collect();
+            let roots = RootSet::new(&entries);
+            let filter = Refuse {
+                every: u64::from(rng.below(4)),
+                weak: (0..rng.below(3)).map(|_| rng.below(n)).collect(),
+            };
+            let picked: Vec<u32> = (0..=rng.below(n.min(40))).map(|_| rng.below(n)).collect();
+            let members = ObjectSet::from_ids(n, picked).unwrap();
+            let s = SetSearch::run(outbound, &roots, &filter, &members, usize::MAX);
+            assert!(!s.truncated);
+            let reached: std::collections::HashMap<u32, u32> = s.members.iter().copied().collect();
+            assert_eq!(
+                reached.len(),
+                s.members.len(),
+                "case {case}: a member twice"
+            );
+            for m in &members {
+                let (status, single) = shortest(inbound, &roots, &filter, m, usize::MAX);
+                let Some(&e) = reached.get(&m) else {
+                    assert_ne!(status, PathStatus::Found, "case {case}, member {m}");
+                    continue;
+                };
+                assert_eq!(status, PathStatus::Found, "case {case}, member {m}");
+                let path = s.path(e);
+                assert_eq!(
+                    path.len(),
+                    single.len(),
+                    "case {case}, member {m}: {path:?}"
+                );
+                assert!(roots.contains(path[0]) && *path.last().unwrap() == m);
+                for w in path.windows(2) {
+                    assert!(inbound.targets_of(w[1]).contains(&w[0]), "case {case}");
+                    assert!(filter.allows(w[0], w[1]), "case {case}");
+                }
+            }
+            // A limit stops the first pass; whatever is found is still a path.
+            let s = SetSearch::run(outbound, &roots, &filter, &members, 3);
+            for &(m, e) in &s.members {
+                let path = s.path(e);
+                assert!(roots.contains(path[0]) && *path.last().unwrap() == m);
+            }
+        }
+    }
+
+    #[test]
+    fn set_paths_agree_with_each_members_path_on_random_heaps() {
+        use super::{PathOptions, PathStatus, SetPathOptions, path_to_root, set_paths};
+        use crate::sets::ObjectSet;
+        use crate::testheap::{Rng, random_heap};
+        let mut rng = Rng(0x5E70_F9A7);
+        for case in 0..120 {
+            let n = 1 + rng.below(80);
+            let (h, _) = random_heap(&mut rng, n);
+            let built = h.build();
+            let v = built.view();
+            let reader = DumpReader::new(&v, &built.src);
+            let objects = Objects::new(&v, &reader);
+            let filter = Excludes::new(objects);
+            let picked: Vec<u32> = (0..v.objects).filter(|_| rng.below(3) == 0).collect();
+            let set = ObjectSet::from_ids(v.objects, picked.iter().copied()).unwrap();
+            let no_frames = |_: u32, _: u32| None;
+            let opts = SetPathOptions {
+                children: usize::MAX,
+                nodes: usize::MAX,
+                ..SetPathOptions::default()
+            };
+            let t = set_paths(&objects, &filter, true, &no_frames, &set, &opts).unwrap();
+            assert!(!t.truncated && !t.more, "case {case}");
+            let roots: u64 = t
+                .nodes
+                .iter()
+                .filter(|x| x.parent.is_none())
+                .map(|x| x.members)
+                .sum();
+            assert_eq!(roots, t.reached, "case {case}");
+            let mut reached = 0;
+            for &m in &picked {
+                let one = path_to_root(
+                    &objects,
+                    &filter,
+                    true,
+                    &no_frames,
+                    m,
+                    &PathOptions::default(),
+                )
+                .unwrap();
+                let at: Vec<_> = t.nodes.iter().filter(|x| x.object.id == m).collect();
+                if one.status != PathStatus::Found {
+                    assert!(at.is_empty(), "case {case}, member {m}");
+                    continue;
+                }
+                reached += 1;
+                assert_eq!(at.len(), 1, "case {case}, member {m}");
+                assert!(at[0].member);
+                assert_eq!(
+                    at[0].depth + 1,
+                    one.steps.len() as u64,
+                    "case {case}, member {m}"
+                );
+                // Its parent refers to it, the way the filter allows.
+                if let Some(p) = at[0].parent {
+                    let p = t.nodes[usize::try_from(p).unwrap()].object.id;
+                    assert!(v.outbound.targets_of(p).contains(&m) && filter.allows(p, m));
+                    assert!(at[0].via.is_some(), "case {case}, member {m}");
+                }
+            }
+            assert_eq!(reached, t.reached, "case {case}");
+            // A node counts the members below it, itself included.
+            for (i, x) in t.nodes.iter().enumerate() {
+                let below: u64 = t
+                    .nodes
+                    .iter()
+                    .filter(|c| c.parent == Some(i as u64))
+                    .map(|c| c.members)
+                    .sum();
+                assert_eq!(
+                    x.members,
+                    below + u64::from(x.member),
+                    "case {case}, node {i}"
+                );
+            }
+            assert!(filter.take_error().is_none());
+        }
     }
 
     #[test]

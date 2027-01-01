@@ -5,7 +5,8 @@ not a terminal), described here. `verne report` prints the leak report, whose st
 own document, `docs/report-json.md`; the types `Object`, `Thread`, `FrameLocals`, `Local` and
 `Frame` used below are defined there.
 
-The structures are stable within a `format` version: fields are only added with a new version.
+The structures are stable within a `format` version: fields may be added to it, but none is
+removed, renamed or changes its type.
 The tables are read by a test (`json_matches_cli_json_md` in `crates/verne-cli/tests/commands.rs`),
 which fails when a command's output and this file disagree, so they are exact: every field
 listed is always present (`null` where the type says so), and there are no others.
@@ -34,6 +35,48 @@ names and whose values are `T`; `T or null`.
 The query commands (`inspect`, `refs`, `path`, `dominators`, `instances`, `threads`, and the
 set and listing commands below) start with the same three fields, `format`, `dump` (the path as given) and `stage` (`"graph"` or `"full"`,
 the stage of the index used).
+
+## Rows, limits and formats
+
+Every command that lists rows follows one rule:
+
+- `--limit N` shows at most `N` rows; each command keeps its own default (25 for most paged
+  lists, all rows where the option has no default). `--limit 0` shows all of them.
+- A paged command (`--offset N`) says how many rows there are in all and, in `more`, whether
+  rows follow the ones shown; so does every command that cuts a list at `--limit`. The
+  table below names the fields.
+- `--format table|json|ndjson|csv` (default: `table` on a terminal, `json` otherwise). `json`
+  is the document described here. `ndjson` prints the document's rows alone, one JSON object
+  per line, exactly as they are in the document. `csv` prints a header line, then one line per
+  row with the rows' scalar fields; the fields of nested objects are named with dots
+  (`object.id`, `baseline.objects`), arrays are left out, `null` is an empty cell, and cells
+  holding a comma, a quote or a line break are quoted. A field that is `null` in some rows and
+  an object in others is the object's fields.
+- Commands that print one document rather than rows (`inspect`, `info`, `index`, `report`,
+  `top`, `cache rm`, `cache gc`, `config`) reject `ndjson` and `csv` with exit code 2.
+  `verne sql` has the same four formats and its own writers (`Sql` below).
+
+| Command | Rows (`ndjson`, `csv`) | Count of all rows | More rows |
+|---|---|---|---|
+| `histogram`, `retained` | `classes` | `matching_groups` | `more` |
+| `refs` | `references` | `total` (referrers, with `--in`) | `more` |
+| `path` | `steps`; with `--all`, `nodes` | `paths` (with `--all`); for a set, `reached` | `truncated` (with `--all`); for a set, `more` |
+| `dominators` | `rows`; with `--group-by`, `groups` | `children` (first level, objects) | `more` |
+| `instances` | `instances` | `total` | `more` |
+| `threads` | `threads`; for one thread, `thread.frames` | | |
+| `immediate-dominators` | `classes` | `matching_classes` | `more` |
+| `roots` | `kinds`; with `--kind`, `objects` | `total` (with `--kind`) | `more` (with `--kind`) |
+| `loaders`, `duplicate-classes` | `loaders`, `classes` | `total` | `more` |
+| `big-drops` | `drops` | | |
+| `diff` | `rows`; with `--dominators`, `nodes` | `matching_groups`; with `--threads`, `total` | `more` |
+| `duplicate-strings` | `rows` | `groups` | `more` |
+| `find-strings` | `page` | `matches` | `more` |
+| `char-array-waste` | `rows` | `arrays` | `more` |
+| `system-properties` | `entries` | | |
+| `collection` | `members` | `size` where the collection has one | `more` |
+| `collections-by-size`, `arrays-by-size`, `constant-arrays` | `rows` | `total` | `more` |
+| `collection-fill`, `map-collisions`, `array-fill` | `rows` | | |
+| `cache ls` | `indexes` | | |
 
 ## Queries
 
@@ -151,6 +194,7 @@ An instance field or a static field, with its value.
 | `total` | integer | Outgoing: the object's references in the index (the class first; null fields and addresses that are no object are not references). Incoming: its distinct referrers, reachable ones only. |
 | `offset` | integer | References (or referrers) skipped. |
 | `references` | array of Reference | Outgoing: in the index's order, at most `--limit`. Incoming: every reference of at most `--limit` referrers, ascending by referrer id; a referrer holding the object in two fields appears twice. |
+| `more` | boolean | Whether rows follow the ones shown (`--limit`, `--offset`). |
 
 ### `Reference`
 
@@ -228,6 +272,44 @@ the object (at most `--limit` roots).
 | `root_kinds` | array of string | Kinds of its GC root records: non-empty exactly at the ends of paths. |
 | `thread` | PathThread or null | For a thread at the end of a path, how it holds the next object. |
 
+### `SetPaths`
+
+`verne path <dump> --all` with a set (`--object`, `--class`, `--loader`, `--ids-from`): the
+shortest path from a GC root to each member, merged into one tree from the roots (Eclipse MAT's
+"Merge Shortest Paths to GC Roots"). Each member's path is as long as the one `verne path` finds
+for it alone; where several roots are as near, the one with the lowest object id is taken.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `format` | string ("verne-set-paths/1") | Version of this structure. |
+| `dump` | string | The dump's path. |
+| `stage` | string ("full") | The index stage used. |
+| `set` | SetSummary | The set. |
+| `status` | string ("found", "search_limit", "not_found") | `found` when at least one member has a path. |
+| `excludes_weak_references` | boolean | As in `Path`. |
+| `members` | integer | Members of the set. |
+| `reached` | integer | Members with a path from a GC root. |
+| `roots` | integer | GC roots at the top of the tree (all of them, listed or not). |
+| `truncated` | boolean | Whether the search stopped at its limit with members left. |
+| `more` | boolean | Whether nodes were left out: a node has more children than `--limit`, or the tree more nodes than `--nodes`. |
+| `nodes` | array of SetPathNode | The tree in preorder: each root, then the objects it refers to on the way to members, most members first. |
+
+### `SetPathNode`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `parent` | integer or null | Position in `nodes` of the node that refers to it (one step nearer a root); `null` for a root. |
+| `depth` | integer | Steps from the root. |
+| `object` | Brief | The node's object. |
+| `via` | Via or null | How its parent refers to it; `null` for a root. |
+| `root_kinds` | array of string | Kinds of its GC root records: non-empty exactly for the roots. |
+| `thread` | PathThread or null | For a root that is a thread: its id and name (`root_kind` and `frame` null). |
+| `frame` | Frame or null | When its parent is a thread holding it in a frame's local variable: that frame. |
+| `member` | boolean | Whether it is a member of the set. |
+| `members` | integer | Members whose path runs through it, itself included. |
+| `members_shallow_bytes` | integer | Their shallow sizes added up. |
+| `members_retained_bytes` | integer | Their retained sizes added up (a member another one retains counts in both). |
+
 ### `Dominators`
 
 `verne dominators <dump> [<object>]`: the dominator tree.
@@ -239,9 +321,12 @@ the object (at most `--limit` roots).
 | `stage` | string ("full") | The index stage used. |
 | `root` | Object or null | The object whose subtree is listed; `null` for the top of the tree. |
 | `grouping` | string ("none", "class", "class_loader", "package") | `--group-by`. |
-| `children` | integer | Objects immediately below the starting point. |
+| `children` | integer | Objects immediately below the starting point; with `--filter` or `--min-retained`, those kept (with a grouping, the objects of the first level's groups kept). |
 | `rows` | array of DomRow | Without grouping: objects in preorder, at most `--limit` per parent, `--depth` levels, largest retained size first. Empty with a grouping. |
 | `groups` | array of DomGroup | With a grouping: groups in preorder; a group's children are the groups of its objects' children. Empty without one. |
+| `more` | boolean | Whether some parent listed has more children (or groups) than `--limit`. |
+| `filter` | string or null | `--filter`: only rows whose class name (a group's name) matches it, anywhere in the name. A row left out is left out with the rows below it, and `--limit` counts the rows kept. |
+| `min_retained` | integer | `--min-retained`: only rows retaining at least this many bytes (0: all). |
 
 ### `DomRow`
 
@@ -275,11 +360,14 @@ the object (at most `--limit` roots).
 | `stage` | string ("graph", "full") | The index stage used. |
 | `objects_counted` | string ("reachable", "all") | With the full stage only reachable objects count (as the histogram and Eclipse MAT); with the graph stage all of them. |
 | `order` | string ("retained", "id") | Largest retained size first (full stage), or file order. |
-| `classes` | array of ClassCount | The classes of that name (several loaders may define one), with their subclasses given `--subclasses`; those with no objects counted are left out. |
-| `total` | integer | Their objects. |
+| `classes` | array of ClassCount | The classes of that name (several loaders may define one), with their subclasses given `--subclasses`, and whose name `--filter` matches; those with no objects counted are left out. Their figures are the whole classes'. |
+| `total` | integer | Their objects (with `--min-retained`, those retaining that much). |
 | `total_shallow_bytes` | integer | Those objects' shallow sizes added up. |
 | `offset` | integer | Objects skipped. |
 | `instances` | array of Brief | At most `--limit` objects. |
+| `filter` | string or null | `--filter`: only the classes whose name matches it, anywhere in the name. |
+| `min_retained` | integer | `--min-retained`: only objects retaining at least this many bytes (needs the full stage; 0: all). |
+| `more` | boolean | Whether rows follow the ones shown (`--limit`, `--offset`). |
 
 ### `ClassCount`
 
@@ -300,7 +388,7 @@ the object (at most `--limit` roots).
 | `format` | string ("verne-threads/1") | Version of this structure. |
 | `dump` | string | The dump's path. |
 | `stage` | string ("full") | The index stage used. |
-| `threads` | array of Thread | Every thread object, largest retained size first, without frames (`detailed` false). |
+| `threads` | array of ThreadRow | Every thread object, largest retained size first, without frames (`detailed` false). |
 
 ### `OneThread`
 
@@ -311,7 +399,35 @@ the object (at most `--limit` roots).
 | `format` | string ("verne-thread/1") | Version of this structure. |
 | `dump` | string | The dump's path. |
 | `stage` | string ("full") | The index stage used. |
-| `thread` | Thread | The thread, `detailed`: its frames and what each holds. |
+| `thread` | ThreadRow | The thread, `detailed`: its frames and what each holds. |
+
+### `ThreadRow`
+
+The report's `Thread` (docs/report-json.md), and what the thread object says of the thread.
+Each of these is `null` when the dump's `java.lang.Thread` has no such field; `daemon`,
+`priority` and `threadStatus` are read from the thread's `holder` (`Thread$FieldHolder`, JDK 19
+and later) or the thread itself (before).
+
+| Field | Type | Meaning |
+|---|---|---|
+| `object` | Object | As in `Thread`. |
+| `name` | string or null | As in `Thread`. |
+| `is_suspect` | boolean | As in `Thread`. |
+| `detailed` | boolean | As in `Thread`. |
+| `frames` | array of FrameLocals | As in `Thread`. |
+| `other_locals` | array of Local | As in `Thread`. |
+| `tid` | integer or null | `Thread.tid`, the id `Thread.getId()` returns. |
+| `daemon` | boolean or null | Whether it is a daemon thread. |
+| `priority` | integer or null | Its priority. |
+| `state` | string ("NEW", "RUNNABLE", "BLOCKED", "WAITING", "TIMED_WAITING", "TERMINATED") or null | Its state when the dump was written, from `threadStatus` as the JDK reads it. |
+| `context_class_loader` | ClassedRef or null | Its context class loader; `null` also when none is set. |
+
+### `ClassedRef`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `id` | integer | The object's id. |
+| `class` | string | Its class. |
 
 ## Two dumps
 
@@ -349,6 +465,7 @@ out unless `--all`.
 | `groups` | integer | Groups in either dump. |
 | `matching_groups` | integer | Groups that pass the filters (`--filter`, `--min-objects`, `--min-shallow`, `--min-retained`, and without `--all` a change). |
 | `rows` | array of DiffRow | The groups, largest growth first, at most `--limit`. |
+| `more` | boolean | Whether rows follow the ones shown (`--limit`, `--offset`). |
 
 ### `DiffTotals`
 
@@ -376,6 +493,7 @@ names; per parent the `--limit` nodes that grew most, in preorder. Needs the ful
 | `baseline_reachable_bytes` | integer | The baseline's reachable heap. |
 | `current_reachable_bytes` | integer | The newer dump's. |
 | `nodes` | array of DomDiffNode | In preorder; siblings largest growth in retained size first. |
+| `more` | boolean | Whether some parent listed has more nodes than `--limit`. |
 
 ### `DiffThreads`
 
@@ -395,6 +513,8 @@ one row (their count and retained sizes added up). Needs the full stage of both.
 | `new` | integer | Names only in the newer dump. |
 | `gone` | integer | Names only in the baseline. |
 | `rows` | array of ThreadDiffRow | Largest growth first, at most `--limit`. |
+| `total` | integer | Rows before `--limit`. |
+| `more` | boolean | Whether rows follow the ones shown (`--limit`, `--offset`). |
 
 ### `ThreadDiffRow`
 
@@ -633,7 +753,9 @@ elements counted (linked queues without a counter).
 | `skipped` | integer | See above. |
 | `empty_objects` | integer | Collections of size 0. |
 | `empty_shallow_bytes` | integer | Their shallow sizes. |
-| `rows` | array of SizeRow | One per size, most shallow bytes first, then smaller sizes first. |
+| `rows` | array of SizeRow | One per size, most shallow bytes first, then smaller sizes first; at most `--limit`. |
+| `total` | integer | Rows before `--limit`. |
+| `more` | boolean | Whether rows follow the ones shown (`--limit`, `--offset`). |
 
 ### `SizeRow`
 
@@ -717,7 +839,9 @@ size by element type).
 | `reachable_only` | boolean | Whether only reachable arrays were read (the full stage). |
 | `arrays` | integer | Arrays read. |
 | `without_data` | integer | Always 0 here (see `ConstantArrays`). |
-| `rows` | array of ArraySizeRow | Most shallow bytes first, then shorter first. |
+| `rows` | array of ArraySizeRow | Most shallow bytes first, then shorter first; at most `--limit`. |
+| `total` | integer | Rows before `--limit`. |
+| `more` | boolean | Whether rows follow the ones shown (`--limit`, `--offset`). |
 
 ### `ArraySizeRow`
 
@@ -769,7 +893,9 @@ practice; this one does what its description says.
 | `arrays` | integer | Primitive arrays read. |
 | `without_data` | integer | Arrays of more than one element the dump wrote without their elements (not judged). |
 | `candidates` | integer | Primitive arrays of more than one element. |
-| `rows` | array of ConstantRow | Most shallow bytes first. |
+| `rows` | array of ConstantRow | Most shallow bytes first; at most `--limit`. |
+| `total` | integer | Rows before `--limit`. |
+| `more` | boolean | Whether rows follow the ones shown (`--limit`, `--offset`). |
 
 ### `ConstantRow`
 
@@ -813,6 +939,7 @@ in 10^6 dumps of six million strings).
 | `duplicated_strings` | integer | Their strings. |
 | `wasted_bytes` | integer | What one copy of each would save, added up. |
 | `rows` | array of DuplicateRow | The first `--limit` (default 25) texts, most waste first. |
+| `more` | boolean | Whether rows follow the ones shown (`--limit`, `--offset`). |
 
 ### `DuplicateRow`
 
@@ -850,6 +977,7 @@ special characters is searched for as plain text.
 | `matches` | integer | Strings that match. |
 | `offset` | integer | Matches skipped (`--offset`). |
 | `page` | array of Brief | At most `--limit` (default 25) matches, texts cut at `--chars` (default 200). |
+| `more` | boolean | Whether rows follow the ones shown (`--limit`, `--offset`). |
 
 ### `CharArrayWaste`
 
@@ -875,6 +1003,7 @@ in no string's slice, and (with the full stage) only strings refer to it, as MAT
 | `unused_chars` | integer | Their unused characters. |
 | `wasted_bytes` | integer | The same in bytes (two a character). |
 | `rows` | array of WastingArray | The first `--limit` (default 25) arrays, most waste first. |
+| `more` | boolean | Whether rows follow the ones shown (`--limit`, `--offset`). |
 
 ### `WastingArray`
 
@@ -1028,6 +1157,7 @@ objects (`--unreachable`).
 | `totals` | HistogramTotals | Over every object counted, before the filters and `--limit`. |
 | `matching_groups` | integer | Groups that pass `--filter`, `--min-objects` and `--min-retained` (the rows before `--limit`). |
 | `classes` | array of HistogramClass | The groups, largest first, at most `--limit`. |
+| `more` | boolean | Whether rows follow the ones shown (`--limit`, `--offset`). |
 
 ### `HistogramTotals`
 
@@ -1071,6 +1201,7 @@ Needs the full stage.
 | `filter` | string or null | `--filter`. |
 | `matching_groups` | integer | Groups of the retained set that pass the filters. |
 | `classes` | array of HistogramClass | The retained set's groups, at most `--limit`. |
+| `more` | boolean | Whether rows follow the ones shown (`--limit`, `--offset`). |
 
 ### `ImmediateDominators`
 
@@ -1088,6 +1219,7 @@ the dominator tree while the dominator's class matches the skip pattern (Eclipse
 | `unreachable_members` | integer | Members not reachable from the GC roots: they have no dominator and are in no row. |
 | `matching_classes` | integer | Rows before `--limit`. |
 | `classes` | array of DominatorClass | By `dominated_shallow_bytes`, largest first. |
+| `more` | boolean | Whether rows follow the ones shown (`--limit`, `--offset`). |
 
 ### `DominatorClass`
 
@@ -1122,6 +1254,7 @@ roots (Java frames, JNI locals, native stacks, thread blocks) count under their 
 | Field | Type | Meaning |
 |---|---|---|
 | `kind` | string | The root kind (`sticky_class`, `jni_global`, `java_frame`, `thread_object`, ...). |
+| `thread_scoped` | boolean | Whether its roots belong to a thread: `java_frame`, `jni_local`, `native_stack`, `thread_block` (a thread's frames and locals) and `thread_object` (the thread itself). `verne roots --kind` names each one's thread and frame. |
 | `records` | integer | Root records of this kind. |
 | `objects` | integer | Distinct objects they hold. |
 | `shallow_bytes` | integer | Their shallow sizes. |
@@ -1151,6 +1284,19 @@ roots (Java frames, JNI locals, native stacks, thread blocks) count under their 
 | `total` | integer | Distinct objects held by roots of the kind. |
 | `offset` | integer | `--offset`. |
 | `objects` | array of Brief | Largest retained size first with the full stage, ascending id otherwise. |
+| `more` | boolean | Whether rows follow the ones shown (`--limit`, `--offset`). |
+| `thread_scoped` | boolean | As in `RootKind`. |
+| `thread_roots` | array of ThreadRoot | For a thread-scoped kind, the root records holding the objects of the page, in the order of `objects`, then of the dump; empty for other kinds. |
+
+### `ThreadRoot`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `object` | integer | The object held (one of `objects`). |
+| `thread` | integer or null | The thread object (for `thread_object`, the object itself); `null` when the record names a thread that is not in the dump. |
+| `thread_name` | string or null | The thread's name. |
+| `frame_depth` | integer or null | The frame number in the thread's stack (0 = innermost), for the records that have one (`java_frame`, `jni_local`). |
+| `frame` | Frame or null | That frame, when the dump has the thread's stack trace. |
 
 ### `Loaders`
 
@@ -1165,6 +1311,7 @@ in MAT) and every instance of `java.lang.ClassLoader` and its subclasses. Most o
 | `stage` | string ("graph", "full") | The index stage used. |
 | `total` | integer | Loaders. |
 | `loaders` | array of Loader | At most `--limit`. |
+| `more` | boolean | Whether rows follow the ones shown (`--limit`, `--offset`). |
 
 ### `Loader`
 
@@ -1189,6 +1336,7 @@ MAT's "Duplicate Classes"), most definitions first.
 | `stage` | string ("graph", "full") | The index stage used. |
 | `total` | integer | Class names defined more than once. |
 | `classes` | array of DuplicateClass | At most `--limit`. |
+| `more` | boolean | Whether rows follow the ones shown (`--limit`, `--offset`). |
 
 ### `DuplicateClass`
 

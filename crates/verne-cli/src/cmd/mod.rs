@@ -36,17 +36,19 @@ pub(crate) mod threads;
 pub(crate) mod top;
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use std::fmt::Write as _;
 
 use anyhow::Context as _;
+use verne_engine::{Query, Session};
 use verne_index::disk::{BuildOptions, BuildReport, PlacementPolicy, StoredIndex, ensure_index};
 use verne_index::{FrontOptions, IndexOptions};
 use verne_store::config::Config;
 use verne_store::index::{IndexRoot, Stage};
 use verne_store::{FileSource, Fingerprint, ReadMode};
 
-use crate::output::{self, Format};
+use crate::output::{self, Format, OutputFormat, RowFormat};
 
 /// Exit codes. Documented in `verne --help`; never renumbered. `OK` and `USAGE` are set by
 /// `ExitCode::SUCCESS` and by the argument parser; they are here to keep the list whole.
@@ -144,7 +146,16 @@ pub(crate) fn exit_code(err: &anyhow::Error) -> u8 {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Common<'a> {
     pub(crate) index_dir: Option<&'a Path>,
-    pub(crate) format: Option<Format>,
+    pub(crate) format: Option<OutputFormat>,
+}
+
+/// What a command prints: rows (a list, in any `--format`) or one document (`table` or
+/// `json` only).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Shape {
+    Rows,
+    /// The command's name, for the message that rejects `ndjson` and `csv`.
+    Document(&'static str),
 }
 
 /// The resolved configuration of one command run.
@@ -153,7 +164,10 @@ pub(crate) struct Context {
     pub(crate) config: Config,
     pub(crate) config_path: Option<PathBuf>,
     pub(crate) root: IndexRoot,
+    /// The document's format (`json` when only the rows are asked for).
     pub(crate) format: Format,
+    /// The rows alone instead of the document (`--format ndjson` or `csv`).
+    pub(crate) rows: Option<RowFormat>,
     /// `--no-mmap` of the commands that open their dump through [`Opened::open`].
     pub(crate) no_mmap: bool,
 }
@@ -166,13 +180,42 @@ impl Context {
             None => Config::default(),
         };
         let root = IndexRoot::resolve(common.index_dir, &config)?;
+        let (format, rows) = match common.format {
+            Some(f) => f.split(),
+            None => (Format::resolve(None), None),
+        };
         Ok(Self {
             config,
             config_path,
             root,
-            format: Format::resolve(common.format),
+            format,
+            rows,
             no_mmap: false,
         })
+    }
+
+    /// Fails (exit code 2) when the rows alone are asked of a command that prints a document.
+    pub(crate) fn check(self, shape: Shape) -> anyhow::Result<Self> {
+        match (shape, self.rows) {
+            (Shape::Document(what), Some(_)) => Err(CliError::Usage(format!(
+                "`verne {what}` prints one document, not rows: --format table or json"
+            ))
+            .into()),
+            _ => Ok(self),
+        }
+    }
+
+    /// Prints a list command's JSON document, or with `--format ndjson` or `csv` its rows
+    /// alone: the array at `rows` in the document. (The table is each command's own.)
+    pub(crate) fn list_json<T: serde::Serialize + ?Sized>(
+        &self,
+        doc: &T,
+        rows: &[&str],
+    ) -> anyhow::Result<()> {
+        match self.rows {
+            Some(f) => output::rows(f, doc, rows),
+            None => output::serialize(doc),
+        }
     }
 
     /// How to read dumps: positional with `--no-mmap` or `mmap = false`, else mapped.
@@ -259,11 +302,12 @@ impl Dump {
     }
 }
 
-/// A dump with its index opened for a query.
+/// A dump with its index opened for a query: the CLI's side (building or reusing the index,
+/// progress, exit codes) around the engine's [`Session`], through which every query runs, as
+/// the app's do.
 #[derive(Debug)]
 pub(crate) struct Opened {
-    pub(crate) dump: Dump,
-    pub(crate) index: StoredIndex,
+    pub(crate) session: Session,
 }
 
 /// Which stage a query needs.
@@ -298,12 +342,49 @@ impl Opened {
         {
             return Err(CliError::NeedsFull(what, path.display().to_string()).into());
         }
-        Ok(Box::leak(Box::new(Self { dump, index })))
+        // The session reads objects through the source the index was checked against.
+        let session = Session::stored(index, Arc::new(dump.src))?;
+        Ok(Box::leak(Box::new(Self { session })))
+    }
+
+    /// The index folder the session is over.
+    pub(crate) fn index(&self) -> &StoredIndex {
+        self.session
+            .stored_index()
+            .expect("a command's session is over an index folder")
     }
 
     pub(crate) fn stage(&self) -> &'static str {
-        self.index.stage().name()
+        self.index().stage().name()
     }
+
+    /// Runs `f` over the views of one query ([`Session::with`]).
+    pub(crate) fn with<R>(
+        &self,
+        f: impl FnOnce(&Query<'_, '_>) -> anyhow::Result<R>,
+    ) -> anyhow::Result<R> {
+        self.session.with(f)?
+    }
+
+    /// Runs `f` over the views of one query on this dump and one on `other`
+    /// ([`Session::with_pair`]).
+    pub(crate) fn with_pair<R>(
+        &'static self,
+        other: &'static Self,
+        f: impl FnOnce(&Query<'_, 'static>, &Query<'_, 'static>) -> anyhow::Result<R>,
+    ) -> anyhow::Result<R> {
+        self.session.with_pair(&other.session, f)?
+    }
+}
+
+/// A `--limit`: 0 means no limit.
+pub(crate) fn limit(n: usize) -> usize {
+    if n == 0 { usize::MAX } else { n }
+}
+
+/// An optional `--limit`: 0, like none, means no limit.
+pub(crate) fn limit_opt(n: Option<usize>) -> Option<usize> {
+    n.filter(|&n| n > 0)
 }
 
 /// An object named on the command line: a decimal id, or a `0x` address.
@@ -332,6 +413,47 @@ pub(crate) struct Envelope<'a, T: serde::Serialize> {
     pub(crate) stage: &'static str,
     #[serde(flatten)]
     pub(crate) result: &'a T,
+}
+
+/// `--filter` and `--min-retained` of the lists of objects (`dominators`, `instances`), as the
+/// histogram has them.
+#[derive(Debug, Clone, Default, clap::Args)]
+pub(crate) struct RowFilterArgs {
+    /// Only rows whose class name (for groups, the group's name) matches this regular
+    /// expression (anywhere in the name).
+    #[arg(long, value_name = "REGEX")]
+    pub(crate) filter: Option<String>,
+    /// Only rows retaining at least this many bytes.
+    #[arg(long, default_value_t = 0)]
+    pub(crate) min_retained: u64,
+}
+
+impl RowFilterArgs {
+    /// The compiled pattern (a usage error when it is not a regular expression).
+    pub(crate) fn pattern(&self) -> anyhow::Result<Option<verne_engine::Pattern>> {
+        Ok(self
+            .filter
+            .as_deref()
+            .map(verne_engine::Pattern::find)
+            .transpose()?)
+    }
+}
+
+/// A list's result with the filter it was listed with.
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct Filtered<'a, T: serde::Serialize> {
+    #[serde(flatten)]
+    pub(crate) result: &'a T,
+    pub(crate) filter: Option<&'a str>,
+    pub(crate) min_retained: u64,
+}
+
+/// A list's result with `more`: whether rows follow the ones shown.
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct More<'a, T: serde::Serialize> {
+    #[serde(flatten)]
+    pub(crate) result: &'a T,
+    pub(crate) more: bool,
 }
 
 /// An object in one line: `java.lang.String @ 0x7f001020 (id 123) "text"`.

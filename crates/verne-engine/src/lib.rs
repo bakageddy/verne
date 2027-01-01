@@ -141,22 +141,25 @@ pub use contents::{
 };
 pub use domtree::{
     CHILD_CHECKPOINT, DomChildren, DomGroup, DomOptions, DomRow, DomTree, Grouping,
-    dominator_chain, dominators,
+    dominator_chain, dominators, dominators_where,
 };
-pub use gc_roots::{GcRoots, RootClassRow, RootKindRow, gc_roots, root_objects};
+pub use gc_roots::{
+    GcRoots, RootClassRow, RootKindRow, ThreadRoot, gc_roots, root_kind, root_objects,
+    thread_roots, thread_scoped,
+};
 pub use histogram::{
     Histogram, HistogramGrouping, HistogramOptions, HistogramRow, HistogramScope, HistogramSort,
     histogram,
 };
 pub use immediate::{DominatorClassRow, ImmediateDominators, immediate_dominators};
 pub use inspect::{
-    ArrayContents, CharText, ClassDetails, Dominator, Element, FieldDecl, FieldValue,
-    InspectOptions, Inspection, ObjectBrief, ValueView, array_page, brief, inspect, kind_of,
-    root_kinds, static_value, thread_name,
+    ArrayContents, CharText, ClassDetails, ClassedRef, Dominator, Element, FieldDecl, FieldValue,
+    InspectOptions, Inspection, ObjectBrief, ThreadAttributes, ThreadState, ValueView, array_page,
+    brief, inspect, kind_of, root_kinds, static_value, thread_attributes, thread_name,
 };
 pub use instances::{
-    ClassCount, InstanceOptions, InstanceOrder, InstancePage, classes_named, instances,
-    instances_of, sort_instances,
+    ClassCount, InstanceOptions, InstanceOrder, InstancePage, RowFilter, classes_named, instances,
+    instances_of, instances_where, sort_instances,
 };
 pub use labels::{LABEL_CHARS, Labeler};
 pub use layouts::{CollectionKind, known_collections};
@@ -167,8 +170,8 @@ pub use objects::{
 };
 pub use paths::{
     AllReferences, Excludes, FrameLookup, GcRootPath, LEAK_EXCLUDES, MatExcludes, MergedPaths,
-    PATH_EXCLUDES, PathFilter, PathNode, PathOptions, PathStep, PathThread, merged_paths,
-    path_search_visits, path_to_root,
+    PATH_EXCLUDES, PathFilter, PathNode, PathOptions, PathStep, PathThread, SetPathNode,
+    SetPathOptions, SetPaths, merged_paths, path_search_visits, path_to_root, set_paths,
 };
 pub use pattern::{JDK_CLASSES, Pattern};
 pub use refs::{

@@ -8,13 +8,13 @@ use std::path::Path;
 
 use serde::Serialize;
 use verne_engine::{
-    DiffOptions, DiffRow, DiffSort, DomDiff, DomDiffOptions, DumpReader, HeapView, HistogramDiff,
-    Objects, Pattern, Presence, SignedBytes, ThreadDiff, ThreadNames, dominator_diff,
-    histogram_diff, thread_diff, thread_name, thread_objects,
+    DiffOptions, DiffRow, DiffSort, DomDiff, DomDiffOptions, HeapView, HistogramDiff, Pattern,
+    Presence, Query, SignedBytes, ThreadDiff, ThreadNames, dominator_diff, histogram_diff,
+    thread_diff, thread_name, thread_objects,
 };
 
 use super::histogram::GroupBy;
-use super::{CliError, Context, Needs, Opened};
+use super::{CliError, Context, Needs, Opened, limit_opt};
 use crate::output::{self, Align, Format, Table};
 
 /// `--sort` of `verne diff`.
@@ -44,7 +44,8 @@ pub(crate) struct DiffArgs {
     /// Compare the threads, matched by name (needs the full stage of both).
     #[arg(long)]
     pub(crate) threads: bool,
-    /// Show at most this many rows (with --dominators: per parent; default 25 there).
+    /// Show at most this many rows (with --dominators: per parent; default 25 there; 0: all
+    /// of them).
     #[arg(long)]
     pub(crate) limit: Option<usize>,
     /// Order of the groups, largest growth first.
@@ -140,82 +141,103 @@ pub(crate) fn run(ctx: &Context, a: &Args<'_>) -> anyhow::Result<()> {
     };
     let base = Opened::open(ctx, a.baseline, needs, a.workers)?;
     let cur = Opened::open(ctx, a.dump, needs, a.workers)?;
-    if d.dominators {
-        return dominators(ctx, a, base, cur);
-    }
-    if d.threads {
-        return threads(ctx, a, base, cur);
-    }
-    histogram(ctx, a, base, cur)
+    base.with_pair(cur, |b, c| {
+        let two = Two { base, cur, b, c };
+        if d.dominators {
+            dominators(ctx, a, &two)
+        } else if d.threads {
+            threads(ctx, a, &two)
+        } else {
+            histogram(ctx, a, &two)
+        }
+    })
 }
 
-fn dominators(ctx: &Context, a: &Args<'_>, base: &Opened, cur: &Opened) -> anyhow::Result<()> {
+/// The two dumps, each with the views of its query.
+struct Two<'o, 'q, 'v, 's> {
+    base: &'o Opened,
+    cur: &'o Opened,
+    b: &'q Query<'v, 's>,
+    c: &'q Query<'v, 's>,
+}
+
+fn dominators(ctx: &Context, a: &Args<'_>, two: &Two<'_, '_, '_, '_>) -> anyhow::Result<()> {
     let d = a.diff;
-    let (bv, cv) = (base.index.view()?, cur.index.view()?);
-    let env = |format: &'static str| (format, base.stage(), cur.stage());
+    let env = |format: &'static str| (format, two.base.stage(), two.cur.stage());
     {
-        let (bh, ch) = (HeapView::from_view(&bv)?, HeapView::from_view(&cv)?);
+        let (bh, ch) = (two.b.heap()?, two.c.heap()?);
         let t = dominator_diff(
-            &bh,
-            &ch,
+            bh,
+            ch,
             &DomDiffOptions {
                 depth: d.depth.max(1),
-                limit: d.limit.unwrap_or(25),
+                limit: match d.limit {
+                    Some(0) => usize::MAX,
+                    Some(n) => n,
+                    None => 25,
+                },
             },
         );
         let (format, bs, cs) = env("verne-diff-dominators/1");
         match ctx.format {
-            Format::Json => output::serialize(&Envelope {
-                format,
-                baseline: a.baseline,
-                dump: a.dump,
-                baseline_stage: bs,
-                stage: cs,
-                result: &t,
-            }),
+            Format::Json => ctx.list_json(
+                &Envelope {
+                    format,
+                    baseline: a.baseline,
+                    dump: a.dump,
+                    baseline_stage: bs,
+                    stage: cs,
+                    result: &t,
+                },
+                &["nodes"],
+            ),
             Format::Table => output::text(&dominator_table(&t)),
         }
     }
 }
 
-fn threads(ctx: &Context, a: &Args<'_>, base: &Opened, cur: &Opened) -> anyhow::Result<()> {
+fn threads(ctx: &Context, a: &Args<'_>, two: &Two<'_, '_, '_, '_>) -> anyhow::Result<()> {
     let d = a.diff;
-    let (bv, cv) = (base.index.view()?, cur.index.view()?);
-    let env = |format: &'static str| (format, base.stage(), cur.stage());
+    let env = |format: &'static str| (format, two.base.stage(), two.cur.stage());
     {
-        let (bh, ch) = (HeapView::from_view(&bv)?, HeapView::from_view(&cv)?);
-        let names = |o: &Opened, v: &verne_index::HeapView<'_>, h: &HeapView<'_>| {
-            let reader = DumpReader::new(v, &o.dump.src);
-            let objects = Objects::new(v, &reader);
-            ThreadNames::resolve(&thread_objects(h), |t| thread_name(&objects, t))
+        let (bh, ch) = (two.b.heap()?, two.c.heap()?);
+        let names = |q: &Query<'_, '_>, h: &HeapView<'_>| {
+            ThreadNames::resolve(&thread_objects(h), |t| thread_name(&q.objects, t))
         };
-        let bn = names(base, &bv, &bh)?;
-        let cn = names(cur, &cv, &ch)?;
-        let mut t = thread_diff(&bh, &bn, &ch, &cn);
-        t.rows.truncate(d.limit.unwrap_or(usize::MAX));
+        let bn = names(two.b, bh)?;
+        let cn = names(two.c, ch)?;
+        let mut t = thread_diff(bh, &bn, ch, &cn);
+        let total = t.rows.len();
+        t.rows.truncate(limit_opt(d.limit).unwrap_or(usize::MAX));
         let (format, bs, cs) = env("verne-diff-threads/1");
         match ctx.format {
-            Format::Json => output::serialize(&Envelope {
-                format,
-                baseline: a.baseline,
-                dump: a.dump,
-                baseline_stage: bs,
-                stage: cs,
-                result: &t,
-            }),
+            Format::Json => ctx.list_json(
+                &Envelope {
+                    format,
+                    baseline: a.baseline,
+                    dump: a.dump,
+                    baseline_stage: bs,
+                    stage: cs,
+                    result: ThreadsJson {
+                        diff: &t,
+                        total,
+                        more: t.rows.len() < total,
+                    },
+                },
+                &["rows"],
+            ),
             Format::Table => output::text(&thread_table(&t)),
         }
     }
 }
 
-fn histogram(ctx: &Context, a: &Args<'_>, base: &Opened, cur: &Opened) -> anyhow::Result<()> {
+fn histogram(ctx: &Context, a: &Args<'_>, two: &Two<'_, '_, '_, '_>) -> anyhow::Result<()> {
     let d = a.diff;
-    let (bv, cv) = (base.index.view()?, cur.index.view()?);
-    let env = |format: &'static str| (format, base.stage(), cur.stage());
+    let env = |format: &'static str| (format, two.base.stage(), two.cur.stage());
     let filter = d.filter.as_deref().map(Pattern::find).transpose()?;
     let h = histogram_diff(
-        &bv,
-        &cv,
+        two.b.index,
+        two.c.index,
         &DiffOptions {
             grouping: super::histogram::grouping(d.group_by),
             sort: match d.sort {
@@ -233,30 +255,32 @@ fn histogram(ctx: &Context, a: &Args<'_>, base: &Opened, cur: &Opened) -> anyhow
         },
     )?;
     let (format, bs, cs) = env("verne-diff/1");
+    let shown = limit_opt(d.limit).unwrap_or(usize::MAX);
     match ctx.format {
-        Format::Json => output::serialize(&Envelope {
-            format,
-            baseline: a.baseline,
-            dump: a.dump,
-            baseline_stage: bs,
-            stage: cs,
-            result: HistJson {
-                objects_counted: h.objects_counted,
-                grouping: h.grouping,
-                sort: d.sort_name(),
-                filter: d.filter.as_deref(),
-                retained: h.retained,
-                baseline_totals: h.baseline,
-                totals: h.current,
-                groups: h.groups,
-                matching_groups: h.rows.len() as u64,
-                rows: h
-                    .rows
-                    .get(..d.limit.unwrap_or(usize::MAX).min(h.rows.len()))
-                    .unwrap_or_default(),
+        Format::Json => ctx.list_json(
+            &Envelope {
+                format,
+                baseline: a.baseline,
+                dump: a.dump,
+                baseline_stage: bs,
+                stage: cs,
+                result: HistJson {
+                    objects_counted: h.objects_counted,
+                    grouping: h.grouping,
+                    sort: d.sort_name(),
+                    filter: d.filter.as_deref(),
+                    retained: h.retained,
+                    baseline_totals: h.baseline,
+                    totals: h.current,
+                    groups: h.groups,
+                    matching_groups: h.rows.len() as u64,
+                    rows: h.rows.get(..shown.min(h.rows.len())).unwrap_or_default(),
+                    more: h.rows.len() > shown,
+                },
             },
-        }),
-        Format::Table => output::text(&histogram_table(&h, d.limit)),
+            &["rows"],
+        ),
+        Format::Table => output::text(&histogram_table(&h, shown)),
     }
 }
 
@@ -283,6 +307,16 @@ struct HistJson<'r, 'v> {
     groups: u64,
     matching_groups: u64,
     rows: &'r [DiffRow<'v>],
+    more: bool,
+}
+
+/// `verne diff --threads`: the rows shown, with the count of all of them.
+#[derive(Serialize)]
+struct ThreadsJson<'r, 'n> {
+    #[serde(flatten)]
+    diff: &'r ThreadDiff<'n>,
+    total: usize,
+    more: bool,
 }
 
 /// A signed count with separators (`+1,234`, `-5`, `0`).
@@ -295,12 +329,9 @@ fn signed_count(n: i64) -> String {
     }
 }
 
-fn histogram_table(h: &HistogramDiff<'_>, limit: Option<usize>) -> String {
+fn histogram_table(h: &HistogramDiff<'_>, limit: usize) -> String {
     let matching = h.rows.len();
-    let rows = h
-        .rows
-        .get(..limit.unwrap_or(usize::MAX).min(matching))
-        .unwrap_or_default();
+    let rows = h.rows.get(..limit.min(matching)).unwrap_or_default();
     let mut cols = vec![
         ("objects", Align::Right),
         ("+/- objects", Align::Right),

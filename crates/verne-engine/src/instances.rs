@@ -16,6 +16,7 @@ use verne_index::HeapView as IndexView;
 
 use crate::inspect::{ObjectBrief, brief};
 use crate::objects::{Objects, QueryError};
+use crate::pattern::Pattern;
 
 /// Objects per task of the instance scan.
 const SCAN_CHUNK: u32 = 1 << 20;
@@ -192,10 +193,41 @@ pub fn instances<'v>(
     name: &str,
     opts: &InstanceOptions,
 ) -> Result<InstancePage<'v>, QueryError> {
+    instances_where(objects, name, opts, &RowFilter::default())
+}
+
+/// Which rows a list keeps, as the histogram's `filter` and `min_retained` do.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RowFilter<'p> {
+    /// Rows whose name (an object's class name, a group's label) matches.
+    pub name: Option<&'p Pattern>,
+    /// Rows retaining at least this many bytes (needs the full stage).
+    pub min_retained: u64,
+}
+
+impl RowFilter<'_> {
+    /// Whether it keeps a row of this name and retained size.
+    pub fn keeps(&self, name: &str, retained: u64) -> bool {
+        retained >= self.min_retained && self.name.is_none_or(|p| p.is_match(name))
+    }
+}
+
+/// [`instances`], of the classes whose name `filter` matches (with `subclasses`, a class
+/// named `name` need not match), and only instances retaining at least its `min_retained`
+/// (with the full stage). `total` counts the instances kept; `classes` lists the classes kept.
+pub fn instances_where<'v>(
+    objects: &Objects<'v, '_>,
+    name: &str,
+    opts: &InstanceOptions,
+    filter: &RowFilter<'_>,
+) -> Result<InstancePage<'v>, QueryError> {
     let view = objects.view;
-    let matched = classes_named(view, name, opts.subclasses);
+    let mut matched = classes_named(view, name, opts.subclasses);
     if matched.is_empty() {
         return Err(QueryError::NoClass(name.to_owned()));
+    }
+    if let Some(p) = filter.name {
+        matched.retain(|&c| p.is_match(objects.class_name(c)));
     }
     let mut wanted = vec![false; view.classes.len()];
     for &c in &matched {
@@ -241,6 +273,9 @@ pub fn instances<'v>(
                     continue;
                 }
                 let r = f.retained.get(id as usize).copied().unwrap_or(0);
+                if r < filter.min_retained {
+                    continue;
+                }
                 p.best.push(Reverse((r, Reverse(id))));
                 if p.best.len() > keep {
                     p.best.pop();
@@ -273,6 +308,27 @@ pub fn instances<'v>(
     {
         instances.push(brief(objects, id, opts.string_chars)?);
     }
+    let classes = class_counts(objects, &matched, filter.name.is_some());
+    Ok(InstancePage {
+        objects_counted: if full.is_some() { "reachable" } else { "all" },
+        order: if full.is_some() { "retained" } else { "id" },
+        classes,
+        total,
+        total_shallow_bytes,
+        offset: opts.offset,
+        instances,
+    })
+}
+
+/// The figures of the classes `matched`, largest count first; those without objects are left
+/// out, unless the one class asked for is (and no filter chose it).
+fn class_counts<'v>(
+    objects: &Objects<'v, '_>,
+    matched: &[u32],
+    filtered: bool,
+) -> Vec<ClassCount<'v>> {
+    let view = objects.view;
+    let full = view.full.as_ref();
     let mut classes: Vec<ClassCount<'v>> = matched
         .iter()
         .map(|&c| {
@@ -292,18 +348,10 @@ pub fn instances<'v>(
                     .map(|f| f.class_retained.get(c as usize).copied().unwrap_or(0)),
             }
         })
-        .filter(|c| c.objects > 0 || matched.len() == 1)
+        .filter(|c| c.objects > 0 || (matched.len() == 1 && !filtered))
         .collect();
     classes.sort_by(|a, b| b.objects.cmp(&a.objects).then(a.class_id.cmp(&b.class_id)));
-    Ok(InstancePage {
-        objects_counted: if full.is_some() { "reachable" } else { "all" },
-        order: if full.is_some() { "retained" } else { "id" },
-        classes,
-        total,
-        total_shallow_bytes,
-        offset: opts.offset,
-        instances,
-    })
+    classes
 }
 
 #[cfg(test)]

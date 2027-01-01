@@ -74,6 +74,8 @@ pub struct DomDiff<'v> {
     pub current_reachable_bytes: u64,
     /// In preorder; siblings largest growth first.
     pub nodes: Vec<DomDiffNode<'v>>,
+    /// Whether some parent listed has more child nodes than `limit`.
+    pub more: bool,
 }
 
 fn class_label<'v>(view: &HeapView<'v>, id: u32) -> &'v str {
@@ -199,6 +201,7 @@ pub fn dominator_diff<'v>(
         baseline_reachable_bytes: baseline.reachable_bytes,
         current_reachable_bytes: current.reachable_bytes,
         nodes: Vec::new(),
+        more: false,
     };
     let sides = Sides { baseline, current };
     let max_depth = opts.depth.clamp(1, MAX_DEPTH);
@@ -210,6 +213,7 @@ pub fn dominator_diff<'v>(
         max_depth,
         opts.limit,
         &mut out.nodes,
+        &mut out.more,
     );
     out
 }
@@ -233,8 +237,10 @@ impl<'v> Sides<'_, 'v> {
         max_depth: u32,
         limit: usize,
         nodes: &mut Vec<DomDiffNode<'v>>,
+        more: &mut bool,
     ) {
         let mut rows = compare_level(self.baseline, self.current, bm, cm, parent, depth);
+        *more |= rows.len() > limit;
         rows.truncate(limit);
         if depth >= max_depth {
             nodes.extend(rows);
@@ -253,6 +259,7 @@ impl<'v> Sides<'_, 'v> {
                     max_depth,
                     limit,
                     nodes,
+                    more,
                 );
             }
         }

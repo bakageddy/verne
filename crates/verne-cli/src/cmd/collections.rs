@@ -10,9 +10,9 @@ use std::path::Path;
 
 use serde_json::{Value as Json, json};
 use verne_engine::{
-    ArraysBySize, CollectionCounts, CollectionScope, ConstantArrays, DumpReader, Objects, Ratios,
-    ValueView, array_fill_ratio, arrays_by_size, collection_fill_ratio, collections_by_size,
-    constant_arrays, map_collision_ratio,
+    ArraysBySize, CollectionCounts, CollectionScope, ConstantArrays, Ratios, ValueView,
+    array_fill_ratio, arrays_by_size, collection_fill_ratio, collections_by_size, constant_arrays,
+    map_collision_ratio,
 };
 
 use super::select::{SetArgs, SetSummary, summary_line};
@@ -52,24 +52,33 @@ pub(crate) fn run(ctx: &Context, a: &Args<'_>) -> anyhow::Result<()> {
         Needs::Graph
     };
     let opened = Opened::open(ctx, a.dump, needs, a.threads)?;
-    let view = opened.index.view()?;
+    opened.with(|q| run_on(ctx, a, opened, q))
+}
+
+fn run_on(
+    ctx: &Context,
+    a: &Args<'_>,
+    opened: &Opened,
+    q: &verne_engine::Query<'_, '_>,
+) -> anyhow::Result<()> {
+    let view = q.index;
     let set = if a.set.is_empty() {
         None
     } else {
-        Some(a.set.resolve(&view)?)
+        Some(a.set.resolve(view)?)
     };
-    let summary = set.as_ref().map(|s| a.set.summary(&view, s));
+    let summary = set.as_ref().map(|s| a.set.summary(view, s));
     let scope = set
         .as_ref()
         .map_or(CollectionScope::Heap, CollectionScope::Set);
-    let reader = DumpReader::new(&view, &opened.dump.src);
-    let objects = Objects::new(&view, &reader);
+    let objects = q.objects;
     let threads = ctx.threads(a.threads);
     let reachable_only = view.full.is_some();
-    let (format, result, text) = match a.query {
+    let limit = super::limit_opt(a.limit);
+    let (format, mut result, text) = match a.query {
         Query::BySize => {
             let r = collections_by_size(&objects, scope, threads)?;
-            let text = by_size_table(&r, a.limit);
+            let text = by_size_table(&r, limit);
             (
                 "verne-collections-by-size/1",
                 serde_json::to_value(&r)?,
@@ -88,7 +97,7 @@ pub(crate) fn run(ctx: &Context, a: &Args<'_>) -> anyhow::Result<()> {
         }
         Query::ArraysBySize => {
             let r = arrays_by_size(&objects, scope, threads)?;
-            let text = arrays_table(&r, a.limit);
+            let text = arrays_table(&r, limit);
             ("verne-arrays-by-size/1", serde_json::to_value(&r)?, text)
         }
         Query::ArrayFill => {
@@ -98,10 +107,22 @@ pub(crate) fn run(ctx: &Context, a: &Args<'_>) -> anyhow::Result<()> {
         }
         Query::Constant => {
             let r = constant_arrays(&objects, scope, threads)?;
-            let text = constant_table(&r, a.limit);
+            let text = constant_table(&r, limit);
             ("verne-constant-arrays/1", serde_json::to_value(&r)?, text)
         }
     };
+    // The lists by size and of constant arrays: at most --limit rows, the count of all of them.
+    if matches!(
+        a.query,
+        Query::BySize | Query::ArraysBySize | Query::Constant
+    ) && let Some(Json::Array(rows)) = result.get_mut("rows")
+    {
+        let total = rows.len();
+        rows.truncate(limit.unwrap_or(usize::MAX));
+        let more = rows.len() < total;
+        result["total"] = json!(total);
+        result["more"] = json!(more);
+    }
     match ctx.format {
         Format::Json => {
             let mut m = serde_json::Map::new();
@@ -113,7 +134,7 @@ pub(crate) fn run(ctx: &Context, a: &Args<'_>) -> anyhow::Result<()> {
             if let Json::Object(r) = result {
                 m.extend(r);
             }
-            output::json(&Json::Object(m))
+            ctx.list_json(&Json::Object(m), &["rows"])
         }
         Format::Table => {
             let mut s = header(summary.as_ref(), reachable_only);

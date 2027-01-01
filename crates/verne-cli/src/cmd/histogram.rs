@@ -42,7 +42,7 @@ pub(crate) enum GroupBy {
 /// The histogram options, shared by the commands that show one (`histogram`, `retained`).
 #[derive(Debug, Clone, clap::Args)]
 pub(crate) struct HistArgs {
-    /// Show at most this many groups.
+    /// Show at most this many groups (0: all of them, the default).
     #[arg(long)]
     pub(crate) limit: Option<usize>,
     /// Order of the groups, largest first.
@@ -113,8 +113,8 @@ impl HistArgs {
         )?)
     }
 
-    /// The JSON fields of a histogram: `sort`, `grouping`, `filter`, `matching_groups` and
-    /// `classes` (at most `--limit`).
+    /// The JSON fields of a histogram: `sort`, `grouping`, `filter`, `matching_groups`,
+    /// `classes` (at most `--limit`) and `more`.
     pub(crate) fn json_fields(&self, h: &Histogram<'_>) -> serde_json::Map<String, Json> {
         let mut m = serde_json::Map::new();
         m.insert(
@@ -128,7 +128,7 @@ impl HistArgs {
             "classes".into(),
             h.rows
                 .iter()
-                .take(self.limit.unwrap_or(usize::MAX))
+                .take(self.shown())
                 .map(|r| {
                     json!({
                         "class": r.label,
@@ -142,7 +142,13 @@ impl HistArgs {
                 .collect::<Vec<Json>>()
                 .into(),
         );
+        m.insert("more".into(), json!(h.rows.len() > self.shown()));
         m
+    }
+
+    /// Rows shown.
+    pub(crate) fn shown(&self) -> usize {
+        super::limit_opt(self.limit).unwrap_or(usize::MAX)
     }
 }
 
@@ -186,20 +192,28 @@ pub(crate) fn run(ctx: &Context, a: &Args<'_>) -> anyhow::Result<()> {
         None => Needs::Graph,
     };
     let o = Opened::open(ctx, a.dump, needs, a.threads)?;
-    let view = o.index.view()?;
+    o.with(|q| print(ctx, a, o, q.index))
+}
+
+fn print(
+    ctx: &Context,
+    a: &Args<'_>,
+    o: &Opened,
+    view: &verne_index::HeapView<'_>,
+) -> anyhow::Result<()> {
     let set = if a.set.is_empty() {
         None
     } else {
-        Some(a.set.resolve(&view)?)
+        Some(a.set.resolve(view)?)
     };
     let scope = match &set {
         Some(s) => HistogramScope::Set(s),
         None if a.unreachable => HistogramScope::Unreachable,
         None => HistogramScope::Heap,
     };
-    let h = a.hist.query(&view, scope)?;
-    let summary = set.as_ref().map(|s| a.set.summary(&view, s));
-    let full = o.index.meta().full.as_ref();
+    let h = a.hist.query(view, scope)?;
+    let summary = set.as_ref().map(|s| a.set.summary(view, s));
+    let full = o.index().meta().full.as_ref();
     match ctx.format {
         Format::Json => {
             let mut m = serde_json::Map::new();
@@ -219,14 +233,14 @@ pub(crate) fn run(ctx: &Context, a: &Args<'_>) -> anyhow::Result<()> {
                 }),
             );
             m.extend(a.hist.json_fields(&h));
-            output::json(&Json::Object(m))
+            ctx.list_json(&Json::Object(m), &["classes"])
         }
         Format::Table => {
             let mut s = String::new();
             if let Some(sum) = &summary {
                 let _ = writeln!(s, "{}\n", summary_line(sum));
             }
-            s.push_str(&table(&h, a.hist.limit, full));
+            s.push_str(&table(&h, a.hist.shown(), full));
             output::text(&s)
         }
     }
@@ -239,14 +253,11 @@ fn usage(msg: &str) -> CliError {
 /// The rows as a table, with a line of totals saying which objects were counted.
 pub(crate) fn table(
     h: &Histogram<'_>,
-    limit: Option<usize>,
+    limit: usize,
     full: Option<&verne_index::disk::FullSummary>,
 ) -> String {
     let matching = h.rows.len();
-    let rows = h
-        .rows
-        .get(..limit.unwrap_or(usize::MAX).min(matching))
-        .unwrap_or_default();
+    let rows = h.rows.get(..limit.min(matching)).unwrap_or_default();
     let with_retained = rows.iter().any(|r| r.retained_bytes.is_some());
     let mut cols = vec![("objects", Align::Right), ("shallow", Align::Right)];
     if with_retained {

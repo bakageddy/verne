@@ -37,11 +37,19 @@ pub(crate) fn run(ctx: &Context, a: &Args<'_>) -> anyhow::Result<()> {
         },
         a.threads,
     )?;
-    let view = o.index.view()?;
-    let set = a.set.resolve(&view)?;
-    let summary = a.set.summary(&view, &set);
-    let rs = retained_set_of(&view, &set)?;
-    let h = a.hist.query(&view, HistogramScope::Set(&rs.objects))?;
+    o.with(|q| run_on(ctx, a, o, q.index))
+}
+
+fn run_on(
+    ctx: &Context,
+    a: &Args<'_>,
+    o: &Opened,
+    view: &verne_index::HeapView<'_>,
+) -> anyhow::Result<()> {
+    let set = a.set.resolve(view)?;
+    let summary = a.set.summary(view, &set);
+    let rs = retained_set_of(view, &set)?;
+    let h = a.hist.query(view, HistogramScope::Set(&rs.objects))?;
     match ctx.format {
         Format::Json => {
             let mut m = serde_json::Map::new();
@@ -53,7 +61,7 @@ pub(crate) fn run(ctx: &Context, a: &Args<'_>) -> anyhow::Result<()> {
             m.insert("retained_bytes".into(), json!(rs.bytes));
             m.insert("lower_bound_bytes".into(), json!(rs.lower_bound_bytes));
             m.extend(a.hist.json_fields(&h));
-            output::json(&Json::Object(m))
+            ctx.list_json(&Json::Object(m), &["classes"])
         }
         Format::Table => {
             let mut s = String::new();
@@ -67,7 +75,7 @@ pub(crate) fn run(ctx: &Context, a: &Args<'_>) -> anyhow::Result<()> {
                 output::bytes(rs.lower_bound_bytes),
                 output::count(rs.lower_bound_bytes),
             );
-            s.push_str(&table(&h, a.hist.limit, None));
+            s.push_str(&table(&h, a.hist.shown(), None));
             output::text(&s)
         }
     }

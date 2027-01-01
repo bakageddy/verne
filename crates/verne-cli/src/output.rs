@@ -88,6 +88,42 @@ impl Format {
     }
 }
 
+/// `--format`: how results are printed. A list's rows alone (`ndjson`, `csv`) only by the
+/// commands that list rows; the others accept `table` and `json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum OutputFormat {
+    /// Aligned columns for people.
+    Table,
+    /// One JSON document (`docs/cli-json.md`).
+    Json,
+    /// One JSON object per row.
+    Ndjson,
+    /// Comma-separated values with a header line.
+    Csv,
+}
+
+/// A list's rows alone, without the rest of its document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RowFormat {
+    /// One JSON object per line: the row objects of the JSON document, as they are.
+    Ndjson,
+    /// A header line, then one line per row: the rows' scalar fields, nested objects'
+    /// fields under dotted names (`baseline.objects`), arrays left out.
+    Csv,
+}
+
+impl OutputFormat {
+    /// The document format, and the row format when only the rows are asked for.
+    pub(crate) fn split(self) -> (Format, Option<RowFormat>) {
+        match self {
+            Self::Table => (Format::Table, None),
+            Self::Json => (Format::Json, None),
+            Self::Ndjson => (Format::Json, Some(RowFormat::Ndjson)),
+            Self::Csv => (Format::Json, Some(RowFormat::Csv)),
+        }
+    }
+}
+
 /// Progress on stderr, only when stderr is a terminal (so logs and pipes stay clean).
 pub(crate) fn progress(msg: &str) {
     if std::io::stderr().is_terminal() {
@@ -210,6 +246,228 @@ pub(crate) fn seconds(s: f64) -> String {
     }
 }
 
+/// Prints the rows of `doc`, the array at `path` in its JSON form, in `format`.
+pub(crate) fn rows<T: serde::Serialize + ?Sized>(
+    format: RowFormat,
+    doc: &T,
+    path: &[&str],
+) -> anyhow::Result<()> {
+    // The document as a tree that keeps the order of its fields, to take the rows out of it
+    // (so they are exactly the JSON's): a copy, made for these two formats only.
+    let tree: Node = serde_json::from_slice(&serde_json::to_vec(doc)?)?;
+    let rows = path
+        .iter()
+        .try_fold(&tree, |v, k| v.get(k))
+        .and_then(Node::as_array)
+        .ok_or_else(|| anyhow::anyhow!("the document has no rows at {}", path.join(".")))?;
+    let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+    match format {
+        RowFormat::Ndjson => {
+            for r in rows {
+                serde_json::to_writer(&mut out, r)?;
+                writeln!(out)?;
+            }
+        }
+        RowFormat::Csv => write_csv(&mut out, rows)?,
+    }
+    out.flush()?;
+    Ok(())
+}
+
+/// A JSON value whose objects keep their fields in order (`serde_json::Value` sorts them).
+#[derive(Debug)]
+enum Node {
+    Null,
+    Bool(bool),
+    Number(serde_json::Number),
+    String(String),
+    Array(Vec<Node>),
+    Object(Vec<(String, Node)>),
+}
+
+impl Node {
+    fn get(&self, key: &str) -> Option<&Self> {
+        match self {
+            Self::Object(m) => m.iter().find(|(k, _)| k == key).map(|(_, v)| v),
+            _ => None,
+        }
+    }
+
+    fn as_array(&self) -> Option<&[Self]> {
+        match self {
+            Self::Array(a) => Some(a),
+            _ => None,
+        }
+    }
+}
+
+impl serde::Serialize for Node {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::{SerializeMap, SerializeSeq};
+        match self {
+            Self::Null => s.serialize_unit(),
+            Self::Bool(b) => s.serialize_bool(*b),
+            Self::Number(n) => n.serialize(s),
+            Self::String(t) => s.serialize_str(t),
+            Self::Array(a) => {
+                let mut q = s.serialize_seq(Some(a.len()))?;
+                for x in a {
+                    q.serialize_element(x)?;
+                }
+                q.end()
+            }
+            Self::Object(m) => {
+                let mut q = s.serialize_map(Some(m.len()))?;
+                for (k, v) in m {
+                    q.serialize_entry(k, v)?;
+                }
+                q.end()
+            }
+        }
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for Node {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        d.deserialize_any(NodeVisitor)
+    }
+}
+
+struct NodeVisitor;
+
+impl<'de> serde::de::Visitor<'de> for NodeVisitor {
+    type Value = Node;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a JSON value")
+    }
+
+    fn visit_unit<E>(self) -> Result<Node, E> {
+        Ok(Node::Null)
+    }
+
+    fn visit_none<E>(self) -> Result<Node, E> {
+        Ok(Node::Null)
+    }
+
+    fn visit_bool<E>(self, v: bool) -> Result<Node, E> {
+        Ok(Node::Bool(v))
+    }
+
+    fn visit_u64<E>(self, v: u64) -> Result<Node, E> {
+        Ok(Node::Number(v.into()))
+    }
+
+    fn visit_i64<E>(self, v: i64) -> Result<Node, E> {
+        Ok(Node::Number(v.into()))
+    }
+
+    fn visit_f64<E>(self, v: f64) -> Result<Node, E> {
+        Ok(serde_json::Number::from_f64(v).map_or(Node::Null, Node::Number))
+    }
+
+    fn visit_str<E>(self, v: &str) -> Result<Node, E> {
+        Ok(Node::String(v.to_owned()))
+    }
+
+    fn visit_string<E>(self, v: String) -> Result<Node, E> {
+        Ok(Node::String(v))
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut a: A) -> Result<Node, A::Error> {
+        let mut v = Vec::new();
+        while let Some(x) = a.next_element()? {
+            v.push(x);
+        }
+        Ok(Node::Array(v))
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut a: A) -> Result<Node, A::Error> {
+        let mut v = Vec::new();
+        while let Some(kv) = a.next_entry()? {
+            v.push(kv);
+        }
+        Ok(Node::Object(v))
+    }
+}
+
+/// The CSV of `rows` (see [`RowFormat::Csv`]): the columns are the scalar fields of every row,
+/// in the order they first appear.
+fn write_csv(out: &mut impl Write, rows: &[Node]) -> std::io::Result<()> {
+    let mut columns: Vec<Vec<&str>> = Vec::new();
+    let mut path = Vec::new();
+    for r in rows {
+        scalar_paths(r, &mut path, &mut columns);
+    }
+    // A field that is null in some rows and an object in others is the object's fields.
+    let columns: Vec<&Vec<&str>> = columns
+        .iter()
+        .filter(|c| {
+            !columns
+                .iter()
+                .any(|o| o.len() > c.len() && o.starts_with(c))
+        })
+        .collect();
+    let mut line = String::new();
+    for (i, c) in columns.iter().enumerate() {
+        if i > 0 {
+            line.push(',');
+        }
+        csv_cell(&mut line, &c.join("."));
+    }
+    writeln!(out, "{line}")?;
+    for r in rows {
+        line.clear();
+        for (i, c) in columns.iter().enumerate() {
+            if i > 0 {
+                line.push(',');
+            }
+            match c.iter().try_fold(r, |v, k| v.get(k)) {
+                Some(Node::String(s)) => csv_cell(&mut line, s),
+                Some(Node::Number(n)) => {
+                    let _ = write!(line, "{n}");
+                }
+                Some(Node::Bool(b)) => {
+                    let _ = write!(line, "{b}");
+                }
+                _ => {}
+            }
+        }
+        writeln!(out, "{line}")?;
+    }
+    Ok(())
+}
+
+/// Adds the paths of `v`'s scalar fields (and nulls) not in `columns` yet.
+fn scalar_paths<'j>(v: &'j Node, path: &mut Vec<&'j str>, columns: &mut Vec<Vec<&'j str>>) {
+    match v {
+        Node::Object(m) => {
+            for (k, x) in m {
+                path.push(k);
+                scalar_paths(x, path, columns);
+                path.pop();
+            }
+        }
+        Node::Array(_) => {}
+        _ => {
+            if !path.is_empty() && !columns.iter().any(|c| c == path) {
+                columns.push(path.clone());
+            }
+        }
+    }
+}
+
+/// `s` as a CSV cell: quoted when it holds a comma, a quote or a line break.
+fn csv_cell(line: &mut String, s: &str) {
+    if s.contains([',', '"', '\n', '\r']) {
+        line.push('"');
+        line.push_str(&s.replace('"', "\"\""));
+        line.push('"');
+    } else {
+        line.push_str(s);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -225,6 +483,30 @@ mod tests {
         assert_eq!(bytes(3 << 30), "3.0 GiB");
         assert_eq!(seconds(0.0123), "12 ms");
         assert_eq!(seconds(2.5), "2.50 s");
+    }
+
+    #[test]
+    fn csv_flattens_objects_and_leaves_out_arrays() {
+        let rows: Node = serde_json::from_str(
+            r#"[{"a": 1, "b": null, "c": [1, 2], "d": "x,\"y\""},
+                {"a": 2.5, "b": {"n": 3, "m": true}, "c": [], "d": "z"}]"#,
+        )
+        .unwrap();
+        let mut out = Vec::new();
+        write_csv(&mut out, rows.as_array().unwrap()).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "a,d,b.n,b.m\n1,\"x,\"\"y\"\"\",,\n2.5,z,3,true\n"
+        );
+    }
+
+    #[test]
+    fn rows_keep_the_order_of_their_fields() {
+        let n: Node = serde_json::from_str(r#"{"z": 1, "a": [{"y": 0.1, "b": null}]}"#).unwrap();
+        assert_eq!(
+            serde_json::to_string(&n).unwrap(),
+            r#"{"z":1,"a":[{"y":0.1,"b":null}]}"#
+        );
     }
 
     #[test]

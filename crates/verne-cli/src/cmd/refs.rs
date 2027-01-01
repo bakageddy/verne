@@ -4,9 +4,9 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
-use verne_engine::{DumpReader, Objects, RefPage, incoming, outgoing};
+use verne_engine::{RefPage, incoming, outgoing};
 
-use super::{Context, Envelope, Needs, Opened, brief, object_id};
+use super::{Context, Envelope, More, Needs, Opened, brief, limit, object_id};
 use crate::output::{self, Align, Format, Table};
 
 pub(crate) struct Args<'a> {
@@ -30,24 +30,31 @@ pub(crate) fn run(ctx: &Context, a: &Args<'_>) -> anyhow::Result<()> {
         Needs::Graph
     };
     let o = Opened::open(ctx, a.dump, needs, a.threads)?;
-    let view = o.index.view()?;
-    let reader = DumpReader::new(&view, &o.dump.src);
-    let objects = Objects::new(&view, &reader);
-    let id = object_id(&view, a.object)?;
-    let page = if a.incoming {
-        incoming(&objects, id, a.offset, a.limit, a.chars)?
-    } else {
-        outgoing(&objects, id, a.offset, a.limit, a.chars)?
-    };
-    match ctx.format {
-        Format::Json => output::serialize(&Envelope {
-            format: "verne-refs/1",
-            dump: a.dump,
-            stage: o.stage(),
-            result: &page,
-        }),
-        Format::Table => output::text(&table(&page)),
-    }
+    o.with(|q| {
+        let id = object_id(q.index, a.object)?;
+        let limit = limit(a.limit);
+        let page = if a.incoming {
+            incoming(&q.objects, id, a.offset, limit, a.chars)?
+        } else {
+            outgoing(&q.objects, id, a.offset, limit, a.chars)?
+        };
+        match ctx.format {
+            // A page holds `limit` references (outgoing) or referrers (incoming), or the rest.
+            Format::Json => ctx.list_json(
+                &Envelope {
+                    format: "verne-refs/1",
+                    dump: a.dump,
+                    stage: o.stage(),
+                    result: &More {
+                        result: &page,
+                        more: a.offset.saturating_add(limit as u64) < page.total,
+                    },
+                },
+                &["references"],
+            ),
+            Format::Table => output::text(&table(&page)),
+        }
+    })
 }
 
 fn table(p: &RefPage<'_>) -> String {
