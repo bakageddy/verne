@@ -70,7 +70,7 @@ Every structure hangs off its own static field of `fixture.Roots`.
 
 ## Scenario `collections`
 
-`collfixture.Main` builds 106 structures, each in one slot of the static `Object[]
+`collfixture.Main` builds 107 structures, each in one slot of the static `Object[]
 collfixture.Roots.ALL`, dumps its heap (live), then writes
 `collections-<variant>.expected.json` (format `verne-fixture-collections/1`), reading every
 structure back by reflection (so sizes, capacities and table slots are the JVM's, not
@@ -88,6 +88,7 @@ no separate checker.
 | 68-77 | primitive arrays, some with one value throughout |
 | 78-82 | strings: 20 sharing one value array, 30 equal texts with their own arrays, UTF-16 ones, 3 of 300 characters, 12 for a regular expression search |
 | 83-105 | objects with a class-specific label: `StringBuilder`, `StringBuffer`, boxed primitives, atomics, an enum constant, a `Class`, a `Thread`, a `ThreadGroup`, a `URL`, a `File`, `StackTraceElement`s, `char[]` and `byte[]` |
+| 106 | a `ConcurrentHashMap` that 8 threads fill with 40,000 keys and empty down to 800 at once, so that part of its count is likely in counter cells (`counter_cells` in `expected.json` says whether it is) |
 
 `Colliding` keys (`collfixture.Colliding`, an `id` and a chosen hash) make the collisions
 exact. The system property `verne.fixture.property` is set before the dump; `expected.json`

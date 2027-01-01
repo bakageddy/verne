@@ -332,5 +332,45 @@ public final class Main {
                 s("nat"), null, -2));
         add("char[] label", s("verne-char-label").toCharArray());
         add("byte[] label", s("verne-byte-label").getBytes(java.nio.charset.StandardCharsets.ISO_8859_1));
+        // Last, so the slots above keep their numbers.
+        add("ConcurrentHashMap contended", contended());
+    }
+
+    /**
+     * A {@code ConcurrentHashMap} that 8 threads fill and then mostly empty at once, so that
+     * its count is likely split between {@code baseCount} and counter cells (some of them
+     * negative). Whether cells appeared is recorded in {@code expected.json}
+     * ({@code counter_cells}); the size recorded is {@code size()} either way.
+     */
+    static ConcurrentHashMap<Object, Object> contended() throws InterruptedException {
+        ConcurrentHashMap<Object, Object> m = new ConcurrentHashMap<>();
+        int threads = 8;
+        int each = 5000;
+        java.util.concurrent.CyclicBarrier start = new java.util.concurrent.CyclicBarrier(threads);
+        Thread[] ts = new Thread[threads];
+        for (int t = 0; t < threads; t++) {
+            int base = t * each;
+            ts[t] = new Thread(() -> {
+                try {
+                    start.await();
+                } catch (Exception e) {
+                    throw new IllegalStateException(e);
+                }
+                for (int i = 0; i < each; i++) {
+                    m.put(base + i, Boolean.TRUE);
+                }
+                // Keep one key in 50.
+                for (int i = 0; i < each; i++) {
+                    if (i % 50 != 0) {
+                        m.remove(base + i);
+                    }
+                }
+            });
+            ts[t].start();
+        }
+        for (Thread t : ts) {
+            t.join();
+        }
+        return m;
     }
 }

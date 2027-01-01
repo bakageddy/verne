@@ -108,6 +108,7 @@ fn check_variant(variant: &str) -> Option<usize> {
         })
         .unwrap();
     let mut checks = 0;
+    let mut counted = 0;
     // Labels: the text the program printed, in MAT's form for stack frames
     // (`class.method() (file:line)`; a native frame without a file shows no line).
     let mut labels = Labeler::new(&objects);
@@ -147,6 +148,10 @@ fn check_variant(variant: &str) -> Option<usize> {
             .unwrap()
             .unwrap_or_else(|e| panic!("{variant} {name}: {e:?}"));
         let size = st["size"].as_i64().unwrap();
+        // `size()` of a ConcurrentHashMap whose count is partly in counter cells.
+        if st["counter_cells"] == true {
+            counted += 1;
+        }
         assert_eq!(c.size, Some(size), "{variant} {name}: size");
         assert_eq!(c.members.len() as i64, size, "{variant} {name}: members");
         checks += 2;
@@ -183,8 +188,8 @@ fn check_variant(variant: &str) -> Option<usize> {
             })
             .collect();
         let want_key = if kind == "map" { "entries" } else { "elements" };
-        let want: Vec<Json> = st[want_key].as_array().unwrap().clone();
-        // expected.json lists at most 100 members.
+        // expected.json lists the members of the small ones only.
+        let want: Vec<Json> = st[want_key].as_array().cloned().unwrap_or_default();
         if want.len() as i64 == size {
             if ordered {
                 assert_eq!(got, want, "{variant} {name}: members in order");
@@ -267,6 +272,7 @@ fn check_variant(variant: &str) -> Option<usize> {
     let by_size = collections_by_size(&objects, CollectionScope::Heap, 4).unwrap();
     assert!(by_size.counts.collections > 100);
     assert_eq!(by_size.counts.unknown_layout, 0);
+    println!("{variant}: {counted} ConcurrentHashMaps with counter cells");
     Some(checks)
 }
 

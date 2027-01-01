@@ -81,6 +81,11 @@ final class Expected {
             m.put("kind", "map");
             m.put("size", map.size());
             m.put("ordered", o instanceof SortedMap || o.getClass() == java.util.HashMap.class);
+            if (o.getClass() == java.util.concurrent.ConcurrentHashMap.class) {
+                // Whether part of the count is in counter cells (threads contended on it).
+                m.put("counter_cells", get(o, java.util.concurrent.ConcurrentHashMap.class,
+                        "counterCells") != null);
+            }
             if (map.size() <= LISTED) {
                 List<Object> e = new ArrayList<>();
                 for (Map.Entry<?, ?> x : map.entrySet()) {
