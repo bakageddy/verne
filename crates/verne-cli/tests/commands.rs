@@ -627,8 +627,10 @@ fn json_matches_cli_json_md() {
     formats.insert(cli_schema::validate(&rm));
     let c = Env::with(&collections_dump());
     let d = c.dump_arg();
+    let list = format!("0x{LIST:x}");
     for args in [
-        &["collections-by-size", d][..],
+        &["collection", d, &list][..],
+        &["collections-by-size", d],
         &["collection-fill", d],
         &["map-collisions", d],
         &["arrays-by-size", d],
@@ -638,7 +640,7 @@ fn json_matches_cli_json_md() {
         formats.insert(cli_schema::validate(&c.json(args)));
     }
     // Every format of docs/cli-json.md and the report.
-    assert_eq!(formats.len(), 34, "{formats:?}");
+    assert_eq!(formats.len(), 35, "{formats:?}");
 }
 
 #[test]
@@ -1409,6 +1411,45 @@ fn collection_commands_read_the_jdk_layouts() {
     assert_eq!(k["rows"][0]["length"], 3);
     let t = e.table(&["constant-arrays", d]);
     assert!(t.contains("int"), "{t}");
+
+    // One collection, a page at a time.
+    let list = format!("0x{LIST:x}");
+    let p = e.checked(&["collection", d, &list, "--limit", "1"]);
+    assert_eq!(p["layout"], "java.util.ArrayList");
+    assert_eq!(p["kind"], "list");
+    assert_eq!(
+        (p["size"].as_u64(), p["capacity"].as_u64()),
+        (Some(2), Some(5))
+    );
+    assert_eq!(p["members"][0]["value"]["address"], ITEM_A);
+    assert!(p["members"][0]["key"].is_null());
+    assert_eq!(p["more"], true);
+    let p = e.checked(&["collection", d, &list, "--offset", "1"]);
+    assert_eq!(p["members"][0]["value"]["object"]["address"], ITEM_B);
+    assert_eq!(p["more"], false);
+    let m = e.checked(&["collection", d, &format!("0x{MAP:x}")]);
+    assert_eq!(m["kind"], "map");
+    assert_eq!(m["collision_ratio"], 0.5);
+    let keys: Vec<u64> = m["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x["key"]["address"].as_u64().unwrap())
+        .collect();
+    assert_eq!(keys, [ITEM_A, ITEM_B]);
+    let t = e.table(&["collection", d, &format!("0x{MAP:x}")]);
+    assert!(
+        t.contains("Key") && t.contains("collision ratio 0.500"),
+        "{t}"
+    );
+    assert_eq!(
+        e.code(&["collection", d, &format!("0x{ITEM_A:x}")]),
+        Some(1)
+    );
+    assert_eq!(
+        e.code(&["collection", d, &format!("0x{MY_LIST:x}")]),
+        Some(1)
+    );
 
     let t = e.table(&["collection-fill", d]);
     assert!(t.contains("Fill ratio"), "{t}");

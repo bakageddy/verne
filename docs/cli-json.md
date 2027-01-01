@@ -554,6 +554,45 @@ Every one of these commands starts with the fields `format`, `dump`, `stage`, th
 | `unknown_layout` | integer | Objects of a known collection class in a layout this dump's JDK does not match. |
 | `skipped` | integer | Objects of a known class with nothing to read (MAT's catch-alls for unknown subclasses of `AbstractList`, `AbstractMap`, `AbstractSet` and `AbstractCollection`, and views of such). |
 
+### `Collection`
+
+`verne collection <dump> <object> [--offset N] [--limit N]`: one collection's contents, a
+page at a time (MAT's "Hash Entries", "Extract List Values" and "Hash Set Values"): a map's
+entries, a list's or a set's elements, in the order the collection stores them (a hash
+map's table slots and chains, a tree's key order, a deque from its head). A set over a map
+lists the map's keys, a view of a map's values the values. An object array reads as a list
+of its non-null slots. Exits with code 1 when the object is no collection verne can read.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `format` | string ("verne-collection/1") | Version of this structure. |
+| `dump` | string | The dump's path. |
+| `stage` | string ("graph", "full") | The index stage used. |
+| `collection` | Brief | The collection. |
+| `layout` | string | The known class it is read as (itself or an ancestor; `java.lang.Object[]` for arrays). |
+| `kind` | string ("list", "set", "map") | What it holds. |
+| `size` | integer or null | Its size, as `collections-by-size` counts it. |
+| `capacity` | integer or null | Its capacity, as `collection-fill` counts it. |
+| `fill_ratio` | number or null | Size against capacity, as `collection-fill` buckets it. |
+| `collision_ratio` | number or null | Maps: as `map-collisions` buckets it. |
+| `offset` | integer | Members skipped before this page (`--offset`). |
+| `members` | array of CollectionMember | At most `--limit` members (default 25). |
+| `more` | boolean | Whether members follow this page. |
+
+### `CollectionMember`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `key` | CollectionItem or null | A map entry's key; `null` for lists and sets. |
+| `value` | CollectionItem | A map entry's value, or the element. |
+
+### `CollectionItem`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `address` | integer | The member's address; 0 for null. |
+| `object` | Brief or null | The object there; `null` for null and for addresses that are no object of the dump. |
+
 ### `CollectionsBySize`
 
 `verne collections-by-size <dump> [<selectors>]`: collections grouped by their number of

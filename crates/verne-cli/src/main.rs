@@ -437,6 +437,23 @@ enum Command {
         #[command(flatten)]
         common: CommonArgs,
     },
+    /// One collection's contents, paged (Eclipse MAT's Hash Entries, Extract List Values and
+    /// Hash Set Values): a map's entries, a list's or set's elements, in storage order, with
+    /// its size, capacity, fill and collision ratios. An object array reads as a list.
+    #[command(after_help = OBJECT_HELP)]
+    Collection {
+        /// Path to the `.hprof` file (read only).
+        dump: PathBuf,
+        /// The collection: a decimal object id or a 0x address.
+        object: String,
+        #[command(flatten)]
+        page: PageArgs,
+        /// Characters of strings shown.
+        #[arg(long, default_value_t = 200)]
+        chars: usize,
+        #[command(flatten)]
+        query: QueryArgs,
+    },
     /// Collections grouped by their number of elements or entries (Eclipse MAT's
     /// Collections Grouped By Size), for the heap or a set of objects.
     #[command(name = "collections-by-size", after_help = SET_HELP)]
@@ -1188,6 +1205,26 @@ fn main() -> ExitCode {
                     diff: &diff,
                     full,
                     workers,
+                },
+            )
+        }),
+        Command::Collection {
+            dump,
+            object,
+            page,
+            chars,
+            query,
+        } => query.context().and_then(|ctx| {
+            cmd::collection::run(
+                &ctx,
+                &cmd::collection::Args {
+                    dump: &dump,
+                    object: &object,
+                    offset: page.offset,
+                    limit: page.limit,
+                    chars,
+                    full: query.full,
+                    threads: query.threads,
                 },
             )
         }),
