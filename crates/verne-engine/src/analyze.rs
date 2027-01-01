@@ -446,14 +446,9 @@ fn shortest_path(ctx: &Ctx<'_, '_>, target: u32, limit: usize) -> (PathStatus, V
 fn kept_alive<'a>(ctx: &Ctx<'_, 'a>, target: u32, opts: &Options) -> KeptAlive<'a> {
     let view = ctx.view;
     let (status, path) = shortest_path(ctx, target, opts.path_search_limit);
-    let mut root_kinds: Vec<&'static str> = Vec::new();
-    if let Some(&first) = path.first() {
-        for r in view.roots.iter().filter(|r| r.object == first) {
-            if !root_kinds.contains(&r.kind.name()) {
-                root_kinds.push(r.kind.name());
-            }
-        }
-    }
+    let root_kinds = path.first().map_or_else(Vec::new, |&first| {
+        crate::inspect::root_kinds(view.roots, first)
+    });
     let thread = match path.as_slice() {
         [t, held, ..] if ctx.is_thread(*t) => Some(thread_hold(ctx, *t, *held)),
         _ => None,

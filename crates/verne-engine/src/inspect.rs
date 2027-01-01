@@ -5,6 +5,7 @@ use serde::ser::SerializeStruct;
 use serde::{Serialize, Serializer};
 use verne_graph::{NONE, VIRTUAL_ROOT};
 use verne_hprof::{BasicType, GcRootKind, Value};
+use verne_index::GcRootEntry;
 
 use crate::objects::{Body, JavaString, Objects, QueryError, primitive_element};
 use crate::report::{ObjectKind, Text};
@@ -353,12 +354,7 @@ pub fn inspect<'v>(
         }
         None => (None, None),
     };
-    let mut gc_roots: Vec<&'static str> = Vec::new();
-    for r in view.roots.entries.iter().filter(|r| r.object == id) {
-        if !gc_roots.contains(&r.kind.name()) {
-            gc_roots.push(r.kind.name());
-        }
-    }
+    let gc_roots = root_kinds(&view.roots.entries, id);
     let thread_name = if object.kind == ObjectKind::Thread {
         thread_name(objects, id)?
     } else {
@@ -470,6 +466,18 @@ pub fn inspect<'v>(
         array,
         class,
     })
+}
+
+/// Kinds of the GC root records of `id` among `roots` (empty when it is not a root), each
+/// once, in record order.
+pub fn root_kinds(roots: &[GcRootEntry], id: u32) -> Vec<&'static str> {
+    let mut kinds: Vec<&'static str> = Vec::new();
+    for r in roots.iter().filter(|r| r.object == id) {
+        if !kinds.contains(&r.kind.name()) {
+            kinds.push(r.kind.name());
+        }
+    }
+    kinds
 }
 
 /// A static field's stored value (the class table keeps each as `u64` bits).

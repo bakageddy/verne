@@ -78,7 +78,6 @@ mod immediate;
 mod inspect;
 mod instances;
 mod loaders;
-mod navigate;
 mod objects;
 mod par;
 mod paths;
@@ -102,7 +101,7 @@ pub use analyze::{
     thread_objects, threads, threshold_bytes,
 };
 pub use big_drops::{BigDrop, BigDrops, big_drops};
-pub use domtree::{DomGroup, DomOptions, DomRow, DomTree, Grouping, dominators};
+pub use domtree::{DomGroup, DomOptions, DomRow, DomTree, Grouping, dominator_chain, dominators};
 pub use gc_roots::{GcRoots, RootClassRow, RootKindRow, gc_roots, root_objects};
 pub use histogram::{
     Histogram, HistogramGrouping, HistogramOptions, HistogramRow, HistogramScope, HistogramSort,
@@ -111,12 +110,14 @@ pub use histogram::{
 pub use immediate::{DominatorClassRow, ImmediateDominators, immediate_dominators};
 pub use inspect::{
     ArrayContents, CharText, ClassDetails, Dominator, Element, FieldDecl, FieldValue,
-    InspectOptions, Inspection, ObjectBrief, ValueView, brief, inspect, kind_of, static_value,
-    thread_name,
+    InspectOptions, Inspection, ObjectBrief, ValueView, brief, inspect, kind_of, root_kinds,
+    static_value, thread_name,
 };
-pub use instances::{ClassCount, InstanceOptions, InstancePage, classes_named, instances};
+pub use instances::{
+    ClassCount, InstanceOptions, InstanceOrder, InstancePage, classes_named, instances,
+    instances_of, sort_instances,
+};
 pub use loaders::{ClassDefinition, DuplicateClass, LoaderRow, class_loaders, duplicate_classes};
-pub use navigate::{dominator_chain, instances_of, root_kinds, sort_by_retained};
 pub use objects::{
     Body, DumpReader, Field, Fields, JavaString, Object, ObjectReader, Objects, QueryError,
     RecordBytes, primitive_element,

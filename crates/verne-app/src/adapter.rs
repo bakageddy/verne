@@ -171,6 +171,11 @@ impl Heap {
         self.view()
     }
 
+    /// The index's own borrowed view.
+    pub(crate) fn index_view(&self) -> Option<verne_index::HeapView<'_>> {
+        self.index.view(&self.scan.strings).ok()
+    }
+
     /// The dump's stack metadata (frames, traces), borrowed.
     pub(crate) fn stacks(&self) -> Stacks<'_> {
         Stacks::from_scan(&self.scan)

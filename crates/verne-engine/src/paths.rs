@@ -423,13 +423,7 @@ pub struct GcRootPath<'v, 's> {
 pub type FrameLookup<'f, 's> = &'f dyn Fn(u32, u32) -> Option<Frame<'s>>;
 
 fn root_kinds(objects: &Objects<'_, '_>, id: u32) -> Vec<&'static str> {
-    let mut kinds: Vec<&'static str> = Vec::new();
-    for r in objects.view.roots.entries.iter().filter(|r| r.object == id) {
-        if !kinds.contains(&r.kind.name()) {
-            kinds.push(r.kind.name());
-        }
-    }
-    kinds
+    crate::inspect::root_kinds(&objects.view.roots.entries, id)
 }
 
 /// The first reference from `from` to `to` that `filter` allows.

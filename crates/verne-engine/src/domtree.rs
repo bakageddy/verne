@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 
 use serde::Serialize;
-use verne_graph::NONE;
+use verne_graph::{NONE, VIRTUAL_ROOT};
 
 use crate::analyze::{Ctx, thread_objects};
 use crate::objects::QueryError;
@@ -99,6 +99,29 @@ fn children_of<'a>(view: &HeapView<'a>, id: Option<u32>) -> crate::Children<'a> 
         Some(v) => view.children(v),
         None => view.top_level(),
     }
+}
+
+/// The dominators of `id` from the top of the dominator tree down to `id` itself: the first
+/// is dominated only by the virtual root, each next one is dominated by the previous, the last
+/// is `id`. `None` when `id` is unreachable (or not an object). Holds one id per level.
+pub fn dominator_chain(view: &HeapView<'_>, id: u32) -> Option<Vec<u32>> {
+    let mut chain = vec![id];
+    let mut cur = id;
+    // A chain is never longer than the number of objects; the bound guards a corrupt array.
+    for _ in 0..=view.objects() {
+        match view.idom_of(cur) {
+            VIRTUAL_ROOT => {
+                chain.reverse();
+                return Some(chain);
+            }
+            NONE => return None,
+            d => {
+                chain.push(d);
+                cur = d;
+            }
+        }
+    }
+    None
 }
 
 /// The package of a class name: up to its last `.`, after taking off array brackets.

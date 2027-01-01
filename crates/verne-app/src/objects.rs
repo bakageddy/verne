@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use gpui_kit::SharedString;
 use verne_engine::{
-    KeptAlive, Options, PathStatus, Report, ThreadNames, dominator_chain, instances_of,
-    kept_alive_by, root_kinds, sort_by_retained,
+    InstanceOrder, KeptAlive, Options, PathStatus, Report, ThreadNames, dominator_chain,
+    instances_of, kept_alive_by, root_kinds, sort_instances,
 };
 use verne_index::verne_graph::NONE;
 
@@ -331,7 +331,7 @@ impl RowSource for GcPath {
 /// The GC root kinds of `id`, joined (empty when it is not a root).
 pub(crate) fn root_kinds_of(heap: &Heap, id: u32) -> String {
     heap.heap_view()
-        .map_or_else(String::new, |v| root_kinds(&v, id).join(", "))
+        .map_or_else(String::new, |v| root_kinds(v.roots, id).join(", "))
 }
 
 /// The dominators from the top of the tree down to `id` (see [`dominator_chain`]).
@@ -374,10 +374,10 @@ impl Instances {
     /// Scans the heap for `class`'s objects, largest retained size first.
     pub(crate) fn build(heap: Arc<Heap>, class: u32) -> Self {
         let t = std::time::Instant::now();
-        let ids = match heap.heap_view() {
+        let ids = match heap.index_view() {
             Some(v) => {
-                let mut ids = instances_of(&v, class);
-                sort_by_retained(&v, &mut ids);
+                let mut ids = instances_of(&v, class, false);
+                sort_instances(&v, &mut ids, InstanceOrder::Retained, true);
                 ids
             }
             None => Vec::new(),
