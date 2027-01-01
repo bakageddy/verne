@@ -604,6 +604,7 @@ fn json_matches_cli_json_md() {
         &["report", d],
         &["diff", d, d, "--all"],
         &["diff", d, d, "--dominators", "--depth", "2"],
+        &["diff", d, d, "--threads"],
         &["cache", "gc", "--max-size", "1GiB"],
     ] {
         formats.insert(cli_schema::validate(&e.json(args)));
@@ -611,7 +612,7 @@ fn json_matches_cli_json_md() {
     let rm = e.json(&["cache", "rm", "00000000000000000000000000000000"]);
     formats.insert(cli_schema::validate(&rm));
     // Every format of docs/cli-json.md and the report.
-    assert_eq!(formats.len(), 27, "{formats:?}");
+    assert_eq!(formats.len(), 28, "{formats:?}");
 }
 
 #[test]
@@ -1087,11 +1088,12 @@ fn diff_compares_two_dumps() {
         );
     }
 
-    // Retained sizes need the full stage of both.
+    // Retained sizes, the dominator tree and threads need the full stage of both.
     for args in [
         &["diff", base, cur, "--sort", "retained"][..],
         &["diff", base, cur, "--min-retained", "1"],
         &["diff", base, cur, "--dominators"],
+        &["diff", base, cur, "--threads"],
     ] {
         assert_eq!(e.code(args), Some(5), "{args:?}");
     }
@@ -1107,6 +1109,7 @@ fn diff_compares_two_dumps() {
     let t = e.checked(&["diff", base, cur, "--dominators", "--depth", "2"]);
     let top = row(&t, "nodes", "com.example.Node");
     assert_eq!(top["objects_delta"], 3);
+    e.checked(&["diff", base, cur, "--threads"]);
     // Tables.
     let out = e.run(&["diff", base, cur, "--format", "table"]);
     assert!(out.status.success());
@@ -1124,6 +1127,7 @@ fn diff_compares_two_dumps() {
         table(&["diff", base, cur, "--dominators", "--format", "table"])
             .contains("com.example.Node")
     );
+    assert!(table(&["diff", base, cur, "--threads", "--format", "table"]).contains("threads"));
     // Failures.
     let missing = e.tmp.path().join("missing.hprof");
     let missing = missing.to_str().unwrap();

@@ -15,7 +15,9 @@ use crate::tests::schema;
 use super::*;
 use crate::histogram::HistogramGrouping as G;
 use crate::pattern::Pattern;
+use crate::report::ThreadNames;
 use crate::testheap::{Built, C_LOADER, C_OBJECT, Rng, TestHeap, random_heap};
+use crate::thread_objects;
 use crate::view::HeapView;
 
 /// The shape both heaps share, with `grow` instances of `Grow` (each holding a `byte[64]`),
@@ -66,6 +68,16 @@ fn build(s: &Shape) -> (Built, Vec<(u64, &'static str)>) {
         names.push((t, name));
     }
     (h.build(), names)
+}
+
+fn names(b: &Built, named: &[(u64, &'static str)]) -> ThreadNames {
+    let v = b.view();
+    let heap = HeapView::from_view(&v).unwrap();
+    let ids: Vec<(u32, &str)> = named.iter().map(|&(a, n)| (b.id(a), n)).collect();
+    ThreadNames::resolve(&thread_objects(&heap), |t| {
+        Ok::<_, ()>(ids.iter().find(|e| e.0 == t).map(|e| e.1.to_owned()))
+    })
+    .unwrap()
 }
 
 const BASE: Shape = Shape {
@@ -372,6 +384,10 @@ fn a_dump_against_itself_is_all_zeros() {
             .map(|n| n.current.unwrap().objects)
             .sum();
         assert_eq!(top, t.current_top_level);
+        let names = ThreadNames::none();
+        let th = thread_diff(&heap, &names, &heap, &names);
+        assert!(th.rows.iter().all(|r| r.retained_delta == 0));
+        assert_eq!((th.new, th.gone), (0, 0));
     }
 }
 
@@ -384,12 +400,14 @@ fn empty_dumps() {
     let heap = HeapView::from_view(&v).unwrap();
     let t = dominator_diff(&heap, &heap, &DomDiffOptions::default());
     assert!(t.nodes.iter().all(|n| n.retained_delta == 0));
+    let names = ThreadNames::none();
+    assert_eq!(thread_diff(&heap, &names, &heap, &names).rows, []);
 }
 
 #[test]
-fn dominator_tree_by_class() {
-    let (b, _) = build(&BASE);
-    let (c, _) = build(&CURRENT);
+fn dominator_tree_by_class_and_threads() {
+    let (b, bn) = build(&BASE);
+    let (c, cn) = build(&CURRENT);
     let (bv, cv) = (b.view(), c.view());
     let (bh, ch) = (
         HeapView::from_view(&bv).unwrap(),
@@ -440,6 +458,16 @@ fn dominator_tree_by_class() {
     for n in &t.nodes {
         schema::validate_type(&serde_json::to_value(n).unwrap(), "DomDiffNode");
     }
+
+    let (bnames, cnames) = (names(&b, &bn), names(&c, &cn));
+    let th = thread_diff(&bh, &bnames, &ch, &cnames);
+    assert_eq!((th.baseline_threads, th.current_threads), (2, 2));
+    assert_eq!((th.matched, th.new, th.gone), (1, 1, 1));
+    let find = |n: &str| th.rows.iter().find(|r| r.name == Some(n)).unwrap();
+    assert_eq!(find("main").presence, Presence::Both);
+    assert_eq!(find("fresh").presence, Presence::New);
+    assert_eq!(find("worker").presence, Presence::Gone);
+    assert!(find("worker").current.is_none());
 }
 
 #[test]

@@ -1,15 +1,16 @@
 //! `verne diff <baseline> <dump>`: two dumps of one program compared (the older one is the
 //! baseline). Objects cannot be matched between dumps, so the comparison is by class name
-//! (the histogram's difference, Eclipse MAT's "Compare Snapshots") or by the path of class
-//! names in the class-grouped dominator tree (`--dominators`).
+//! (the histogram's difference, Eclipse MAT's "Compare Snapshots"), by the path of class names
+//! in the class-grouped dominator tree (`--dominators`), or by thread name (`--threads`).
 
 use std::fmt::Write as _;
 use std::path::Path;
 
 use serde::Serialize;
 use verne_engine::{
-    DiffOptions, DiffRow, DiffSort, DomDiff, DomDiffOptions, HeapView, HistogramDiff, Pattern,
-    SignedBytes, dominator_diff, histogram_diff,
+    DiffOptions, DiffRow, DiffSort, DomDiff, DomDiffOptions, DumpReader, HeapView, HistogramDiff,
+    Objects, Pattern, Presence, SignedBytes, ThreadDiff, ThreadNames, dominator_diff,
+    histogram_diff, thread_diff, thread_name, thread_objects,
 };
 
 use super::histogram::GroupBy;
@@ -35,11 +36,14 @@ pub(crate) enum Sort {
 pub(crate) struct DiffArgs {
     /// Compare the top of the dominator tree grouped by class, matched by the path of class
     /// names (needs the full stage of both).
-    #[arg(long)]
+    #[arg(long, conflicts_with = "threads")]
     pub(crate) dominators: bool,
     /// With --dominators: levels listed.
     #[arg(long, default_value_t = 1)]
     pub(crate) depth: u32,
+    /// Compare the threads, matched by name (needs the full stage of both).
+    #[arg(long)]
+    pub(crate) threads: bool,
     /// Show at most this many rows (with --dominators: per parent; default 25 there).
     #[arg(long)]
     pub(crate) limit: Option<usize>,
@@ -108,6 +112,8 @@ impl DiffArgs {
         }
         Ok(if self.dominators {
             Some("diff --dominators")
+        } else if self.threads {
+            Some("diff --threads")
         } else if self.sort == Sort::Retained {
             Some("sorting by retained size")
         } else if self.min_retained.is_some() {
@@ -137,6 +143,9 @@ pub(crate) fn run(ctx: &Context, a: &Args<'_>) -> anyhow::Result<()> {
     if d.dominators {
         return dominators(ctx, a, base, cur);
     }
+    if d.threads {
+        return threads(ctx, a, base, cur);
+    }
     histogram(ctx, a, base, cur)
 }
 
@@ -165,6 +174,36 @@ fn dominators(ctx: &Context, a: &Args<'_>, base: &Opened, cur: &Opened) -> anyho
                 result: &t,
             }),
             Format::Table => output::text(&dominator_table(&t)),
+        }
+    }
+}
+
+fn threads(ctx: &Context, a: &Args<'_>, base: &Opened, cur: &Opened) -> anyhow::Result<()> {
+    let d = a.diff;
+    let (bv, cv) = (base.index.view()?, cur.index.view()?);
+    let env = |format: &'static str| (format, base.stage(), cur.stage());
+    {
+        let (bh, ch) = (HeapView::from_view(&bv)?, HeapView::from_view(&cv)?);
+        let names = |o: &Opened, v: &verne_index::HeapView<'_>, h: &HeapView<'_>| {
+            let reader = DumpReader::new(v, &o.dump.src);
+            let objects = Objects::new(v, &reader);
+            ThreadNames::resolve(&thread_objects(h), |t| thread_name(&objects, t))
+        };
+        let bn = names(base, &bv, &bh)?;
+        let cn = names(cur, &cv, &ch)?;
+        let mut t = thread_diff(&bh, &bn, &ch, &cn);
+        t.rows.truncate(d.limit.unwrap_or(usize::MAX));
+        let (format, bs, cs) = env("verne-diff-threads/1");
+        match ctx.format {
+            Format::Json => output::serialize(&Envelope {
+                format,
+                baseline: a.baseline,
+                dump: a.dump,
+                baseline_stage: bs,
+                stage: cs,
+                result: &t,
+            }),
+            Format::Table => output::text(&thread_table(&t)),
         }
     }
 }
@@ -385,5 +424,40 @@ fn dominator_table(t: &DomDiff<'_>) -> String {
     }
     s.push_str(&tb.render());
     s.push_str("\nlargest growth first; --depth for more levels, --limit for more rows\n");
+    s
+}
+
+fn thread_table(t: &ThreadDiff<'_>) -> String {
+    let mut tb = Table::new(&[
+        ("retained", Align::Right),
+        ("+/- retained", Align::Right),
+        ("threads", Align::Right),
+        ("", Align::Left),
+        ("name", Align::Left),
+    ]);
+    for r in &t.rows {
+        tb.row(vec![
+            output::count(r.current.map_or(0, |c| c.retained_bytes)),
+            signed_count(r.retained_delta),
+            format!(
+                "{} -> {}",
+                r.baseline.map_or(0, |b| b.threads),
+                r.current.map_or(0, |c| c.threads)
+            ),
+            match r.presence {
+                Presence::Both => "",
+                Presence::New => "new",
+                Presence::Gone => "gone",
+            }
+            .to_owned(),
+            r.name.unwrap_or("?").to_owned(),
+        ]);
+    }
+    let mut s = tb.render();
+    let _ = writeln!(
+        s,
+        "\n{} -> {} threads: {} names in both, {} new, {} gone; largest growth first",
+        t.baseline_threads, t.current_threads, t.matched, t.new, t.gone
+    );
     s
 }

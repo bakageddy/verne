@@ -319,7 +319,7 @@ the object (at most `--limit` roots).
 cannot be matched between dumps (the collector moves them), so rows are matched by name: class
 names (the classes of one name defined by several loaders are one row, as in Eclipse MAT's
 delta histogram; hidden classes without the address in their name), packages, loaders by their
-class name, the path of class names in the class-grouped dominator tree. Every
+class name, the path of class names in the class-grouped dominator tree, thread names. Every
 difference is the newer dump's figure minus the baseline's. The documents start with `format`,
 `baseline` and `dump` (the paths as given), `baseline_stage` and `stage`. The row types
 `DiffRow`, `DiffSide`, `DomDiffNode` and `DomSide` are defined in `docs/report-json.md`.
@@ -375,6 +375,43 @@ names; per parent the `--limit` nodes that grew most, in preorder. Needs the ful
 | `baseline_reachable_bytes` | integer | The baseline's reachable heap. |
 | `current_reachable_bytes` | integer | The newer dump's. |
 | `nodes` | array of DomDiffNode | In preorder; siblings largest growth in retained size first. |
+
+### `DiffThreads`
+
+`verne diff <baseline> <dump> --threads`: the threads matched by name. Threads of one name are
+one row (their count and retained sizes added up). Needs the full stage of both.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `format` | string ("verne-diff-threads/1") | Version of this structure. |
+| `baseline` | string | The older dump's path. |
+| `dump` | string | The newer dump's path. |
+| `baseline_stage` | string ("full") | The baseline's index stage used. |
+| `stage` | string ("full") | The newer dump's index stage used. |
+| `baseline_threads` | integer | Thread objects in the baseline. |
+| `current_threads` | integer | In the newer dump. |
+| `matched` | integer | Names in both. |
+| `new` | integer | Names only in the newer dump. |
+| `gone` | integer | Names only in the baseline. |
+| `rows` | array of ThreadDiffRow | Largest growth first, at most `--limit`. |
+
+### `ThreadDiffRow`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `name` | string or null | The thread name; `null` for threads whose name could not be read (one row). |
+| `presence` | string ("both", "new", "gone") | In both dumps, only the newer one, or only the baseline. |
+| `baseline` | ThreadSide or null | In the baseline. |
+| `current` | ThreadSide or null | In the newer dump. |
+| `retained_delta` | integer | Retained bytes: newer minus baseline (a missing side counts 0). |
+
+### `ThreadSide`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `threads` | integer | Thread objects of this name. |
+| `retained_bytes` | integer | Their retained sizes added up. |
+| `largest` | integer | The id, in that dump, of the one that retains most. |
 
 ## SQL
 

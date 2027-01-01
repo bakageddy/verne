@@ -408,9 +408,9 @@ enum Command {
     /// Two dumps of one program compared, the older one first (the baseline): the difference
     /// of their histograms by class (or superclass, class loader, package), as Eclipse MAT's
     /// "Compare Snapshots"; with --dominators the top of the dominator tree grouped by class,
-    /// matched by the path of class names. Builds
-    /// the graph stage of both if there is no index; retained sizes and --dominators
-    /// need the full stage of both (--full builds what is missing).
+    /// matched by the path of class names; with --threads the threads matched by name. Builds
+    /// the graph stage of both if there is no index; retained sizes, --dominators and
+    /// --threads need the full stage of both (--full builds what is missing).
     #[command(after_help = cmd::EXIT_CODES_HELP)]
     Diff {
         /// The older dump (read only).
