@@ -1062,8 +1062,19 @@ impl SelfCheck {
             && self.errors.is_empty()
             && self.error_frames == 0
             && self.checks.iter().all(|c| c.1);
+        // Wayland compositors slow a hidden window (screen locked or blanked, other workspace)
+        // to about one frame a second; the script advances per frame, so it then times out.
+        let mut intervals: Vec<f64> = self.samples.iter().map(|x| x.interval).collect();
+        intervals.sort_by(f64::total_cmp);
+        let pacing = quantile(&intervals, 0.5).filter(|&p| p > 200.0).map(|p| {
+            format!(
+                "frames arrived every {p:.0} ms (median): the window was probably hidden or the \
+                 screen locked, so the compositor throttled it; rerun with the window visible"
+            )
+        });
         let value = json!({
             "status": status,
+            "frame_pacing_warning": pacing,
             "all_ok": all_ok,
             "restarted_without_vk_icd_filenames": crate::gpu::is_retry(),
             "ms_spent_before_restart": u64::try_from(crate::gpu::time_before_retry().as_millis()).unwrap_or(u64::MAX),
