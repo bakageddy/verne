@@ -20,6 +20,8 @@ mod errors;
 mod overview;
 mod registry;
 mod shots;
+#[cfg(feature = "sql")]
+mod sql;
 mod views;
 
 use std::cell::RefCell;
@@ -179,6 +181,8 @@ enum Phase {
     Overview,
     /// Every view of the registry, opened, scrolled, sorted.
     Registry,
+    /// The SQL view's queries, sorting, errors and cancelling (the `sql` feature).
+    Sql,
     /// The collection, array and string views against the engine.
     Data,
     /// The comparison views, with a baseline named for the run.
@@ -337,6 +341,8 @@ pub(crate) struct SelfCheck {
     os: overview::State,
     ds: data::State,
     cs: compare::State,
+    #[cfg(feature = "sql")]
+    sq: sql::State,
     /// The instance table drawn last frame.
     drawn_table: Option<gpui_kit::EntityId>,
     /// Milliseconds the script took in the last frame.
@@ -553,6 +559,8 @@ impl SelfCheck {
             os: overview::State::default(),
             ds: data::State::default(),
             cs: compare::State::default(),
+            #[cfg(feature = "sql")]
+            sq: sql::State::default(),
             tab_frames: 0,
             panel_seen: None,
             panel_frames: 0,
@@ -697,6 +705,10 @@ impl SelfCheck {
             (Phase::OverviewStaged, Some(m)) => self.overview_staged(&m, window, cx),
             (Phase::Overview, Some(m)) => self.overview(&m, window, cx),
             (Phase::Registry, Some(m)) => self.registry(&m, window, cx),
+            #[cfg(feature = "sql")]
+            (Phase::Sql, Some(m)) => self.sql(&m, window, cx),
+            #[cfg(not(feature = "sql"))]
+            (Phase::Sql, Some(_)) => self.next(Phase::Data),
             (Phase::Data, Some(m)) => self.data(&m, window, cx),
             (Phase::Compare, Some(m)) => self.compare(&m, window, cx),
             (Phase::HistGroups, Some(m)) => self.hist_groups(&m, window, cx),

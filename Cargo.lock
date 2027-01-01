@@ -8519,6 +8519,7 @@ dependencies = [
  "verne-engine",
  "verne-hprof",
  "verne-index",
+ "verne-sql",
  "verne-store",
 ]
 

@@ -2,8 +2,10 @@
 //!
 //! Blocking calls ([`Sql::run`], [`Sql::collect`]) run the query on the runtime and hand the
 //! batches to the caller on its own thread; [`Sql::stream`] returns a stream any executor can
-//! drive. Either way, dropping the call (a timeout, a dropped future or stream) stops the
-//! query: `DataFusion`'s tasks are aborted and the scans yield at every batch.
+//! drive, and [`Sql::start`] the result's parts (the schema, then the batches up to a row
+//! limit) for a caller that must not block, such as a UI thread. Either way, dropping the call
+//! (a timeout, a dropped future, stream or [`Rows`]) stops the query: `DataFusion`'s tasks are
+//! aborted and the scans yield at every batch.
 
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
@@ -327,52 +329,49 @@ impl Sql {
     /// operator is in the middle of a long batch (the query is aborted and its threads go
     /// back to the pool when that batch ends).
     pub fn run(&self, sql: &str, q: &Query, sink: &mut dyn Sink) -> Result<Outcome, Error> {
-        let max = q.max_rows;
-        let mut query = self.spawn(sql, max);
+        let mut rows = self.start(sql, q.max_rows);
         // The deadline is kept by a thread of its own: Tokio's timers run on the worker
         // threads, which may all be busy in the query's long batches.
         let timer = q.timeout.map(Deadline::start);
         let _enter = self.rt().enter();
         self.rt().block_on(async {
-            let schema = match next(&mut query.rx, timer.as_ref()).await? {
-                Some(Msg::Schema(s)) => s,
-                Some(Msg::Failed(e)) => return Err(e),
-                Some(Msg::Batch(_)) | None => {
+            let schema = match timed(rows.next(), timer.as_ref()).await? {
+                Some(Ok(Part::Schema(s))) => s,
+                Some(Err(e)) => return Err(e),
+                Some(Ok(Part::Batch(_))) | None => {
                     return Err(Error::Sql {
                         message: "the query ended before it started".to_owned(),
                     });
                 }
             };
             sink.schema(&schema)?;
-            let (mut rows, mut truncated) = (0u64, false);
-            while let Some(m) = next(&mut query.rx, timer.as_ref()).await? {
-                let batch = match m {
-                    Msg::Batch(b) => b,
-                    Msg::Failed(e) => return Err(e),
-                    Msg::Schema(_) => continue,
-                };
-                let n = batch.num_rows() as u64;
-                let room = max.map_or(u64::MAX, |m| m - rows);
-                if n > room {
-                    truncated = true;
-                    let keep = usize::try_from(room).unwrap_or(usize::MAX);
-                    if keep > 0 {
-                        sink.batch(&batch.slice(0, keep))?;
-                    }
-                    rows += room;
-                    break;
+            while let Some(part) = timed(rows.next(), timer.as_ref()).await? {
+                match part? {
+                    Part::Batch(b) => sink.batch(&b)?,
+                    Part::Schema(_) => {}
                 }
-                if n > 0 {
-                    sink.batch(&batch)?;
-                }
-                rows += n;
             }
             Ok(Outcome {
                 schema,
-                rows,
-                truncated,
+                rows: rows.rows(),
+                truncated: rows.truncated(),
             })
         })
+    }
+
+    /// Starts `sql` and returns its result as it comes ([`Rows`]): the schema, then the
+    /// batches, at most `max_rows` rows (the last batch cut, [`Rows::truncated`] set when there
+    /// were more). Nothing blocks: the query is planned and run on this session's runtime, and
+    /// any executor (or none: a thread can poll it with a simple `block_on`) awaits
+    /// [`Rows::next`]. Dropping the [`Rows`] stops the query, as a timeout does.
+    pub fn start(&self, sql: &str, max_rows: Option<u64>) -> Rows {
+        Rows {
+            query: self.spawn(sql, max_rows),
+            max: max_rows,
+            count: 0,
+            truncated: false,
+            done: false,
+        }
     }
 
     /// Runs `sql` and returns every batch (tests and small results).
@@ -454,6 +453,13 @@ impl Sql {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Tasks alive on this session's runtime: the queries' and `DataFusion`'s own (tests and
+    /// the app's self-check use it to see a dropped query end).
+    #[doc(hidden)]
+    pub fn running_tasks(&self) -> usize {
+        self.rt().metrics().num_alive_tasks()
+    }
+
     #[expect(clippy::expect_used, reason = "only `drop` takes the runtime")]
     fn rt(&self) -> &Runtime {
         self.rt
@@ -498,17 +504,14 @@ impl Deadline {
     }
 }
 
-/// The next message of a query, or a timeout when `timer` fires.
-async fn next(
-    rx: &mut tokio::sync::mpsc::Receiver<Msg>,
-    timer: Option<&Deadline>,
-) -> Result<Option<Msg>, Error> {
+/// `f`'s output, or a timeout when `timer` fires first.
+async fn timed<F: std::future::Future>(f: F, timer: Option<&Deadline>) -> Result<F::Output, Error> {
     let Some(t) = timer else {
-        return Ok(rx.recv().await);
+        return Ok(f.await);
     };
-    let recv = std::pin::pin!(rx.recv());
+    let f = std::pin::pin!(f);
     let fired = std::pin::pin!(t.fired.notified());
-    match futures::future::select(recv, fired).await {
+    match futures::future::select(f, fired).await {
         futures::future::Either::Left((m, _)) => Ok(m),
         futures::future::Either::Right(_) => Err(Error::Timeout(t.after)),
     }
@@ -547,5 +550,84 @@ impl Stream for QueryStream {
 impl Drop for QueryStream {
     fn drop(&mut self) {
         self.handle.abort();
+    }
+}
+
+/// One part of a query's result, as [`Rows::next`] hands it out.
+#[derive(Debug)]
+pub enum Part {
+    /// The result's columns: always the first part.
+    Schema(SchemaRef),
+    /// Rows, never none (the last batch is cut at the row limit).
+    Batch(RecordBatch),
+}
+
+/// A query started with [`Sql::start`]: its schema, then its batches, as they are made.
+/// Dropping it stops the query (its tasks are aborted, the scans and the passes over the dump
+/// stop at their next batch); so does reaching the row limit.
+#[derive(Debug)]
+pub struct Rows {
+    query: QueryStream,
+    max: Option<u64>,
+    count: u64,
+    truncated: bool,
+    done: bool,
+}
+
+impl Rows {
+    /// The next part of the result: [`Part::Schema`] first, then the batches; an error ends
+    /// the result, and so does `None`. Waits for the query without blocking the thread.
+    pub async fn next(&mut self) -> Option<Result<Part, Error>> {
+        if self.done {
+            return None;
+        }
+        loop {
+            let Some(m) = self.query.rx.recv().await else {
+                self.done = true;
+                return None;
+            };
+            let batch = match m {
+                Msg::Schema(s) => return Some(Ok(Part::Schema(s))),
+                Msg::Failed(e) => {
+                    self.stop();
+                    return Some(Err(e));
+                }
+                Msg::Batch(b) => b,
+            };
+            let n = batch.num_rows() as u64;
+            if n == 0 {
+                continue;
+            }
+            let room = self.max.map_or(u64::MAX, |m| m - self.count);
+            if n > room {
+                // More rows than wanted: the result is cut here and the query stopped.
+                self.truncated = true;
+                self.stop();
+                if room == 0 {
+                    return None;
+                }
+                self.count += room;
+                let keep = usize::try_from(room).unwrap_or(usize::MAX);
+                return Some(Ok(Part::Batch(batch.slice(0, keep))));
+            }
+            self.count += n;
+            return Some(Ok(Part::Batch(batch)));
+        }
+    }
+
+    /// Rows handed out so far.
+    pub fn rows(&self) -> u64 {
+        self.count
+    }
+
+    /// The result had more rows than the limit (known once the limit is reached).
+    pub fn truncated(&self) -> bool {
+        self.truncated
+    }
+
+    /// Ends the result and aborts the query (what dropping does, without the drop).
+    pub fn stop(&mut self) {
+        self.done = true;
+        self.query.handle.abort();
     }
 }

@@ -72,6 +72,14 @@ const MORE: [&str; 3] = [
     "panel-contents",
 ];
 
+/// Stops of the SQL view after its empty one: a result (sorted, with nulls), an error.
+#[cfg(feature = "sql")]
+const SQL_STOPS: [&str; 2] = ["sql-result", "sql-error"];
+
+/// A result with an id column, nulls and a sort, over the fixture's classes.
+#[cfg(feature = "sql")]
+const SQL_RESULT: &str = "SELECT c.id, c.name, c.superclass_id, count(o.id) AS objects,\n       sum(o.shallow_size) AS bytes\nFROM classes c LEFT JOIN objects o ON o.class_id = c.id\nGROUP BY c.id, c.name, c.superclass_id\nORDER BY bytes DESC NULLS LAST";
+
 /// Stops with the run's baseline open (`VERNE_APP_SELFCHECK_BASELINE`, the pair's g1).
 const COMPARE: [&str; 4] = [
     "compare-histogram",
@@ -115,6 +123,8 @@ fn stops() -> Vec<Stop> {
                     .map(|x| Stop::View(x.kind)),
             );
             v.extend(MORE.map(Stop::Fixed));
+            #[cfg(feature = "sql")]
+            v.extend(SQL_STOPS.map(Stop::Fixed));
             if super::compare::baseline().is_some() {
                 v.extend(COMPARE.map(Stop::Fixed));
             }
@@ -446,6 +456,28 @@ impl SelfCheck {
                     }
                 }
             }
+            #[cfg(feature = "sql")]
+            "sql-result" | "sql-error" => {
+                if let Some(m) = main {
+                    m.update(cx, |v, cx| {
+                        v.open_view(ViewKind::Sql, Arg::None, window, cx)
+                    });
+                    let text = if name == "sql-result" {
+                        SQL_RESULT
+                    } else {
+                        "SELECT name, count(*) FROM classes GROUP BY nmae"
+                    };
+                    if let Some(v) = m
+                        .read(cx)
+                        .body_for::<crate::ui::views::sql::SqlView>(ViewKind::Sql, Arg::None)
+                    {
+                        v.update(cx, |v, cx| {
+                            v.set_text(text, window, cx);
+                            v.run(cx);
+                        });
+                    }
+                }
+            }
             "compare-histogram" => {
                 if let (Some(m), Some(b)) = (main, super::compare::baseline()) {
                     m.update(cx, |v, cx| v.open_baseline(b, window, cx));
@@ -552,6 +584,15 @@ impl SelfCheck {
             "compare-dominator-tree" => return summary_done(ViewKind::DominatorDiff, cx),
             "compare-threads" => return summary_done(ViewKind::ThreadDiff, cx),
             "collections-map-collisions" => return summary_done(ViewKind::Collections, cx),
+            #[cfg(feature = "sql")]
+            "sql-result" | "sql-error" => {
+                return main
+                    .and_then(|m| {
+                        m.read(cx)
+                            .body_for::<crate::ui::views::sql::SqlView>(ViewKind::Sql, Arg::None)
+                    })
+                    .is_some_and(|v| !v.read(cx).running() && v.read(cx).table_entity().is_some());
+            }
             _ => {}
         }
         let mv = main.map(|m| m.read(cx));

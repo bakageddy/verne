@@ -4,8 +4,9 @@
 //! - No `unsafe`. Arrow buffers point into the index's mappings through
 //!   [`verne_store::index::SharedArray`] and `bytes::Bytes::from_owner`; nothing large is
 //!   copied. Every copy that remains is listed where it is made.
-//! - Tokio lives here and nowhere else: the blocking API ([`Sql::run`]) and the stream
-//!   ([`Sql::stream`]) can be used from any thread or executor.
+//! - Tokio lives here and nowhere else: the blocking API ([`Sql::run`]), the stream
+//!   ([`Sql::stream`]) and a started query's parts ([`Sql::start`]) can be used from any thread
+//!   or executor.
 //! - The schema is data ([`schema`]): the tables build their Arrow schemas from it and
 //!   `verne schema` prints it, so the documentation is the implementation's.
 //! - Native only: not part of the wasm32 build.
@@ -54,7 +55,7 @@ use datafusion::prelude::SessionContext;
 /// Arrow, as `DataFusion` pins it (the batches [`Sql`] produces are of this version).
 pub use datafusion::arrow;
 pub use error::Error;
-pub use session::{Options, Outcome, Query, QueryStream, Sink, Sql};
+pub use session::{Options, Outcome, Part, Query, QueryStream, Rows, Sink, Sql};
 
 use crate::heap::Heap;
 use crate::tables::{ObjectsTable, RefsTable, SmallTable};

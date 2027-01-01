@@ -332,6 +332,10 @@ pub(crate) trait TableModel: Sized + 'static {
     fn tree_info(&self, _row: u64) -> Option<TreeInfo> {
         None
     }
+    /// Whether the cell is drawn dimmed (a SQL result's `NULL`).
+    fn faint(&self, _row: u64, _col: usize) -> bool {
+        false
+    }
     /// Called once when the table is created (start background work here).
     fn start(&mut self, _cx: &mut Context<VTable<Self>>) {}
     /// Called every render with the rows about to be drawn.
@@ -973,6 +977,7 @@ impl<M: TableModel> VTable<M> {
             for (c, col) in self.columns.iter().enumerate() {
                 let text = cells.and_then(|cs| cs.get(c)).cloned();
                 let cell_sel = selected && focused && self.sel_col == c;
+                let faint = self.model.faint(r, c);
                 let mut cell = h_flex()
                     .id(("td", c))
                     .w(px(widths.get(c).copied().unwrap_or(col.width)))
@@ -982,6 +987,7 @@ impl<M: TableModel> VTable<M> {
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_size(px(TEXT_MD))
+                    .when(faint, |d| d.text_color(p.text_faint))
                     .when(cell_sel, |d| {
                         d.border_1().border_color(p.accent_soft).rounded(px(RADIUS))
                     })

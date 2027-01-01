@@ -173,7 +173,7 @@ impl SelfCheck {
                 return;
             }
             self.rs_step(0);
-            self.next(Phase::Data);
+            self.next(Phase::Sql);
             return;
         };
         let kind = spec.kind;
