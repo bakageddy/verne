@@ -10,7 +10,7 @@ use std::sync::{Mutex, PoisonError};
 use verne_hprof::{BasicType, ClassDump, FieldDecl, GcRoot, GcRootKind, IdSize, IdSlice, Value};
 use verne_store::DumpSource;
 
-use crate::address::{AddressBitmap, FragmentBuilder, FragmentMerger};
+use crate::address::{AddressBitmap, ChunkPool, FragmentBuilder};
 use crate::error::IndexError;
 use crate::par::run_units;
 use crate::walk::{DEFAULT_WINDOW, Unit, Visitor, Walker};
@@ -326,10 +326,10 @@ struct UnitResult {
     read_calls: u64,
 }
 
-struct P1Visitor {
+struct P1Visitor<'b> {
     id8: bool,
     r: UnitResult,
-    frag: FragmentBuilder,
+    frag: FragmentBuilder<'b>,
     /// Direct-mapped cache of instance class ids already recorded in `inst`.
     class_cache: [u64; CLASS_CACHE],
     inst: IdSet,
@@ -339,12 +339,12 @@ struct P1Visitor {
     array_order: Vec<u64>,
 }
 
-impl P1Visitor {
-    fn new(shift: u32, id_size: IdSize) -> Self {
+impl<'b> P1Visitor<'b> {
+    fn new(shift: u32, id_size: IdSize, pool: &'b ChunkPool) -> Self {
         Self {
             id8: id_size == IdSize::U8,
             r: UnitResult::default(),
-            frag: FragmentBuilder::new(shift),
+            frag: FragmentBuilder::in_pool(shift, pool),
             class_cache: empty_class_cache(),
             inst: IdSet::default(),
             inst_order: Vec::new(),
@@ -428,7 +428,7 @@ fn static_bits(v: Value) -> u64 {
     }
 }
 
-impl Visitor for P1Visitor {
+impl Visitor for P1Visitor<'_> {
     fn split_point(&mut self, offset: u64) {
         self.r.splits.push((offset, self.r.non_class));
     }
@@ -572,7 +572,7 @@ fn pass1_with_shift<S: DumpSource + ?Sized>(
     opts: &Pass1Options,
     shift: u32,
 ) -> Result<ShiftAttempt, IndexError> {
-    let merger = Mutex::new(FragmentMerger::default());
+    let pool = ChunkPool::new(crate::limits::size_cap(src.len()), shift);
     let slots: Vec<Mutex<Option<UnitResult>>> = units.iter().map(|_| Mutex::new(None)).collect();
     let threads = run_units(
         opts.threads,
@@ -580,7 +580,7 @@ fn pass1_with_shift<S: DumpSource + ?Sized>(
         || {
             (
                 Walker::with_splits(opts.window, opts.fine_unit),
-                P1Visitor::new(shift, id_size),
+                P1Visitor::new(shift, id_size, &pool),
             )
         },
         |(walker, v), i| {
@@ -590,16 +590,16 @@ fn pass1_with_shift<S: DumpSource + ?Sized>(
             v.reset();
             let (r0, c0) = (walker.bytes_read, walker.read_calls);
             walker.walk(src, id_size, u.start, u.end, v)?;
+            if v.frag.over_cap {
+                return Err(pool.error());
+            }
             let mut r = v.finish();
             r.bytes_read = walker.bytes_read - r0;
             r.read_calls = walker.read_calls - c0;
             Ok((r, v.frag.take()))
         },
         |i, (r, fragments)| {
-            merger
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .add(fragments);
+            pool.add(fragments);
             if let Some(slot) = slots.get(i) {
                 *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(r);
             }
@@ -698,7 +698,7 @@ fn pass1_with_shift<S: DumpSource + ?Sized>(
             units,
         ));
     }
-    let merger = merger.into_inner().unwrap_or_else(PoisonError::into_inner);
+    let merger = pool.into_merger();
     duplicates += merger.duplicates;
     if duplicates > 0 {
         return Err(IndexError::DuplicateAddresses { count: duplicates });

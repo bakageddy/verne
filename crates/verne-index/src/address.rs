@@ -12,8 +12,24 @@
 //! the reverse direction) is built in an extra pass.
 //!
 //! Class objects sit in a small open-addressing table of their own, address → class index.
+//!
+//! # Size cap
+//!
+//! A chunk costs its bitmap and rank directory (20 KiB at the 8-byte granule, 160 KiB at the
+//! 1-byte granule of a dump with odd addresses) whatever the number of objects in it, so a small
+//! hostile dump that scatters a few objects over many chunks could make the index huge. The
+//! index may take at most [`size_cap`](crate::size_cap) bytes, `max(file length, 64 MiB)`: a
+//! [`ChunkPool`] shared by all of pass 1's units counts the chunks as they are met, and the
+//! first one past the cap stops pass 1 with
+//! [`IndexError::AddressIndexTooLarge`](crate::IndexError::AddressIndexTooLarge) before its
+//! bitmap is allocated. Real dumps
+//! are far below it: the 2.7 GB sample dump's index is 32 MB.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
+
+use crate::pass1::{IdMap, IdSet};
 
 use verne_store::{Borrowed, Owned, Storage};
 
@@ -29,24 +45,132 @@ const fn chunk_words(shift: u32) -> usize {
     1 << (CHUNK_SHIFT - shift - 6)
 }
 
+/// Bytes of the built index for `chunks` chunks at granule shift `shift`: the bitmaps, their
+/// rank directory, the chunk keys and (at most) the chunk directory.
+pub(crate) fn index_bytes(chunks: u64, shift: u32) -> u64 {
+    chunks
+        .saturating_mul(chunk_index_bytes(shift))
+        .saturating_add(INDEX_FIXED_BYTES)
+}
+
+/// Index bytes per chunk: bitmap, rank directory entries, key, and up to four directory slots.
+fn chunk_index_bytes(shift: u32) -> u64 {
+    let words = chunk_words(shift.min(14)) as u64;
+    words * 8 + words / BLOCK_WORDS as u64 * 16 + 8 + 16
+}
+
+/// Index bytes whatever the chunks: the last rank entry and the directory's slack.
+const INDEX_FIXED_BYTES: u64 = 16 + 4 * 4096;
+
+/// The chunks of all of pass 1's units, against the cap; shared by the units.
+///
+/// Two counts. *Distinct* chunks (every chunk key any unit met, kept in a set) decide the error:
+/// the index is refused when they pass the cap, whatever the thread count or unit order, since
+/// the final set is the same. *Live* chunk bitmaps (allocated and not yet merged away) bound the
+/// memory: a unit that would take the live count past the cap first hands its fragments to the
+/// merger, which frees the ones whose chunk another unit already delivered. So at most the cap
+/// plus one chunk per thread is allocated before a dump is refused.
+#[derive(Debug)]
+pub(crate) struct ChunkPool {
+    seen: Mutex<IdSet>,
+    merger: Mutex<FragmentMerger>,
+    live: AtomicU64,
+    max_chunks: u64,
+    shift: u32,
+    cap: u64,
+}
+
+impl ChunkPool {
+    /// A pool for `cap` bytes of index at granule shift `shift`.
+    pub(crate) fn new(cap: u64, shift: u32) -> Self {
+        Self {
+            seen: Mutex::new(IdSet::default()),
+            merger: Mutex::new(FragmentMerger::default()),
+            live: AtomicU64::new(0),
+            max_chunks: cap.saturating_sub(INDEX_FIXED_BYTES) / chunk_index_bytes(shift),
+            shift,
+            cap,
+        }
+    }
+
+    /// Notes that a unit met chunk `key`; `false` once the distinct chunks pass the cap.
+    fn claim(&self, key: u64) -> bool {
+        let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
+        seen.insert(key);
+        seen.len() as u64 <= self.max_chunks
+    }
+
+    /// Counts a new chunk bitmap; `true` when the live ones have reached the cap.
+    fn allocate(&self) -> bool {
+        self.live.fetch_add(1, Ordering::Relaxed) >= self.max_chunks
+    }
+
+    /// Merges a unit's fragments; frees (and stops counting) those of chunks already in.
+    pub(crate) fn add(&self, fragments: Vec<(u64, Box<[u64]>)>) {
+        let given = fragments.len() as u64;
+        let mut m = self.merger.lock().unwrap_or_else(PoisonError::into_inner);
+        let before = m.chunks();
+        m.add(fragments);
+        let kept = m.chunks() - before;
+        self.live.fetch_sub(given - kept, Ordering::Relaxed);
+    }
+
+    /// The merged chunks, once every unit is done.
+    pub(crate) fn into_merger(self) -> FragmentMerger {
+        self.merger
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The error for a dump whose distinct chunks passed the cap.
+    pub(crate) fn error(&self) -> crate::IndexError {
+        let chunks = self.max_chunks + 1;
+        crate::IndexError::AddressIndexTooLarge {
+            chunks,
+            bytes: index_bytes(chunks, self.shift),
+            cap: self.cap,
+        }
+    }
+}
+
 /// Chunk bitmaps of the addresses one unit saw, built while walking it.
 #[derive(Debug)]
-pub(crate) struct FragmentBuilder {
+pub(crate) struct FragmentBuilder<'p> {
     shift: u32,
     words: usize,
     chunks: Vec<(u64, Box<[u64]>)>,
-    /// Index into `chunks` of the chunk the last address fell in.
+    /// Chunk key → index into `chunks`: one probe per chunk change, however many chunks.
+    index: IdMap<usize>,
+    /// Index into `chunks` of the chunk the last address fell in (`usize::MAX`: none).
     current: usize,
+    pool: Option<&'p ChunkPool>,
+    /// The distinct chunks passed the cap: addresses of new chunks were dropped, and the unit
+    /// must fail.
+    pub(crate) over_cap: bool,
     pub(crate) duplicates: u64,
 }
 
-impl FragmentBuilder {
+impl<'p> FragmentBuilder<'p> {
+    /// A builder without a cap (tests).
+    #[cfg(test)]
     pub(crate) fn new(shift: u32) -> Self {
+        Self::build(shift, None)
+    }
+
+    /// A builder whose chunks count against `pool`, and flush into it under pressure.
+    pub(crate) fn in_pool(shift: u32, pool: &'p ChunkPool) -> Self {
+        Self::build(shift, Some(pool))
+    }
+
+    fn build(shift: u32, pool: Option<&'p ChunkPool>) -> Self {
         Self {
             shift,
             words: chunk_words(shift),
             chunks: Vec::new(),
+            index: IdMap::default(),
             current: usize::MAX,
+            pool,
+            over_cap: false,
             duplicates: 0,
         }
     }
@@ -75,17 +199,34 @@ impl FragmentBuilder {
 
     #[cold]
     fn select_chunk(&mut self, key: u64) {
-        if let Some(i) = self.chunks.iter().position(|c| c.0 == key) {
+        if let Some(&i) = self.index.get(&key) {
             self.current = i;
-        } else {
-            self.chunks
-                .push((key, vec![0u64; self.words].into_boxed_slice()));
-            self.current = self.chunks.len() - 1;
+            return;
         }
+        self.current = usize::MAX;
+        if self.over_cap {
+            return;
+        }
+        if let Some(pool) = self.pool {
+            if !pool.claim(key) {
+                // Past the cap: the unit fails after the walk; until then nothing is recorded.
+                self.over_cap = true;
+                return;
+            }
+            if pool.allocate() {
+                // Many fragments alive: merging ours frees those other units hold too.
+                pool.add(self.take());
+            }
+        }
+        self.chunks
+            .push((key, vec![0u64; self.words].into_boxed_slice()));
+        self.current = self.chunks.len() - 1;
+        self.index.insert(key, self.current);
     }
 
     pub(crate) fn take(&mut self) -> Vec<(u64, Box<[u64]>)> {
         self.current = usize::MAX;
+        self.index.clear();
         std::mem::take(&mut self.chunks)
     }
 }
@@ -99,6 +240,7 @@ pub(crate) struct FragmentMerger {
 }
 
 impl FragmentMerger {
+    /// Adds fragments; those of chunks already in are or-ed into them and freed.
     pub(crate) fn add(&mut self, fragments: Vec<(u64, Box<[u64]>)>) {
         for (key, bits) in fragments {
             match self.chunks.entry(key) {
@@ -113,6 +255,11 @@ impl FragmentMerger {
                 }
             }
         }
+    }
+
+    /// Distinct chunks merged so far.
+    pub(crate) fn chunks(&self) -> u64 {
+        self.chunks.len() as u64
     }
 }
 
@@ -154,7 +301,9 @@ pub struct AddressBitmapParts<'a> {
 }
 
 impl AddressBitmap {
-    /// Builds the bitmap from merged chunks.
+    /// Builds the bitmap from merged chunks. The chunks are copied into one array (with the
+    /// rank directory, a contiguous array is what the stored form and the lookups read); each
+    /// is freed once copied.
     pub(crate) fn build(merger: FragmentMerger, shift: u32) -> Result<Self, crate::IndexError> {
         let words_per_chunk = chunk_words(shift);
         let keys: Vec<u64> = merger.chunks.keys().copied().collect();

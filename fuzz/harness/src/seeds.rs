@@ -542,6 +542,23 @@ fn threads(id: IdSize) -> Vec<u8> {
     b.finish()
 }
 
+/// Instances one per 1 MiB address range: 9 MB of address index from an 11 KB file. A mutant
+/// with one odd address (a one-byte granule) would need 74 MB, past the 64 MiB cap.
+fn scattered(id: IdSize) -> Vec<u8> {
+    const MIB: u64 = 1 << 20;
+    let mut b = HprofBuilder::new(id);
+    names(&mut b);
+    b.begin_segment();
+    plain_class(&mut b, C_OBJECT, 0);
+    plain_class(&mut b, C_FOO, C_OBJECT);
+    for i in 1..=450u64 {
+        b.instance(i * MIB, 0, C_FOO, &[]);
+    }
+    b.simple_root(GcRootKind::JniGlobal, MIB);
+    b.end_segment();
+    b.finish()
+}
+
 /// Edge cases of the empty heap.
 fn empty() -> Vec<Vec<u8>> {
     let header_only = HprofBuilder::new(IdSize::U8).finish();
@@ -568,6 +585,7 @@ pub fn all() -> Vec<(String, Vec<u8>)> {
         out.push((format!("hierarchy-{suffix}"), hierarchy(id)));
         out.push((format!("threads-{suffix}"), threads(id)));
     }
+    out.push(("scattered-id8".to_owned(), scattered(IdSize::U8)));
     out.push(("compressed-id8".to_owned(), compressed()));
     out.push(("android-id4".to_owned(), android()));
     for (i, d) in empty().into_iter().enumerate() {

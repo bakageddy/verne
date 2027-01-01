@@ -472,6 +472,7 @@ pub fn walker(data: &[u8]) {
         (4096, u64::MAX, 1, 700),
     ];
     let mut first_layout = None;
+    let mut over_cap = None;
     for ((window, split_above, unit_target, fine_unit), (from, how)) in configs
         .into_iter()
         .flat_map(|c| sources.map(|s| (c, s)))
@@ -520,8 +521,14 @@ pub fn walker(data: &[u8]) {
                 continue;
             }
             Err(IndexError::DuplicateAddresses { .. }) if distinct < sorted.len() => continue,
+            // Refused for its size: every configuration must agree.
+            Err(IndexError::AddressIndexTooLarge { .. }) => {
+                assert_ne!(over_cap.replace(true), Some(false), "cap ({how}, window {window})");
+                continue;
+            }
             Err(e) => panic!("pass 1 failed on a valid body ({how}, window {window}): {e}"),
         };
+        assert_ne!(over_cap.replace(false), Some(true), "cap ({how}, window {window})");
         assert_eq!(distinct, sorted.len(), "duplicate addresses accepted");
         assert_eq!(p.counts, r.counts, "counts ({how}, window {window})");
         assert_eq!(p.class_dumps, r.classes, "class dumps ({how}, window {window})");

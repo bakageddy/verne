@@ -2119,6 +2119,96 @@ fn many_placeholder_classes_are_linear() {
 // ---------------------------------------------------------------------------------------------
 // Size caps.
 
+/// One instance of `Foo` at each address, after the usual classes.
+fn instances_at(addrs: impl IntoIterator<Item = u64>) -> Vec<u8> {
+    let mut b = HprofBuilder::new(IdSize::U8);
+    names(&mut b);
+    b.begin_segment();
+    plain_class(&mut b, C_OBJECT, 0);
+    plain_class(&mut b, C_FOO, C_OBJECT);
+    for a in addrs {
+        b.instance(a, 0, C_FOO, &[]);
+    }
+    b.end_segment();
+    b.finish()
+}
+
+fn pass1_of(data: Vec<u8>, threads: usize) -> Result<Pass1, IndexError> {
+    let src = MemorySource::new(data);
+    let s = scan(&src).unwrap();
+    let opts = Pass1Options {
+        threads,
+        ..Pass1Options::default()
+    };
+    pass1(&src, IdSize::U8, units_of(&src, &s), &opts)
+}
+
+#[test]
+fn scattered_addresses_are_refused_before_the_address_index_grows() {
+    const MIB: u64 = 1 << 20;
+    // 8-byte granule: about 20 KiB of index per 1 MiB chunk, so 4,000 chunks pass 64 MiB while
+    // the dump is 100 KiB.
+    for threads in [1, 3] {
+        let err = pass1_of(instances_at((1..=4_000).map(|i| i * MIB)), threads);
+        match err {
+            Err(IndexError::AddressIndexTooLarge { chunks, bytes, cap }) => {
+                assert_eq!(cap, MIN_SIZE_CAP);
+                assert!(bytes > cap, "{bytes} <= {cap}");
+                assert!(chunks > 3_000, "{chunks}");
+            }
+            other => panic!("{:?}", other.map(|p| p.bitmap.chunks())),
+        }
+    }
+    // An odd address makes the granule one byte: eight times the index per chunk.
+    let odd = (1..=500).map(|i| i * MIB).chain([1_000 * MIB + 1]);
+    assert!(matches!(
+        pass1_of(instances_at(odd), 1),
+        Err(IndexError::AddressIndexTooLarge { .. })
+    ));
+    // Below the cap the same shape builds.
+    let p = pass1_of(instances_at((1..=2_000).map(|i| i * MIB)), 3).unwrap();
+    assert_eq!(p.bitmap.chunks(), 2_000);
+    assert_eq!(p.bitmap.len(), 2_000);
+
+    // Eight segments over the same 2,500 chunks: 20,000 chunk bitmaps in all, past the cap, but
+    // 2,500 distinct, below it. Units merge early to stay under the cap, and the index builds.
+    let mut b = HprofBuilder::new(IdSize::U8);
+    names(&mut b);
+    b.begin_segment();
+    plain_class(&mut b, C_OBJECT, 0);
+    plain_class(&mut b, C_FOO, C_OBJECT);
+    b.end_segment();
+    for k in 0..8u64 {
+        b.begin_segment();
+        for i in 1..=2_500u64 {
+            b.instance(i * MIB + k * 16, 0, C_FOO, &[]);
+        }
+        b.end_segment();
+    }
+    let data = b.finish();
+    for threads in [1, 4] {
+        let p = pass1_of(data.clone(), threads).unwrap();
+        assert_eq!(p.bitmap.chunks(), 2_500);
+        assert_eq!(p.bitmap.len(), 20_000);
+    }
+}
+
+#[test]
+fn many_chunks_in_one_unit_are_found_in_constant_time() {
+    // Addresses that revisit 20,000 chunks in turn. A linear chunk search scanned every chunk
+    // seen so far on each change of chunk: quadratic, 0.25 s here and 25 s at 200,000 chunks.
+    const MIB: u64 = 1 << 20;
+    let addrs = (0..2u64).flat_map(|k| (1..=20_000u64).map(move |i| i * MIB + k * 64));
+    let mut f = FragmentBuilder::new(3);
+    for a in addrs {
+        f.insert(a);
+    }
+    assert_eq!(f.duplicates, 0);
+    let mut m = FragmentMerger::default();
+    m.add(f.take());
+    assert_eq!(m.chunks(), 20_000);
+}
+
 /// A dump with a chain of `depth` classes, each a subclass of the one before, under a root class
 /// with `root_refs` reference fields; every chain class adds one reference field.
 fn class_chain_dump(depth: u64, root_refs: u16) -> Vec<u8> {
