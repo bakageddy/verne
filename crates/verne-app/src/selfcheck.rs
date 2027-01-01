@@ -317,6 +317,8 @@ pub(crate) struct SelfCheck {
     probe_dom: Rc<RefCell<LayoutProbe>>,
     probe_inst: Rc<RefCell<LayoutProbe>>,
     probe_leak: Rc<RefCell<LayoutProbe>>,
+    /// `(phase, anonymous bytes)` as each phase started.
+    anon_by_phase: Vec<(String, u64)>,
     vs: views::State,
     rs: registry::State,
     /// The instance table drawn last frame.
@@ -525,6 +527,7 @@ impl SelfCheck {
             probe_dom: Rc::default(),
             probe_inst: Rc::default(),
             probe_leak: Rc::default(),
+            anon_by_phase: Vec::new(),
             vs: views::State::default(),
             rs: registry::State::default(),
             tab_frames: 0,
@@ -571,6 +574,11 @@ impl SelfCheck {
             (Mode::Errors, Phase::Indexing) => Phase::ErrLocked,
             _ => p,
         };
+        // Anonymous memory as each phase starts (smaps_rollup: tens of ms with a large index
+        // mapped, a few dozen times a run).
+        if let Some((anon, _)) = metrics::rss_split() {
+            self.anon_by_phase.push((format!("{:?}", self.phase), anon));
+        }
         self.n = 0;
         self.phase_start = Instant::now();
         self.prev_vis = None;
@@ -1830,6 +1838,7 @@ impl SelfCheck {
             "load_average_end": metrics::load_average(),
             "frame_timings_representative": !software_rendering(),
             "resident_bytes_end": metrics::rss_split().map(|(a, f)| json!({"anonymous": a, "file_backed": f})),
+            "anonymous_bytes_as_phases_start": self.anon_by_phase.iter().map(|(k, v)| json!([k, v])).collect::<Vec<_>>(),
             "time_to_first_frame_ms": clock.first_paint.map(|d| round3(d.as_secs_f64() * 1e3)),
             "startup_ms_since_main": metrics::marks().into_iter().map(|(k, v)| json!([k, round3(v)])).collect::<Vec<_>>(),
             "run_ms": round3(self.started.elapsed().as_secs_f64() * 1e3),
