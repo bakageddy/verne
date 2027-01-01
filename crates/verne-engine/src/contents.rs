@@ -261,4 +261,68 @@ mod tests {
             Err(NotACollection::Unknown)
         );
     }
+
+    #[test]
+    fn linked_lists_keep_null_elements_and_queues_skip_them() {
+        let mut h = TestHeap::new();
+        let items: Vec<u64> = (0..3).map(|_| h.object(C_OBJECT, &[])).collect();
+        let node = h.typed_class(
+            "java.util.LinkedList$Node",
+            C_OBJECT,
+            &[
+                ("item", BasicType::Object),
+                ("next", BasicType::Object),
+                ("prev", BasicType::Object),
+            ],
+        );
+        let ll = h.typed_class(
+            "java.util.LinkedList",
+            C_OBJECT,
+            &[
+                ("size", BasicType::Int),
+                ("first", BasicType::Object),
+                ("last", BasicType::Object),
+            ],
+        );
+        // a, null, b, null, c: built from the end.
+        let mut next = 0;
+        for item in [items[2], 0, items[1], 0, items[0]] {
+            next = h.typed_object(
+                node,
+                &[Value::Object(item), Value::Object(next), Value::Object(0)],
+            );
+        }
+        let list = h.typed_object(ll, &[Value::Int(5), Value::Object(next), Value::Object(0)]);
+        let qnode = h.typed_class(
+            "java.util.concurrent.ConcurrentLinkedQueue$Node",
+            C_OBJECT,
+            &[("item", BasicType::Object), ("next", BasicType::Object)],
+        );
+        let clq = h.typed_class(
+            "java.util.concurrent.ConcurrentLinkedQueue",
+            C_OBJECT,
+            &[("head", BasicType::Object), ("tail", BasicType::Object)],
+        );
+        // The head, then a, a removed node (null item), b.
+        let mut next = 0;
+        for item in [items[1], 0, items[0], 0] {
+            next = h.typed_object(qnode, &[Value::Object(item), Value::Object(next)]);
+        }
+        let queue = h.typed_object(clq, &[Value::Object(next), Value::Object(0)]);
+        let built = h.build();
+        let v = built.view();
+        let reader = DumpReader::new(&v, &built.src);
+        let objects = Objects::new(&v, &reader);
+        let c = collection_contents(&objects, built.id(list), 0, 10, 0)
+            .unwrap()
+            .unwrap();
+        let got: Vec<u64> = c.members.iter().map(|m| m.value.address).collect();
+        assert_eq!(c.size, Some(5));
+        assert_eq!(got, [items[0], 0, items[1], 0, items[2]]);
+        let q = collection_contents(&objects, built.id(queue), 0, 10, 0)
+            .unwrap()
+            .unwrap();
+        let got: Vec<u64> = q.members.iter().map(|m| m.value.address).collect();
+        assert_eq!((q.size, got), (Some(2), vec![items[0], items[1]]));
+    }
 }

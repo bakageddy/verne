@@ -614,7 +614,7 @@ impl<'o, 'v, 'a> ReadHeap<'o, 'v, 'a> {
         let Some(class) = self.class_at(address) else {
             return Ok(true);
         };
-        let Some(Layout::Known { shape, .. }) = self.layouts.of(class).copied() else {
+        let Some(Layout::Known { shape, name, .. }) = self.layouts.of(class).copied() else {
             return Ok(true);
         };
         let id_size = self.id_size();
@@ -739,6 +739,7 @@ impl<'o, 'v, 'a> ReadHeap<'o, 'v, 'a> {
                         node = self.ref_of(node, "next")?;
                     }
                 }
+                let keep_nulls = name == "java.util.LinkedList";
                 let mut steps = 0u64;
                 while node != 0 && steps < limit {
                     steps += 1;
@@ -749,7 +750,10 @@ impl<'o, 'v, 'a> ReadHeap<'o, 'v, 'a> {
                             break;
                         }
                     }
-                    if item != 0 && !f(Member::Element(item)) {
+                    // A `LinkedList` holds null elements, each a member (as the array-backed
+                    // lists list their null slots; MAT leaves them out). Other linked shapes
+                    // skip null items: their unlinked or sentinel nodes hold null.
+                    if (item != 0 || keep_nulls) && !f(Member::Element(item)) {
                         return Ok(false);
                     }
                     let next = self.ref_of(node, "next")?;

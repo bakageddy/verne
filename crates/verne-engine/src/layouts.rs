@@ -10,9 +10,10 @@
 //! first matching entry has no fields that resolve (and no later entry that does) has an
 //! *unknown layout*, counted apart instead of giving wrong numbers.
 //!
-//! Two entries differ from MAT on purpose: `ImmutableCollections$Map1` (MAT has none, so reads
-//! it as no content) and `ConcurrentHashMap`, whose size includes its counter cells
-//! (`counterCells`; MAT reads `baseCount` only).
+//! Three entries differ from MAT on purpose: `ImmutableCollections$Map1` (MAT has none, so
+//! reads it as no content), `ConcurrentHashMap`, whose size includes its counter cells
+//! (`counterCells`; MAT reads `baseCount` only), and `LinkedList`, whose null elements are
+//! members (MAT's list leaves them out).
 //!
 //! Field paths of one step are resolved here; a path of two steps (`count.value`) is its
 //! first field here and the second by name in the object it leads to.
