@@ -67,6 +67,7 @@ pub(crate) fn run(a: &Args<'_>) -> anyhow::Result<()> {
         "load_average_after": load_after,
         "counts": counts_json(&fe),
         "dropped": dropped_json(&fe),
+        "class_histogram": histogram_json(&fe),
         "layout": {
             "id_size": fe.layout.id_size.bytes(),
             "compressed_refs": fe.layout.compressed_refs,
@@ -172,6 +173,34 @@ fn dropped_json(fe: &FrontEnd) -> Json {
         "short_instances": st.short_instances,
         "long_instances": st.long_instances,
         "duplicate_class_dumps": fe.classes.duplicate_class_dumps,
+    })
+}
+
+/// Number of classes in the histogram table.
+const HISTOGRAM_TOP: usize = 20;
+
+/// The classes with the most shallow bytes. Counts include unreachable objects (pass 2 runs
+/// before reachability), so they are not MAT's histogram, which counts reachable objects only.
+fn histogram_json(fe: &FrontEnd) -> Json {
+    let h = &fe.graph.histogram;
+    let top: Vec<Json> = h
+        .top_by_shallow(HISTOGRAM_TOP)
+        .into_iter()
+        .map(|c| {
+            let i = c as usize;
+            json!({
+                "class": fe.classes.get(c).map_or("?", |k| k.name.as_str()),
+                "instances": h.instances.get(i).copied().unwrap_or(0),
+                "shallow_bytes": h.shallow_bytes.get(i).copied().unwrap_or(0),
+            })
+        })
+        .collect();
+    json!({
+        "note": "all objects in the dump, reachable or not (MAT's histogram counts reachable objects only)",
+        "classes_with_instances": h.instances.iter().filter(|&&n| n > 0).count(),
+        "instances": h.total_instances(),
+        "shallow_bytes": h.total_shallow_bytes(),
+        "top_by_shallow_bytes": top,
     })
 }
 
