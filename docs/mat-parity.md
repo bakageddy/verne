@@ -8,7 +8,7 @@ annotations of each query class and the names in the `annotations.properties` fi
 definitions, the name resolvers and heap dump providers, the UI plugin's views, menus and
 preferences, and the bundled help. Descriptions are verne's own summaries, not MAT's text.
 
-Summary: 154 MAT features listed; 27 done, 35 partly, 79 not yet, 13 out of scope.
+Summary: 154 MAT features listed; 31 done, 42 partly, 68 not yet, 13 out of scope.
 
 Every query in MAT's registry (63: 60 in the `api` plugin, 2 in `report`, 1 in `hprof`) appears
 exactly once, in the section of its query browser category. Queries MAT hides from the query
@@ -22,11 +22,12 @@ Columns:
 - `Category`: the menu path in MAT (query browser category, view, menu or preference page).
 - `What it answers`: one line.
 - `Needs`: what verne needs to answer it: `graph stage`, `full stage`, `object fields` (decoding
-  object field values from the dump), or what verne does not index or have yet.
+  object field values from the dump), `two dumps` (of one program, compared), or what verne does
+  not index or have yet.
 - `verne today`: `done`, `partly`, `not yet` or `out of scope`.
 - `Notes`: the verne command or app view that covers it, or what is missing.
 
-verne's commands referred to below: `index`, `info`, `cache`, `config`, `histogram`, `report`,
+verne's commands referred to below: `index`, `info`, `cache`, `config`, `histogram`, `diff`, `report`,
 `inspect`, `refs`, `path`, `dominators`, `instances`, `threads`, `sql`, `schema`, and the set
 and listing commands `retained`, `immediate-dominators`, `roots`, `loaders`,
 `duplicate-classes`, `big-drops`, `top` (sets of objects are chosen with `--object`, `--class`,
@@ -49,7 +50,7 @@ section.
 | OQL `oql` | Java Basics | Results of an Object Query Language statement. | OQL engine | partly | `verne sql`: SQL instead of OQL syntax, over index columns (no field values yet). See the OQL section. |
 | Open In Dominator Tree `show_dominator_tree` | Java Basics | The dominator subtree of chosen objects, optionally grouped by class, loader or package. | full stage | partly | `dominators <object>` for one object; no object sets. |
 | Select Objects by Field `select_objects_by_field` | Java Basics | The distinct objects reached from a set through a (nested) field path. | object fields | not yet | |
-| Simple Comparison `[simplecomparison]` | Java Basics | The difference between one query's results on this dump and on a baseline dump. | second dump | not yet | |
+| Simple Comparison `[simplecomparison]` | Java Basics | The difference between one query's results on this dump and on a baseline dump. | two dumps | partly | `verne diff` compares the histogram (by class, superclass, loader or package), the class-grouped dominator tree (`--dominators`) and the threads (`--threads`); any other query can be compared in SQL over both dumps (`verne sql --attach`), joined by name. No generic "run this query on both and diff" command. |
 | System Properties `system_properties` | Java Basics | The JVM system properties at dump time, read from the properties object. | object fields | not yet | |
 | Thread Details `thread_details` | Java Basics | A report per chosen thread: attributes, stack and thread-specific extras from resolvers. | graph stage, object fields | partly | `threads <thread>`; no state, priority, daemon or context loader, no resolver extras. |
 | Thread Overview and Stacks `thread_overview` | Java Basics | Every thread with name, class, retained size, attributes, and expandable stack with frame locals. | graph stage, full stage | partly | `threads` lists name, class, retained; `threads <thread>` shows frames and locals. Missing columns: state, priority, daemon, context class loader, max locals retained. |
@@ -86,11 +87,11 @@ section.
 | MAT name | Category | What it answers | Needs | verne today | Notes |
 |---|---|---|---|---|---|
 | Big Drops in Dominator Tree `big_drops_in_dominator_tree` | Leak Identification | Dominator tree nodes whose retained size is much larger than any child's (accumulation points). | full stage | done | `big-drops` with MAT's defaults (1% threshold, JDK skip pattern for the dominator column). |
-| Compare Snapshots Leak Report `comparison_report` | Leak Identification | A report comparing two dumps: growth-based suspects plus an overview comparison. | second dump | not yet | |
+| Compare Snapshots Leak Report `comparison_report` | Leak Identification | A report comparing two dumps: growth-based suspects plus an overview comparison. | two dumps, full stage | partly | `verne report <dump> --baseline <older>`: the usual report plus what grew (classes and dominator tree nodes above the threshold, with where the growth accumulates). The overview comparison (system properties, the histogram and thread tables side by side) is not in the report; `verne diff` and `verne diff --threads` give the histogram and thread parts. |
 | Component Report `component_report` | Leak Identification | For a set of objects (a component): size, top consumers, duplicate strings, empty or sparse collections, soft/weak references, finalizers, maps. | full stage, object fields, collection layouts | not yet | |
 | Top Components Report `component_report_top` | Leak Identification | A component report for each class loader above a share of the heap. | full stage, class loader names, object fields | not yet | |
 | Find Leaks `leakhunter` | Leak Identification | Leak suspects (single objects and class groups above a threshold), their accumulation points, paths to GC roots and involved threads. | full stage, object fields | done | `report` and the app's leak report. No HTML, no custom exclude list or skip pattern option. |
-| Find Leaks between Snapshots `leakhunter2` | Leak Identification | Leak suspects from the growth of dominator tree nodes against a baseline dump. | second dump | not yet | |
+| Find Leaks between Snapshots `leakhunter2` | Leak Identification | Leak suspects from the growth of dominator tree nodes against a baseline dump. | two dumps, full stage | done | `verne report --baseline` (default threshold 10% of the baseline heap, `--threshold`). Same suspect and accumulation point as MAT on a fixture pair; hidden classes are matched without the address in their name, which MAT does not do. |
 | Reference Leaks `reference_leak` | Leak Identification | Referents of weak/soft references that are also held strongly by the reference object's own graph, so they are never freed. | full stage, object fields | not yet | |
 | Top Consumers `top_consumers_html` | Leak Identification | Biggest objects, and biggest classes, class loaders and packages by retained size, for the heap or a set. | full stage | done | `top`, for the heap or a set (selectors): biggest objects, classes, class loaders and the package tree above the threshold. Text tables, no HTML. |
 
@@ -111,7 +112,7 @@ These have no category, so MAT puts them at the top of the context menu of any o
 | Merge Shortest Paths to GC Roots `merge_shortest_paths` | Context menu > Merge Shortest Paths to GC Roots (8 exclude variants, plus custom excludes) | The shortest paths of a set of objects merged into one tree, optionally grouped by class, in either direction. | full stage | partly | `path <object> --all` for one object; no object sets, no grouping, no reversed view. |
 | Immediate Dominators `immediate_dominators` | Context menu | For a set of objects, the classes of the objects that dominate them, aggregated, optionally skipping JDK classes. | full stage | done | `immediate-dominators <selectors>`, skipping JDK classes by default (`--skip`, `--no-skip`). |
 | Show Retained Set `show_retained_set` | Context menu | The histogram of all objects a set keeps alive. | full stage, retained set of sets | done | `retained <selectors>`: the retained set's histogram (with the histogram's options) and its precise size. |
-| Compare Tables and Trees `[comparetablesquery]` | Compare Basket > Compare (4 variants) | Row-by-row differences of two or more result tables or trees, from one dump or several, with set operations. | second dump | not yet | |
+| Compare Tables and Trees `[comparetablesquery]` | Compare Basket > Compare (4 variants) | Row-by-row differences of two or more result tables or trees, from one dump or several, with set operations. | two dumps | partly | `verne sql --attach` puts the tables of several dumps in one query, so differences, ratios and set operations (JOIN, EXCEPT, INTERSECT, UNION) are written in SQL; there is no command that takes two result tables and compares them, and trees are compared only as `verne diff --dominators` does. |
 
 ## Queries MAT hides from the query browser
 
@@ -126,8 +127,8 @@ MAT runs these from its views, context menus, toolbar and reports.
 | Top Consumers `top_consumers` | Overview pane | Text-table version of Top Consumers. | full stage | done | `top`. |
 | Biggest Objects Pie Chart `pie_biggest_objects` | Overview pane | A pie chart of the largest top-level dominators. | full stage | partly | Data from `dominators`; no chart in the app. |
 | Find Leaks `find_leaks` | Leak suspects internals | The suspect search behind the leak report, as a table. | full stage | done | Part of `report`. |
-| Find Leaks by Snapshot Comparison `find_leaks2` | Comparison report internals | The suspect search against a baseline dump. | second dump | not yet | |
-| Compare Snapshots `delta_histogram` | Histogram toolbar > compare, comparison reports | The difference between two dumps' class histograms. | second dump | not yet | |
+| Find Leaks by Snapshot Comparison `find_leaks2` | Comparison report internals | The suspect search against a baseline dump. | two dumps, full stage | done | The engine's `compare_suspects`, behind `verne report --baseline`. |
+| Compare Snapshots `delta_histogram` | Histogram toolbar > compare, comparison reports | The difference between two dumps' class histograms. | two dumps, graph stage | done | `verne diff`: same-named classes matched as MAT does (summed over loaders), also by superclass, loader or package, with retained lower bounds at the full stage. Same numbers as MAT on a fixture pair. |
 | Thread Stacks `thread_stack` | Thread overview, reports | The stack traces of chosen threads as text. | graph stage | done | `threads <thread>`. |
 | Finalizer In Processing `finalizer_in_processing` | Finalizer Overview part | The object the finalizer thread is finalizing now. | object fields | not yet | |
 | Finalizer Queue `finalizer_queue` | Finalizer Overview part | The objects queued for finalization. | object fields | not yet | |
@@ -146,9 +147,9 @@ MAT's registered reports, runnable from the toolbar, the getting started wizard 
 | Leak Suspects `org.eclipse.mat.api:suspects` | Run Report | System overview plus the leak suspects, as zipped HTML. | full stage, object fields | partly | `report` (table or JSON): suspects, accumulation points, paths, threads, top consumers; no system properties or histogram section, no HTML. |
 | Heap Dump Overview `org.eclipse.mat.api:overview` | Run Report | Dump details, system properties, thread overview, top consumers and class histogram. | full stage, object fields | partly | Pieces exist as `info`, `threads`, `histogram`, `report`; no combined report, no system properties. |
 | Top Components `org.eclipse.mat.api:top_components` | Run Report | A component report for each class loader above 1% of the heap. | full stage, class loader names, object fields | not yet | |
-| Compare Snapshots `org.eclipse.mat.api:compare` | Batch only | A histogram comparison of two dumps. | second dump | not yet | |
-| Leak Suspects by Snapshot Comparison `org.eclipse.mat.api:suspects2` | Batch only | Growth-based suspects plus an overview comparison. | second dump | not yet | |
-| Heap Dump Overview comparison `org.eclipse.mat.api:overview2` | Batch only | The overview report run on two dumps side by side. | second dump | not yet | |
+| Compare Snapshots `org.eclipse.mat.api:compare` | Batch only | A histogram comparison of two dumps. | two dumps, graph stage | done | `verne diff --format json` (or table). |
+| Leak Suspects by Snapshot Comparison `org.eclipse.mat.api:suspects2` | Batch only | Growth-based suspects plus an overview comparison. | two dumps, full stage | partly | `verne report --baseline`; without the overview comparison (see `comparison_report`). |
+| Heap Dump Overview comparison `org.eclipse.mat.api:overview2` | Batch only | The overview report run on two dumps side by side. | two dumps | partly | `verne diff` (histogram) and `verne diff --threads` (threads matched by name); no system properties or overview comparison. |
 | Single Query `org.eclipse.mat.api:query` | Batch only | Runs one command line query and writes its result as a report. | reports | partly | Each verne command already runs one query from the command line; output is table or JSON, not HTML. |
 | Export HPROF `org.eclipse.mat.hprof:export` | Batch only | Runs Export Snapshot from the command line (redact, map file, compress). | HPROF writer | not yet | |
 
@@ -176,8 +177,8 @@ The queries behind these views are listed above; these rows are the view-level f
 | Thread overview view | Toolbar > thread overview | Thread table with expandable stacks and locals. | graph stage, full stage | partly | `threads`; no thread view in the app. |
 | Dominator tree view | Toolbar | Lazy tree of the whole heap by retained size, with grouping. | full stage | done | `dominators` and the app's dominator tree. |
 | Leak suspects in the UI | Getting started wizard, toolbar | The leak suspects report opened inside the tool. | full stage | done | The app's leak report. |
-| Compare Basket | Window > Compare Basket | Collects result tables from one or more dumps and compares them. | second dump | not yet | |
-| Histogram: compare to another heap dump | Histogram toolbar | Class histogram differences against another open dump. | second dump | not yet | |
+| Compare Basket | Window > Compare Basket | Collects result tables from one or more dumps and compares them. | two dumps, desktop app | not yet | The app opens one dump; from the command line, `verne sql --attach` and `verne diff` compare. |
+| Histogram: compare to another heap dump | Histogram toolbar | Class histogram differences against another open dump. | two dumps, graph stage | partly | `verne diff` on the command line; not in the desktop app. |
 | Heap Dump History | Window > Heap Dump History | Recently opened dumps; reopen, delete index files or the dump. | none | partly | `cache ls`, `cache rm`, `cache gc` manage indexes; no recent-dumps list in the app. |
 | Heap Dump Details | Window > Heap Dump Details | Short facts about the current dump. | graph stage | done | `info`, app overview. |
 | Navigation History | Window > Navigation History | Tree of the queries run in this session, to revisit results. | none | not yet | App only. |
@@ -271,7 +272,7 @@ values and collection contents: those rows stay `not yet`.
 | Parse a dump and keep the index files | Batch | Builds the index once so later opens are fast. | graph stage, full stage | done | `index` (`--full`), reused by every command; `cache` manages the files. |
 | Run reports while parsing (suspects, overview, top components) | Batch | Writes report archives without a GUI. | full stage | partly | `report` runs the leak report; no overview or top components report. |
 | Report output formats (HTML zip, CSV, text) and options (`-format`, `-limit`, ...) | Batch | Chooses renderer and trimming of report tables. | none | partly | Table or JSON output, limits per command; no HTML or CSV. |
-| Two-dump reports (`-snapshot2`, `-baseline`) | Batch | Comparison reports from the command line. | second dump | not yet | |
+| Two-dump reports (`-snapshot2`, `-baseline`) | Batch | Comparison reports from the command line. | two dumps | partly | `verne diff <baseline> <dump>` and `verne report <dump> --baseline <older>`; see the rows of `compare`, `suspects2` and `overview2`. |
 | Single query report (`-command=...`) | Batch | One query's result as a report. | none | partly | See Single Query report. |
 | Export with redaction (`-redact`, `-map`, compress) | Batch | A shareable HPROF copy with sensitive data removed or names obfuscated. | HPROF writer | not yet | |
 
