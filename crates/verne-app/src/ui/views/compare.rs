@@ -173,12 +173,17 @@ pub(crate) fn build_histogram_diff(
                     if d.retained {
                         vals.push(Val::MaybeDelta(r.retained_delta));
                     }
-                    vals.push(Val::Text(match (r.baseline, r.shallow_growth_percent) {
-                        (None, _) => "new".into(),
-                        (_, _) if r.current.is_none() => "gone".into(),
-                        (_, Some(p)) => format!("{p:+.1}%").into(),
-                        (_, None) => SharedString::default(),
-                    }));
+                    // New sorts above any growth, gone below any.
+                    vals.push(match (r.baseline, r.shallow_growth_percent) {
+                        (None, _) => Val::Ranked(Some(i128::MAX), "new".into()),
+                        (_, _) if r.current.is_none() => {
+                            Val::Ranked(Some(i128::MIN), "gone".into())
+                        }
+                        (_, Some(p)) => {
+                            Val::Ranked(Some(growth_order(p)), format!("{p:+.1}%").into())
+                        }
+                        (_, None) => Val::Ranked(None, SharedString::default()),
+                    });
                     let label: SharedString = if r.label.is_empty() {
                         "(no package)".into()
                     } else {
@@ -236,10 +241,17 @@ pub(crate) fn build_histogram_diff(
                 },
                 d.objects_counted
             );
-            let records = Records::list(cur.clone(), cols, recs, 0);
+            // The engine's order: largest growth in shallow bytes first.
+            let records = Records::list(cur.clone(), cols, recs, 0).by(6, true);
             Ok(Built::new(records, status).figures(figures))
         }
     }
+}
+
+/// A growth in percent as the integer it sorts by (thousandths of a percent).
+#[allow(clippy::cast_possible_truncation)] // a percent, far inside i64
+fn growth_order(p: f64) -> i128 {
+    i128::from((p * 1e3).round() as i64)
 }
 
 /// The top of both dominator trees by class path.
@@ -334,7 +346,9 @@ pub(crate) fn build_dominator_diff(
                 "The dominator trees grouped by class, {DOM_DEPTH} levels, at most {DOM_LIMIT} per parent, largest growth first"
             );
             let n = cols.len() - 1;
-            let records = Records::new(cur.clone(), cols, vec![ObjCol::Blank; n], recs, top, 0);
+            // The engine's order: largest growth in retained bytes first.
+            let records =
+                Records::new(cur.clone(), cols, vec![ObjCol::Blank; n], recs, top, 0).by(3, true);
             Ok(Built::new(records, status).figures(figures))
         }
     }
@@ -416,7 +430,9 @@ pub(crate) fn build_thread_diff(
             ];
             let status =
                 "Threads matched by name, largest growth in retained size first".to_owned();
-            Ok(Built::new(Records::list(cur.clone(), cols, recs, 0), status).figures(figures))
+            // The engine's order: largest growth in retained bytes first.
+            let records = Records::list(cur.clone(), cols, recs, 0).by(6, true);
+            Ok(Built::new(records, status).figures(figures))
         }
     }
 }

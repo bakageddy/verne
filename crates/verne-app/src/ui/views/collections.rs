@@ -143,9 +143,16 @@ fn ratio_records(heap: &Arc<Heap>, r: &Ratios, title: &'static str, wasted: bool
             }
             vals.push(Val::Share(x.shallow_bytes));
             Rec::new(Name::Text(bound(x.upper, r.upper_bound).into()), None, vals)
+                .order(ratio_order(x.upper))
         })
         .collect();
-    Records::list(heap.clone(), ratio_columns(title, wasted), recs, total)
+    Records::list(heap.clone(), ratio_columns(title, wasted), recs, total).by(0, false)
+}
+
+/// A bucket's bound as the integer its name column sorts by (millionths).
+#[allow(clippy::cast_possible_truncation)] // bounds are ratios, far inside i64
+fn ratio_order(upper: f64) -> i128 {
+    i128::from((upper * 1e6).round() as i64)
 }
 
 fn wasted_sum(r: &Ratios) -> u64 {
@@ -174,6 +181,7 @@ pub(crate) fn build_collections(heap: &Arc<Heap>, arg: Arg, mode: usize) -> Resu
                             Val::Share(x.shallow_bytes),
                         ],
                     )
+                    .order(i128::from(x.size))
                 })
                 .collect();
             let cols = vec![
@@ -195,7 +203,8 @@ pub(crate) fn build_collections(heap: &Arc<Heap>, arg: Arg, mode: usize) -> Resu
                 "{} sizes of the collections of {words}, most shallow bytes first",
                 group_digits(r.rows.len() as u64)
             );
-            Ok(Built::new(Records::list(heap.clone(), cols, recs, total), status).figures(figures))
+            let records = Records::list(heap.clone(), cols, recs, total).by(2, true);
+            Ok(Built::new(records, status).figures(figures))
         }
         1 => {
             let (r, words) = over(heap, arg, |q, scope| {
@@ -261,6 +270,7 @@ pub(crate) fn build_arrays(heap: &Arc<Heap>, arg: Arg, mode: usize) -> Result<Bu
                             Val::Share(x.shallow_bytes),
                         ],
                     )
+                    .order(i128::from(x.length))
                 })
                 .collect();
             let cols = vec![
@@ -285,7 +295,8 @@ pub(crate) fn build_arrays(heap: &Arc<Heap>, arg: Arg, mode: usize) -> Result<Bu
                 ),
             ];
             let status = format!("Arrays of {words} by length and size, most shallow bytes first");
-            Ok(Built::new(Records::list(heap.clone(), cols, recs, total), status).figures(figures))
+            let records = Records::list(heap.clone(), cols, recs, total).by(3, true);
+            Ok(Built::new(records, status).figures(figures))
         }
         1 => {
             let (r, words) = over(heap, arg, |q, scope| {
@@ -352,9 +363,10 @@ pub(crate) fn build_arrays(heap: &Arc<Heap>, arg: Arg, mode: usize) -> Result<Bu
                 ),
             ];
             let status = format!(
-                "Primitive arrays of {words} whose elements all hold one value, by type, length and value"
+                "Primitive arrays of {words} whose elements all hold one value, most shallow bytes first"
             );
-            Ok(Built::new(Records::list(heap.clone(), cols, recs, total), status).figures(figures))
+            let records = Records::list(heap.clone(), cols, recs, total).by(4, true);
+            Ok(Built::new(records, status).figures(figures))
         }
     }
 }

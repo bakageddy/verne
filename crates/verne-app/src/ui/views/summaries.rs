@@ -148,6 +148,7 @@ fn build_gc_roots(heap: &Arc<Heap>, _: Arg, _: usize) -> Result<Built, String> {
             ObjCol::Share,
         ];
         Ok(Built {
+            // The engine's order: most objects first, kinds and classes.
             records: Records::new(
                 heap.clone(),
                 sizes_columns("GC root kind, class, object"),
@@ -155,7 +156,8 @@ fn build_gc_roots(heap: &Arc<Heap>, _: Arg, _: usize) -> Result<Built, String> {
                 recs,
                 top,
                 total,
-            ),
+            )
+            .by(1, true),
             status,
             default_action: None,
             figures: Vec::new(),
@@ -207,7 +209,8 @@ fn build_class_loaders(heap: &Arc<Heap>, _: Arg, _: usize) -> Result<Built, Stri
         ColumnSpec::number("Shallow bytes of instances", 200.),
     ];
     Ok(Built {
-        records: Records::list(heap.clone(), cols, rows, 0),
+        // The engine's order: most instances first.
+        records: Records::list(heap.clone(), cols, rows, 0).by(3, true),
         status,
         default_action: None,
         figures: Vec::new(),
@@ -279,7 +282,8 @@ fn build_duplicate_classes(heap: &Arc<Heap>, _: Arg, _: usize) -> Result<Built, 
         ];
         let obj = vec![ObjCol::Blank; 3];
         Ok(Built {
-            records: Records::new(heap.clone(), cols, obj, recs, top, 0),
+            // The engine's order: most definitions first.
+            records: Records::new(heap.clone(), cols, obj, recs, top, 0).by(2, true),
             status,
             default_action: None,
             figures: Vec::new(),
@@ -419,7 +423,8 @@ fn build_top_consumers(heap: &Arc<Heap>, _: Arg, _: usize) -> Result<Built, Stri
                 top,
                 t.total_retained_bytes,
             )
-            .fixed_top(),
+            .fixed_top()
+            .by(3, true),
             status,
             default_action: None,
             figures: Vec::new(),
@@ -499,7 +504,8 @@ fn build_big_drops(heap: &Arc<Heap>, _: Arg, _: usize) -> Result<Built, String> 
                 recs,
                 top,
                 d.used_heap_bytes,
-            ),
+            )
+            .by(1, true),
             status,
             default_action: Some(ObjectAction::ShowInDominatorTree),
             figures: Vec::new(),
@@ -573,7 +579,7 @@ fn build_retained_set(heap: &Arc<Heap>, arg: Arg, _: usize) -> Result<Built, Str
             ColumnSpec::share("% of the retained set", 170.),
         ];
         Ok(Built {
-            records: Records::list(heap.clone(), cols, recs, rs.bytes),
+            records: Records::list(heap.clone(), cols, recs, rs.bytes).by(2, true),
             status,
             default_action: Some(ObjectAction::ListInstances),
             figures: Vec::new(),
@@ -646,7 +652,8 @@ fn build_immediate_dominators(heap: &Arc<Heap>, arg: Arg, _: usize) -> Result<Bu
             ColumnSpec::number("Dominated shallow bytes", 190.),
         ];
         Ok(Built {
-            records: Records::list(heap.clone(), cols, recs, 0),
+            // The engine's order: most dominated shallow bytes first.
+            records: Records::list(heap.clone(), cols, recs, 0).by(4, true),
             status,
             default_action: Some(ObjectAction::ListInstances),
             figures: Vec::new(),

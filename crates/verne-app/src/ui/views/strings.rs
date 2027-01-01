@@ -154,7 +154,8 @@ pub(crate) fn build_duplicates(heap: &Arc<Heap>, _: Arg, _: usize) -> Result<Bui
         status_words(heap)
     );
     Ok(Built::new(
-        Records::list(heap.clone(), cols, recs, d.wasted_bytes),
+        // The engine's order: most waste first.
+        Records::list(heap.clone(), cols, recs, d.wasted_bytes).by(4, true),
         status,
     )
     .figures(figures)
@@ -233,7 +234,8 @@ pub(crate) fn build_char_waste(heap: &Arc<Heap>, _: Arg, _: usize) -> Result<Bui
         ColumnSpec::share("% of the waste", 150.),
     ];
     let mut b = Built::new(
-        Records::list(heap.clone(), cols, recs, w.wasted_bytes),
+        // The engine's order: most unused characters first.
+        Records::list(heap.clone(), cols, recs, w.wasted_bytes).by(2, true),
         format!(
             "Character arrays strings use only part of{}",
             if w.referrers_checked {

@@ -7,7 +7,6 @@
 //! packages, the objects above a threshold), not by the object count; the objects under a row
 //! (the objects a GC root kind holds, of one class) are read when the row is expanded.
 
-use std::cmp::Ordering;
 use std::sync::Arc;
 
 use gpui_kit::SharedString;
@@ -15,9 +14,11 @@ use gpui_kit::SharedString;
 use crate::adapter::Heap;
 use crate::format::{group_digits, percent, signed_count, signed_size, size};
 use crate::objects::{labelled, target_in};
+use crate::sources::SORT_COST;
 use crate::ui::style::Kind;
 use crate::ui::tree_table::TreeSource;
-use crate::ui::vtable::{ColumnSpec, Row, Target};
+use crate::ui::vtable::{ColumnSpec, Row, SortKey, Target};
+use verne_index::HeapView as IndexView;
 
 /// A value cell.
 #[derive(Debug, Clone)]
@@ -37,6 +38,29 @@ pub(crate) enum Val {
     DeltaBytes(i64),
     /// A signed difference not known (retained sizes without the full stage on both sides).
     MaybeDelta(Option<i64>),
+    /// A text that sorts by a number (a growth in percent: `+12.5%`, `new`); `None` sorts
+    /// first, as a blank does.
+    Ranked(Option<i128>, SharedString),
+}
+
+/// What a cell sorts by: no value first, then numbers, then names and texts (a name is its
+/// class's name, or its text, then the object's address).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Key<'a> {
+    Missing,
+    Num(i128),
+    Name(&'a str, u64),
+}
+
+impl Key<'_> {
+    fn owned(self) -> SortKey {
+        match self {
+            Self::Missing => SortKey::Missing,
+            Self::Num(n) => SortKey::Num(n),
+            // Orders as the pair does: names hold no NUL, the address has a fixed width.
+            Self::Name(t, a) => SortKey::Text(format!("{t}\u{0}{a:016x}")),
+        }
+    }
 }
 
 impl Val {
@@ -49,24 +73,24 @@ impl Val {
             Self::Text(t) => t.clone(),
             Self::Delta(d) => signed_count(*d).into(),
             Self::DeltaBytes(d) | Self::MaybeDelta(Some(d)) => signed_size(*d).into(),
+            Self::Ranked(_, t) => t.clone(),
         }
     }
 
-    fn cmp(&self, other: &Self) -> Ordering {
-        match (self, other) {
-            (Self::Text(a), Self::Text(b)) => a.cmp(b),
-            (
-                Self::Delta(a) | Self::DeltaBytes(a) | Self::MaybeDelta(Some(a)),
-                Self::Delta(b) | Self::DeltaBytes(b) | Self::MaybeDelta(Some(b)),
-            ) => a.cmp(b),
-            _ => self.number().cmp(&other.number()),
-        }
-    }
-
-    fn number(&self) -> u64 {
+    /// What the cell sorts by (a share by the bytes it is a share of).
+    fn key(&self) -> Key<'_> {
         match self {
-            Self::Num(n) | Self::Bytes(n) | Self::Maybe(Some(n)) | Self::Share(n) => *n,
-            _ => 0,
+            Self::Blank | Self::Maybe(None) | Self::MaybeDelta(None) | Self::Ranked(None, _) => {
+                Key::Missing
+            }
+            Self::Num(n) | Self::Bytes(n) | Self::Maybe(Some(n)) | Self::Share(n) => {
+                Key::Num(i128::from(*n))
+            }
+            Self::Delta(d) | Self::DeltaBytes(d) | Self::MaybeDelta(Some(d)) => {
+                Key::Num(i128::from(*d))
+            }
+            Self::Ranked(Some(n), _) => Key::Num(*n),
+            Self::Text(t) => Key::Name(t, 0),
         }
     }
 }
@@ -101,6 +125,9 @@ pub(crate) enum Kids {
 
 pub(crate) struct Rec {
     pub name: Name,
+    /// What the name sorts by when it is a number written out (a size, a bucket's bound);
+    /// `None` sorts it as text.
+    pub order: Option<i128>,
     pub kind: Option<Kind>,
     pub target: Option<Target>,
     /// One per column after the first.
@@ -112,11 +139,18 @@ impl Rec {
     pub(crate) fn new(name: Name, kind: Option<Kind>, vals: impl Into<Box<[Val]>>) -> Self {
         Self {
             name,
+            order: None,
             kind,
             target: None,
             vals: vals.into(),
             kids: Kids::None,
         }
+    }
+
+    /// Sorts the name column by `n` (the number the name writes out).
+    pub(crate) fn order(mut self, n: i128) -> Self {
+        self.order = Some(n);
+        self
     }
 
     pub(crate) fn target(mut self, t: Option<Target>) -> Self {
@@ -231,38 +265,70 @@ impl Records {
         self
     }
 
+    /// Opens ordered by column `col` (the summary's own order, said so the header shows it;
+    /// ties keep the summary's order).
+    pub(crate) fn by(mut self, col: usize, descending: bool) -> Self {
+        self.sort = Some((col, descending));
+        self
+    }
+
     pub(crate) fn rec(&self, i: u32) -> Option<&Rec> {
         self.recs.get(i as usize)
+    }
+
+    /// Record `i`'s key in column `col`.
+    fn rec_key<'v>(&'v self, v: Option<&'v IndexView<'v>>, i: u32, col: usize) -> Key<'v> {
+        let Some(r) = self.recs.get(i as usize) else {
+            return Key::Missing;
+        };
+        if col > 0 {
+            return r.vals.get(col - 1).map_or(Key::Missing, Val::key);
+        }
+        if let Some(n) = r.order {
+            return Key::Num(n);
+        }
+        match &r.name {
+            Name::Text(t) => Key::Name(t, 0),
+            Name::Class(c) => {
+                Key::Name(v.and_then(|v| v.classes.get(*c)).map_or("", |c| &c.name), 0)
+            }
+            Name::Object(id) => obj_name(v, *id),
+        }
+    }
+
+    /// Object `id`'s key in column `col` (a row under a record).
+    fn obj_key<'v>(&self, v: Option<&'v IndexView<'v>>, id: u32, col: usize) -> Key<'v> {
+        if col == 0 {
+            return obj_name(v, id);
+        }
+        let Some(v) = v else { return Key::Missing };
+        let n = match self.obj_cols.get(col - 1) {
+            Some(ObjCol::Shallow) => v.shallow_of(id),
+            Some(ObjCol::Retained | ObjCol::Share) => v
+                .full
+                .as_ref()
+                .and_then(|f| f.retained.get(id as usize).copied()),
+            _ => None,
+        };
+        n.map_or(Key::Missing, |n| Key::Num(i128::from(n)))
+    }
+
+    /// Whether the level under `parent` keeps the summary's order (the groups of a summary
+    /// with a fixed first level).
+    fn fixed(&self, parent_is_root: bool) -> bool {
+        parent_is_root && self.fixed_top
     }
 
     fn sorted(&self, ids: &[u32], top: bool) -> Vec<RNode> {
         let mut ids = ids.to_vec();
         if let Some((col, desc)) = self.sort
-            && !(top && self.fixed_top)
+            && !self.fixed(top)
         {
             let v = self.heap.session.index().ok();
-            let name = |i: u32| -> String {
-                match self.recs.get(i as usize).map(|r| &r.name) {
-                    Some(Name::Text(t)) => t.to_string(),
-                    Some(Name::Class(c)) => v
-                        .as_ref()
-                        .and_then(|v| v.classes.get(*c))
-                        .map_or_else(String::new, |c| c.name.clone()),
-                    _ => String::new(),
-                }
-            };
+            let v = v.as_ref();
             ids.sort_by(|&a, &b| {
-                let o = if col == 0 {
-                    name(a).cmp(&name(b))
-                } else {
-                    let va = self.recs.get(a as usize).and_then(|r| r.vals.get(col - 1));
-                    let vb = self.recs.get(b as usize).and_then(|r| r.vals.get(col - 1));
-                    match (va, vb) {
-                        (Some(x), Some(y)) => x.cmp(y),
-                        _ => Ordering::Equal,
-                    }
-                };
-                if desc { o.reverse() } else { o }
+                let o = self.rec_key(v, a, col).cmp(&self.rec_key(v, b, col));
+                (if desc { o.reverse() } else { o }).then(a.cmp(&b))
             });
         }
         ids.into_iter().map(RNode::Rec).collect()
@@ -270,27 +336,33 @@ impl Records {
 
     fn objects(&self, parent: u32, mut ids: Vec<u32>) -> Vec<RNode> {
         if let Some((col, desc)) = self.sort
-            && col > 0
             && let Ok(v) = self.heap.session.index()
         {
-            let key = |id: u32| match self.obj_cols.get(col - 1) {
-                Some(ObjCol::Shallow) => v.shallow_of(id).unwrap_or(0),
-                Some(ObjCol::Retained | ObjCol::Share) => v
-                    .full
-                    .as_ref()
-                    .and_then(|f| f.retained.get(id as usize).copied())
-                    .unwrap_or(0),
-                _ => 0,
-            };
-            ids.sort_by_key(|&id| key(id));
-            if desc {
-                ids.reverse();
-            }
+            let v = Some(&v);
+            ids.sort_by(|&a, &b| {
+                let o = self.obj_key(v, a, col).cmp(&self.obj_key(v, b, col));
+                (if desc { o.reverse() } else { o }).then(a.cmp(&b))
+            });
         }
         ids.into_iter()
             .map(|id| RNode::Obj { id, parent })
             .collect()
     }
+
+    /// Whether record `i` is on the first level.
+    fn on_top(&self, i: u32) -> bool {
+        self.top.contains(&i)
+    }
+}
+
+/// An object's name key: its class's name, then its address (how its label reads).
+fn obj_name<'v>(v: Option<&'v IndexView<'v>>, id: u32) -> Key<'v> {
+    let Some(v) = v else { return Key::Missing };
+    let class = v
+        .class_of(id)
+        .and_then(|c| v.classes.get(c))
+        .map_or("", |c| c.name.as_str());
+    Key::Name(class, v.address_of(id).unwrap_or(0))
 }
 
 impl TreeSource for Records {
@@ -317,8 +389,10 @@ impl TreeSource for Records {
         }
     }
 
+    /// The records or objects listed, [`SORT_COST`] each when sorted.
     fn cost(&self, node: RNode) -> u64 {
-        match node {
+        let per = if self.sort.is_some() { SORT_COST } else { 1 };
+        let n = match node {
             RNode::Root => self.top.len() as u64,
             RNode::Rec(i) => self.rec(i).map_or(0, |r| match &r.kids {
                 Kids::None => 0,
@@ -327,7 +401,8 @@ impl TreeSource for Records {
                 Kids::Read { .. } => u64::MAX,
             }),
             RNode::Obj { .. } => 0,
-        }
+        };
+        n.saturating_mul(per)
     }
 
     fn children(&self, node: RNode) -> Vec<RNode> {
@@ -434,6 +509,26 @@ impl TreeSource for Records {
                 .iter()
                 .zip(other.recs.iter())
                 .all(|(a, b)| same_name(&a.name, &b.name))
+    }
+
+    fn sortable(&self, col: usize) -> bool {
+        col < self.columns.len()
+    }
+
+    fn sort_order(&self) -> Option<(usize, bool)> {
+        self.sort
+    }
+
+    /// The first level of a summary with fixed groups keeps its order: no key there.
+    fn sort_key(&self, node: RNode, col: usize) -> Option<SortKey> {
+        let v = self.heap.session.index().ok();
+        let v = v.as_ref();
+        match node {
+            RNode::Root => None,
+            RNode::Rec(i) if self.fixed_top && self.on_top(i) => None,
+            RNode::Rec(i) => Some(self.rec_key(v, i, col).owned()),
+            RNode::Obj { id, .. } => Some(self.obj_key(v, id, col).owned()),
+        }
     }
 
     fn sorted_by(&self, col: usize, descending: bool) -> Option<Self> {
