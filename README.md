@@ -23,6 +23,10 @@ Early, and moving. What exists today:
 - A leak report, `verne report` (suspects, accumulation points, paths to GC roots, threads).
 - Queries about single objects and classes: `verne inspect` (fields, statics, array elements),
   `refs`, `path` (from a GC root), `dominators`, `instances` and `threads`.
+- Queries about sets of objects (chosen by id, class, class loader or a file of ids):
+  `histogram` of a set by class, superclass, loader or package, `retained` (the exact retained
+  set and size), `immediate-dominators`; and whole-heap listings `roots`, `loaders`,
+  `duplicate-classes`, `big-drops` and `top`, as Eclipse MAT defines them.
 - SQL over the index for agents and scripts: `verne sql <dump> "<query>"` and `verne schema`
   (Apache DataFusion; the tables, functions and example queries are in `docs/sql-schema.md`).
 - Developer commands that run the pipeline and print timings and counts as JSON.
@@ -103,7 +107,20 @@ documented in `docs/report-json.md`.
 ./target/release/verne dominators /path/to/dump.hprof [12345] [--depth 2] [--group-by package]
 ./target/release/verne instances /path/to/dump.hprof java.util.HashMap [--subclasses]
 ./target/release/verne threads /path/to/dump.hprof [main]
+./target/release/verne histogram /path/to/dump.hprof --group-by package --filter '^com\.'
+./target/release/verne retained /path/to/dump.hprof --class java.util.HashMap [--subclasses]
+./target/release/verne immediate-dominators /path/to/dump.hprof --class java.lang.String
+./target/release/verne roots /path/to/dump.hprof [--kind java_frame]
+./target/release/verne loaders /path/to/dump.hprof
+./target/release/verne big-drops /path/to/dump.hprof
+./target/release/verne top /path/to/dump.hprof
 ```
+
+The set commands take `--object <id|0xADDR>`, `--class <name>` (with `--subclasses`), `--loader
+<id|0xADDR>` and `--ids-from <file|->` (one id or address per line), repeatable; the set is their
+union. A group's retained size in `histogram` is a lower bound (what the group's objects that no
+other object of the group dominates retain, MAT's minimum retained size); `retained` computes
+the precise size of a set. `path --exclude class:field,...` leaves out more references.
 
 The object queries take an object id (as the other commands print them) or an address. `inspect`
 shows an object's class chain, sizes, immediate dominator and fields (with the declaring class;
