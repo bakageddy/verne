@@ -373,9 +373,15 @@ fn seeds(
 
 /// The mark: the retained ids, as bits over ids, marking from `roots` (ids) everything
 /// reachable without entering the dominated positions; retained are the reachable objects
-/// dominated or left unmarked.
-fn mark_retained(view: &IndexView<'_>, t: Tree<'_>, dominated: &[u64], roots: &[u32]) -> Vec<u64> {
-    let (mut seen, _) = ids_of_positions(view, t.dom_pos, dominated, false);
+/// dominated or left unmarked. Also the shallow bytes of those left unmarked (the dominated
+/// ones' are the subtrees' stored retained sizes).
+fn mark_retained(
+    view: &IndexView<'_>,
+    t: Tree<'_>,
+    dominated: &[u64],
+    roots: &[u32],
+) -> (Vec<u64>, u64) {
+    let mut seen = ids_of_positions(view, t.dom_pos, dominated);
     // No budget: it always finishes.
     let _work = crate::par::mark(
         &mut seen,
@@ -385,22 +391,32 @@ fn mark_retained(view: &IndexView<'_>, t: Tree<'_>, dominated: &[u64], roots: &[
         u64::MAX,
     );
     let n = view.objects as usize;
+    let bytes = AtomicU64::new(0);
     crate::par::for_chunks_mut(&mut seen, ID_WORDS_PER_TASK, |chunk, part| {
         let base = chunk * ID_WORDS_PER_TASK * 64;
+        let mut sum = 0u64;
         for (k, w) in part.iter_mut().enumerate() {
             let lo = base + k * 64;
             let hi = (lo + 64).min(n);
             let marked = *w;
             let mut out = 0u64;
             for (b, &p) in t.dom_pos.get(lo..hi).unwrap_or_default().iter().enumerate() {
-                if p != NONE && (marked >> b & 1 == 0 || get_bit(dominated, p)) {
+                if p == NONE {
+                    continue;
+                }
+                if marked >> b & 1 == 0 {
+                    out |= 1 << b;
+                    let id = u32::try_from(lo + b).unwrap_or(u32::MAX);
+                    sum += view.shallow_of(id).unwrap_or(0);
+                } else if get_bit(dominated, p) {
                     out |= 1 << b;
                 }
             }
             *w = out;
         }
+        bytes.fetch_add(sum, Ordering::Relaxed);
     });
-    seen
+    (seen, bytes.into_inner())
 }
 
 /// Words of the dominated positions per task of the sweep of their references.
@@ -410,15 +426,10 @@ const SWEEP_WORDS: usize = if cfg!(test) { 1 } else { 1 << 12 };
 const ID_WORDS_PER_TASK: usize = if cfg!(test) { 1 } else { 1 << 12 };
 
 /// The ids at the set bits of `positions` (bits over dominator-tree positions), as bits over
-/// `objects` ids, and their shallow bytes. One pass over ids, split across the workers: each
-/// task reads its ids' positions and shallow sizes in order and tests their bits (one bit per
-/// reachable object, a few megabytes), and writes only its own words.
-fn ids_of_positions(
-    view: &IndexView<'_>,
-    dom_pos: &[u32],
-    positions: &[u64],
-    shallow: bool,
-) -> (Vec<u64>, u64) {
+/// `objects` ids. One pass over ids, split across the workers: each task reads its ids'
+/// positions in order and tests their bits (one bit per reachable object, a few megabytes),
+/// and writes only its own words.
+fn ids_of_positions(view: &IndexView<'_>, dom_pos: &[u32], positions: &[u64]) -> Vec<u64> {
     let n = view.objects as usize;
     let mut ids = vec![0u64; n.div_ceil(64)];
     crate::par::for_chunks_mut(&mut ids, ID_WORDS_PER_TASK, |chunk, part| {
@@ -433,23 +444,22 @@ fn ids_of_positions(
             }
         }
     });
-    if !shallow {
-        return (ids, 0);
-    }
-    let bytes = shallow_of_ids(view, &ids);
-    (ids, bytes)
+    ids
 }
 
-/// The shallow bytes of the ids at the set bits of `ids`, split across the workers.
-fn shallow_of_ids(view: &IndexView<'_>, ids: &[u64]) -> u64 {
-    let tasks = ids.len().div_ceil(ID_WORDS_PER_TASK);
-    crate::par::map_tasks(tasks, |t| {
-        let lo = t * ID_WORDS_PER_TASK;
-        let words = ids.get(lo..(lo + ID_WORDS_PER_TASK).min(ids.len()));
+/// The shallow bytes of the objects at the set bits of `positions`, split across the
+/// workers.
+fn shallow_of_positions(view: &IndexView<'_>, t: Tree<'_>, positions: &[u64]) -> u64 {
+    let tasks = positions.len().div_ceil(SWEEP_WORDS);
+    crate::par::map_tasks(tasks, |task| {
+        let lo = task * SWEEP_WORDS;
+        let words = positions.get(lo..(lo + SWEEP_WORDS).min(positions.len()));
+        let base = u32::try_from(lo * 64).unwrap_or(u32::MAX);
         let mut sum = 0u64;
         each_bit(words.unwrap_or_default(), |k| {
-            let id = u32::try_from(lo * 64).unwrap_or(u32::MAX).saturating_add(k);
-            sum += view.shallow_of(id).unwrap_or(0);
+            if let Some(&id) = t.dom_order.get(base.saturating_add(k) as usize) {
+                sum += view.shallow_of(id).unwrap_or(0);
+            }
         });
         sum
     })
@@ -501,24 +511,25 @@ fn retained_within(
         retained_bytes: lower_bound_bytes,
     } = subtrees_of(t, &members);
     drop(members);
+    // The subtrees' shallow bytes are their tops' stored retained sizes, added up.
     let (ids, bytes) = if count <= 1 {
-        // One subtree: its shallow bytes are the top's stored retained size.
-        let (ids, _) = ids_of_positions(view, f.dom_pos, &dominated, false);
+        let ids = ids_of_positions(view, f.dom_pos, &dominated);
         (ids, lower_bound_bytes)
     } else {
         // Roots: the ids of the root entries (one per root record, thousands).
         let roots = view.roots.object_ids();
         let budget = budget.or_else(|| walk_budget(f.dom_order.len() as u64, objects));
         if let Some(dead) = budget.and_then(|b| dead_candidates(t, &dominated, &roots, b)) {
+            let dead_bytes = shallow_of_positions(view, t, &dead);
             for (d, x) in dominated.iter_mut().zip(&dead) {
                 *d |= x;
             }
             drop(dead);
-            ids_of_positions(view, f.dom_pos, &dominated, true)
+            let ids = ids_of_positions(view, f.dom_pos, &dominated);
+            (ids, lower_bound_bytes + dead_bytes)
         } else {
-            let ids = mark_retained(view, t, &dominated, &roots);
-            let bytes = shallow_of_ids(view, &ids);
-            (ids, bytes)
+            let (ids, unmarked_bytes) = mark_retained(view, t, &dominated, &roots);
+            (ids, lower_bound_bytes + unmarked_bytes)
         }
     };
     drop(dominated);
@@ -926,14 +937,16 @@ mod tests {
                 }
             }
             let want = ids_by_positions(&v, &positions);
+            let t = Tree::of(&v).unwrap();
             assert_eq!(
-                super::ids_of_positions(&v, f.dom_pos, &positions, true),
-                want,
+                super::ids_of_positions(&v, f.dom_pos, &positions),
+                want.0,
                 "case {case}"
             );
             assert_eq!(
-                super::ids_of_positions(&v, f.dom_pos, &positions, false).0,
-                want.0
+                super::shallow_of_positions(&v, t, &positions),
+                want.1,
+                "case {case}"
             );
         }
     }
