@@ -16,6 +16,7 @@ use crate::out;
 use crate::platform::Scripted;
 use crate::ui::main_view::MainView;
 use crate::ui::registry::{Arg, Group, Takes, VIEWS, ViewKind, spec};
+use crate::ui::views::overview::{OverviewView, Section};
 use crate::ui::views::strings::FindView;
 use crate::ui::views::summary::SummaryView;
 
@@ -39,12 +40,14 @@ pub(super) fn listen() {
 }
 
 /// The fixed stops, in order; the registry's other views follow "leak-report".
-const STOPS: [&str; 20] = [
+const STOPS: [&str; 22] = [
     "start",
     "indexing",
     "graph-stage-histogram",
     "graph-stage-dominator-tree-waiting",
     "overview",
+    "overview-narrow",
+    "overview-section-open",
     "histogram",
     "histogram-by-package",
     "dominator-tree",
@@ -263,6 +266,12 @@ impl SelfCheck {
                     });
                 }
             }
+            "overview-section-open" => {
+                if let Some(o) = main.and_then(|m| m.read(cx).body_of::<OverviewView>(TAB_OVERVIEW))
+                {
+                    o.update(cx, |o, cx| o.toggle(Section::Dump, cx));
+                }
+            }
             "indexing" => {
                 if let Some(g) = hold {
                     g.release();
@@ -319,7 +328,25 @@ impl SelfCheck {
             "graph-stage-dominator-tree-waiting" | "wide-dominator-tree" => {
                 tab(main, TAB_DOMINATORS, window, cx);
             }
-            "overview" => tab(main, TAB_OVERVIEW, window, cx),
+            "overview" | "overview-narrow" | "overview-section-open" => {
+                let (w, h) = match name {
+                    "overview" => (1600., 1000.),
+                    "overview-narrow" => (860., 900.),
+                    _ => (1280., 820.),
+                };
+                window.resize(gpui_kit::size(gpui_kit::px(w), gpui_kit::px(h)));
+                tab(main, TAB_OVERVIEW, window, cx);
+                if name == "overview-section-open"
+                    && let Some(o) =
+                        main.and_then(|m| m.read(cx).body_of::<OverviewView>(TAB_OVERVIEW))
+                {
+                    o.update(cx, |o, cx| {
+                        if !o.is_open(Section::Dump) {
+                            o.toggle(Section::Dump, cx);
+                        }
+                    });
+                }
+            }
             "histogram-by-package" => {
                 if let Some(h) = main.and_then(|m| m.read(cx).histogram()) {
                     h.update(cx, |v, cx| {
@@ -534,7 +561,13 @@ impl SelfCheck {
             "graph-stage-histogram" | "graph-stage-dominator-tree-waiting" => {
                 mv.is_some_and(|m| m.queries_pending(cx) == 0)
             }
-            "overview" | "histogram" | "histogram-by-package" | "wide-histogram" => full,
+            "overview" | "overview-narrow" | "overview-section-open" => {
+                full && mv.is_some_and(|m| {
+                    m.body_of::<OverviewView>(TAB_OVERVIEW)
+                        .is_some_and(|o| o.read(cx).pie().is_some() && o.read(cx).jvm.is_some())
+                })
+            }
+            "histogram" | "histogram-by-package" | "wide-histogram" => full,
             "dominator-tree" | "wide-dominator-tree" => {
                 full && mv
                     .and_then(|m| m.dom_table(cx))

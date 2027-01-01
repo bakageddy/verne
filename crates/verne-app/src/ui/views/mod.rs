@@ -8,6 +8,7 @@ pub(crate) mod histogram;
 pub(crate) mod instances;
 pub(crate) mod leaks;
 pub(crate) mod overview;
+pub(crate) mod pie;
 pub(crate) mod strings;
 pub(crate) mod summaries;
 pub(crate) mod summary;

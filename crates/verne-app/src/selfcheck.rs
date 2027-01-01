@@ -17,6 +17,7 @@
 mod compare;
 mod data;
 mod errors;
+mod overview;
 mod registry;
 mod shots;
 mod views;
@@ -150,6 +151,8 @@ enum Phase {
     Indexing,
     /// The graph stage on screen, the full stage held back.
     Staged,
+    /// The overview at the graph stage (its pie waits as a ring).
+    OverviewStaged,
     /// The full stage let in: the views fill in where they were.
     StagedFill,
     /// Waits for the full stage (the views run).
@@ -172,6 +175,8 @@ enum Phase {
     Reveal,
     Fields,
     Threads,
+    /// The overview's pie, sections and links at the full stage.
+    Overview,
     /// Every view of the registry, opened, scrolled, sorted.
     Registry,
     /// The collection, array and string views against the engine.
@@ -198,7 +203,9 @@ impl Phase {
     fn group(self) -> &'static str {
         match self {
             Self::Open | Self::Indexing | Self::Reopen => "indexing",
-            Self::Staged | Self::StagedFill | Self::WaitFull => "full_stage_building",
+            Self::Staged | Self::OverviewStaged | Self::StagedFill | Self::WaitFull => {
+                "full_stage_building"
+            }
             Self::Settle => "idle",
             Self::HistSweep | Self::HistPaging | Self::HistInput | Self::DomSweep => "scrolling",
             _ => "other",
@@ -327,6 +334,7 @@ pub(crate) struct SelfCheck {
     anon_by_phase: Vec<(String, u64)>,
     vs: views::State,
     rs: registry::State,
+    os: overview::State,
     ds: data::State,
     cs: compare::State,
     /// The instance table drawn last frame.
@@ -542,6 +550,7 @@ impl SelfCheck {
             anon_by_phase: Vec::new(),
             vs: views::State::default(),
             rs: registry::State::default(),
+            os: overview::State::default(),
             ds: data::State::default(),
             cs: compare::State::default(),
             tab_frames: 0,
@@ -584,8 +593,8 @@ impl SelfCheck {
         // from the dominator tree to the leak report.
         self.phase = match (self.mode, p) {
             (Mode::Views, Phase::HistSweep) => Phase::Instances,
-            (Mode::Views, Phase::Staged) => Phase::WaitFull,
-            (Mode::Tables, Phase::Instances) => Phase::Registry,
+            (Mode::Views, Phase::Staged | Phase::OverviewStaged) => Phase::WaitFull,
+            (Mode::Tables, Phase::Instances) => Phase::Overview,
             (Mode::Views, Phase::Reopen | Phase::Recents) => Phase::Done,
             (Mode::Errors, Phase::Indexing) => Phase::ErrLocked,
             _ => p,
@@ -685,6 +694,8 @@ impl SelfCheck {
             (Phase::Fields, Some(m)) => self.fields_tab(&m, window, cx),
             (Phase::Reveal, Some(m)) => self.reveal(&m, window, cx),
             (Phase::Threads, Some(m)) => self.threads(&m, window, cx),
+            (Phase::OverviewStaged, Some(m)) => self.overview_staged(&m, window, cx),
+            (Phase::Overview, Some(m)) => self.overview(&m, window, cx),
             (Phase::Registry, Some(m)) => self.registry(&m, window, cx),
             (Phase::Data, Some(m)) => self.data(&m, window, cx),
             (Phase::Compare, Some(m)) => self.compare(&m, window, cx),
@@ -827,7 +838,7 @@ impl SelfCheck {
             self.field("staged_opening_checked", json!(false));
             self.next(Phase::Settle);
         } else {
-            self.next(Phase::Staged);
+            self.next(Phase::OverviewStaged);
         }
     }
 
