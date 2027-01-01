@@ -8,6 +8,10 @@ meant for scripts and AI agents, a desktop app, and a core that also builds for 
 
 The name joins the Tamil *ver* and the Japanese *ne*. Both mean "root", as in GC roots.
 
+> **This project is fully vibe-coded.** All of the code was written by AI coding agents, directed
+> and reviewed through conversation, as an experiment to try out GPUI and HPROF parsing. Read it,
+> and rely on it, with that in mind.
+
 ## Status
 
 Early, and moving. What exists today:
