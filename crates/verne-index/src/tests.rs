@@ -2016,3 +2016,26 @@ fn array_placeholders_do_not_depend_on_unit_cuts() {
     }
     assert_same_graph(&seen[0], &seen[1]);
 }
+
+#[test]
+fn many_placeholder_classes_are_linear() {
+    // Found by reading: every placeholder class looked up java.lang.Object by name among all
+    // classes, so N instances of N distinct undumped classes took O(N^2) string compares.
+    let n = 200_000u64;
+    let mut b = HprofBuilder::new(IdSize::U4);
+    // No java.lang.Object, so each lookup scanned the whole table.
+    b.begin_segment();
+    for k in 0..n {
+        b.instance(0x100_0000 + k * 16, 0, 0x4000_0000 + k * 8, &[]);
+    }
+    let t = std::time::Instant::now();
+    let fe = build(b.finish(), &opts(1));
+    assert_eq!(u64::from(fe.classes.placeholders), n + 2);
+    assert!(fe.classes.classes.iter().all(|c| c.super_address == 0));
+    // Well under a second; the quadratic lookup took over 100 s.
+    assert!(
+        t.elapsed().as_secs() < 10,
+        "{n} placeholders in {:?}",
+        t.elapsed()
+    );
+}

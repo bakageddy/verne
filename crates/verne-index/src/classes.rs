@@ -173,6 +173,9 @@ struct Builder<'a> {
     next_free: u64,
     align: u64,
     unknown: u32,
+    /// Address of `java.lang.Object` (0 if none), the superclass of every placeholder. Looked up
+    /// once: a lookup by name per placeholder was quadratic in the number of placeholders.
+    object_address: u64,
 }
 
 impl Builder<'_> {
@@ -200,10 +203,7 @@ impl Builder<'_> {
     }
 
     fn placeholder(&self, address: u64, name: String, fields: Box<[FieldDecl]>) -> ClassInfo {
-        let super_address = self
-            .find("java.lang.Object")
-            .and_then(|i| self.classes.get(usize::try_from(i).ok()?))
-            .map_or(0, |c| c.address);
+        let super_address = self.object_address;
         let is_array = name.ends_with("[]");
         ClassInfo {
             address,
@@ -272,6 +272,7 @@ impl ClassTable {
             next_free: 0,
             align: u64::from(p1.layout.object_alignment),
             unknown: 0,
+            object_address: 0,
         };
         let mut duplicate_class_dumps = 0u64;
         for cd in class_dumps {
@@ -304,6 +305,11 @@ impl ClassTable {
             })?;
         }
         let dumped = b.classes.len();
+        // Placeholders are never named java.lang.Object, so the dumped classes decide it.
+        b.object_address = b
+            .find("java.lang.Object")
+            .and_then(|i| b.classes.get(usize::try_from(i).ok()?))
+            .map_or(0, |c| c.address);
 
         // 1. java.lang.Class and java.lang.ClassLoader.
         for name in ["java.lang.Class", "java.lang.ClassLoader"] {
