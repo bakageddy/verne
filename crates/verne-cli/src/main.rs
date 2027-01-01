@@ -7,6 +7,7 @@
 mod cmd;
 mod debug_graph;
 mod debug_index;
+mod debug_objects;
 mod debug_scan;
 mod output;
 mod rss;
@@ -579,6 +580,43 @@ enum DebugCommand {
         #[command(flatten)]
         read: ReadArgs,
     },
+    /// Time single-object reads and the pass over all records on the dump's index (built if
+    /// missing), checking the pass against the stored histogram; print counts and timings as
+    /// JSON (never values).
+    Objects {
+        /// Path to the `.hprof` file (read only).
+        dump: PathBuf,
+        /// Worker threads of the pass over the records (0 = one per physical core).
+        #[arg(long, default_value_t = 0)]
+        threads: usize,
+        /// Also pass over the instances of this class only.
+        #[arg(long)]
+        class: Option<String>,
+        /// With --class: decode the instances and find this field in each.
+        #[arg(long, requires = "class")]
+        field: Option<String>,
+        /// Objects located.
+        #[arg(long, default_value_t = 100_000)]
+        sample: u32,
+        /// Runs of each pass.
+        #[arg(long, default_value_t = 3)]
+        repeat: usize,
+        /// Readahead advice for the mapped dump before the measurements.
+        #[arg(long, value_enum)]
+        advise: Option<Advise>,
+        #[command(flatten)]
+        read: ReadArgs,
+        #[command(flatten)]
+        common: CommonArgs,
+    },
+}
+
+/// `--advise` of `verne debug objects`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum Advise {
+    Sequential,
+    Random,
+    Normal,
 }
 
 /// A percentage above 0 and at most 100.
@@ -618,6 +656,34 @@ fn run_debug(command: DebugCommand) -> anyhow::Result<()> {
             threads,
             read,
         } => debug_index::run(&dump, threads, read.mode()),
+        DebugCommand::Objects {
+            dump,
+            threads,
+            class,
+            field,
+            sample,
+            repeat,
+            advise,
+            read,
+            common,
+        } => read.context(&common).and_then(|ctx| {
+            debug_objects::run(
+                &ctx,
+                &debug_objects::Args {
+                    dump: &dump,
+                    threads,
+                    class: class.as_deref(),
+                    field: field.as_deref(),
+                    sample,
+                    repeat,
+                    advise: advise.map(|a| match a {
+                        Advise::Sequential => verne_store::AccessPattern::Sequential,
+                        Advise::Random => verne_store::AccessPattern::Random,
+                        Advise::Normal => verne_store::AccessPattern::Normal,
+                    }),
+                },
+            )
+        }),
     }
 }
 
