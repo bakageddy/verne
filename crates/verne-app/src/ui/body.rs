@@ -150,6 +150,7 @@ pub(crate) trait AnyTable {
     fn busy(&self, cx: &App) -> Option<SharedString>;
     /// The first visible row.
     fn first_visible(&self, cx: &App) -> u64;
+    fn selected(&self, cx: &App) -> Option<u64>;
     fn viewport_h(&self, cx: &App) -> f64;
     fn set_viewport_h(&self, h: f64, cx: &mut App);
     fn set_fraction(&self, f: f64, cx: &mut App);
@@ -206,6 +207,10 @@ impl<M: TableModel> AnyTable for Entity<VTable<M>> {
 
     fn first_visible(&self, cx: &App) -> u64 {
         self.read(cx).scroll.first
+    }
+
+    fn selected(&self, cx: &App) -> Option<u64> {
+        self.read(cx).selected
     }
 
     fn viewport_h(&self, cx: &App) -> f64 {

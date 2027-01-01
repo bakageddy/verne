@@ -16,7 +16,7 @@ use crate::ui::body::AnyTable;
 use crate::ui::main_view::{GoItem, MainView};
 use crate::ui::registry::{Arg, Takes, VIEWS, ViewKind};
 use crate::ui::shell::Shell;
-use crate::ui::vtable::{LayoutProbe, ObjectAction};
+use crate::ui::vtable::{LayoutProbe, ObjectAction, SortKey};
 
 /// What the registry run remembers between frames.
 #[derive(Default)]
@@ -43,7 +43,72 @@ pub(super) struct State {
     object: Option<u32>,
     goto_text: String,
     copied_before: usize,
+    tour: Tour,
+    /// Milliseconds each table's sort tour took.
+    sort_ms: Vec<(String, f64)>,
+    /// The object panel's tables toured after the views: an index into [`PANEL_TABS`].
+    panel: usize,
 }
+
+/// Rows whose keys a sort check compares (from the top).
+const SORT_ROWS: u64 = 400;
+
+/// A click on every header of one table, twice for the columns that sort.
+#[derive(Default)]
+struct Tour {
+    col: usize,
+    /// The second click on the column.
+    second: bool,
+    waiting: bool,
+    since: u64,
+    before_sort: Option<(usize, bool)>,
+    before_rows: Vec<Option<crate::ui::vtable::RowKey>>,
+    /// The first row's key after the first click on the column.
+    first_key: Option<SortKey>,
+    distinct: bool,
+    /// Frames spent expanding the first row before the clicks.
+    expanded: bool,
+    started: Option<Instant>,
+}
+
+/// Whether rows `0..n` are in the order `(col, desc)` says, siblings compared at each depth
+/// (rows without a key keep their own order); and whether the first level shows two keys or
+/// more.
+fn check_order(t: &dyn AnyTable, col: usize, desc: bool, cx: &App) -> (bool, bool, String) {
+    let n = t.count(cx).min(SORT_ROWS);
+    let mut last: Vec<Option<SortKey>> = Vec::new();
+    let mut first: Option<SortKey> = None;
+    let mut distinct = false;
+    for r in 0..n {
+        let (depth, key, _) = t.sort_probe(r, col, cx);
+        let d = depth as usize;
+        last.resize(d + 1, None);
+        if let (Some(k), Some(Some(p))) = (&key, last.get(d)) {
+            let ok = if desc { p >= k } else { p <= k };
+            if !ok {
+                return (false, distinct, format!("row {r}: {p:?} then {k:?}"));
+            }
+        }
+        if d == 0 && key.is_some() {
+            match &first {
+                None => first.clone_from(&key),
+                Some(f) => distinct |= Some(f) != key.as_ref(),
+            }
+        }
+        if let Some(x) = last.get_mut(d) {
+            *x = key;
+        }
+    }
+    (true, distinct, format!("{n} rows"))
+}
+
+/// The panel's tabs toured, in order.
+const PANEL_TABS: [crate::ui::object_panel::PanelTab; 4] = [
+    crate::ui::object_panel::PanelTab::Outgoing,
+    crate::ui::object_panel::PanelTab::Incoming,
+    crate::ui::object_panel::PanelTab::Fields,
+    crate::ui::object_panel::PanelTab::Contents,
+];
 
 fn name(kind: ViewKind) -> String {
     format!("{kind:?}").to_lowercase()
@@ -93,8 +158,19 @@ impl SelfCheck {
                     .collect::<Vec<_>>()
             );
             self.field("registry_first_rows_ms", ms);
+            let ms = json!(
+                self.rs
+                    .sort_ms
+                    .iter()
+                    .map(|(k, v)| json!([k, v]))
+                    .collect::<Vec<_>>()
+            );
+            self.field("registry_sort_tour_ms", ms);
             // The last view's table would keep its dump's session alive past the reopen.
             self.rs.table = None;
+            if !self.panel_tour(m, window, cx) {
+                return;
+            }
             self.rs_step(0);
             self.next(Phase::Data);
             return;
@@ -190,30 +266,24 @@ impl SelfCheck {
                     ok,
                     format!("{count} rows: {:?}", res.map(|v| v.last)),
                 );
-                // Sorts by its last column (numbers in every view that sorts).
-                if let Some(t) = &table {
-                    let cols = t.columns(cx);
-                    t.header_click(cols.saturating_sub(1), cx);
-                }
+                // Every header, both ways for the columns that sort.
+                self.rs.tour = Tour::default();
                 self.rs_step(4);
             }
-            4 if self.rs_frames() < 3 => {}
             4 => {
-                let busy = m.read(cx).active_waiting(cx);
-                if busy {
-                    let _ = self.timed_out(&format!("view_{label}_sorts"));
-                    return;
-                }
                 let Some(t) = table else {
                     self.rs_next_view(cx);
                     return;
                 };
-                let sort = t.sort(cx);
+                let busy = m.read(cx).active_waiting(cx);
+                if !self.sort_tour(&label, &*t, busy, cx) {
+                    return;
+                }
                 let res = verify(&self.rs.probe.borrow());
                 self.check(
-                    &format!("view_{label}_sorts_by_a_header"),
-                    sort.is_some() && (res.is_ok() || t.count(cx) == 0),
-                    format!("sort {sort:?}: {:?}", res.err()),
+                    &format!("view_{label}_lays_out_after_sorting"),
+                    res.is_ok() || t.count(cx) == 0,
+                    format!("{:?}", res.err()),
                 );
                 // The row menu of the first row with an object.
                 let row = (0..t.count(cx).min(64)).find(|&r| t.target(r, cx).is_some());
@@ -231,6 +301,177 @@ impl SelfCheck {
             }
             _ => {}
         }
+    }
+
+    /// Clicks every header of `t` (twice for those that sort) and checks, from the model's
+    /// keys, that the rows are in the order the header shows, that the order changed, and
+    /// that an inert header leaves the order and the arrow. A tree's first row is expanded
+    /// first, so a second level is checked too. `true` once done.
+    fn sort_tour(&mut self, label: &str, t: &dyn AnyTable, busy: bool, cx: &mut App) -> bool {
+        if self.rs.tour.started.is_none() {
+            self.rs.tour.started = Some(Instant::now());
+        }
+        if !self.rs.tour.expanded {
+            let n = self.n;
+            if self.rs.tour.since == 0 {
+                self.rs.tour.since = n;
+                // From the top: the first rows are formatted there.
+                t.set_fraction(0.0, cx);
+            }
+            // Trees: wait for the first expandable row to open (at most a few seconds).
+            if !t.expand_first(cx) && n < self.rs.tour.since + 300 {
+                return false;
+            }
+            self.rs.tour.expanded = true;
+        }
+        let cols = t.columns(cx);
+        let tour = &mut self.rs.tour;
+        if tour.col >= cols {
+            let ms = tour
+                .started
+                .map_or(0.0, |s| round3(s.elapsed().as_secs_f64() * 1e3));
+            self.rs.sort_ms.push((label.to_owned(), ms));
+            return true;
+        }
+        let col = tour.col;
+        if !tour.waiting {
+            tour.before_sort = t.sort(cx);
+            let n = t.count(cx).min(SORT_ROWS);
+            tour.before_rows = (0..n).map(|r| t.sort_probe(r, col, cx).2).collect();
+            tour.waiting = true;
+            tour.since = self.n;
+            self.phase_start = Instant::now();
+            t.header_click(col, cx);
+            return false;
+        }
+        if self.n < tour.since + 1 || busy || t.busy(cx).is_some() {
+            if self.timed_out(&format!("sort_{label}_col{col}")) {
+                self.rs.tour.col += 1;
+                self.rs.tour.waiting = false;
+            }
+            return false;
+        }
+        let sortable = t.sortable(col, cx);
+        let sort = t.sort(cx);
+        let before = tour.before_sort;
+        if sortable {
+            let Some((c, desc)) = sort.filter(|s| s.0 == col) else {
+                // The owner's query may still be on its way.
+                if self.timed_out(&format!("sort_{label}_col{col}_shows_its_arrow")) {
+                    self.rs.tour.col += 1;
+                    self.rs.tour.waiting = false;
+                }
+                return false;
+            };
+            // The second click turns the order around.
+            let turned = !tour.second || before == Some((c, !desc));
+            let (ordered, distinct, detail) = check_order(t, col, desc, cx);
+            let first = t.sort_probe(0, col, cx).1;
+            let changed = if tour.second {
+                !tour.distinct || first.is_none() || first != tour.first_key
+            } else {
+                true
+            };
+            let dir = if desc { "descending" } else { "ascending" };
+            // From the top, or where the selection is (it stays in view).
+            let top = t.first_visible(cx) == 0 || t.selected(cx).is_some();
+            self.check(
+                &format!("sort_{label}_col{col}_{dir}"),
+                ordered && turned && changed && top,
+                format!(
+                    "{detail}; turned {turned}, changed {changed}, at the top {top}, sort {sort:?}"
+                ),
+            );
+            let tour = &mut self.rs.tour;
+            if tour.second {
+                tour.second = false;
+                tour.col += 1;
+            } else {
+                tour.second = true;
+                tour.first_key = first;
+                tour.distinct = distinct;
+            }
+        } else {
+            let n = t.count(cx).min(SORT_ROWS);
+            let rows: Vec<_> = (0..n).map(|r| t.sort_probe(r, col, cx).2).collect();
+            let same = rows == self.rs.tour.before_rows;
+            self.check(
+                &format!("sort_{label}_col{col}_inert"),
+                sort == before && same,
+                format!("sort {before:?} -> {sort:?}, rows unchanged {same}"),
+            );
+            self.rs.tour.col += 1;
+        }
+        self.rs.tour.waiting = false;
+        false
+    }
+
+    /// The object panel's tables for the histogram's largest class object (its references
+    /// both ways, its fields), then a collection's contents when the dump has one the panel
+    /// reads: each toured as a view's table is. `true` once done.
+    fn panel_tour(&mut self, m: &Entity<MainView>, window: &mut Window, cx: &mut App) -> bool {
+        use crate::ui::object_panel::PanelTab;
+        let Some(&tab) = PANEL_TABS.get(self.rs.panel) else {
+            return true;
+        };
+        let panel = m.read(cx).panel.clone();
+        if self.rs.step == 0 {
+            let object = match tab {
+                // A collection: the first instance listed of a class the panel reads.
+                PanelTab::Contents => self.collection(m, cx),
+                _ => self.rs.class,
+            };
+            let Some(id) = object else {
+                self.rs.panel += 1;
+                return false;
+            };
+            m.update(cx, |v, cx| v.inspect(id, cx));
+            panel.update(cx, |p, cx| p.set_tab(tab, cx));
+            self.rs.tour = Tour::default();
+            self.phase_start = Instant::now();
+            self.rs_step(1);
+            let _ = window;
+            return false;
+        }
+        let p = panel.read(cx);
+        let t: Option<Rc<dyn AnyTable>> = match tab {
+            PanelTab::Outgoing => p.outgoing.clone().map(|t| Rc::new(t) as Rc<dyn AnyTable>),
+            PanelTab::Incoming => p.incoming.clone().map(|t| Rc::new(t) as Rc<dyn AnyTable>),
+            PanelTab::Fields => p.fields.clone().map(|t| Rc::new(t) as Rc<dyn AnyTable>),
+            _ => p.contents.clone().map(|t| Rc::new(t) as Rc<dyn AnyTable>),
+        };
+        let label = format!("panel_{tab:?}").to_lowercase();
+        let Some(t) = t else {
+            if self.timed_out(&format!("{label}_opens")) {
+                self.rs.panel += 1;
+                self.rs_step(0);
+            }
+            return false;
+        };
+        if self.sort_tour(&label, &*t, false, cx) {
+            self.rs.panel += 1;
+            self.rs_step(0);
+        }
+        false
+    }
+
+    /// An object the Contents tab reads: the first collection the engine finds among the
+    /// instances of the histogram's first classes (the fixture's maps and lists).
+    fn collection(&mut self, m: &Entity<MainView>, cx: &App) -> Option<u32> {
+        let heap = m.read(cx).heap(cx);
+        let v = heap.session.index().ok()?;
+        let h = m.read(cx).hist_table(cx)?;
+        let src = h.read(cx).model.source().clone();
+        for row in 0..32 {
+            let class = src.class_at(row)?;
+            let ids = verne_engine::instances_of(&v, class, heap.has_full());
+            if let Some(&id) = ids.first()
+                && crate::contents::Contents::open(heap.clone(), id).is_some()
+            {
+                return Some(id);
+            }
+        }
+        None
     }
 
     fn rs_next_view(&mut self, cx: &mut App) {
