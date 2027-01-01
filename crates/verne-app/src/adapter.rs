@@ -11,7 +11,8 @@ use std::path::PathBuf;
 
 use rayon::prelude::*;
 use verne_engine::{
-    HeapView, Options, Report, Stacks, TextReport, ThreadNames, analyze, thread_objects,
+    DumpReader, HeapView, MatExcludes, Objects, Options, Report, Stacks, TextReport, ThreadNames,
+    analyze, analyze_with, thread_objects,
 };
 use verne_index::verne_graph::VIRTUAL_ROOT;
 use verne_index::{FrontOptions, HeapIndex, IndexOptions, Scan, build_index, scan};
@@ -175,7 +176,8 @@ impl Heap {
         Stacks::from_scan(&self.scan)
     }
 
-    /// Builds the leak report with `opts` and hands it to `f` with the view and the thread
+    /// Builds the leak report with `opts` (paths to GC roots as `verne report` finds them) and
+    /// hands it to `f` with the view and the thread
     /// names it used (seconds of work on a large dump: run it in the background). The report
     /// borrows the index, so `f` takes out what outlives it.
     pub(crate) fn with_report<R>(
@@ -190,7 +192,16 @@ impl Heap {
             Some(a) => self.index.thread_name(&*self.src, &self.scan, a, &mut buf),
             None => Ok(None),
         })?;
-        let mut report = analyze(&view, Some(Stacks::from_scan(&self.scan)), &names, opts);
+        // Paths to GC roots leave out weak, soft and phantom referents as Eclipse MAT does
+        // (and `verne report`), which needs the objects' fields from the dump.
+        let index_view = self.index.view(&self.scan.strings)?;
+        let reader = DumpReader::new(&index_view, &*self.src);
+        let filter = MatExcludes::new(Objects::new(&index_view, &reader));
+        let stacks = Some(Stacks::from_scan(&self.scan));
+        let mut report = analyze_with(&view, stacks, &names, &filter, opts);
+        if let Some(e) = filter.take_error() {
+            return Err(e.into());
+        }
         Ok(f(&mut report, &view, &names))
     }
 
