@@ -11,7 +11,7 @@ use verne_engine::{
     merged_paths, path_to_root, thread_frame,
 };
 
-use super::{Context, Envelope, Needs, Opened, brief, object_id};
+use super::{Context, Envelope, Needs, Opened, brief, limit, object_id};
 use crate::output::{self, Format};
 
 pub(crate) struct Args<'a> {
@@ -57,7 +57,7 @@ fn run_on(ctx: &Context, a: &Args<'_>, o: &Opened, q: &Query<'_, '_>) -> anyhow:
     let mat = Excludes::from_entries(objects, &entries)?;
     let filter = &mat;
     let opts = PathOptions {
-        max_paths: a.limit,
+        max_paths: limit(a.limit),
         ..PathOptions::default()
     };
     let excludes = !a.include_weak;
@@ -67,12 +67,15 @@ fn run_on(ctx: &Context, a: &Args<'_>, o: &Opened, q: &Query<'_, '_>) -> anyhow:
             return Err(e.into());
         }
         match ctx.format {
-            Format::Json => output::serialize(&Envelope {
-                format: "verne-paths/1",
-                dump: a.dump,
-                stage: o.stage(),
-                result: &m,
-            }),
+            Format::Json => ctx.list_json(
+                &Envelope {
+                    format: "verne-paths/1",
+                    dump: a.dump,
+                    stage: o.stage(),
+                    result: &m,
+                },
+                &["nodes"],
+            ),
             Format::Table => output::text(&merged_table(&m)),
         }
     } else {
@@ -81,12 +84,15 @@ fn run_on(ctx: &Context, a: &Args<'_>, o: &Opened, q: &Query<'_, '_>) -> anyhow:
             return Err(e.into());
         }
         match ctx.format {
-            Format::Json => output::serialize(&Envelope {
-                format: "verne-path/1",
-                dump: a.dump,
-                stage: o.stage(),
-                result: &p,
-            }),
+            Format::Json => ctx.list_json(
+                &Envelope {
+                    format: "verne-path/1",
+                    dump: a.dump,
+                    stage: o.stage(),
+                    result: &p,
+                },
+                &["steps"],
+            ),
             Format::Table => output::text(&path_table(&p)),
         }
     }

@@ -6,7 +6,7 @@ use std::path::Path;
 
 use verne_engine::{DomOptions, DomTree, Grouping, ObjectKind, ObjectRef, dominators};
 
-use super::{Context, Envelope, Needs, Opened, object_id};
+use super::{Context, Envelope, Needs, Opened, limit, object_id};
 use crate::output::{self, Align, Format, Table};
 
 /// `--group-by` values.
@@ -44,7 +44,7 @@ pub(crate) fn run(ctx: &Context, a: &Args<'_>) -> anyhow::Result<()> {
             root,
             &DomOptions {
                 depth: a.depth.max(1),
-                limit: a.limit,
+                limit: limit(a.limit),
                 grouping: match a.group_by {
                     None => Grouping::None,
                     Some(GroupBy::Class) => Grouping::Class,
@@ -54,12 +54,19 @@ pub(crate) fn run(ctx: &Context, a: &Args<'_>) -> anyhow::Result<()> {
             },
         )?;
         match ctx.format {
-            Format::Json => output::serialize(&Envelope {
-                format: "verne-dominators/1",
-                dump: a.dump,
-                stage: o.stage(),
-                result: &t,
-            }),
+            Format::Json => ctx.list_json(
+                &Envelope {
+                    format: "verne-dominators/1",
+                    dump: a.dump,
+                    stage: o.stage(),
+                    result: &t,
+                },
+                &[if t.grouping == Grouping::None {
+                    "rows"
+                } else {
+                    "groups"
+                }],
+            ),
             Format::Table => output::text(&table(&t)),
         }
     })

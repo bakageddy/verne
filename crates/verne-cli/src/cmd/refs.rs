@@ -6,7 +6,7 @@ use std::path::Path;
 
 use verne_engine::{RefPage, incoming, outgoing};
 
-use super::{Context, Envelope, Needs, Opened, brief, object_id};
+use super::{Context, Envelope, More, Needs, Opened, brief, limit, object_id};
 use crate::output::{self, Align, Format, Table};
 
 pub(crate) struct Args<'a> {
@@ -32,18 +32,26 @@ pub(crate) fn run(ctx: &Context, a: &Args<'_>) -> anyhow::Result<()> {
     let o = Opened::open(ctx, a.dump, needs, a.threads)?;
     o.with(|q| {
         let id = object_id(q.index, a.object)?;
+        let limit = limit(a.limit);
         let page = if a.incoming {
-            incoming(&q.objects, id, a.offset, a.limit, a.chars)?
+            incoming(&q.objects, id, a.offset, limit, a.chars)?
         } else {
-            outgoing(&q.objects, id, a.offset, a.limit, a.chars)?
+            outgoing(&q.objects, id, a.offset, limit, a.chars)?
         };
         match ctx.format {
-            Format::Json => output::serialize(&Envelope {
-                format: "verne-refs/1",
-                dump: a.dump,
-                stage: o.stage(),
-                result: &page,
-            }),
+            // A page holds `limit` references (outgoing) or referrers (incoming), or the rest.
+            Format::Json => ctx.list_json(
+                &Envelope {
+                    format: "verne-refs/1",
+                    dump: a.dump,
+                    stage: o.stage(),
+                    result: &More {
+                        result: &page,
+                        more: a.offset.saturating_add(limit as u64) < page.total,
+                    },
+                },
+                &["references"],
+            ),
             Format::Table => output::text(&table(&page)),
         }
     })

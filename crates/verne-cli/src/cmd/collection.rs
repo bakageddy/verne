@@ -7,7 +7,7 @@ use std::path::Path;
 
 use verne_engine::{CollectionContents, ContentItem, NotACollection, collection_contents};
 
-use super::{Context, Envelope, Needs, Opened, brief, object_id};
+use super::{Context, Envelope, Needs, Opened, brief, limit, object_id};
 use crate::output::{self, Align, Format, Table};
 
 pub(crate) struct Args<'a> {
@@ -40,7 +40,7 @@ fn run_on(
     q: &verne_engine::Query<'_, '_>,
 ) -> anyhow::Result<()> {
     let id = object_id(q.index, a.object)?;
-    let page = match collection_contents(&q.objects, id, a.offset, a.limit, a.chars)? {
+    let page = match collection_contents(&q.objects, id, a.offset, limit(a.limit), a.chars)? {
         Ok(p) => p,
         Err(NotACollection::Unknown) => {
             anyhow::bail!("object {id} is not a collection verne knows (see docs/mat-parity.md)")
@@ -53,12 +53,15 @@ fn run_on(
         }
     };
     match ctx.format {
-        Format::Json => output::serialize(&Envelope {
-            format: "verne-collection/1",
-            dump: a.dump,
-            stage: o.stage(),
-            result: &page,
-        }),
+        Format::Json => ctx.list_json(
+            &Envelope {
+                format: "verne-collection/1",
+                dump: a.dump,
+                stage: o.stage(),
+                result: &page,
+            },
+            &["members"],
+        ),
         Format::Table => output::text(&table(&page)),
     }
 }

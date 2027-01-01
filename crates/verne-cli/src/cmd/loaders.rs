@@ -7,7 +7,7 @@ use std::path::Path;
 
 use verne_engine::{Query, class_loaders, duplicate_classes};
 
-use super::{Context, Envelope, Needs, Opened, brief};
+use super::{Context, Envelope, Needs, Opened, brief, limit_opt};
 use crate::output::{self, Align, Format, Table};
 
 pub(crate) struct Args<'a> {
@@ -17,9 +17,10 @@ pub(crate) struct Args<'a> {
 }
 
 #[derive(serde::Serialize)]
-struct Loaders<'r, T> {
+struct LoaderList<'r, T> {
     total: usize,
     loaders: &'r [T],
+    more: bool,
 }
 
 pub(crate) fn loaders(ctx: &Context, a: &Args<'_>) -> anyhow::Result<()> {
@@ -35,17 +36,21 @@ fn print_loaders(
 ) -> anyhow::Result<()> {
     let view = q.index;
     let rows = class_loaders(&q.objects)?;
-    let shown = &rows[..a.limit.unwrap_or(usize::MAX).min(rows.len())];
+    let shown = &rows[..limit_opt(a.limit).unwrap_or(usize::MAX).min(rows.len())];
     match ctx.format {
-        Format::Json => output::serialize(&Envelope {
-            format: "verne-loaders/1",
-            dump: a.dump,
-            stage: opened.stage(),
-            result: &Loaders {
-                total: rows.len(),
-                loaders: shown,
+        Format::Json => ctx.list_json(
+            &Envelope {
+                format: "verne-loaders/1",
+                dump: a.dump,
+                stage: opened.stage(),
+                result: &LoaderList {
+                    total: rows.len(),
+                    loaders: shown,
+                    more: shown.len() < rows.len(),
+                },
             },
-        }),
+            &["loaders"],
+        ),
         Format::Table => {
             let with_retained = view.full.is_some();
             let mut cols = vec![
@@ -98,6 +103,7 @@ fn print_loaders(
 struct Duplicates<'r, T> {
     total: usize,
     classes: &'r [T],
+    more: bool,
 }
 
 pub(crate) fn duplicates(ctx: &Context, a: &Args<'_>) -> anyhow::Result<()> {
@@ -112,17 +118,21 @@ fn print_duplicates(
     q: &Query<'_, '_>,
 ) -> anyhow::Result<()> {
     let rows = duplicate_classes(q.index);
-    let shown = &rows[..a.limit.unwrap_or(usize::MAX).min(rows.len())];
+    let shown = &rows[..limit_opt(a.limit).unwrap_or(usize::MAX).min(rows.len())];
     match ctx.format {
-        Format::Json => output::serialize(&Envelope {
-            format: "verne-duplicate-classes/1",
-            dump: a.dump,
-            stage: opened.stage(),
-            result: &Duplicates {
-                total: rows.len(),
-                classes: shown,
+        Format::Json => ctx.list_json(
+            &Envelope {
+                format: "verne-duplicate-classes/1",
+                dump: a.dump,
+                stage: opened.stage(),
+                result: &Duplicates {
+                    total: rows.len(),
+                    classes: shown,
+                    more: shown.len() < rows.len(),
+                },
             },
-        }),
+            &["classes"],
+        ),
         Format::Table => {
             let mut table = Table::new(&[
                 ("objects", Align::Right),

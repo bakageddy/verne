@@ -10,7 +10,7 @@ use std::path::Path;
 use serde_json::json;
 use verne_engine::{ObjectBrief, Query, brief, gc_roots, root_objects};
 
-use super::{Context, Needs, Opened};
+use super::{Context, Needs, Opened, limit};
 use crate::output::{self, Align, Format, Table};
 
 pub(crate) struct Args<'a> {
@@ -40,20 +40,24 @@ fn one_kind(
     let view = q.index;
     let set = root_objects(view, kind)?;
     let page: Vec<ObjectBrief<'_>> = set
-        .page(view, a.offset, a.limit)
+        .page(view, a.offset, limit(a.limit))
         .into_iter()
         .map(|id| brief(&q.objects, id, 0))
         .collect::<Result<_, _>>()?;
     match ctx.format {
-        Format::Json => output::json(&json!({
-            "format": "verne-root-objects/1",
-            "dump": a.dump.display().to_string(),
-            "stage": o.stage(),
-            "kind": kind,
-            "total": set.len(),
-            "offset": a.offset,
-            "objects": page,
-        })),
+        Format::Json => ctx.list_json(
+            &json!({
+                "format": "verne-root-objects/1",
+                "dump": a.dump.display().to_string(),
+                "stage": o.stage(),
+                "kind": kind,
+                "total": set.len(),
+                "offset": a.offset,
+                "objects": page,
+                "more": a.offset.saturating_add(page.len() as u64) < set.len(),
+            }),
+            &["objects"],
+        ),
         Format::Table => {
             let with_retained = view.full.is_some();
             let mut cols = vec![("shallow", Align::Right)];
@@ -88,12 +92,15 @@ fn all_kinds(ctx: &Context, a: &Args<'_>, o: &Opened, q: &Query<'_, '_>) -> anyh
     let view = q.index;
     let roots = gc_roots(view);
     match ctx.format {
-        Format::Json => output::serialize(&super::Envelope {
-            format: "verne-roots/1",
-            dump: a.dump,
-            stage: o.stage(),
-            result: &roots,
-        }),
+        Format::Json => ctx.list_json(
+            &super::Envelope {
+                format: "verne-roots/1",
+                dump: a.dump,
+                stage: o.stage(),
+                result: &roots,
+            },
+            &["kinds"],
+        ),
         Format::Table => {
             let with_retained = view.full.is_some();
             let mut cols = vec![
@@ -118,17 +125,18 @@ fn all_kinds(ctx: &Context, a: &Args<'_>, o: &Opened, q: &Query<'_, '_>) -> anyh
                 row.extend(sizes(k.shallow_bytes, k.retained_bytes));
                 row.push(k.kind.to_owned());
                 t.row(row);
-                for c in k.classes.iter().take(a.limit) {
+                let per_kind = limit(a.limit);
+                for c in k.classes.iter().take(per_kind) {
                     let mut row = vec![String::new(), output::count(c.objects)];
                     row.extend(sizes(c.shallow_bytes, c.retained_bytes));
                     row.push(format!("  {}", c.class));
                     t.row(row);
                 }
-                if k.classes.len() > a.limit {
+                if k.classes.len() > per_kind {
                     t.row(
                         vec![String::new(); cols.len() - 1]
                             .into_iter()
-                            .chain([format!("  ({} more classes)", k.classes.len() - a.limit)])
+                            .chain([format!("  ({} more classes)", k.classes.len() - per_kind)])
                             .collect(),
                     );
                 }

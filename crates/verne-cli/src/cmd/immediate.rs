@@ -8,7 +8,7 @@ use serde_json::json;
 use verne_engine::{JDK_CLASSES, Pattern, immediate_dominators};
 
 use super::select::{SetArgs, summary_line};
-use super::{CliError, Context, Needs, Opened};
+use super::{CliError, Context, Needs, Opened, limit_opt};
 use crate::output::{self, Align, Format, Table};
 
 pub(crate) struct Args<'a> {
@@ -56,18 +56,24 @@ fn run_on(
     let set = a.set.resolve(view)?;
     let summary = a.set.summary(view, &set);
     let doms = immediate_dominators(view, &set, skip)?;
-    let shown = &doms.rows[..a.limit.unwrap_or(usize::MAX).min(doms.rows.len())];
+    let shown = &doms.rows[..limit_opt(a.limit)
+        .unwrap_or(usize::MAX)
+        .min(doms.rows.len())];
     match ctx.format {
-        Format::Json => output::json(&json!({
-            "format": "verne-immediate-dominators/1",
-            "dump": a.dump.display().to_string(),
-            "stage": o.stage(),
-            "set": summary,
-            "skip": skip_source,
-            "unreachable_members": doms.unreachable_members,
-            "matching_classes": doms.rows.len(),
-            "classes": shown,
-        })),
+        Format::Json => ctx.list_json(
+            &json!({
+                "format": "verne-immediate-dominators/1",
+                "dump": a.dump.display().to_string(),
+                "stage": o.stage(),
+                "set": summary,
+                "skip": skip_source,
+                "unreachable_members": doms.unreachable_members,
+                "matching_classes": doms.rows.len(),
+                "classes": shown,
+                "more": shown.len() < doms.rows.len(),
+            }),
+            &["classes"],
+        ),
         Format::Table => {
             let mut s = String::new();
             let _ = writeln!(s, "{}", summary_line(&summary));

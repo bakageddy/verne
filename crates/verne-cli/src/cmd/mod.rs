@@ -48,7 +48,7 @@ use verne_store::config::Config;
 use verne_store::index::{IndexRoot, Stage};
 use verne_store::{FileSource, Fingerprint, ReadMode};
 
-use crate::output::{self, Format};
+use crate::output::{self, Format, OutputFormat, RowFormat};
 
 /// Exit codes. Documented in `verne --help`; never renumbered. `OK` and `USAGE` are set by
 /// `ExitCode::SUCCESS` and by the argument parser; they are here to keep the list whole.
@@ -146,7 +146,16 @@ pub(crate) fn exit_code(err: &anyhow::Error) -> u8 {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Common<'a> {
     pub(crate) index_dir: Option<&'a Path>,
-    pub(crate) format: Option<Format>,
+    pub(crate) format: Option<OutputFormat>,
+}
+
+/// What a command prints: rows (a list, in any `--format`) or one document (`table` or
+/// `json` only).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Shape {
+    Rows,
+    /// The command's name, for the message that rejects `ndjson` and `csv`.
+    Document(&'static str),
 }
 
 /// The resolved configuration of one command run.
@@ -155,7 +164,10 @@ pub(crate) struct Context {
     pub(crate) config: Config,
     pub(crate) config_path: Option<PathBuf>,
     pub(crate) root: IndexRoot,
+    /// The document's format (`json` when only the rows are asked for).
     pub(crate) format: Format,
+    /// The rows alone instead of the document (`--format ndjson` or `csv`).
+    pub(crate) rows: Option<RowFormat>,
     /// `--no-mmap` of the commands that open their dump through [`Opened::open`].
     pub(crate) no_mmap: bool,
 }
@@ -168,13 +180,42 @@ impl Context {
             None => Config::default(),
         };
         let root = IndexRoot::resolve(common.index_dir, &config)?;
+        let (format, rows) = match common.format {
+            Some(f) => f.split(),
+            None => (Format::resolve(None), None),
+        };
         Ok(Self {
             config,
             config_path,
             root,
-            format: Format::resolve(common.format),
+            format,
+            rows,
             no_mmap: false,
         })
+    }
+
+    /// Fails (exit code 2) when the rows alone are asked of a command that prints a document.
+    pub(crate) fn check(self, shape: Shape) -> anyhow::Result<Self> {
+        match (shape, self.rows) {
+            (Shape::Document(what), Some(_)) => Err(CliError::Usage(format!(
+                "`verne {what}` prints one document, not rows: --format table or json"
+            ))
+            .into()),
+            _ => Ok(self),
+        }
+    }
+
+    /// Prints a list command's JSON document, or with `--format ndjson` or `csv` its rows
+    /// alone: the array at `rows` in the document. (The table is each command's own.)
+    pub(crate) fn list_json<T: serde::Serialize + ?Sized>(
+        &self,
+        doc: &T,
+        rows: &[&str],
+    ) -> anyhow::Result<()> {
+        match self.rows {
+            Some(f) => output::rows(f, doc, rows),
+            None => output::serialize(doc),
+        }
     }
 
     /// How to read dumps: positional with `--no-mmap` or `mmap = false`, else mapped.
@@ -336,6 +377,16 @@ impl Opened {
     }
 }
 
+/// A `--limit`: 0 means no limit.
+pub(crate) fn limit(n: usize) -> usize {
+    if n == 0 { usize::MAX } else { n }
+}
+
+/// An optional `--limit`: 0, like none, means no limit.
+pub(crate) fn limit_opt(n: Option<usize>) -> Option<usize> {
+    n.filter(|&n| n > 0)
+}
+
 /// An object named on the command line: a decimal id, or a `0x` address.
 pub(crate) fn object_id(view: &verne_index::HeapView<'_>, arg: &str) -> anyhow::Result<u32> {
     let bad = || CliError::BadObject(arg.to_owned());
@@ -362,6 +413,14 @@ pub(crate) struct Envelope<'a, T: serde::Serialize> {
     pub(crate) stage: &'static str,
     #[serde(flatten)]
     pub(crate) result: &'a T,
+}
+
+/// A list's result with `more`: whether rows follow the ones shown.
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct More<'a, T: serde::Serialize> {
+    #[serde(flatten)]
+    pub(crate) result: &'a T,
+    pub(crate) more: bool,
 }
 
 /// An object in one line: `java.lang.String @ 0x7f001020 (id 123) "text"`.

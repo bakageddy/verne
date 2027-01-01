@@ -92,6 +92,8 @@ pub struct DomTree<'a> {
     /// With a grouping, the groups in preorder (a group's rows are the groups of its members'
     /// children).
     pub groups: Vec<DomGroup<'a>>,
+    /// Whether some parent listed has more children (or groups) than `limit`.
+    pub more: bool,
 }
 
 fn children_of<'a>(view: &HeapView<'a>, id: Option<u32>) -> crate::Children<'a> {
@@ -214,6 +216,7 @@ pub fn dominators<'a>(
         children,
         rows: Vec::new(),
         groups: Vec::new(),
+        more: false,
     };
     if opts.grouping == Grouping::None {
         // Preorder with an explicit stack: (object, parent row, depth).
@@ -231,7 +234,9 @@ pub fn dominators<'a>(
                 continue;
             }
             let at = (depth > 0).then(|| tree.rows.len() as u64 - 1);
-            let kids: Vec<u32> = children_of(view, id).take(opts.limit).collect();
+            let mut all = children_of(view, id);
+            let kids: Vec<u32> = all.by_ref().take(opts.limit).collect();
+            tree.more |= all.next().is_some();
             for &c in kids.iter().rev() {
                 stack.push((Some(c), at, depth + 1));
             }
@@ -240,7 +245,8 @@ pub fn dominators<'a>(
     }
     // Groups, in preorder: a group's children are the groups of its members' children.
     let members: Vec<u32> = children_of(view, root).collect();
-    let mut stack = group(&ctx, &members, None, 1, opts);
+    let (mut stack, more) = group(&ctx, &members, None, 1, opts);
+    tree.more |= more;
     stack.reverse();
     while let Some((g, members)) = stack.pop() {
         let depth = g.depth;
@@ -250,7 +256,8 @@ pub fn dominators<'a>(
             continue;
         }
         let kids: Vec<u32> = members.iter().flat_map(|&m| view.children(m)).collect();
-        let mut next = group(&ctx, &kids, Some(at), depth + 1, opts);
+        let (mut next, more) = group(&ctx, &kids, Some(at), depth + 1, opts);
+        tree.more |= more;
         next.reverse();
         stack.extend(next);
     }
@@ -258,14 +265,14 @@ pub fn dominators<'a>(
 }
 
 /// `members` grouped, largest retained first, at most `opts.limit` groups, each with its
-/// members (kept only when the groups are expanded further).
+/// members (kept only when the groups are expanded further); and whether there were more.
 fn group<'a>(
     ctx: &Ctx<'_, 'a>,
     members: &[u32],
     parent: Option<u64>,
     depth: u32,
     opts: &DomOptions,
-) -> Vec<(DomGroup<'a>, Vec<u32>)> {
+) -> (Vec<(DomGroup<'a>, Vec<u32>)>, bool) {
     let view = ctx.view;
     let keep = depth < opts.depth;
     let mut groups: HashMap<(u32, &'a str), (DomGroup<'a>, Vec<u32>)> = HashMap::new();
@@ -314,6 +321,7 @@ fn group<'a>(
             .then_with(|| a.0.label.cmp(b.0.label))
             .then_with(|| a.0.key_id.cmp(&b.0.key_id))
     });
+    let more = list.len() > opts.limit;
     list.truncate(opts.limit);
-    list
+    (list, more)
 }

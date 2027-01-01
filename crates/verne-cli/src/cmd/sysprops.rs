@@ -18,12 +18,15 @@ pub(crate) fn run(ctx: &Context, dump: &Path, threads: Option<usize>) -> anyhow:
             );
         };
         match ctx.format {
-            Format::Json => output::serialize(&Envelope {
-                format: "verne-system-properties/1",
-                dump,
-                stage: o.stage(),
-                result: &p,
-            }),
+            Format::Json => ctx.list_json(
+                &Envelope {
+                    format: "verne-system-properties/1",
+                    dump,
+                    stage: o.stage(),
+                    result: &p,
+                },
+                &["entries"],
+            ),
             Format::Table => output::text(&table(&p)),
         }
     })

@@ -57,23 +57,26 @@ fn run_on(
         ));
     }
     match ctx.format {
-        Format::Json => output::json(&json!({
-            "format": "verne-big-drops/1",
-            "dump": a.dump.display().to_string(),
-            "stage": opened.stage(),
-            "threshold_percent": a.threshold,
-            "threshold_bytes": found.threshold_bytes,
-            "used_heap_bytes": found.used_heap_bytes,
-            "skip": skip_source,
-            "drops": rows.iter().map(|(d, o, dom)| json!({
-                "object": o,
-                "children": d.children,
-                "dominator": dom,
-                "dominator_retained_bytes": d.dominator_retained_bytes,
-                "depth": d.depth,
-                "parent": d.parent,
-            })).collect::<Vec<Json>>(),
-        })),
+        Format::Json => ctx.list_json(
+            &json!({
+                "format": "verne-big-drops/1",
+                "dump": a.dump.display().to_string(),
+                "stage": opened.stage(),
+                "threshold_percent": a.threshold,
+                "threshold_bytes": found.threshold_bytes,
+                "used_heap_bytes": found.used_heap_bytes,
+                "skip": skip_source,
+                "drops": rows.iter().map(|(d, o, dom)| json!({
+                    "object": o,
+                    "children": d.children,
+                    "dominator": dom,
+                    "dominator_retained_bytes": d.dominator_retained_bytes,
+                    "depth": d.depth,
+                    "parent": d.parent,
+                })).collect::<Vec<Json>>(),
+            }),
+            &["drops"],
+        ),
         Format::Table => {
             let mut t = Table::new(&[
                 ("retained", Align::Right),

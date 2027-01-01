@@ -7,7 +7,7 @@ use std::path::Path;
 
 use verne_engine::{InstanceOptions, InstancePage, instances};
 
-use super::{Context, Envelope, Needs, Opened, brief};
+use super::{Context, Envelope, More, Needs, Opened, brief, limit};
 use crate::output::{self, Align, Format, Table};
 
 pub(crate) struct Args<'a> {
@@ -38,17 +38,23 @@ pub(crate) fn run(ctx: &Context, a: &Args<'_>) -> anyhow::Result<()> {
             &InstanceOptions {
                 subclasses: a.subclasses,
                 offset: a.offset,
-                limit: a.limit,
+                limit: limit(a.limit),
                 string_chars: a.chars,
             },
         )?;
         match ctx.format {
-            Format::Json => output::serialize(&Envelope {
-                format: "verne-instances/1",
-                dump: a.dump,
-                stage: o.stage(),
-                result: &page,
-            }),
+            Format::Json => ctx.list_json(
+                &Envelope {
+                    format: "verne-instances/1",
+                    dump: a.dump,
+                    stage: o.stage(),
+                    result: &More {
+                        result: &page,
+                        more: a.offset.saturating_add(page.instances.len() as u64) < page.total,
+                    },
+                },
+                &["instances"],
+            ),
             Format::Table => output::text(&table(&page)),
         }
     })

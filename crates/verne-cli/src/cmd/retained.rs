@@ -61,7 +61,7 @@ fn run_on(
             m.insert("retained_bytes".into(), json!(rs.bytes));
             m.insert("lower_bound_bytes".into(), json!(rs.lower_bound_bytes));
             m.extend(a.hist.json_fields(&h));
-            output::json(&Json::Object(m))
+            ctx.list_json(&Json::Object(m), &["classes"])
         }
         Format::Table => {
             let mut s = String::new();
@@ -75,7 +75,7 @@ fn run_on(
                 output::bytes(rs.lower_bound_bytes),
                 output::count(rs.lower_bound_bytes),
             );
-            s.push_str(&table(&h, a.hist.limit, None));
+            s.push_str(&table(&h, a.hist.shown(), None));
             output::text(&s)
         }
     }

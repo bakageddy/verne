@@ -1549,3 +1549,255 @@ fn collection_commands_read_the_jdk_layouts() {
 
     assert_eq!(e.code(&["map-collisions", d, "--segments", "0"]), Some(2));
 }
+
+impl Env {
+    /// Runs a command with `--format <format>`, expecting success; stdout.
+    fn out(&self, args: &[&str], format: &str) -> String {
+        let mut a = args.to_vec();
+        a.extend(["--format", format]);
+        let out = self.run(&a);
+        assert!(
+            out.status.success(),
+            "{args:?} {format}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    }
+}
+
+/// The array at `path` in `j`.
+fn at<'a>(j: &'a Json, path: &[&str]) -> &'a Vec<Json> {
+    path.iter()
+        .fold(j, |v, k| &v[*k])
+        .as_array()
+        .unwrap_or_else(|| panic!("no rows at {path:?} in {j}"))
+}
+
+/// One list command: its arguments (with `--limit` if it takes one), where its rows are, and
+/// the field counting all of them (if it has one).
+struct ListCase<'a> {
+    args: Vec<&'a str>,
+    rows: &'a [&'a str],
+    total: Option<&'a str>,
+    limit: bool,
+}
+
+/// The rule of `docs/cli-json.md` ("Rows, limits and formats"), for every command that lists
+/// rows: `--limit 0` shows them all, `ndjson` prints the JSON's rows one per line, `csv` a
+/// header and a line per row; a cut list says there are more. Commands that print one
+/// document reject `ndjson` and `csv`.
+#[test]
+fn every_list_follows_the_rule_for_rows_limits_and_formats() {
+    let e = Env::with(&query_dump());
+    let d = e.dump_arg();
+    e.json(&["index", d, "--full"]);
+    let holder = format!("0x{HOLDER:x}");
+    let c = Env::with(&collections_dump());
+    let cd = c.dump_arg();
+    c.json(&["index", cd, "--full"]);
+    let list = format!("0x{LIST:x}");
+    let case = |args: &[&'static str], rows, total, limit| ListCase {
+        args: args.to_vec(),
+        rows,
+        total,
+        limit,
+    };
+    let mut cases: Vec<(&Env, ListCase<'_>)> = vec![
+        (
+            &e,
+            case(&["histogram"], &["classes"], Some("matching_groups"), true),
+        ),
+        (
+            &e,
+            case(
+                &["histogram", "--group-by", "package"],
+                &["classes"],
+                Some("matching_groups"),
+                true,
+            ),
+        ),
+        (
+            &e,
+            case(
+                &["retained", "--class", "java.lang.Object", "--subclasses"],
+                &["classes"],
+                Some("matching_groups"),
+                true,
+            ),
+        ),
+        (&e, case(&["dominators"], &["rows"], Some("children"), true)),
+        (
+            &e,
+            case(
+                &["dominators", "--group-by", "class"],
+                &["groups"],
+                None,
+                true,
+            ),
+        ),
+        (
+            &e,
+            case(
+                &["instances", "java.lang.Object", "--subclasses"],
+                &["instances"],
+                Some("total"),
+                true,
+            ),
+        ),
+        (&e, case(&["threads"], &["threads"], None, false)),
+        (
+            &e,
+            case(&["threads", "worker"], &["thread", "frames"], None, false),
+        ),
+        (
+            &e,
+            case(
+                &[
+                    "immediate-dominators",
+                    "--class",
+                    "java.lang.Object",
+                    "--subclasses",
+                    "--no-skip",
+                ],
+                &["classes"],
+                Some("matching_classes"),
+                true,
+            ),
+        ),
+        (&e, case(&["roots"], &["kinds"], None, true)),
+        (
+            &e,
+            case(
+                &["roots", "--kind", "sticky_class"],
+                &["objects"],
+                Some("total"),
+                true,
+            ),
+        ),
+        (&e, case(&["loaders"], &["loaders"], Some("total"), true)),
+        (
+            &e,
+            case(&["duplicate-classes"], &["classes"], Some("total"), true),
+        ),
+        (
+            &e,
+            case(&["big-drops", "--threshold", "0"], &["drops"], None, false),
+        ),
+        (&e, case(&["cache", "ls"], &["indexes"], None, false)),
+        (
+            &c,
+            case(&["duplicate-strings"], &["rows"], Some("groups"), true),
+        ),
+        (
+            &c,
+            case(&["find-strings", "."], &["page"], Some("matches"), true),
+        ),
+        (
+            &c,
+            case(&["char-array-waste"], &["rows"], Some("arrays"), true),
+        ),
+        (&c, case(&["system-properties"], &["entries"], None, false)),
+        (
+            &c,
+            case(&["collections-by-size"], &["rows"], Some("total"), true),
+        ),
+        (&c, case(&["collection-fill"], &["rows"], None, false)),
+        (&c, case(&["map-collisions"], &["rows"], None, false)),
+        (
+            &c,
+            case(&["arrays-by-size"], &["rows"], Some("total"), true),
+        ),
+        (&c, case(&["array-fill"], &["rows"], None, false)),
+        (
+            &c,
+            case(&["constant-arrays"], &["rows"], Some("total"), true),
+        ),
+    ];
+    // The commands that take an object or two dumps.
+    let refs = vec!["refs", d, holder.as_str()];
+    let path = vec!["path", d, holder.as_str()];
+    let paths = vec!["path", d, holder.as_str(), "--all"];
+    let diff = vec!["diff", d, d, "--all"];
+    let diff_dom = vec!["diff", d, d, "--dominators", "--depth", "2"];
+    let diff_threads = vec!["diff", d, d, "--threads"];
+    let coll = vec!["collection", cd, list.as_str()];
+    for (env, args, rows, total, limit) in [
+        (&e, refs, &["references"][..], Some("total"), true),
+        (&e, path, &["steps"], None, false),
+        (&e, paths, &["nodes"], None, true),
+        (&e, diff, &["rows"], Some("matching_groups"), true),
+        (&e, diff_dom, &["nodes"], None, true),
+        (&e, diff_threads, &["rows"], Some("total"), true),
+        (&c, coll, &["members"], None, true),
+    ] {
+        cases.push((
+            env,
+            ListCase {
+                args,
+                rows,
+                total,
+                limit,
+            },
+        ));
+    }
+    let mut checked = std::collections::BTreeSet::new();
+    for (env, case) in &cases {
+        // The dump after the command's name, unless the case names it (path, diff, refs).
+        let mut args = case.args.clone();
+        let dump = env.dump_arg();
+        if !args.contains(&dump) && args[0] != "cache" {
+            args.insert(1, dump);
+        }
+        if case.limit {
+            args.extend(["--limit", "0"]);
+        }
+        let j = env.json(&args);
+        let rows = at(&j, case.rows);
+        if let Some(t) = case.total {
+            assert_eq!(rows.len() as u64, j[t].as_u64().unwrap(), "{args:?}: {t}");
+        }
+        if j.get("more").is_some() {
+            assert_eq!(j["more"], false, "{args:?}: all rows shown");
+        }
+        let nd = env.out(&args, "ndjson");
+        let lines: Vec<Json> = nd
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(&lines, rows, "{args:?}: ndjson is the rows");
+        let csv = env.out(&args, "csv");
+        assert_eq!(csv.lines().count(), rows.len() + 1, "{args:?}: csv");
+        // One row fewer than all of them: the list says more follow (not for limits per
+        // parent in a tree, nor on the paths of `path --all`).
+        let per_parent =
+            args[0] == "dominators" || args[0] == "path" || args.contains(&"--dominators");
+        if case.limit && !per_parent && rows.len() > 1 && j.get("more").is_some() {
+            let mut cut = args.clone();
+            let n = (rows.len() - 1).to_string();
+            *cut.last_mut().unwrap() = &n;
+            let j = env.json(&cut);
+            assert_eq!(at(&j, case.rows).len(), rows.len() - 1, "{cut:?}");
+            assert_eq!(j["more"], true, "{cut:?}");
+        }
+        checked.insert(args[0]);
+    }
+    assert_eq!(checked.len(), 25, "{checked:?}");
+    // Documents reject the rows alone.
+    for args in [
+        &["inspect", d, &holder][..],
+        &["info", d],
+        &["index", d],
+        &["report", d],
+        &["top", d],
+        &["config", "show"],
+    ] {
+        for f in ["ndjson", "csv"] {
+            let mut a = args.to_vec();
+            a.extend(["--format", f]);
+            let out = e.run(&a);
+            assert_eq!(out.status.code(), Some(2), "{a:?}");
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(err.contains("table or json"), "{a:?}: {err}");
+        }
+    }
+}

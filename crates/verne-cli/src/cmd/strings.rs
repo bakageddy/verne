@@ -76,9 +76,17 @@ fn run_on(
     let reachable_only = view.full.is_some();
     let (format, result, text) = match a.query {
         Query::Duplicates { min_count, limit } => {
-            let r = duplicate_strings(&objects, scope, min_count, limit, a.chars, threads)?;
+            let r = duplicate_strings(
+                &objects,
+                scope,
+                min_count,
+                super::limit(limit),
+                a.chars,
+                threads,
+            )?;
             let mut v = serde_json::to_value(&r)?;
             v["min_count"] = json!(min_count.max(2));
+            v["more"] = json!((r.rows.len() as u64) < r.groups);
             ("verne-duplicate-strings/1", v, duplicates_table(&r))
         }
         Query::Find {
@@ -92,15 +100,18 @@ fn run_on(
             } else {
                 Pattern::find(pattern)?
             };
+            let limit = super::limit(limit);
             let r = find_strings(&objects, scope, &p, offset, limit, a.chars, threads)?;
             let mut v = serde_json::to_value(&r)?;
             v["pattern"] = json!(pattern);
             v["whole"] = json!(whole);
+            v["more"] = json!(offset.saturating_add(r.page.len() as u64) < r.matches);
             ("verne-find-strings/1", v, found_table(&r))
         }
         Query::Waste { min_waste, limit } => {
-            let r = char_array_waste(&objects, scope, min_waste, limit, threads)?;
-            let v = serde_json::to_value(&r)?;
+            let r = char_array_waste(&objects, scope, min_waste, super::limit(limit), threads)?;
+            let mut v = serde_json::to_value(&r)?;
+            v["more"] = json!((r.rows.len() as u64) < r.arrays);
             ("verne-char-array-waste/1", v, waste_table(&r))
         }
     };
@@ -115,7 +126,11 @@ fn run_on(
             if let Json::Object(r) = result {
                 m.extend(r);
             }
-            output::json(&Json::Object(m))
+            let rows = match a.query {
+                Query::Find { .. } => "page",
+                Query::Duplicates { .. } | Query::Waste { .. } => "rows",
+            };
+            ctx.list_json(&Json::Object(m), &[rows])
         }
         Format::Table => {
             let mut s = header(summary.as_ref(), reachable_only);

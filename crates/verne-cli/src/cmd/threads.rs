@@ -55,12 +55,15 @@ fn run_on(ctx: &Context, a: &Args<'_>, o: &Opened, q: &Query<'_, '_>) -> anyhow:
     let Some(arg) = a.thread else {
         let list = threads(heap, Some(stacks), &names, &opts);
         return match ctx.format {
-            Format::Json => output::serialize(&Envelope {
-                format: "verne-threads/1",
-                dump: a.dump,
-                stage: o.stage(),
-                result: &List { threads: &list },
-            }),
+            Format::Json => ctx.list_json(
+                &Envelope {
+                    format: "verne-threads/1",
+                    dump: a.dump,
+                    stage: o.stage(),
+                    result: &List { threads: &list },
+                },
+                &["threads"],
+            ),
             Format::Table => output::text(&list_table(&list)),
         };
     };
@@ -75,12 +78,15 @@ fn run_on(ctx: &Context, a: &Args<'_>, o: &Opened, q: &Query<'_, '_>) -> anyhow:
     let t = thread(heap, Some(stacks), &names, id, &opts)
         .ok_or_else(|| anyhow::anyhow!("object {id} is not a thread (no thread-object root)"))?;
     match ctx.format {
-        Format::Json => output::serialize(&Envelope {
-            format: "verne-thread/1",
-            dump: a.dump,
-            stage: o.stage(),
-            result: &One { thread: &t },
-        }),
+        Format::Json => ctx.list_json(
+            &Envelope {
+                format: "verne-thread/1",
+                dump: a.dump,
+                stage: o.stage(),
+                result: &One { thread: &t },
+            },
+            &["thread", "frames"],
+        ),
         Format::Table => output::text(&one_table(&t)),
     }
 }

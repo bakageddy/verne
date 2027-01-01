@@ -18,8 +18,8 @@ use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
 
-use crate::cmd::{Common, Context};
-use crate::output::Format;
+use crate::cmd::{Common, Context, Shape};
+use crate::output::OutputFormat;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -44,17 +44,19 @@ struct CommonArgs {
                 else the OS cache directory)"
     )]
     index_dir: Option<PathBuf>,
-    /// Output format (default: table on a terminal, json otherwise).
+    /// Output format (default: table on a terminal, json otherwise); ndjson and csv print the
+    /// rows of the commands that list rows.
     #[arg(long, global = true, value_enum)]
-    format: Option<Format>,
+    format: Option<OutputFormat>,
 }
 
 impl CommonArgs {
-    fn context(&self) -> anyhow::Result<Context> {
+    fn context(&self, shape: Shape) -> anyhow::Result<Context> {
         Context::new(Common {
             index_dir: self.index_dir.as_deref(),
             format: self.format,
-        })
+        })?
+        .check(shape)
     }
 }
 
@@ -212,7 +214,7 @@ enum Command {
         /// objects). Repeatable.
         #[arg(long, value_name = "CLASS[:FIELD,...]")]
         exclude: Vec<String>,
-        /// With --all: paths (GC roots) collected at most.
+        /// With --all: paths (GC roots) collected at most (0: all of them).
         #[arg(long, default_value_t = 100)]
         limit: usize,
         #[command(flatten)]
@@ -229,7 +231,7 @@ enum Command {
         /// Levels listed.
         #[arg(long, default_value_t = 1)]
         depth: u32,
-        /// Rows listed per parent.
+        /// Rows listed per parent (0: all of them).
         #[arg(long, default_value_t = 25)]
         limit: usize,
         /// Group the rows.
@@ -279,7 +281,7 @@ enum Command {
     Schema {
         /// Output format (default: table on a terminal, json otherwise).
         #[arg(long, value_enum)]
-        format: Option<Format>,
+        format: Option<output::Format>,
     },
     /// The retained set of a set of objects: what would be freed if they all went, exactly
     /// (Eclipse MAT's precise retained size), the lower bound for comparison (what the members
@@ -313,7 +315,7 @@ enum Command {
         /// Skip no dominators.
         #[arg(long)]
         no_skip: bool,
-        /// Show at most this many classes.
+        /// Show at most this many classes (0: all of them, the default).
         #[arg(long)]
         limit: Option<usize>,
         #[command(flatten)]
@@ -332,7 +334,7 @@ enum Command {
         /// Rows skipped (with --kind).
         #[arg(long, default_value_t = 0)]
         offset: u64,
-        /// Objects shown (with --kind), or classes per kind.
+        /// Objects shown (with --kind), or classes per kind in the table (0: all of them).
         #[arg(long, default_value_t = 25)]
         limit: usize,
         /// Worker threads, if the index has to be built.
@@ -349,7 +351,7 @@ enum Command {
     Loaders {
         /// Path to the `.hprof` file (read only).
         dump: PathBuf,
-        /// Show at most this many loaders.
+        /// Show at most this many loaders (0: all of them, the default).
         #[arg(long)]
         limit: Option<usize>,
         /// Worker threads, if the index has to be built.
@@ -366,7 +368,7 @@ enum Command {
     DuplicateClasses {
         /// Path to the `.hprof` file (read only).
         dump: PathBuf,
-        /// Show at most this many class names.
+        /// Show at most this many class names (0: all of them, the default).
         #[arg(long)]
         limit: Option<usize>,
         /// Worker threads, if the index has to be built.
@@ -446,7 +448,7 @@ enum Command {
         /// Texts held by at least this many strings.
         #[arg(long, default_value_t = 2)]
         min_count: u64,
-        /// Texts shown.
+        /// Texts shown (0: all of them).
         #[arg(long, default_value_t = 25)]
         limit: usize,
         /// Characters of each text shown.
@@ -488,7 +490,7 @@ enum Command {
         /// Arrays with at least this many unused characters (MAT's default).
         #[arg(long, default_value_t = 50)]
         min_waste: u64,
-        /// Arrays shown.
+        /// Arrays shown (0: all of them).
         #[arg(long, default_value_t = 25)]
         limit: usize,
         #[command(flatten)]
@@ -528,7 +530,7 @@ enum Command {
     CollectionsBySize {
         /// Path to the `.hprof` file (read only).
         dump: PathBuf,
-        /// Show at most this many sizes in the table (JSON has them all).
+        /// Show at most this many sizes (0: all of them, the default).
         #[arg(long)]
         limit: Option<usize>,
         #[command(flatten)]
@@ -569,7 +571,7 @@ enum Command {
     ArraysBySize {
         /// Path to the `.hprof` file (read only).
         dump: PathBuf,
-        /// Show at most this many groups in the table (JSON has them all).
+        /// Show at most this many groups (0: all of them, the default).
         #[arg(long)]
         limit: Option<usize>,
         #[command(flatten)]
@@ -597,7 +599,7 @@ enum Command {
     ConstantArrays {
         /// Path to the `.hprof` file (read only).
         dump: PathBuf,
-        /// Show at most this many groups in the table (JSON has them all).
+        /// Show at most this many groups (0: all of them, the default).
         #[arg(long)]
         limit: Option<usize>,
         #[command(flatten)]
@@ -632,8 +634,8 @@ struct QueryArgs {
 }
 
 impl QueryArgs {
-    fn context(&self) -> anyhow::Result<Context> {
-        self.read.context(&self.common)
+    fn context(&self, shape: Shape) -> anyhow::Result<Context> {
+        self.read.context(&self.common, shape)
     }
 }
 
@@ -643,7 +645,7 @@ struct PageArgs {
     /// Rows skipped.
     #[arg(long, default_value_t = 0)]
     offset: u64,
-    /// Rows shown.
+    /// Rows shown (0: all of them).
     #[arg(long, default_value_t = 25)]
     limit: usize,
 }
@@ -709,8 +711,8 @@ enum ConfigCommand {
 
 impl ReadArgs {
     /// The context of a command that opens its dump through `Opened::open`, with this flag.
-    fn context(&self, common: &CommonArgs) -> anyhow::Result<Context> {
-        let mut ctx = common.context()?;
+    fn context(&self, common: &CommonArgs, shape: Shape) -> anyhow::Result<Context> {
+        let mut ctx = common.context(shape)?;
         ctx.no_mmap = self.no_mmap;
         Ok(ctx)
     }
@@ -891,24 +893,26 @@ fn run_debug(command: DebugCommand) -> anyhow::Result<()> {
             advise,
             read,
             common,
-        } => read.context(&common).and_then(|ctx| {
-            debug_objects::run(
-                &ctx,
-                &debug_objects::Args {
-                    dump: &dump,
-                    threads,
-                    class: class.as_deref(),
-                    field: field.as_deref(),
-                    sample,
-                    repeat,
-                    advise: advise.map(|a| match a {
-                        Advise::Sequential => verne_store::AccessPattern::Sequential,
-                        Advise::Random => verne_store::AccessPattern::Random,
-                        Advise::Normal => verne_store::AccessPattern::Normal,
-                    }),
-                },
-            )
-        }),
+        } => read
+            .context(&common, Shape::Document("debug objects"))
+            .and_then(|ctx| {
+                debug_objects::run(
+                    &ctx,
+                    &debug_objects::Args {
+                        dump: &dump,
+                        threads,
+                        class: class.as_deref(),
+                        field: field.as_deref(),
+                        sample,
+                        repeat,
+                        advise: advise.map(|a| match a {
+                            Advise::Sequential => verne_store::AccessPattern::Sequential,
+                            Advise::Random => verne_store::AccessPattern::Random,
+                            Advise::Normal => verne_store::AccessPattern::Normal,
+                        }),
+                    },
+                )
+            }),
         DebugCommand::Queries {
             dump,
             baseline,
@@ -917,18 +921,20 @@ fn run_debug(command: DebugCommand) -> anyhow::Result<()> {
             only,
             read,
             common,
-        } => read.context(&common).and_then(|ctx| {
-            debug_queries::run(
-                &ctx,
-                &debug_queries::Args {
-                    dump: &dump,
-                    baseline: baseline.as_deref(),
-                    repeat,
-                    paths,
-                    only: only.as_deref(),
-                },
-            )
-        }),
+        } => read
+            .context(&common, Shape::Document("debug queries"))
+            .and_then(|ctx| {
+                debug_queries::run(
+                    &ctx,
+                    &debug_queries::Args {
+                        dump: &dump,
+                        baseline: baseline.as_deref(),
+                        repeat,
+                        paths,
+                        only: only.as_deref(),
+                    },
+                )
+            }),
     }
 }
 
@@ -944,7 +950,7 @@ fn main() -> ExitCode {
             placement,
             read,
             common,
-        } => common.context().and_then(|ctx| {
+        } => common.context(Shape::Document("index")).and_then(|ctx| {
             cmd::index::run(
                 &ctx,
                 &cmd::index::Args {
@@ -962,7 +968,7 @@ fn main() -> ExitCode {
             )
         }),
         Command::Info { dump, read, common } => common
-            .context()
+            .context(Shape::Document("info"))
             .and_then(|ctx| cmd::info::run(&ctx, &dump, read.no_mmap)),
         Command::Histogram {
             dump,
@@ -970,7 +976,7 @@ fn main() -> ExitCode {
             unreachable,
             set,
             query,
-        } => query.context().and_then(|ctx| {
+        } => query.context(Shape::Rows).and_then(|ctx| {
             cmd::histogram::run(
                 &ctx,
                 &cmd::histogram::Args {
@@ -991,25 +997,27 @@ fn main() -> ExitCode {
             threads,
             read,
             common,
-        } => read.context(&common).and_then(|ctx| {
-            cmd::report::run(
-                &ctx,
-                &cmd::report::Args {
-                    dump: &dump,
-                    threshold,
-                    detailed_threads,
-                    threads,
-                    baseline: baseline.as_deref(),
-                },
-            )
-        }),
+        } => read
+            .context(&common, Shape::Document("report"))
+            .and_then(|ctx| {
+                cmd::report::run(
+                    &ctx,
+                    &cmd::report::Args {
+                        dump: &dump,
+                        threshold,
+                        detailed_threads,
+                        threads,
+                        baseline: baseline.as_deref(),
+                    },
+                )
+            }),
         Command::Inspect {
             dump,
             object,
             elements,
             chars,
             query,
-        } => query.context().and_then(|ctx| {
+        } => query.context(Shape::Document("inspect")).and_then(|ctx| {
             cmd::inspect::run(
                 &ctx,
                 &cmd::inspect::Args {
@@ -1030,7 +1038,7 @@ fn main() -> ExitCode {
             page,
             chars,
             query,
-        } => query.context().and_then(|ctx| {
+        } => query.context(Shape::Rows).and_then(|ctx| {
             cmd::refs::run(
                 &ctx,
                 &cmd::refs::Args {
@@ -1053,7 +1061,7 @@ fn main() -> ExitCode {
             exclude,
             limit,
             query,
-        } => query.context().and_then(|ctx| {
+        } => query.context(Shape::Rows).and_then(|ctx| {
             cmd::path::run(
                 &ctx,
                 &cmd::path::Args {
@@ -1075,7 +1083,7 @@ fn main() -> ExitCode {
             limit,
             group_by,
             query,
-        } => query.context().and_then(|ctx| {
+        } => query.context(Shape::Rows).and_then(|ctx| {
             cmd::dominators::run(
                 &ctx,
                 &cmd::dominators::Args {
@@ -1096,7 +1104,7 @@ fn main() -> ExitCode {
             page,
             chars,
             query,
-        } => query.context().and_then(|ctx| {
+        } => query.context(Shape::Rows).and_then(|ctx| {
             cmd::instances::run(
                 &ctx,
                 &cmd::instances::Args {
@@ -1115,7 +1123,7 @@ fn main() -> ExitCode {
             dump,
             thread,
             query,
-        } => query.context().and_then(|ctx| {
+        } => query.context(Shape::Rows).and_then(|ctx| {
             cmd::threads::run(
                 &ctx,
                 &cmd::threads::Args {
@@ -1135,7 +1143,7 @@ fn main() -> ExitCode {
             set,
             hist,
             query,
-        } => query.context().and_then(|ctx| {
+        } => query.context(Shape::Rows).and_then(|ctx| {
             cmd::retained::run(
                 &ctx,
                 &cmd::retained::Args {
@@ -1154,7 +1162,7 @@ fn main() -> ExitCode {
             no_skip,
             limit,
             query,
-        } => query.context().and_then(|ctx| {
+        } => query.context(Shape::Rows).and_then(|ctx| {
             cmd::immediate::run(
                 &ctx,
                 &cmd::immediate::Args {
@@ -1176,7 +1184,7 @@ fn main() -> ExitCode {
             threads,
             read,
             common,
-        } => read.context(&common).and_then(|ctx| {
+        } => read.context(&common, Shape::Rows).and_then(|ctx| {
             cmd::roots::run(
                 &ctx,
                 &cmd::roots::Args {
@@ -1194,7 +1202,7 @@ fn main() -> ExitCode {
             threads,
             read,
             common,
-        } => read.context(&common).and_then(|ctx| {
+        } => read.context(&common, Shape::Rows).and_then(|ctx| {
             cmd::loaders::loaders(
                 &ctx,
                 &cmd::loaders::Args {
@@ -1210,7 +1218,7 @@ fn main() -> ExitCode {
             threads,
             read,
             common,
-        } => read.context(&common).and_then(|ctx| {
+        } => read.context(&common, Shape::Rows).and_then(|ctx| {
             cmd::loaders::duplicates(
                 &ctx,
                 &cmd::loaders::Args {
@@ -1226,7 +1234,7 @@ fn main() -> ExitCode {
             skip,
             no_skip,
             query,
-        } => query.context().and_then(|ctx| {
+        } => query.context(Shape::Rows).and_then(|ctx| {
             cmd::big_drops::run(
                 &ctx,
                 &cmd::big_drops::Args {
@@ -1244,7 +1252,7 @@ fn main() -> ExitCode {
             threshold,
             set,
             query,
-        } => query.context().and_then(|ctx| {
+        } => query.context(Shape::Document("top")).and_then(|ctx| {
             cmd::top::run(
                 &ctx,
                 &cmd::top::Args {
@@ -1264,7 +1272,7 @@ fn main() -> ExitCode {
             workers,
             read,
             common,
-        } => read.context(&common).and_then(|ctx| {
+        } => read.context(&common, Shape::Rows).and_then(|ctx| {
             cmd::diff::run(
                 &ctx,
                 &cmd::diff::Args {
@@ -1283,7 +1291,7 @@ fn main() -> ExitCode {
             chars,
             set,
             query,
-        } => query.context().and_then(|ctx| {
+        } => query.context(Shape::Rows).and_then(|ctx| {
             cmd::strings::run(
                 &ctx,
                 &cmd::strings::Args {
@@ -1302,7 +1310,7 @@ fn main() -> ExitCode {
             limit,
             set,
             query,
-        } => query.context().and_then(|ctx| {
+        } => query.context(Shape::Rows).and_then(|ctx| {
             cmd::strings::run(
                 &ctx,
                 &cmd::strings::Args {
@@ -1323,7 +1331,7 @@ fn main() -> ExitCode {
             chars,
             set,
             query,
-        } => query.context().and_then(|ctx| {
+        } => query.context(Shape::Rows).and_then(|ctx| {
             cmd::strings::run(
                 &ctx,
                 &cmd::strings::Args {
@@ -1342,7 +1350,7 @@ fn main() -> ExitCode {
             )
         }),
         Command::SystemProperties { dump, query } => query
-            .context()
+            .context(Shape::Rows)
             .and_then(|ctx| cmd::sysprops::run(&ctx, &dump, query.threads)),
         Command::Collection {
             dump,
@@ -1350,7 +1358,7 @@ fn main() -> ExitCode {
             page,
             chars,
             query,
-        } => query.context().and_then(|ctx| {
+        } => query.context(Shape::Rows).and_then(|ctx| {
             cmd::collection::run(
                 &ctx,
                 &cmd::collection::Args {
@@ -1369,7 +1377,7 @@ fn main() -> ExitCode {
             limit,
             set,
             query,
-        } => query.context().and_then(|ctx| {
+        } => query.context(Shape::Rows).and_then(|ctx| {
             cmd::collections::run(
                 &ctx,
                 &cmd::collections::Args {
@@ -1388,7 +1396,7 @@ fn main() -> ExitCode {
             segments,
             set,
             query,
-        } => query.context().and_then(|ctx| {
+        } => query.context(Shape::Rows).and_then(|ctx| {
             cmd::collections::run(
                 &ctx,
                 &cmd::collections::Args {
@@ -1407,7 +1415,7 @@ fn main() -> ExitCode {
             segments,
             set,
             query,
-        } => query.context().and_then(|ctx| {
+        } => query.context(Shape::Rows).and_then(|ctx| {
             cmd::collections::run(
                 &ctx,
                 &cmd::collections::Args {
@@ -1426,7 +1434,7 @@ fn main() -> ExitCode {
             limit,
             set,
             query,
-        } => query.context().and_then(|ctx| {
+        } => query.context(Shape::Rows).and_then(|ctx| {
             cmd::collections::run(
                 &ctx,
                 &cmd::collections::Args {
@@ -1445,7 +1453,7 @@ fn main() -> ExitCode {
             segments,
             set,
             query,
-        } => query.context().and_then(|ctx| {
+        } => query.context(Shape::Rows).and_then(|ctx| {
             cmd::collections::run(
                 &ctx,
                 &cmd::collections::Args {
@@ -1464,7 +1472,7 @@ fn main() -> ExitCode {
             limit,
             set,
             query,
-        } => query.context().and_then(|ctx| {
+        } => query.context(Shape::Rows).and_then(|ctx| {
             cmd::collections::run(
                 &ctx,
                 &cmd::collections::Args {
@@ -1478,21 +1486,21 @@ fn main() -> ExitCode {
                 },
             )
         }),
-        Command::Cache(CacheCommand::Ls { common }) => {
-            common.context().and_then(|ctx| cmd::cache::ls(&ctx))
-        }
+        Command::Cache(CacheCommand::Ls { common }) => common
+            .context(Shape::Rows)
+            .and_then(|ctx| cmd::cache::ls(&ctx)),
         Command::Cache(CacheCommand::Rm { names, all, common }) => common
-            .context()
+            .context(Shape::Document("cache rm"))
             .and_then(|ctx| cmd::cache::rm(&ctx, &names, all)),
         Command::Cache(CacheCommand::Gc { max_size, common }) => common
-            .context()
+            .context(Shape::Document("cache gc"))
             .and_then(|ctx| cmd::cache::gc(&ctx, max_size)),
-        Command::Config(ConfigCommand::Path { common }) => {
-            common.context().and_then(|ctx| cmd::config::path(&ctx))
-        }
-        Command::Config(ConfigCommand::Show { common }) => {
-            common.context().and_then(|ctx| cmd::config::show(&ctx))
-        }
+        Command::Config(ConfigCommand::Path { common }) => common
+            .context(Shape::Document("config path"))
+            .and_then(|ctx| cmd::config::path(&ctx)),
+        Command::Config(ConfigCommand::Show { common }) => common
+            .context(Shape::Document("config show"))
+            .and_then(|ctx| cmd::config::show(&ctx)),
         Command::Debug(d) => run_debug(d),
     };
     match result {

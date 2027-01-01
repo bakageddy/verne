@@ -14,7 +14,7 @@ use verne_engine::{
 };
 
 use super::histogram::GroupBy;
-use super::{CliError, Context, Needs, Opened};
+use super::{CliError, Context, Needs, Opened, limit_opt};
 use crate::output::{self, Align, Format, Table};
 
 /// `--sort` of `verne diff`.
@@ -44,7 +44,8 @@ pub(crate) struct DiffArgs {
     /// Compare the threads, matched by name (needs the full stage of both).
     #[arg(long)]
     pub(crate) threads: bool,
-    /// Show at most this many rows (with --dominators: per parent; default 25 there).
+    /// Show at most this many rows (with --dominators: per parent; default 25 there; 0: all
+    /// of them).
     #[arg(long)]
     pub(crate) limit: Option<usize>,
     /// Order of the groups, largest growth first.
@@ -170,19 +171,26 @@ fn dominators(ctx: &Context, a: &Args<'_>, two: &Two<'_, '_, '_, '_>) -> anyhow:
             ch,
             &DomDiffOptions {
                 depth: d.depth.max(1),
-                limit: d.limit.unwrap_or(25),
+                limit: match d.limit {
+                    Some(0) => usize::MAX,
+                    Some(n) => n,
+                    None => 25,
+                },
             },
         );
         let (format, bs, cs) = env("verne-diff-dominators/1");
         match ctx.format {
-            Format::Json => output::serialize(&Envelope {
-                format,
-                baseline: a.baseline,
-                dump: a.dump,
-                baseline_stage: bs,
-                stage: cs,
-                result: &t,
-            }),
+            Format::Json => ctx.list_json(
+                &Envelope {
+                    format,
+                    baseline: a.baseline,
+                    dump: a.dump,
+                    baseline_stage: bs,
+                    stage: cs,
+                    result: &t,
+                },
+                &["nodes"],
+            ),
             Format::Table => output::text(&dominator_table(&t)),
         }
     }
@@ -199,17 +207,25 @@ fn threads(ctx: &Context, a: &Args<'_>, two: &Two<'_, '_, '_, '_>) -> anyhow::Re
         let bn = names(two.b, bh)?;
         let cn = names(two.c, ch)?;
         let mut t = thread_diff(bh, &bn, ch, &cn);
-        t.rows.truncate(d.limit.unwrap_or(usize::MAX));
+        let total = t.rows.len();
+        t.rows.truncate(limit_opt(d.limit).unwrap_or(usize::MAX));
         let (format, bs, cs) = env("verne-diff-threads/1");
         match ctx.format {
-            Format::Json => output::serialize(&Envelope {
-                format,
-                baseline: a.baseline,
-                dump: a.dump,
-                baseline_stage: bs,
-                stage: cs,
-                result: &t,
-            }),
+            Format::Json => ctx.list_json(
+                &Envelope {
+                    format,
+                    baseline: a.baseline,
+                    dump: a.dump,
+                    baseline_stage: bs,
+                    stage: cs,
+                    result: ThreadsJson {
+                        diff: &t,
+                        total,
+                        more: t.rows.len() < total,
+                    },
+                },
+                &["rows"],
+            ),
             Format::Table => output::text(&thread_table(&t)),
         }
     }
@@ -239,30 +255,32 @@ fn histogram(ctx: &Context, a: &Args<'_>, two: &Two<'_, '_, '_, '_>) -> anyhow::
         },
     )?;
     let (format, bs, cs) = env("verne-diff/1");
+    let shown = limit_opt(d.limit).unwrap_or(usize::MAX);
     match ctx.format {
-        Format::Json => output::serialize(&Envelope {
-            format,
-            baseline: a.baseline,
-            dump: a.dump,
-            baseline_stage: bs,
-            stage: cs,
-            result: HistJson {
-                objects_counted: h.objects_counted,
-                grouping: h.grouping,
-                sort: d.sort_name(),
-                filter: d.filter.as_deref(),
-                retained: h.retained,
-                baseline_totals: h.baseline,
-                totals: h.current,
-                groups: h.groups,
-                matching_groups: h.rows.len() as u64,
-                rows: h
-                    .rows
-                    .get(..d.limit.unwrap_or(usize::MAX).min(h.rows.len()))
-                    .unwrap_or_default(),
+        Format::Json => ctx.list_json(
+            &Envelope {
+                format,
+                baseline: a.baseline,
+                dump: a.dump,
+                baseline_stage: bs,
+                stage: cs,
+                result: HistJson {
+                    objects_counted: h.objects_counted,
+                    grouping: h.grouping,
+                    sort: d.sort_name(),
+                    filter: d.filter.as_deref(),
+                    retained: h.retained,
+                    baseline_totals: h.baseline,
+                    totals: h.current,
+                    groups: h.groups,
+                    matching_groups: h.rows.len() as u64,
+                    rows: h.rows.get(..shown.min(h.rows.len())).unwrap_or_default(),
+                    more: h.rows.len() > shown,
+                },
             },
-        }),
-        Format::Table => output::text(&histogram_table(&h, d.limit)),
+            &["rows"],
+        ),
+        Format::Table => output::text(&histogram_table(&h, shown)),
     }
 }
 
@@ -289,6 +307,16 @@ struct HistJson<'r, 'v> {
     groups: u64,
     matching_groups: u64,
     rows: &'r [DiffRow<'v>],
+    more: bool,
+}
+
+/// `verne diff --threads`: the rows shown, with the count of all of them.
+#[derive(Serialize)]
+struct ThreadsJson<'r, 'n> {
+    #[serde(flatten)]
+    diff: &'r ThreadDiff<'n>,
+    total: usize,
+    more: bool,
 }
 
 /// A signed count with separators (`+1,234`, `-5`, `0`).
@@ -301,12 +329,9 @@ fn signed_count(n: i64) -> String {
     }
 }
 
-fn histogram_table(h: &HistogramDiff<'_>, limit: Option<usize>) -> String {
+fn histogram_table(h: &HistogramDiff<'_>, limit: usize) -> String {
     let matching = h.rows.len();
-    let rows = h
-        .rows
-        .get(..limit.unwrap_or(usize::MAX).min(matching))
-        .unwrap_or_default();
+    let rows = h.rows.get(..limit.min(matching)).unwrap_or_default();
     let mut cols = vec![
         ("objects", Align::Right),
         ("+/- objects", Align::Right),
