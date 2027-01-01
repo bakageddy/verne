@@ -25,6 +25,7 @@ pub(crate) enum ViewKind {
     Instances,
     GcRoots,
     ClassLoaders,
+    DuplicateClasses,
 }
 
 /// The sidebar's groups, in order.
@@ -92,7 +93,7 @@ pub(crate) struct ViewSpec {
     pub open: Open,
 }
 
-pub(crate) static VIEWS: [ViewSpec; 8] = [
+pub(crate) static VIEWS: [ViewSpec; 9] = [
     ViewSpec {
         kind: ViewKind::Overview,
         title: "Overview",
@@ -172,6 +173,16 @@ pub(crate) static VIEWS: [ViewSpec; 8] = [
         takes: Takes::Nothing,
         panel: true,
         open: summaries::open_class_loaders,
+    },
+    ViewSpec {
+        kind: ViewKind::DuplicateClasses,
+        title: "Duplicate classes",
+        group: Some(Group::Classes),
+        icon: IconName::Layers,
+        needs: Stage::Graph,
+        takes: Takes::Nothing,
+        panel: true,
+        open: summaries::open_duplicate_classes,
     },
 ];
 

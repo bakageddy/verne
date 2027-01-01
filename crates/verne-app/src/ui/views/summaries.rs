@@ -5,7 +5,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui_kit::{App, Entity, Window};
-use verne_engine::{class_loaders, gc_roots, root_objects};
+use verne_engine::{class_loaders, duplicate_classes, gc_roots, root_objects};
 use verne_index::HeapView as IndexView;
 
 use crate::adapter::Heap;
@@ -202,5 +202,76 @@ fn build_class_loaders(heap: &Arc<Heap>, _: Arg) -> Result<Built, String> {
         records: Records::list(heap.clone(), cols, rows, 0),
         status,
         default_action: None,
+    })
+}
+
+// ---- duplicate classes ----
+
+pub(crate) fn open_duplicate_classes(
+    s: &Entity<DumpState>,
+    arg: Arg,
+    _: &mut Window,
+    cx: &mut App,
+) -> Rc<dyn AnyBody> {
+    open_with(
+        s,
+        arg,
+        "Finding classes defined more than once",
+        build_duplicate_classes,
+        cx,
+    )
+}
+
+/// Each class name several loaders define, then each definition with its loader.
+fn build_duplicate_classes(heap: &Arc<Heap>, _: Arg) -> Result<Built, String> {
+    run(heap, |v| {
+        let dups = duplicate_classes(v);
+        let mut recs = Vec::new();
+        let mut top = Vec::new();
+        for d in &dups {
+            let mut kids = Vec::with_capacity(d.definitions.len());
+            for def in &d.definitions {
+                kids.push(index(&recs));
+                let by = match (def.loader, def.loader.and_then(|l| v.address_of(l))) {
+                    (Some(_), Some(a)) => format!("{} @ {a:#x}", def.loader_class),
+                    _ => "the bootstrap loader".to_owned(),
+                };
+                recs.push(
+                    Rec::new(
+                        Name::Class(def.class_id),
+                        Some(Kind::Class),
+                        vec![Val::Text(by.into()), Val::Blank, Val::Num(def.instances)],
+                    )
+                    .target(Some(class_target(def.class_id))),
+                );
+            }
+            let instances = d.definitions.iter().map(|x| x.instances).sum();
+            top.push(index(&recs));
+            recs.push(
+                Rec::new(
+                    Name::Text(d.name.to_owned().into()),
+                    Some(Kind::Group),
+                    vec![
+                        Val::Blank,
+                        Val::Num(d.definitions.len() as u64),
+                        Val::Num(instances),
+                    ],
+                )
+                .kids(Kids::Recs(kids.into())),
+            );
+        }
+        let status = format!("{} class names defined more than once", dups.len());
+        let cols = vec![
+            ColumnSpec::name("Class name, definition", 420.),
+            ColumnSpec::text("Defined by", 320.),
+            ColumnSpec::number("Definitions", 110.),
+            ColumnSpec::number("Instances", 120.),
+        ];
+        let obj = vec![ObjCol::Blank; 3];
+        Ok(Built {
+            records: Records::new(heap.clone(), cols, obj, recs, top, 0),
+            status,
+            default_action: None,
+        })
     })
 }
