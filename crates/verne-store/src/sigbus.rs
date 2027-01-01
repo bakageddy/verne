@@ -27,7 +27,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 pub const DUMP_CHANGED_EXIT: i32 = 3;
 
 const MESSAGE: &[u8] = b"verne: error: the dump file was truncated while verne was reading it \
-(another program shortened or replaced it); stopping. Nothing was written for this dump.\n";
+(another program shortened or replaced it); stopping.\n";
 
 /// Dump mappings that can be open at once with truncation reported. A source that finds the
 /// table full reads positionally instead.
