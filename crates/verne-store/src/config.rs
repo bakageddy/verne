@@ -100,6 +100,10 @@ pub(crate) mod dirs {
     pub(crate) fn config_dir() -> Option<PathBuf> {
         project().map(|p| p.config_dir().to_path_buf())
     }
+
+    pub(crate) fn cache_dir() -> Option<PathBuf> {
+        project().map(|p| p.cache_dir().to_path_buf())
+    }
 }
 
 #[cfg(target_family = "wasm")]

@@ -1,14 +1,19 @@
 //! On-disk indexes: one folder per dump, one file per array, and `meta.json`.
 //!
 //! ```text
-//! <root>/<fingerprint>/        mode 0700 on Unix
-//!   lock                       held (OS file lock) while a stage is being written; holds the
+//! <root>/                      see `IndexRoot` for where it is
+//!   <fingerprint>/             32 hex digits (`Fingerprint::folder_name`); mode 0700 on Unix
+//!     lock                     OS file lock held while a stage is written; holds the
 //!                              writer's pid for error messages
-//!   meta.json                  written last, atomically; its presence marks the index complete
-//!   last-used                  empty; its modification time is the last open (for eviction)
-//!   <array>.bin                raw little-endian elements, no header; length and type are in
+//!     meta.json                written last, atomically; its presence marks the index complete
+//!     meta.json.tmp            only while `finish` runs
+//!     last-used                empty; its modification time is the last open (for eviction)
+//!     <array>.bin              raw little-endian elements, no header; type and length are in
 //!                              meta.json
+//!   .trash-<fingerprint>-<pid> a folder being deleted
 //! ```
+//!
+//! Files are created with mode 0600 on Unix.
 //!
 //! Stages only add files: a later stage reopens a complete index with
 //! [`IndexWriter::extend`], writes new arrays, and replaces `meta.json` atomically. No array
@@ -24,6 +29,7 @@ compile_error!("the index format is little-endian and verne-store does not byte-
 mod map;
 mod meta;
 mod read;
+mod root;
 mod write;
 
 use std::fs::{File, OpenOptions};
@@ -32,6 +38,7 @@ use std::path::{Path, PathBuf};
 
 pub use meta::{ArrayEntry, DumpInfo, IndexMeta, Stage};
 pub use read::Index;
+pub use root::{Eviction, INDEX_DIR_ENV, IndexInfo, IndexRoot, IndexState, RootSource};
 pub use write::{FileArray, IndexWriter, WriterOptions};
 
 use crate::ElementType;
@@ -112,6 +119,12 @@ pub enum IndexError {
     },
     #[error("array {name:?} of {len} elements does not fit in memory on this target")]
     TooLarge { name: String, len: u64 },
+    #[error(
+        "no index folder: the OS reports no cache directory; set {} or index_dir in the \
+         config file",
+        root::INDEX_DIR_ENV
+    )]
+    NoDefaultRoot,
     #[error("cannot serialize the index metadata")]
     Serialize(#[source] serde_json::Error),
 }
