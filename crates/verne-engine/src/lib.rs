@@ -18,6 +18,8 @@
 //! - [`gc_roots`]: the GC roots by kind and class.
 //! - [`class_loaders`], [`duplicate_classes`]: class loaders with what they defined, and
 //!   classes several loaders define.
+//! - Passes that hand each string ([`visit_strings`]) or collection ([`visit_collections`])
+//!   to a visitor, for callers that stream them (SQL tables), and can be stopped.
 //! - [`histogram`]: objects, shallow and (lower-bound) retained bytes per class, superclass,
 //!   class loader or package, over the heap, a set or the unreachable objects.
 //! - [`immediate_dominators`]: who dominates the objects of a set, by class, skipping JDK
@@ -123,8 +125,9 @@ pub use arrays::{
 };
 pub use big_drops::{BigDrop, BigDrops, big_drops};
 pub use collquery::{
-    CollectionCounts, CollectionScope, CollectionsBySize, RatioRow, Ratios, SizeRow,
+    CollectionCounts, CollectionRow, CollectionScope, CollectionsBySize, RatioRow, Ratios, SizeRow,
     collection_fill_ratio, collections_by_size, map_collision_ratio, ratio_bucket,
+    visit_collections,
 };
 pub use compare::{
     Comparison, ComparisonOptions, ComparisonText, DiffOptions, DiffRow, DiffSide, DiffSort,
@@ -134,6 +137,7 @@ pub use compare::{
 };
 pub use contents::{
     CollectionContents, ContentEntry, ContentItem, NotACollection, collection_contents,
+    collection_members,
 };
 pub use domtree::{
     CHILD_CHECKPOINT, DomChildren, DomGroup, DomOptions, DomRow, DomTree, Grouping,
@@ -179,10 +183,11 @@ pub use report::{
 pub use retained_set::{RetainedSet, retained_set_of};
 pub use session::{LOCATOR_POOL, Query, Session};
 pub use sets::{Iter as SetIter, ObjectSet, SetBuilder};
-pub use strings::StringKind;
+pub use strings::{StrText, StringKind, Visit as StringVisit};
 pub use strquery::{
-    CharArrayWaste, DuplicateRow, DuplicateStrings, FIND_CHARS, FoundStrings, StringsIn,
-    WastingArray, char_array_waste, duplicate_strings, find_strings,
+    CharArrayWaste, DuplicateRow, DuplicateStrings, FIND_CHARS, FoundStrings, StringReader,
+    StringsIn, VisitedStrings, WastingArray, char_array_waste, duplicate_string_groups,
+    duplicate_strings, find_strings, visit_strings,
 };
 pub use sysprops::{
     JvmInfo, PROPERTY_CHARS, Property, SystemProperties, jvm_info, system_properties,

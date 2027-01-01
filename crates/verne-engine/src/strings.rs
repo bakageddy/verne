@@ -13,6 +13,11 @@
 //! Memory: 12 bytes per string visited (the array it reads, itself, and its coder or slice),
 //! sorted by array, plus 8 bytes per string for the slices of the oldest layout; the visitor's
 //! own state.
+//!
+//! A pass can be stopped from outside (a flag the caller sets, checked at every record): what
+//! [`crate::visit_strings`] offers callers that stream the texts somewhere and may give up.
+
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use verne_hprof::{BasicType, IdSize};
 use verne_index::{HeapView as IndexView, IndexError};
@@ -98,9 +103,9 @@ impl StringLayout {
     }
 }
 
-/// A string's characters as the dump holds them.
+/// A string's characters as the dump holds them (borrowed from its array's record).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum StrText<'b> {
+pub enum StrText<'b> {
     /// One byte per character (JDK 9+ Latin-1 coder).
     Latin1(&'b [u8]),
     /// UTF-16, little-endian (JDK 9+ UTF-16 coder).
@@ -111,7 +116,7 @@ pub(crate) enum StrText<'b> {
 
 impl StrText<'_> {
     /// Length in UTF-16 units.
-    pub(crate) fn units(&self) -> u64 {
+    pub fn units(&self) -> u64 {
         match self {
             Self::Latin1(b) => b.len() as u64,
             Self::Utf16Le(b) | Self::Utf16Be(b) => b.len() as u64 / 2,
@@ -127,7 +132,7 @@ impl StrText<'_> {
 
     /// Appends at most `max` characters of the text to `out` (lone surrogates become U+FFFD);
     /// returns whether all of it was appended.
-    pub(crate) fn push_to(&self, out: &mut String, max: usize) -> bool {
+    pub fn push_to(&self, out: &mut String, max: usize) -> bool {
         match *self {
             Self::Latin1(b) => {
                 out.extend(b.iter().take(max).map(|&c| char::from(c)));
@@ -135,6 +140,40 @@ impl StrText<'_> {
             }
             Self::Utf16Le(b) => push_utf16(out, b, max, u16::from_le_bytes),
             Self::Utf16Be(b) => push_utf16(out, b, max, u16::from_be_bytes),
+        }
+    }
+
+    /// [`StrText::push_to`] into any writer (an Arrow string builder, say), with no buffer in
+    /// between: ASCII runs are written as they lie in the dump, other characters one at a
+    /// time. Returns whether all of it was written, or the writer's error.
+    pub fn write_to(
+        &self,
+        out: &mut dyn std::fmt::Write,
+        max: usize,
+    ) -> Result<bool, std::fmt::Error> {
+        match *self {
+            Self::Latin1(b) => {
+                let cut = b.get(..max).unwrap_or(b);
+                // ASCII runs as they are, the other Latin-1 characters one by one.
+                let mut rest = cut;
+                while !rest.is_empty() {
+                    let n = rest
+                        .iter()
+                        .position(|c| !c.is_ascii())
+                        .unwrap_or(rest.len());
+                    let (ascii, tail) = rest.split_at(n);
+                    out.write_str(std::str::from_utf8(ascii).unwrap_or_default())?;
+                    if let Some((&c, tail)) = tail.split_first() {
+                        out.write_char(char::from(c))?;
+                        rest = tail;
+                    } else {
+                        rest = tail;
+                    }
+                }
+                Ok(b.len() <= max)
+            }
+            Self::Utf16Le(b) => write_utf16(out, b, max, u16::from_le_bytes),
+            Self::Utf16Be(b) => write_utf16(out, b, max, u16::from_be_bytes),
         }
     }
 
@@ -165,6 +204,22 @@ pub(crate) fn integer(f: FieldAt, data: &[u8], id_size: IdSize) -> Option<i64> {
         Value::Byte(v) => Some(i64::from(v)),
         _ => None,
     }
+}
+
+fn write_utf16(
+    out: &mut dyn std::fmt::Write,
+    b: &[u8],
+    max: usize,
+    unit: fn([u8; 2]) -> u16,
+) -> Result<bool, std::fmt::Error> {
+    let (chunks, _) = b.as_chunks::<2>();
+    for (n, r) in char::decode_utf16(chunks.iter().map(|&c| unit(c))).enumerate() {
+        if n >= max {
+            return Ok(false);
+        }
+        out.write_char(r.unwrap_or(char::REPLACEMENT_CHARACTER))?;
+    }
+    Ok(true)
 }
 
 fn push_utf16(out: &mut String, b: &[u8], max: usize, unit: fn([u8; 2]) -> u16) -> bool {
@@ -235,21 +290,24 @@ pub(crate) struct PassCounts {
 
 /// One string's text as a pass hands it over.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct Visit<'b> {
-    pub(crate) string: u32,
+pub struct Visit<'b> {
+    /// The `java.lang.String`.
+    pub string: u32,
     /// The array holding its characters.
-    pub(crate) array: u32,
+    pub array: u32,
     /// Its place among the strings with an array (below the count given to `sized`): each
     /// string has its own, so callers can fill a table made for them in advance.
-    pub(crate) index: usize,
-    pub(crate) text: StrText<'b>,
+    pub index: usize,
+    pub text: StrText<'b>,
 }
+
+/// What a pass that was stopped returns from its record visitor, to end the walk.
+const STOPPED: verne_index::IndexError = verne_index::IndexError::Internal("stopped by the caller");
 
 /// Calls `sized(n)` once the strings with an array are known (`n` of them), then
 /// `visit(state, string)` for every string of `scope` whose text can be read,
 /// from the pass's workers (each with a state from `init`); returns the states and the
 /// counts. `layout` is [`StringLayout::of`] the same view.
-#[allow(clippy::too_many_lines, clippy::similar_names)] // the two passes
 pub(crate) fn for_each_string<W: Send>(
     objects: &Objects<'_, '_>,
     layout: &StringLayout,
@@ -259,6 +317,38 @@ pub(crate) fn for_each_string<W: Send>(
     init: impl Fn() -> W + Sync,
     visit: impl Fn(&mut W, Visit<'_>) + Sync,
 ) -> Result<(Vec<W>, PassCounts), QueryError> {
+    let never = AtomicBool::new(false);
+    for_each_string_until(objects, layout, scope, threads, &never, sized, init, visit)?
+        .ok_or(QueryError::Index(STOPPED))
+}
+
+/// A pass that ended in an error because `stop` was set ended as asked.
+fn stopped_err<T>(r: Result<T, QueryError>, stop: &AtomicBool) -> Result<Option<T>, QueryError> {
+    match r {
+        Err(_) if stop.load(Ordering::Relaxed) => Ok(None),
+        Err(e) => Err(e),
+        Ok(v) => Ok(Some(v)),
+    }
+}
+
+/// [`for_each_string`] that stops soon after `stop` is set (checked at every record of both
+/// passes): `Ok(None)` then.
+#[allow(
+    clippy::too_many_lines,
+    clippy::similar_names,
+    clippy::too_many_arguments
+)] // the two passes
+pub(crate) fn for_each_string_until<W: Send>(
+    objects: &Objects<'_, '_>,
+    layout: &StringLayout,
+    scope: StringScope<'_>,
+    threads: usize,
+    stop: &AtomicBool,
+    sized: impl FnOnce(usize),
+    init: impl Fn() -> W + Sync,
+    visit: impl Fn(&mut W, Visit<'_>) + Sync,
+) -> Result<Option<(Vec<W>, PassCounts)>, QueryError> {
+    let stopped = || stop.load(Ordering::Relaxed);
     let view = objects.view;
     let id_size = view.layout.id_size;
     let mut flags = vec![false; view.classes.len()];
@@ -277,6 +367,9 @@ pub(crate) fn for_each_string<W: Send>(
         threads,
         || (Vec::<StrRef>::new(), Vec::<(u32, u32)>::new(), 0u64),
         |(refs, slices, missing), rec| {
+            if stopped() {
+                return Err(STOPPED);
+            }
             if !wanted(rec.id) {
                 return Ok(());
             }
@@ -311,7 +404,10 @@ pub(crate) fn for_each_string<W: Send>(
             });
             Ok(())
         },
-    )?;
+    );
+    let Some(parts) = stopped_err(parts, stop)? else {
+        return Ok(None);
+    };
     let mut counts = PassCounts::default();
     let total: usize = parts.iter().map(|p| p.0.len()).sum();
     let mut refs = Vec::with_capacity(total);
@@ -348,6 +444,9 @@ pub(crate) fn for_each_string<W: Send>(
         threads,
         || (init(), 0usize, 0u64),
         |(state, cursor, seen), rec| {
+            if stopped() {
+                return Err(STOPPED);
+            }
             let (lo, hi) = refs_of(refs, cursor, rec.id);
             if lo == hi {
                 return Ok(());
@@ -385,10 +484,13 @@ pub(crate) fn for_each_string<W: Send>(
             }
             Ok(())
         },
-    )?;
+    );
+    let Some(parts) = stopped_err(parts, stop)? else {
+        return Ok(None);
+    };
     let seen: u64 = parts.iter().map(|p| p.2).sum();
     counts.unreadable += (refs.len() as u64).saturating_sub(seen);
-    Ok((parts.into_iter().map(|p| p.0).collect(), counts))
+    Ok(Some((parts.into_iter().map(|p| p.0).collect(), counts)))
 }
 
 /// The bytes of `data` up to an even length.
@@ -436,6 +538,20 @@ pub(crate) fn string_text(
     id: u32,
     max_chars: usize,
 ) -> Result<Option<(String, u64, bool)>, QueryError> {
+    let mut out = String::new();
+    Ok(write_string_text(objects, layout, id, max_chars, &mut out)?
+        .map(|(length, complete)| (out, length, complete)))
+}
+
+/// [`string_text`] written to `out` (nothing is written when it returns `None`): the
+/// string's length in UTF-16 units and whether all of it was written.
+pub(crate) fn write_string_text(
+    objects: &Objects<'_, '_>,
+    layout: &StringLayout,
+    id: u32,
+    max_chars: usize,
+    out: &mut dyn std::fmt::Write,
+) -> Result<Option<(u64, bool)>, QueryError> {
     let view = objects.view;
     let id_size = view.layout.id_size;
     if view.class_of(id) != Some(layout.class) {
@@ -495,9 +611,9 @@ pub(crate) fn string_text(
         }
         _ => return Ok(None),
     };
-    let mut out = String::new();
-    let all = text.push_to(&mut out, max_chars);
-    Ok(Some((out, total, all && text.units() >= total)))
+    // A writer that fails (an Arrow builder never does) cuts the text short.
+    let all = text.write_to(out, max_chars).unwrap_or(false);
+    Ok(Some((total, all && text.units() >= total)))
 }
 
 #[cfg(test)]

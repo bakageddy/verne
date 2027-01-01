@@ -39,6 +39,9 @@ pub struct FunctionDoc {
     pub table: bool,
     pub full: bool,
     pub doc: &'static str,
+    /// The columns of a table function's rows (empty for scalar functions and for the
+    /// object lists, whose columns are `ord` and those of `objects`).
+    pub columns: &'static [ColumnDoc],
 }
 
 /// One example query.
@@ -90,7 +93,7 @@ const fn fnull(name: &'static str, ty: DataType, doc: &'static str) -> ColumnDoc
     }
 }
 
-use DataType::{Boolean, Int32, UInt32, UInt64, Utf8};
+use DataType::{Boolean, Float64, Int32, Int64, UInt32, UInt64, Utf8};
 
 /// Columns of `objects`, `all_objects` and (after `ord`) the object-list functions.
 pub(crate) static OBJECT_COLUMNS: &[ColumnDoc] = &[
@@ -287,8 +290,9 @@ static THREAD_COLUMNS: &[ColumnDoc] = &[
     null(
         "name",
         Utf8,
-        "Thread name from the dump's START_THREAD record; NULL when the dump has none (HotSpot \
-         heap dumps do not write them; the name is a field of the thread object).",
+        "Thread name: from the dump's START_THREAD record, else (HotSpot heap dumps write no \
+         names there) the thread object's java.lang.Thread.name field; NULL when neither can \
+         be read.",
     ),
     col(
         "frames",
@@ -355,6 +359,190 @@ static LOCAL_COLUMNS: &[ColumnDoc] = &[
         Utf8,
         "Root record kind: java_frame, jni_local, native_stack, thread_block.",
     ),
+];
+
+/// `strings` and `strings(max_chars)`.
+pub(crate) static STRING_COLUMNS: &[ColumnDoc] = &[
+    col("id", UInt32, "The java.lang.String."),
+    col(
+        "array_id",
+        UInt32,
+        "The byte[] or char[] holding its characters (several strings can share one).",
+    ),
+    col(
+        "length",
+        UInt64,
+        "Its length in characters (UTF-16 units, as String.length() counts them).",
+    ),
+    col(
+        "value",
+        Utf8,
+        "Its text, cut at 1,024 characters (MAT's cut for labels, and what verne find-strings \
+         matches against): a text is cut when length > 1024. strings(0) has whole texts, \
+         strings(n) cuts at n. Reading it costs a decode per row: a query that does not \
+         select it does not decode any.",
+    ),
+];
+
+/// `collections`.
+pub(crate) static COLLECTION_COLUMNS: &[ColumnDoc] = &[
+    col(
+        "id",
+        UInt32,
+        "The collection: an object of a collection class verne reads, or an object array.",
+    ),
+    col("class_id", UInt32, "Its class."),
+    col(
+        "layout",
+        Utf8,
+        "The JDK class whose layout it is read with: its own class or the ancestor it \
+         extends (java.util.HashMap for a subclass of it); java.lang.Object[] for object \
+         arrays, which MAT reads as collections of their non-null slots.",
+    ),
+    col("kind", Utf8, "list, set or map."),
+    null(
+        "size",
+        Int64,
+        "Elements or entries as MAT counts them (what verne collections-by-size groups by); \
+         NULL when it cannot be told.",
+    ),
+    null(
+        "capacity",
+        Int64,
+        "Slots of its backing array; NULL for collections without one (linked lists, say).",
+    ),
+    null(
+        "fill_ratio",
+        Float64,
+        "size / capacity as MAT computes it (verne collection-fill buckets it: \
+         ratio_bucket(fill_ratio, 5, 5) is its bucket there); NULL when it cannot be told.",
+    ),
+    null(
+        "collision_ratio",
+        Float64,
+        "Maps only (and the key sets of maps, which MAT reads as maps): the share of entries \
+         that do not have a bucket of their own, (entries - filled buckets) / entries (verne \
+         map-collisions buckets it: ratio_bucket(collision_ratio, 1, 5)); 0 when it cannot be \
+         told, as map-collisions counts it; NULL for lists, sets and arrays.",
+    ),
+    col(
+        "shallow_size",
+        UInt64,
+        "Its shallow size (objects.shallow_size): what verne collections-by-size sums.",
+    ),
+];
+
+static PROPERTY_COLUMNS: &[ColumnDoc] = &[
+    null(
+        "key",
+        Utf8,
+        "The property's key, cut at 1,024 characters; NULL when it is not a string.",
+    ),
+    null(
+        "value",
+        Utf8,
+        "Its value, cut at 1,024 characters; NULL when it is null or not a string.",
+    ),
+];
+
+/// `fields(id)`.
+pub(crate) static FIELD_VALUE_COLUMNS: &[ColumnDoc] = &[
+    col(
+        "ord",
+        UInt64,
+        "Position: the inspector's order (the object's class's own fields first, then each \
+         superclass's), from 0.",
+    ),
+    col(
+        "declaring_class_id",
+        UInt32,
+        "The class that declares the field (the class itself for the statics of a class \
+         object).",
+    ),
+    col("name", Utf8, "Field name."),
+    col(
+        "type",
+        Utf8,
+        "object, boolean, char, float, double, byte, short, int or long.",
+    ),
+    null(
+        "object_id",
+        UInt32,
+        "For an object field: the object it refers to; NULL for null, for an address that is \
+         not in the dump, and for primitive fields.",
+    ),
+    null(
+        "value",
+        Utf8,
+        "For a primitive field: its value as text, as static_fields.value writes it; NULL for \
+         object fields.",
+    ),
+];
+
+/// `array_elements(id)`.
+pub(crate) static ELEMENT_COLUMNS: &[ColumnDoc] = &[
+    col("index", UInt64, "Element index, from 0."),
+    null(
+        "object_id",
+        UInt32,
+        "For an object array: the object the element refers to; NULL for null and for an \
+         address that is not in the dump.",
+    ),
+    null(
+        "value",
+        Utf8,
+        "For a primitive array: the element as text, as static_fields.value writes values; \
+         NULL for object arrays.",
+    ),
+];
+
+/// `collection_entries(id)`.
+pub(crate) static ENTRY_COLUMNS: &[ColumnDoc] = &[
+    col(
+        "ord",
+        UInt64,
+        "Position in the order the collection stores its members (a hash map's table order, \
+         a list's order), from 0.",
+    ),
+    null(
+        "key_id",
+        UInt32,
+        "A map entry's key; NULL for a null key and for lists and sets.",
+    ),
+    null(
+        "value_id",
+        UInt32,
+        "A map entry's value, or a list's or set's element; NULL for null (a list can hold \
+         nulls).",
+    ),
+];
+
+/// `duplicate_strings([min_count [, max_chars]])`.
+pub(crate) static DUPLICATE_COLUMNS: &[ColumnDoc] = &[
+    null(
+        "value",
+        Utf8,
+        "The text, cut at max_chars characters (1,024 unless given; 0 for all); read only for \
+         the rows the query asks for.",
+    ),
+    null("length", UInt64, "Its length in characters (UTF-16 units)."),
+    col("strings", UInt64, "Strings holding this text."),
+    col(
+        "value_arrays",
+        UInt64,
+        "Distinct byte[] or char[] they use (fewer than strings when strings share arrays).",
+    ),
+    col(
+        "shallow_bytes",
+        UInt64,
+        "Shallow bytes of those strings (the String objects).",
+    ),
+    col(
+        "wasted_bytes",
+        UInt64,
+        "What one copy would save: every string but one and every distinct array but one.",
+    ),
+    col("example_id", UInt32, "One of the strings (the lowest id)."),
 ];
 
 static UNREACHABLE_COLUMNS: &[ColumnDoc] = &[
@@ -522,6 +710,35 @@ pub static TABLES: &[TableDoc] = &[
         columns: FIELD_COLUMNS,
     },
     TableDoc {
+        name: "strings",
+        full: false,
+        doc: "Every java.lang.String whose characters can be read, with its text (all three \
+              layouts: JDK 9+ byte[] with a coder, JDK 7u6 to 8 char[], JDK 6 char[] slices). \
+              With the full stage, reachable strings only (as objects). Read from the dump in \
+              two passes over its records (seconds on a large dump; nothing is stored), in no \
+              particular order; texts are decoded only when value is selected. For exact \
+              duplicate counts use duplicate_strings(), which groups whole texts.",
+        columns: STRING_COLUMNS,
+    },
+    TableDoc {
+        name: "collections",
+        full: false,
+        doc: "Every collection verne can read (the JDK's lists, sets, maps and queues, and \
+              object arrays) with Eclipse MAT's numbers for it: the rows behind verne \
+              collections-by-size, collection-fill and map-collisions, to group by anything. \
+              With the full stage, reachable ones only (as MAT). Read from the dump in passes \
+              over its records (seconds on a large dump), in no particular order. \
+              collection_entries(id) lists one collection's members.",
+        columns: COLLECTION_COLUMNS,
+    },
+    TableDoc {
+        name: "system_properties",
+        full: false,
+        doc: "The JVM's system properties (java.lang.System's props), as verne system-properties \
+              lists them, sorted by key.",
+        columns: PROPERTY_COLUMNS,
+    },
+    TableDoc {
         name: "summary",
         full: false,
         doc: "One row: the dump and index totals.",
@@ -538,6 +755,7 @@ pub static FUNCTIONS: &[FunctionDoc] = &[
         full: false,
         doc: "The objects id refers to, in field order (ord 0 is its class); one row per \
               reference.",
+        columns: &[],
     },
     FunctionDoc {
         name: "referrers",
@@ -547,6 +765,7 @@ pub static FUNCTIONS: &[FunctionDoc] = &[
         doc: "The objects that refer to id, ascending ids, one row per reference. With the full \
               stage, reachable referrers only and read from the inbound graph; with the graph \
               stage, every referrer, found by scanning all references (slower).",
+        columns: &[],
     },
     FunctionDoc {
         name: "dominated",
@@ -555,6 +774,7 @@ pub static FUNCTIONS: &[FunctionDoc] = &[
         full: true,
         doc: "The retained set of id: everything that would be freed with it, itself first, in \
               dominator-tree preorder. sum(shallow_size) is its retained_size.",
+        columns: &[],
     },
     FunctionDoc {
         name: "dominator_children",
@@ -562,6 +782,7 @@ pub static FUNCTIONS: &[FunctionDoc] = &[
         table: true,
         full: true,
         doc: "The objects id immediately dominates, largest retained size first.",
+        columns: &[],
     },
     FunctionDoc {
         name: "path_to_root",
@@ -573,6 +794,7 @@ pub static FUNCTIONS: &[FunctionDoc] = &[
               last row is id. As Eclipse MAT, it leaves out the referents of weak, soft and \
               phantom references and finalizer links when the dump can be read (always in \
               verne sql). No rows if id is unreachable.",
+        columns: &[],
     },
     FunctionDoc {
         name: "instances_of",
@@ -582,6 +804,7 @@ pub static FUNCTIONS: &[FunctionDoc] = &[
         doc: "The objects (rows of objects) whose class has that exact name, or with \
               include_subclasses = true, that name or a subclass of it (the classes verne \
               instances counts).",
+        columns: &[],
     },
     FunctionDoc {
         name: "class_name",
@@ -589,6 +812,7 @@ pub static FUNCTIONS: &[FunctionDoc] = &[
         table: false,
         full: false,
         doc: "The name of a class id; NULL if it is not one.",
+        columns: &[],
     },
     FunctionDoc {
         name: "object_class",
@@ -597,6 +821,7 @@ pub static FUNCTIONS: &[FunctionDoc] = &[
         full: false,
         doc: "The class id of an object id (objects.class_id without a join); NULL if no such \
               object.",
+        columns: &[],
     },
     FunctionDoc {
         name: "address_to_id",
@@ -607,6 +832,7 @@ pub static FUNCTIONS: &[FunctionDoc] = &[
               object starts there. Write hex addresses as integers: address_to_id(0x7ff0012a8) \
               does not parse, use address_to_id(34342113960) or the hex string form \
               address_to_id('0x7ff0012a8').",
+        columns: &[],
     },
     FunctionDoc {
         name: "id_to_address",
@@ -614,6 +840,7 @@ pub static FUNCTIONS: &[FunctionDoc] = &[
         table: false,
         full: false,
         doc: "The address of an object id; NULL if no such object.",
+        columns: &[],
     },
     FunctionDoc {
         name: "hex_address",
@@ -621,6 +848,7 @@ pub static FUNCTIONS: &[FunctionDoc] = &[
         table: false,
         full: false,
         doc: "An address as 0x followed by lowercase hex digits, as MAT writes it.",
+        columns: &[],
     },
     FunctionDoc {
         name: "human_bytes",
@@ -628,6 +856,128 @@ pub static FUNCTIONS: &[FunctionDoc] = &[
         table: false,
         full: false,
         doc: "A byte count with a binary unit: 512 B, 1.5 KiB, 2.7 GiB.",
+        columns: &[],
+    },
+    FunctionDoc {
+        name: "fields",
+        signature: "fields(id) -> rows",
+        table: true,
+        full: false,
+        doc: "The instance fields of one object with their values, in verne inspect's order; \
+              for a class object, its static fields. No rows for arrays (array_elements) and \
+              for the synthetic system class loader.",
+        columns: FIELD_VALUE_COLUMNS,
+    },
+    FunctionDoc {
+        name: "array_elements",
+        signature: "array_elements(id) -> rows",
+        table: true,
+        full: false,
+        doc: "The elements of an object or primitive array, in index order; a LIMIT reads only \
+              that many. An error for an object that is not an array.",
+        columns: ELEMENT_COLUMNS,
+    },
+    FunctionDoc {
+        name: "collection_entries",
+        signature: "collection_entries(id) -> rows",
+        table: true,
+        full: false,
+        doc: "The members of one collection as verne collection lists them (a map's entries, \
+              a list's or set's elements; an object array's non-null slots), walked one at a \
+              time, so a LIMIT reads only that many. An error, as verne collection's, for an \
+              object that is no collection verne reads.",
+        columns: ENTRY_COLUMNS,
+    },
+    FunctionDoc {
+        name: "duplicate_strings",
+        signature: "duplicate_strings([min_count [, max_chars]]) -> rows",
+        table: true,
+        full: false,
+        doc: "Texts held by at least min_count strings (2 unless given, and at least 2), \
+              largest waste first: \
+              verne duplicate-strings, every group. Whole texts are compared (by a 64-bit hash \
+              of their characters and length). With the full stage, reachable strings only.",
+        columns: DUPLICATE_COLUMNS,
+    },
+    FunctionDoc {
+        name: "strings",
+        signature: "strings(max_chars) -> rows of strings",
+        table: true,
+        full: false,
+        doc: "The strings table with texts cut at max_chars characters instead of 1,024; 0 for \
+              whole texts.",
+        columns: &[],
+    },
+    FunctionDoc {
+        name: "string_value",
+        signature: "string_value(id [, max_chars]) -> VARCHAR",
+        table: false,
+        full: false,
+        doc: "The text of a java.lang.String (every layout strings reads), cut at max_chars \
+              characters (200 unless given, verne inspect's; 0 for all of it); NULL if id is \
+              no string or its characters cannot be read.",
+        columns: &[],
+    },
+    FunctionDoc {
+        name: "label",
+        signature: "label(id [, max_chars]) -> VARCHAR",
+        table: false,
+        full: false,
+        doc: "What an object holds, in a few words (MAT's class specific name): a string's or \
+              StringBuilder's text, the printable characters of a char[] or byte[], a boxed or \
+              atomic value, an enum constant's, thread's or thread group's name, a URL, a \
+              StackTraceElement, a File's path, the name a class object is. At most 1,024 \
+              characters, characters outside ASCII written as \\uXXXX and ... after a cut \
+              (MAT's); max_chars cuts it shorter. NULL when the class has no rule or the \
+              fields are null.",
+        columns: &[],
+    },
+    FunctionDoc {
+        name: "field_ref",
+        signature: "field_ref(id, path) -> INT UNSIGNED",
+        table: false,
+        full: false,
+        doc: "The object a reference field holds. path is a field name, or names joined by dots \
+              that follow references ('map.table'); the nearest declaration wins when a \
+              subclass shadows a name; for a class object, a static field. NULL for null, a \
+              missing field, a primitive field or an address that is not in the dump.",
+        columns: &[],
+    },
+    FunctionDoc {
+        name: "field_value",
+        signature: "field_value(id, path) -> VARCHAR",
+        table: false,
+        full: false,
+        doc: "A primitive field's value as text (path as for field_ref), written as \
+              static_fields.value writes values; NULL for reference fields and missing fields.",
+        columns: &[],
+    },
+    FunctionDoc {
+        name: "field_long",
+        signature: "field_long(id, path) -> BIGINT",
+        table: false,
+        full: false,
+        doc: "An integral (byte, short, int, long), boolean (0 or 1) or char (its code) field as \
+              a number, to compare without casts; NULL for other fields.",
+        columns: &[],
+    },
+    FunctionDoc {
+        name: "array_length",
+        signature: "array_length(id) -> BIGINT UNSIGNED",
+        table: false,
+        full: false,
+        doc: "The length of an array; NULL for other objects.",
+        columns: &[],
+    },
+    FunctionDoc {
+        name: "ratio_bucket",
+        signature: "ratio_bucket(ratio, upper, segments) -> DOUBLE",
+        table: false,
+        full: false,
+        doc: "Eclipse MAT's bucket of a ratio, as verne collection-fill (upper 5) and \
+              map-collisions (upper 1) group them: 0 for ratios <= 0, the smallest upper - k / \
+              segments that is at least the ratio, and 1.7976931348623157e308 above upper.",
+        columns: &[],
     },
 ];
 
@@ -738,6 +1088,76 @@ pub static EXAMPLES: &[Example] = &[
         sql: "SELECT * FROM objects WHERE id = address_to_id('0x7ff0012a8')",
         full: false,
     },
+    Example {
+        question: "What does the map 1234 hold?",
+        sql: "SELECT ord, key_id, label(key_id) AS key, value_id, label(value_id) AS value \
+              FROM collection_entries(1234) ORDER BY ord",
+        full: false,
+    },
+    Example {
+        question: "Which are the largest strings, and how do they start?",
+        sql: "SELECT id, length, string_value(id, 80) AS text FROM strings \
+              ORDER BY length DESC LIMIT 10",
+        full: false,
+    },
+    Example {
+        question: "Which texts are held by the most copies, wasting the most memory?",
+        sql: "SELECT value, strings, human_bytes(wasted_bytes) AS wasted \
+              FROM duplicate_strings() LIMIT 20",
+        full: false,
+    },
+    Example {
+        question: "Which strings look like a property name, and who holds them?",
+        sql: "SELECT s.id, s.value, class_name(o.class_id) AS holder FROM strings s \
+              JOIN refs r ON r.dst_id = s.id JOIN objects o ON o.id = r.src_id \
+              WHERE s.value LIKE 'java.%' LIMIT 50",
+        full: false,
+    },
+    Example {
+        question: "Which classes have the most empty collections, and what do they cost?",
+        sql: "SELECT class_name(class_id) AS class, count(*) AS empty, \
+              human_bytes(sum(shallow_size)) AS shallow FROM collections WHERE size = 0 \
+              GROUP BY class_id ORDER BY sum(shallow_size) DESC LIMIT 20",
+        full: false,
+    },
+    Example {
+        question: "Which maps have many colliding entries?",
+        sql: "SELECT id, class_name(class_id) AS class, size, capacity, collision_ratio \
+              FROM collections WHERE kind = 'map' AND collision_ratio >= 0.5 \
+              ORDER BY size DESC LIMIT 20",
+        full: false,
+    },
+    Example {
+        question: "How full are the collections, in verne collection-fill's buckets?",
+        sql: "SELECT ratio_bucket(fill_ratio, 5, 5) AS fill, count(*) AS collections, \
+              sum(shallow_size) AS shallow FROM collections WHERE fill_ratio IS NOT NULL \
+              GROUP BY fill ORDER BY fill",
+        full: false,
+    },
+    Example {
+        question: "What fields does the top dominator have, and what do they hold? (Its id: \
+                   SELECT id FROM objects ORDER BY retained_size DESC LIMIT 1.)",
+        sql: "SELECT name, type, value, object_id, label(object_id) AS label \
+              FROM fields(1234) ORDER BY ord",
+        full: false,
+    },
+    Example {
+        question: "Which ArrayLists are empty, going by their size field?",
+        sql: "SELECT id, field_ref(id, 'elementData') AS array, \
+              array_length(field_ref(id, 'elementData')) AS capacity \
+              FROM instances_of('java.util.ArrayList') WHERE field_long(id, 'size') = 0",
+        full: false,
+    },
+    Example {
+        question: "What is the name of thread 1234?",
+        sql: "SELECT thread_id, name FROM threads WHERE thread_id = 1234",
+        full: false,
+    },
+    Example {
+        question: "What are the JVM's system properties?",
+        sql: "SELECT key, value FROM system_properties",
+        full: false,
+    },
 ];
 
 /// How `verne sql --attach` works, before its examples.
@@ -804,6 +1224,7 @@ fn sql_type(ty: &DataType) -> &'static str {
         DataType::Int64 => "BIGINT",
         DataType::Boolean => "BOOLEAN",
         DataType::Utf8 => "VARCHAR",
+        DataType::Float64 => "DOUBLE",
         _ => "OTHER",
     }
 }
@@ -882,6 +1303,23 @@ pub fn markdown() -> String {
             if f.full { "full" } else { "graph" },
             f.doc
         );
+    }
+    for f in FUNCTIONS.iter().filter(|f| !f.columns.is_empty()) {
+        let _ = write!(
+            s,
+            "\n### {}\n\n| Column | Type | Null | Meaning |\n|---|---|---|---|\n",
+            f.signature
+        );
+        for c in f.columns {
+            let _ = writeln!(
+                s,
+                "| {} | {} | {} | {} |",
+                c.name,
+                sql_type(&c.ty),
+                if c.nullable { "yes" } else { "no" },
+                c.doc
+            );
+        }
     }
     s.push_str("\n## Examples\n");
     for e in EXAMPLES {

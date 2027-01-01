@@ -571,21 +571,32 @@ fn the_schema_document_is_the_implementation() {
     }
 }
 
+/// The small dump with what objects hold (strings, collections, fields, properties).
+fn rich() -> &'static common::Indexed {
+    static R: std::sync::OnceLock<common::Indexed> = std::sync::OnceLock::new();
+    R.get_or_init(|| common::indexed_rich(40))
+}
+
 #[test]
 fn every_example_query_runs() {
-    let sql = small().sql(true);
-    let graph = small().sql(false);
+    let sql = rich().sql(true);
+    let graph = rich().sql(false);
     let thread = common::THREAD;
-    let tid = numbers(&sql, "SELECT thread_id FROM threads")[0];
     let addr = format!("{thread:#x}");
+    let id = |a: u64| numbers(&sql, &format!("SELECT address_to_id('{a:#x}')"))[0].to_string();
+    let tid = id(thread);
     for e in verne_sql::schema::EXAMPLES {
-        // The examples use id 1234, an address and a JDK class; this dump has others.
+        // The examples use id 1234 and an address; this dump has others.
         let q = e
             .sql
             .replace("thread_id = 1234", &format!("thread_id = {tid}"))
-            .replace("1234", "12")
-            .replace("0x7ff0012a8", &addr)
-            .replace("java.util.HashMap", "com.example.Node");
+            .replace(
+                "collection_entries(1234)",
+                &format!("collection_entries({})", id(common::MAP)),
+            )
+            .replace("fields(1234)", &format!("fields({})", id(common::HOLDER)))
+            .replace("1234", &id(common::node(2)))
+            .replace("0x7ff0012a8", &addr);
         let b = sql.collect(&q).unwrap_or_else(|x| panic!("{q}: {x}"));
         assert!(common::len(&b) > 0 || q.contains("unreachable"), "{q}");
         match graph.collect(&q) {
@@ -835,6 +846,20 @@ fn an_attached_dump_has_its_own_schema_and_functions() {
                 Error::NeedsFull { .. }
             ));
         }
+        // What objects hold, read from the attached dump.
+        assert_eq!(
+            query(&sql, &format!("SELECT name, type FROM base_fields({id})")),
+            [["next", "object"]]
+        );
+        let next = count(&format!("SELECT object_id FROM base_fields({id})"));
+        assert_eq!(count(&format!("SELECT base_field_ref({id}, 'next')")), next);
+        assert_eq!(count("SELECT count(*) FROM base.collections"), 1);
+        assert_eq!(count("SELECT count(*) FROM base.strings"), 0);
+        assert_eq!(count("SELECT count(*) FROM base_strings(0)"), 0);
+        assert_eq!(
+            count("SELECT size FROM base.collections"),
+            count("SELECT size FROM collections") - 1
+        );
         // The examples run, and the histogram difference is the added node.
         for e in verne_sql::schema::ATTACH_EXAMPLES {
             if e.full && !full {

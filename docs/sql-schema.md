@@ -108,7 +108,7 @@ One row per thread object (thread_object root).
 |---|---|---|---|---|
 | thread_id | INT UNSIGNED | no | graph | Object id of the java.lang.Thread (a thread_object root). |
 | serial | INT UNSIGNED | no | graph | Thread serial number in the dump. |
-| name | VARCHAR | yes | graph | Thread name from the dump's START_THREAD record; NULL when the dump has none (HotSpot heap dumps do not write them; the name is a field of the thread object). |
+| name | VARCHAR | yes | graph | Thread name: from the dump's START_THREAD record, else (HotSpot heap dumps write no names there) the thread object's java.lang.Thread.name field; NULL when neither can be read. |
 | frames | INT UNSIGNED | no | graph | Depth of the thread's stack trace (rows of stack_frames). |
 | locals | INT UNSIGNED | no | graph | Distinct objects its frames hold (rows of frame_locals). |
 | retained_size | BIGINT UNSIGNED | no | full | Retained size of the thread object. |
@@ -172,6 +172,42 @@ The instance fields each class declares (names and types; values are not in the 
 | name | VARCHAR | no | graph | Field name. |
 | type | VARCHAR | no | graph | object, boolean, char, float, double, byte, short, int or long. |
 
+### strings
+
+Every java.lang.String whose characters can be read, with its text (all three layouts: JDK 9+ byte[] with a coder, JDK 7u6 to 8 char[], JDK 6 char[] slices). With the full stage, reachable strings only (as objects). Read from the dump in two passes over its records (seconds on a large dump; nothing is stored), in no particular order; texts are decoded only when value is selected. For exact duplicate counts use duplicate_strings(), which groups whole texts.
+
+| Column | Type | Null | Stage | Meaning |
+|---|---|---|---|---|
+| id | INT UNSIGNED | no | graph | The java.lang.String. |
+| array_id | INT UNSIGNED | no | graph | The byte[] or char[] holding its characters (several strings can share one). |
+| length | BIGINT UNSIGNED | no | graph | Its length in characters (UTF-16 units, as String.length() counts them). |
+| value | VARCHAR | no | graph | Its text, cut at 1,024 characters (MAT's cut for labels, and what verne find-strings matches against): a text is cut when length > 1024. strings(0) has whole texts, strings(n) cuts at n. Reading it costs a decode per row: a query that does not select it does not decode any. |
+
+### collections
+
+Every collection verne can read (the JDK's lists, sets, maps and queues, and object arrays) with Eclipse MAT's numbers for it: the rows behind verne collections-by-size, collection-fill and map-collisions, to group by anything. With the full stage, reachable ones only (as MAT). Read from the dump in passes over its records (seconds on a large dump), in no particular order. collection_entries(id) lists one collection's members.
+
+| Column | Type | Null | Stage | Meaning |
+|---|---|---|---|---|
+| id | INT UNSIGNED | no | graph | The collection: an object of a collection class verne reads, or an object array. |
+| class_id | INT UNSIGNED | no | graph | Its class. |
+| layout | VARCHAR | no | graph | The JDK class whose layout it is read with: its own class or the ancestor it extends (java.util.HashMap for a subclass of it); java.lang.Object[] for object arrays, which MAT reads as collections of their non-null slots. |
+| kind | VARCHAR | no | graph | list, set or map. |
+| size | BIGINT | yes | graph | Elements or entries as MAT counts them (what verne collections-by-size groups by); NULL when it cannot be told. |
+| capacity | BIGINT | yes | graph | Slots of its backing array; NULL for collections without one (linked lists, say). |
+| fill_ratio | DOUBLE | yes | graph | size / capacity as MAT computes it (verne collection-fill buckets it: ratio_bucket(fill_ratio, 5, 5) is its bucket there); NULL when it cannot be told. |
+| collision_ratio | DOUBLE | yes | graph | Maps only (and the key sets of maps, which MAT reads as maps): the share of entries that do not have a bucket of their own, (entries - filled buckets) / entries (verne map-collisions buckets it: ratio_bucket(collision_ratio, 1, 5)); 0 when it cannot be told, as map-collisions counts it; NULL for lists, sets and arrays. |
+| shallow_size | BIGINT UNSIGNED | no | graph | Its shallow size (objects.shallow_size): what verne collections-by-size sums. |
+
+### system_properties
+
+The JVM's system properties (java.lang.System's props), as verne system-properties lists them, sorted by key.
+
+| Column | Type | Null | Stage | Meaning |
+|---|---|---|---|---|
+| key | VARCHAR | yes | graph | The property's key, cut at 1,024 characters; NULL when it is not a string. |
+| value | VARCHAR | yes | graph | Its value, cut at 1,024 characters; NULL when it is null or not a string. |
+
 ### summary
 
 One row: the dump and index totals.
@@ -211,6 +247,57 @@ The object-list table functions return `ord` (below) and then the columns of `ob
 | `id_to_address(id) -> BIGINT UNSIGNED` | scalar | graph | The address of an object id; NULL if no such object. |
 | `hex_address(address) -> VARCHAR` | scalar | graph | An address as 0x followed by lowercase hex digits, as MAT writes it. |
 | `human_bytes(bytes) -> VARCHAR` | scalar | graph | A byte count with a binary unit: 512 B, 1.5 KiB, 2.7 GiB. |
+| `fields(id) -> rows` | table | graph | The instance fields of one object with their values, in verne inspect's order; for a class object, its static fields. No rows for arrays (array_elements) and for the synthetic system class loader. |
+| `array_elements(id) -> rows` | table | graph | The elements of an object or primitive array, in index order; a LIMIT reads only that many. An error for an object that is not an array. |
+| `collection_entries(id) -> rows` | table | graph | The members of one collection as verne collection lists them (a map's entries, a list's or set's elements; an object array's non-null slots), walked one at a time, so a LIMIT reads only that many. An error, as verne collection's, for an object that is no collection verne reads. |
+| `duplicate_strings([min_count [, max_chars]]) -> rows` | table | graph | Texts held by at least min_count strings (2 unless given, and at least 2), largest waste first: verne duplicate-strings, every group. Whole texts are compared (by a 64-bit hash of their characters and length). With the full stage, reachable strings only. |
+| `strings(max_chars) -> rows of strings` | table | graph | The strings table with texts cut at max_chars characters instead of 1,024; 0 for whole texts. |
+| `string_value(id [, max_chars]) -> VARCHAR` | scalar | graph | The text of a java.lang.String (every layout strings reads), cut at max_chars characters (200 unless given, verne inspect's; 0 for all of it); NULL if id is no string or its characters cannot be read. |
+| `label(id [, max_chars]) -> VARCHAR` | scalar | graph | What an object holds, in a few words (MAT's class specific name): a string's or StringBuilder's text, the printable characters of a char[] or byte[], a boxed or atomic value, an enum constant's, thread's or thread group's name, a URL, a StackTraceElement, a File's path, the name a class object is. At most 1,024 characters, characters outside ASCII written as \uXXXX and ... after a cut (MAT's); max_chars cuts it shorter. NULL when the class has no rule or the fields are null. |
+| `field_ref(id, path) -> INT UNSIGNED` | scalar | graph | The object a reference field holds. path is a field name, or names joined by dots that follow references ('map.table'); the nearest declaration wins when a subclass shadows a name; for a class object, a static field. NULL for null, a missing field, a primitive field or an address that is not in the dump. |
+| `field_value(id, path) -> VARCHAR` | scalar | graph | A primitive field's value as text (path as for field_ref), written as static_fields.value writes values; NULL for reference fields and missing fields. |
+| `field_long(id, path) -> BIGINT` | scalar | graph | An integral (byte, short, int, long), boolean (0 or 1) or char (its code) field as a number, to compare without casts; NULL for other fields. |
+| `array_length(id) -> BIGINT UNSIGNED` | scalar | graph | The length of an array; NULL for other objects. |
+| `ratio_bucket(ratio, upper, segments) -> DOUBLE` | scalar | graph | Eclipse MAT's bucket of a ratio, as verne collection-fill (upper 5) and map-collisions (upper 1) group them: 0 for ratios <= 0, the smallest upper - k / segments that is at least the ratio, and 1.7976931348623157e308 above upper. |
+
+### fields(id) -> rows
+
+| Column | Type | Null | Meaning |
+|---|---|---|---|
+| ord | BIGINT UNSIGNED | no | Position: the inspector's order (the object's class's own fields first, then each superclass's), from 0. |
+| declaring_class_id | INT UNSIGNED | no | The class that declares the field (the class itself for the statics of a class object). |
+| name | VARCHAR | no | Field name. |
+| type | VARCHAR | no | object, boolean, char, float, double, byte, short, int or long. |
+| object_id | INT UNSIGNED | yes | For an object field: the object it refers to; NULL for null, for an address that is not in the dump, and for primitive fields. |
+| value | VARCHAR | yes | For a primitive field: its value as text, as static_fields.value writes it; NULL for object fields. |
+
+### array_elements(id) -> rows
+
+| Column | Type | Null | Meaning |
+|---|---|---|---|
+| index | BIGINT UNSIGNED | no | Element index, from 0. |
+| object_id | INT UNSIGNED | yes | For an object array: the object the element refers to; NULL for null and for an address that is not in the dump. |
+| value | VARCHAR | yes | For a primitive array: the element as text, as static_fields.value writes values; NULL for object arrays. |
+
+### collection_entries(id) -> rows
+
+| Column | Type | Null | Meaning |
+|---|---|---|---|
+| ord | BIGINT UNSIGNED | no | Position in the order the collection stores its members (a hash map's table order, a list's order), from 0. |
+| key_id | INT UNSIGNED | yes | A map entry's key; NULL for a null key and for lists and sets. |
+| value_id | INT UNSIGNED | yes | A map entry's value, or a list's or set's element; NULL for null (a list can hold nulls). |
+
+### duplicate_strings([min_count [, max_chars]]) -> rows
+
+| Column | Type | Null | Meaning |
+|---|---|---|---|
+| value | VARCHAR | yes | The text, cut at max_chars characters (1,024 unless given; 0 for all); read only for the rows the query asks for. |
+| length | BIGINT UNSIGNED | yes | Its length in characters (UTF-16 units). |
+| strings | BIGINT UNSIGNED | no | Strings holding this text. |
+| value_arrays | BIGINT UNSIGNED | no | Distinct byte[] or char[] they use (fewer than strings when strings share arrays). |
+| shallow_bytes | BIGINT UNSIGNED | no | Shallow bytes of those strings (the String objects). |
+| wasted_bytes | BIGINT UNSIGNED | no | What one copy would save: every string but one and every distinct array but one. |
+| example_id | INT UNSIGNED | no | One of the strings (the lowest id). |
 
 ## Examples
 
@@ -308,6 +395,72 @@ Where is the object at address 0x7ff0012a8?
 
 ```sql
 SELECT * FROM objects WHERE id = address_to_id('0x7ff0012a8')
+```
+
+What does the map 1234 hold?
+
+```sql
+SELECT ord, key_id, label(key_id) AS key, value_id, label(value_id) AS value FROM collection_entries(1234) ORDER BY ord
+```
+
+Which are the largest strings, and how do they start?
+
+```sql
+SELECT id, length, string_value(id, 80) AS text FROM strings ORDER BY length DESC LIMIT 10
+```
+
+Which texts are held by the most copies, wasting the most memory?
+
+```sql
+SELECT value, strings, human_bytes(wasted_bytes) AS wasted FROM duplicate_strings() LIMIT 20
+```
+
+Which strings look like a property name, and who holds them?
+
+```sql
+SELECT s.id, s.value, class_name(o.class_id) AS holder FROM strings s JOIN refs r ON r.dst_id = s.id JOIN objects o ON o.id = r.src_id WHERE s.value LIKE 'java.%' LIMIT 50
+```
+
+Which classes have the most empty collections, and what do they cost?
+
+```sql
+SELECT class_name(class_id) AS class, count(*) AS empty, human_bytes(sum(shallow_size)) AS shallow FROM collections WHERE size = 0 GROUP BY class_id ORDER BY sum(shallow_size) DESC LIMIT 20
+```
+
+Which maps have many colliding entries?
+
+```sql
+SELECT id, class_name(class_id) AS class, size, capacity, collision_ratio FROM collections WHERE kind = 'map' AND collision_ratio >= 0.5 ORDER BY size DESC LIMIT 20
+```
+
+How full are the collections, in verne collection-fill's buckets?
+
+```sql
+SELECT ratio_bucket(fill_ratio, 5, 5) AS fill, count(*) AS collections, sum(shallow_size) AS shallow FROM collections WHERE fill_ratio IS NOT NULL GROUP BY fill ORDER BY fill
+```
+
+What fields does the top dominator have, and what do they hold? (Its id: SELECT id FROM objects ORDER BY retained_size DESC LIMIT 1.)
+
+```sql
+SELECT name, type, value, object_id, label(object_id) AS label FROM fields(1234) ORDER BY ord
+```
+
+Which ArrayLists are empty, going by their size field?
+
+```sql
+SELECT id, field_ref(id, 'elementData') AS array, array_length(field_ref(id, 'elementData')) AS capacity FROM instances_of('java.util.ArrayList') WHERE field_long(id, 'size') = 0
+```
+
+What is the name of thread 1234?
+
+```sql
+SELECT thread_id, name FROM threads WHERE thread_id = 1234
+```
+
+What are the JVM's system properties?
+
+```sql
+SELECT key, value FROM system_properties
 ```
 
 ## Two dumps

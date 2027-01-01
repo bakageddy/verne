@@ -48,14 +48,16 @@ pub(crate) fn register(ctx: &SessionContext, heap: &Arc<Heap>) {
     for f in scalar_functions(heap) {
         ctx.register_udf(ScalarUDF::from(f));
     }
+    crate::inside::register(ctx, heap);
+    crate::members::register(ctx, heap);
 }
 
-fn plan_error(message: String) -> datafusion::error::DataFusionError {
+pub(crate) fn plan_error(message: String) -> datafusion::error::DataFusionError {
     Error::Sql { message }.into_datafusion()
 }
 
 /// A constant argument, looking through casts.
-fn literal(e: &Expr) -> Option<&ScalarValue> {
+pub(crate) fn literal(e: &Expr) -> Option<&ScalarValue> {
     match e {
         Expr::Literal(v, _) => Some(v),
         Expr::Cast(c) => literal(&c.expr),
@@ -65,7 +67,7 @@ fn literal(e: &Expr) -> Option<&ScalarValue> {
 }
 
 /// The object id argument of `name(id)`.
-fn id_arg(heap: &Heap, name: &str, args: &[Expr]) -> Result<u32> {
+pub(crate) fn id_arg(heap: &Heap, name: &str, args: &[Expr]) -> Result<u32> {
     let usage = || {
         plan_error(format!(
             "{name}(id) takes one constant object id, as in {name}(1234); to find an id, \
@@ -365,7 +367,7 @@ fn integer_signature(extra: &[DataType]) -> Signature {
 }
 
 /// The argument as `u64`s (NULL where negative or NULL).
-fn as_u64(a: &ArrayRef) -> Result<UInt64Array> {
+pub(crate) fn as_u64(a: &ArrayRef) -> Result<UInt64Array> {
     Ok(cast(a, &DataType::UInt64)?
         .as_primitive::<UInt64Type>()
         .clone())

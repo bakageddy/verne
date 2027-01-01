@@ -397,3 +397,351 @@ fn sql_answers_match_the_fixture_expectations() {
         check(v, &dump, &expected, tmp.path());
     }
 }
+
+/// A primitive value as the SQL functions write it.
+fn text_of(v: verne_hprof::Value) -> Option<String> {
+    use verne_hprof::Value;
+    Some(match v {
+        Value::Object(_) => return None,
+        Value::Boolean(b) => b.to_string(),
+        Value::Char(c) => {
+            char::from_u32(u32::from(c)).map_or_else(|| format!("\\u{c:04x}"), String::from)
+        }
+        Value::Float(f) => f.to_string(),
+        Value::Double(d) => d.to_string(),
+        Value::Byte(b) => b.to_string(),
+        Value::Short(s) => s.to_string(),
+        Value::Int(i) => i.to_string(),
+        Value::Long(l) => l.to_string(),
+    })
+}
+
+fn opt(v: Option<impl ToString>) -> String {
+    v.map_or_else(|| "NULL".to_owned(), |v| v.to_string())
+}
+
+/// What objects hold, through SQL and through the engine's typed queries, on one dump.
+fn check_contents(name: &str, dump: &Path, tmp: &Path) {
+    use verne_engine::{
+        CollectionScope, DumpReader, InspectOptions, Labeler, Objects, Pattern, StringsIn,
+        ValueView,
+    };
+    let src = Arc::new(FileSource::open(dump).unwrap());
+    let fp = Fingerprint::of_file(&src).unwrap();
+    let dir = tmp.join(fp.folder_name());
+    ensure_index(
+        &*src,
+        dump,
+        &fp,
+        &dir,
+        Stage::Full,
+        false,
+        &BuildOptions::default(),
+        &mut |_| {},
+    )
+    .unwrap();
+    let index = StoredIndex::open(&dir).unwrap();
+    let mut o = Options::new(tmp.join("scratch"));
+    o.dump = Some(Arc::clone(&src) as Arc<dyn verne_store::DumpSource>);
+    let sql = Sql::open(Arc::new(StoredIndex::open(&dir).unwrap()), &o).unwrap();
+    let view = index.view().unwrap();
+    let reader = DumpReader::new(&view, &*src);
+    let objects = Objects::new(&view, &reader);
+    let threads = 4;
+    let mut checks = 0u64;
+    let sorted = |mut v: Vec<Vec<String>>| {
+        v.sort();
+        v
+    };
+
+    // Collections grouped by size, and the totals.
+    let by_size =
+        verne_engine::collections_by_size(&objects, CollectionScope::Heap, threads).unwrap();
+    let want: Vec<Vec<String>> = by_size
+        .rows
+        .iter()
+        .map(|r| {
+            vec![
+                r.size.to_string(),
+                r.objects.to_string(),
+                r.shallow_bytes.to_string(),
+            ]
+        })
+        .collect();
+    let got = rows(
+        &sql,
+        "SELECT size, count(*), sum(shallow_size) FROM collections WHERE size IS NOT NULL \
+         GROUP BY size",
+    );
+    assert_eq!(sorted(got), sorted(want), "{name}: collections by size");
+    assert_eq!(
+        num(&sql, "SELECT count(*) FROM collections"),
+        by_size.counts.collections,
+        "{name}: collections"
+    );
+    checks += 2;
+    // Fill and collision buckets.
+    let buckets = |r: &verne_engine::Ratios| -> Vec<Vec<String>> {
+        r.rows
+            .iter()
+            .map(|r| {
+                vec![
+                    r.upper.to_string(),
+                    r.objects.to_string(),
+                    r.shallow_bytes.to_string(),
+                ]
+            })
+            .collect()
+    };
+    let bucket_sql = |col: &str, upper: u32| {
+        let got = rows(
+            &sql,
+            &format!(
+                "SELECT ratio_bucket({col}, {upper}, 5) AS b, count(*), sum(shallow_size) \
+                 FROM collections WHERE {col} IS NOT NULL GROUP BY b"
+            ),
+        );
+        // Arrow writes doubles as Rust does.
+        got.into_iter()
+            .map(|mut r| {
+                r[0] = r[0].parse::<f64>().unwrap().to_string();
+                r
+            })
+            .collect::<Vec<_>>()
+    };
+    let fill =
+        verne_engine::collection_fill_ratio(&objects, CollectionScope::Heap, 5, threads).unwrap();
+    assert_eq!(
+        sorted(bucket_sql("fill_ratio", 5)),
+        sorted(buckets(&fill)),
+        "{name}: fill"
+    );
+    let coll =
+        verne_engine::map_collision_ratio(&objects, CollectionScope::Heap, 5, threads).unwrap();
+    assert_eq!(
+        sorted(bucket_sql("collision_ratio", 1)),
+        sorted(buckets(&coll)),
+        "{name}: collisions"
+    );
+    checks += 2;
+
+    // Duplicate strings, every group.
+    let dups = verne_engine::duplicate_strings(
+        &objects,
+        StringsIn::Heap,
+        2,
+        usize::MAX,
+        verne_engine::FIND_CHARS,
+        threads,
+    )
+    .unwrap();
+    let want: Vec<Vec<String>> = dups
+        .rows
+        .iter()
+        .map(|r| {
+            vec![
+                r.text.clone(),
+                r.length.to_string(),
+                r.strings.to_string(),
+                r.value_arrays.to_string(),
+                r.shallow_bytes.to_string(),
+                r.wasted_bytes.to_string(),
+                r.example.to_string(),
+            ]
+        })
+        .collect();
+    let got = rows(
+        &sql,
+        "SELECT value, length, strings, value_arrays, shallow_bytes, wasted_bytes, example_id \
+         FROM duplicate_strings()",
+    );
+    assert_eq!(
+        got, want,
+        "{name}: duplicate strings, in the engine's order"
+    );
+    assert_eq!(
+        rows(
+            &sql,
+            "SELECT count(*), sum(strings), sum(wasted_bytes) FROM duplicate_strings()"
+        )[0],
+        [
+            dups.groups.to_string(),
+            dups.duplicated_strings.to_string(),
+            dups.wasted_bytes.to_string()
+        ],
+        "{name}: duplicate totals"
+    );
+    assert_eq!(
+        num(&sql, "SELECT count(*) FROM strings"),
+        dups.strings - dups.unreadable
+    );
+    checks += 3;
+
+    // Strings found by a pattern.
+    for pat in ["fixture", "java"] {
+        let found = verne_engine::find_strings(
+            &objects,
+            StringsIn::Heap,
+            &Pattern::find(pat).unwrap(),
+            0,
+            usize::MAX,
+            0,
+            threads,
+        )
+        .unwrap();
+        let mut want: Vec<u32> = found.page.iter().map(|b| b.id).collect();
+        want.sort_unstable();
+        let got: Vec<u32> = rows(
+            &sql,
+            &format!("SELECT id FROM strings WHERE value LIKE '%{pat}%' ORDER BY id"),
+        )
+        .iter()
+        .map(|r| r[0].parse().unwrap())
+        .collect();
+        assert_eq!(got, want, "{name}: strings with {pat}");
+        assert_eq!(got.len() as u64, found.matches);
+        checks += 1;
+    }
+
+    // The largest collections' entries, of each kind.
+    for kind in ["map", "list", "set"] {
+        let ids = rows(
+            &sql,
+            &format!(
+                "SELECT id FROM collections WHERE kind = '{kind}' AND layout <> 'java.lang.Object[]' \
+                 ORDER BY size DESC, id LIMIT 3"
+            ),
+        );
+        for r in ids {
+            let id: u32 = r[0].parse().unwrap();
+            let c = verne_engine::collection_contents(&objects, id, 0, usize::MAX, 0)
+                .unwrap()
+                .unwrap();
+            let idof = |i: &verne_engine::ContentItem<'_>| opt(i.object.as_ref().map(|b| b.id));
+            let want: Vec<Vec<String>> = c
+                .members
+                .iter()
+                .enumerate()
+                .map(|(k, e)| {
+                    vec![
+                        k.to_string(),
+                        e.key.as_ref().map_or_else(|| "NULL".to_owned(), idof),
+                        idof(&e.value),
+                    ]
+                })
+                .collect();
+            let got = rows(
+                &sql,
+                &format!("SELECT ord, key_id, value_id FROM collection_entries({id}) ORDER BY ord"),
+            );
+            assert_eq!(got, want, "{name}: entries of {id}");
+            let row = &rows(
+                &sql,
+                &format!("SELECT layout, size, capacity FROM collections WHERE id = {id}"),
+            )[0];
+            assert_eq!(
+                row,
+                &[c.layout.to_owned(), opt(c.size), opt(c.capacity)],
+                "{name}: collection {id}"
+            );
+            checks += 1;
+        }
+    }
+
+    // System properties.
+    if let Some(p) = verne_engine::system_properties(&objects).unwrap() {
+        let want: Vec<Vec<String>> = p
+            .entries
+            .iter()
+            .map(|e| vec![opt(e.key.as_ref()), opt(e.value.as_ref())])
+            .collect();
+        assert_eq!(
+            rows(&sql, "SELECT key, value FROM system_properties"),
+            want,
+            "{name}: properties"
+        );
+        assert!(!want.is_empty(), "{name}: no properties");
+        checks += 1;
+    }
+
+    // Labels of every labelled object.
+    let mut labels = Labeler::new(&objects);
+    let mut want = Vec::new();
+    let all = u32::try_from(num(&sql, "SELECT count(*) FROM all_objects")).unwrap();
+    for id in 0..all {
+        if let Some(l) = labels.label(id).unwrap() {
+            want.push(vec![id.to_string(), l]);
+        }
+    }
+    let got = rows(
+        &sql,
+        "SELECT id, label(id) FROM all_objects WHERE label(id) IS NOT NULL ORDER BY id",
+    );
+    assert_eq!(got.len(), want.len(), "{name}: labelled objects");
+    assert_eq!(got, want, "{name}: labels");
+    assert_ne!(want.len(), 0, "{name}: no labels");
+    checks += 1;
+
+    // Fields as the inspector lists them, for a sample of instances and the classes.
+    let sample = rows(
+        &sql,
+        "SELECT id FROM all_objects WHERE id % 97 = 0 OR id IN (SELECT id FROM classes) ORDER BY id",
+    );
+    let opts = InspectOptions {
+        elements: 0,
+        string_chars: 0,
+    };
+    for r in &sample {
+        let id: u32 = r[0].parse().unwrap();
+        let i = verne_engine::inspect(&objects, id, &opts).unwrap();
+        let fields = if i.fields.is_empty() {
+            i.class.map_or_else(Vec::new, |c| c.statics)
+        } else {
+            i.fields
+        };
+        let want: Vec<Vec<String>> = fields
+            .iter()
+            .map(|f| {
+                let (obj, val) = match &f.value {
+                    ValueView::Primitive(v) => ("NULL".to_owned(), opt(text_of(*v))),
+                    ValueView::Object(b) => (b.id.to_string(), "NULL".to_owned()),
+                    ValueView::Null | ValueView::Unresolved(_) => {
+                        ("NULL".to_owned(), "NULL".to_owned())
+                    }
+                };
+                let declared = if i.object.kind == verne_engine::ObjectKind::Class {
+                    i.object.describes.unwrap_or_default().to_owned()
+                } else {
+                    f.declared_in.to_owned()
+                };
+                vec![
+                    declared,
+                    f.name.to_string(),
+                    f.ty.name().to_owned(),
+                    obj,
+                    val,
+                ]
+            })
+            .collect();
+        let got = rows(
+            &sql,
+            &format!(
+                "SELECT class_name(declaring_class_id), name, type, object_id, value \
+                 FROM fields({id}) ORDER BY ord"
+            ),
+        );
+        assert_eq!(got, want, "{name}: fields of {id}");
+    }
+    checks += sample.len() as u64;
+    println!("{name}: {checks} checks of what objects hold passed");
+}
+
+#[test]
+#[ignore = "needs the fixture dumps: just fixtures"]
+fn sql_reads_what_objects_hold_as_the_engine_does() {
+    let dir = fixture_dir();
+    let tmp = tempfile::tempdir().unwrap();
+    for name in ["collections-g1", "graph-g1"] {
+        check_contents(name, &dir.join(format!("{name}.hprof")), tmp.path());
+    }
+}

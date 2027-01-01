@@ -445,6 +445,15 @@ impl Sql {
         self.heap.batches.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Threads still producing rows from the dump (`strings`, `collections`, ...) for this
+    /// session's queries, finished or not (tests use it to see a dropped query's passes end).
+    #[doc(hidden)]
+    pub fn running_producers(&self) -> usize {
+        self.heap
+            .producers
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     #[expect(clippy::expect_used, reason = "only `drop` takes the runtime")]
     fn rt(&self) -> &Runtime {
         self.rt

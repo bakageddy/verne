@@ -52,7 +52,10 @@ pub(crate) fn scan_options(state: &dyn Session) -> ScanOptions {
     }
 }
 
-fn projected(schema: &SchemaRef, projection: Option<&[usize]>) -> Result<(Vec<usize>, SchemaRef)> {
+pub(crate) fn projected(
+    schema: &SchemaRef,
+    projection: Option<&[usize]>,
+) -> Result<(Vec<usize>, SchemaRef)> {
     let idx: Vec<usize> =
         projection.map_or_else(|| (0..schema.fields().len()).collect(), <[usize]>::to_vec);
     Ok((idx.clone(), Arc::new(schema.project(&idx)?)))
