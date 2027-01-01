@@ -250,7 +250,7 @@ impl RefTree {
 
     /// How each outgoing reference of `from` is held (one walk of its references; an array's
     /// elements are in index order already, so only its class is told apart).
-    fn how_keys(&self, q: &Query<'_, '_>, from: u32, len: usize) -> Vec<HowKey> {
+    fn how_keys(q: &Query<'_, '_>, from: u32, len: usize) -> Vec<HowKey> {
         let array = brief(&q.objects, from, 0).is_ok_and(|b| b.kind == ObjectKind::Array);
         if array {
             return (0..len as u64)
@@ -394,7 +394,7 @@ impl RefTree {
         match col {
             REF_HOW => {
                 let keys = heap
-                    .with(|q| self.how_keys(q, of, v.len()))
+                    .with(|q| Self::how_keys(q, of, v.len()))
                     .unwrap_or_default();
                 let key = |slot: u32| keys.get(slot as usize);
                 v.sort_by(|a, b| {
@@ -544,7 +544,7 @@ impl TreeSource for RefTree {
                     .heap
                     .with(|q| {
                         let n = q.index.outbound_of(node.from).len();
-                        self.how_keys(q, node.from, n)
+                        Self::how_keys(q, node.from, n)
                     })
                     .ok()?;
                 Some(match keys.get(node.slot as usize)? {
@@ -851,21 +851,16 @@ pub(crate) fn sort_objects(heap: &Heap, ids: &mut [u32], col: usize, descending:
     let Ok(v) = heap.session.index() else {
         return;
     };
-    match col {
-        0 => {
-            let ranks = heap.class_ranks();
-            crate::sources::sort_by_key_par(ids, descending, |&id| {
-                (Heap::name_key(&v, ranks, id), id)
-            });
-        }
-        _ => {
-            let order = if col == 1 {
-                InstanceOrder::Shallow
-            } else {
-                InstanceOrder::Retained
-            };
-            sort_instances(&v, ids, order, descending);
-        }
+    if col == 0 {
+        let ranks = heap.class_ranks();
+        crate::sources::sort_by_key_par(ids, descending, |&id| (Heap::name_key(&v, ranks, id), id));
+    } else {
+        let order = if col == 1 {
+            InstanceOrder::Shallow
+        } else {
+            InstanceOrder::Retained
+        };
+        sort_instances(&v, ids, order, descending);
     }
 }
 
@@ -1154,6 +1149,7 @@ impl ThreadTree {
     }
 
     /// The objects frame `f` of thread `t` holds, in the tree's order (ties by index).
+    #[allow(clippy::many_single_char_names)] // thread, frame, held, and the pairs compared
     fn sorted_held(&self, t: u32, f: u32) -> Vec<u32> {
         let held = self.frame(t, f).map_or(&[][..], |x| x.held.as_slice());
         let mut v: Vec<u32> = (0..count_u32(held.len())).collect();
@@ -1335,6 +1331,7 @@ impl TreeSource for ThreadTree {
     }
 
     /// Frames keep their stack order: they have no key.
+    #[allow(clippy::many_single_char_names)] // thread, frame, held, column
     fn sort_key(&self, node: ThreadNode, col: usize) -> Option<SortKey> {
         match node {
             ThreadNode::Thread(t) => {

@@ -55,6 +55,7 @@ const SORT_ROWS: u64 = 400;
 
 /// A click on every header of one table, twice for the columns that sort.
 #[derive(Default)]
+#[allow(clippy::struct_excessive_bools)] // the steps of one script
 struct Tour {
     col: usize,
     /// The second click on the column.
@@ -418,7 +419,7 @@ impl SelfCheck {
         if self.rs.step == 0 {
             let object = match tab {
                 // A collection: the first instance listed of a class the panel reads.
-                PanelTab::Contents => self.collection(m, cx),
+                PanelTab::Contents => Self::collection(m, cx),
                 _ => self.rs.class,
             };
             let Some(id) = object else {
@@ -457,7 +458,7 @@ impl SelfCheck {
 
     /// An object the Contents tab reads: the first collection the engine finds among the
     /// instances of the histogram's first classes (the fixture's maps and lists).
-    fn collection(&mut self, m: &Entity<MainView>, cx: &App) -> Option<u32> {
+    fn collection(m: &Entity<MainView>, cx: &App) -> Option<u32> {
         let heap = m.read(cx).heap(cx);
         let v = heap.session.index().ok()?;
         let h = m.read(cx).hist_table(cx)?;

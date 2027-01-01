@@ -70,10 +70,9 @@ impl Val {
             Self::Num(n) => group_digits(*n).into(),
             Self::Bytes(n) | Self::Maybe(Some(n)) => size(*n).into(),
             Self::Share(n) => percent(*n, total).into(),
-            Self::Text(t) => t.clone(),
+            Self::Text(t) | Self::Ranked(_, t) => t.clone(),
             Self::Delta(d) => signed_count(*d).into(),
             Self::DeltaBytes(d) | Self::MaybeDelta(Some(d)) => signed_size(*d).into(),
-            Self::Ranked(_, t) => t.clone(),
         }
     }
 

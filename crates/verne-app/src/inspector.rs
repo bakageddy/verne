@@ -367,13 +367,12 @@ impl Fields {
                 array_page(&q.objects, self.object, from, limit, 0)
                     .ok()
                     .flatten()
-                    .map(|a| {
+                    .map_or_default(|a| {
                         a.elements
                             .iter()
                             .map(|e| RawValue::of(&e.value).key(&self.heap, &v))
                             .collect()
                     })
-                    .unwrap_or_default()
             })
             .unwrap_or_default()
     }
