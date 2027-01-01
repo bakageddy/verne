@@ -7,8 +7,6 @@
 //! packages, the objects above a threshold), not by the object count; the objects under a row
 //! (the objects a GC root kind holds, of one class) are read when the row is expanded.
 
-#![allow(dead_code, reason = "TEMP: the summary views that follow use the rest")]
-
 use std::cmp::Ordering;
 use std::sync::Arc;
 

@@ -5,7 +5,10 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui_kit::{App, Entity, Window};
-use verne_engine::{class_loaders, duplicate_classes, gc_roots, root_objects, top_consumers};
+use verne_engine::{
+    JDK_CLASSES, Pattern, big_drops, class_loaders, duplicate_classes, gc_roots, root_objects,
+    top_consumers,
+};
 use verne_index::HeapView as IndexView;
 
 use crate::adapter::Heap;
@@ -15,7 +18,7 @@ use crate::ui::body::{AnyBody, DumpState};
 use crate::ui::registry::Arg;
 use crate::ui::style::Kind;
 use crate::ui::views::summary::{Built, open_with};
-use crate::ui::vtable::{ColumnSpec, Target};
+use crate::ui::vtable::{ColumnSpec, ObjectAction, Target};
 
 /// The most objects a GC root row lists when expanded (the roots of one kind and class).
 pub(crate) const ROOT_OBJECTS_MAX: usize = 100_000;
@@ -412,6 +415,84 @@ fn build_top_consumers(heap: &Arc<Heap>, _: Arg) -> Result<Built, String> {
             .fixed_top(),
             status,
             default_action: None,
+        })
+    })
+}
+
+// ---- big drops ----
+
+pub(crate) fn open_big_drops(
+    s: &Entity<DumpState>,
+    arg: Arg,
+    _: &mut Window,
+    cx: &mut App,
+) -> Rc<dyn AnyBody> {
+    open_with(
+        s,
+        arg,
+        "Finding the big drops in the dominator tree",
+        build_big_drops,
+        cx,
+    )
+}
+
+/// The accumulation points: where a dominator's retained size drops sharply across its
+/// children (many small objects adding up), nested as they are in the dominator tree.
+fn build_big_drops(heap: &Arc<Heap>, _: Arg) -> Result<Built, String> {
+    let skip = Pattern::whole(JDK_CLASSES).map_err(|e| e.to_string())?;
+    run(heap, |v| {
+        let d = big_drops(v, THRESHOLD_PERCENT, Some(&skip)).map_err(|e| e.to_string())?;
+        let mut children: Vec<Vec<u32>> = vec![Vec::new(); d.drops.len()];
+        let mut top = Vec::new();
+        for (i, x) in d.drops.iter().enumerate() {
+            let me = u32::try_from(i).unwrap_or(u32::MAX);
+            match x.parent.and_then(|p| children.get_mut(p)) {
+                Some(c) => c.push(me),
+                None => top.push(me),
+            }
+        }
+        let recs = d
+            .drops
+            .iter()
+            .zip(children)
+            .map(|(x, kids)| {
+                Rec::new(
+                    Name::Object(x.object),
+                    None,
+                    vec![
+                        Val::Num(x.retained_bytes),
+                        Val::Share(x.retained_bytes),
+                        Val::Num(x.children),
+                        Val::Num(x.dominator_retained_bytes),
+                    ],
+                )
+                .target(Some(object_target(v, x.object)))
+                .kids(Kids::Recs(kids.into()))
+            })
+            .collect();
+        let status = format!(
+            "{} accumulation points retaining more than {THRESHOLD_PERCENT}% of the used heap ({})",
+            d.drops.len(),
+            bytes(d.used_heap_bytes)
+        );
+        let cols = vec![
+            ColumnSpec::name("Accumulation point", 420.),
+            ColumnSpec::number("Retained bytes", 150.),
+            ColumnSpec::share("% of used heap", 150.),
+            ColumnSpec::number("Dominated directly", 150.),
+            ColumnSpec::number("Dominator retained bytes", 200.),
+        ];
+        Ok(Built {
+            records: Records::new(
+                heap.clone(),
+                cols,
+                vec![ObjCol::Blank; 4],
+                recs,
+                top,
+                d.used_heap_bytes,
+            ),
+            status,
+            default_action: Some(ObjectAction::ShowInDominatorTree),
         })
     })
 }

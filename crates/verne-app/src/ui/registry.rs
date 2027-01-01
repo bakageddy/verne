@@ -24,6 +24,7 @@ pub(crate) enum ViewKind {
     Threads,
     Instances,
     TopConsumers,
+    BigDrops,
     GcRoots,
     ClassLoaders,
     DuplicateClasses,
@@ -94,7 +95,7 @@ pub(crate) struct ViewSpec {
     pub open: Open,
 }
 
-pub(crate) static VIEWS: [ViewSpec; 10] = [
+pub(crate) static VIEWS: [ViewSpec; 11] = [
     ViewSpec {
         kind: ViewKind::Overview,
         title: "Overview",
@@ -164,6 +165,16 @@ pub(crate) static VIEWS: [ViewSpec; 10] = [
         takes: Takes::Nothing,
         panel: true,
         open: summaries::open_top_consumers,
+    },
+    ViewSpec {
+        kind: ViewKind::BigDrops,
+        title: "Big drops",
+        group: Some(Group::Memory),
+        icon: IconName::TrendingDown,
+        needs: Stage::Full,
+        takes: Takes::Nothing,
+        panel: true,
+        open: summaries::open_big_drops,
     },
     ViewSpec {
         kind: ViewKind::GcRoots,
