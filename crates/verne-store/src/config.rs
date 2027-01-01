@@ -14,8 +14,15 @@ use std::num::NonZero;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-/// Name of the application, for the OS directories (config, cache).
+/// Qualifier of the application identifier (reverse domain).
+pub const APP_QUALIFIER: &str = "com.github";
+/// Organization part of the application identifier.
+pub const APP_ORGANIZATION: &str = "bakageddy";
+/// Name of the application: binary, and folder name on Linux.
 pub const APP_NAME: &str = "verne";
+/// The full application identifier, `qualifier.organization.name`: the folder name on macOS,
+/// and the application id for the desktop app.
+pub const APP_ID: &str = "com.github.bakageddy.verne";
 
 /// Budget assumed for `auto` when physical memory cannot be determined.
 pub const FALLBACK_BUDGET: u64 = 2 << 30;
@@ -89,20 +96,54 @@ pub fn config_path() -> Option<PathBuf> {
     dirs::config_dir().map(|d| d.join("config.toml"))
 }
 
+/// The OS directories of the application, laid out as the `directories` crate's
+/// `ProjectDirs::from(APP_QUALIFIER, APP_ORGANIZATION, APP_NAME)` lays them out:
+///
+/// | | config | cache |
+/// |---|---|---|
+/// | Linux and other Unix | `$XDG_CONFIG_HOME/verne` | `$XDG_CACHE_HOME/verne` |
+/// | macOS | `~/Library/Application Support/com.github.bakageddy.verne` | `~/Library/Caches/com.github.bakageddy.verne` |
+/// | Windows | `%APPDATA%\bakageddy\verne\config` | `%LOCALAPPDATA%\bakageddy\verne\cache` |
+///
+/// The base folders come from `directories::BaseDirs`; the part below them is built here from
+/// a given base, so tests can check it without the real home directory.
 #[cfg(not(target_family = "wasm"))]
 pub(crate) mod dirs {
-    use std::path::PathBuf;
-
-    fn project() -> Option<directories::ProjectDirs> {
-        directories::ProjectDirs::from("", "", super::APP_NAME)
-    }
+    use std::path::{Path, PathBuf};
 
     pub(crate) fn config_dir() -> Option<PathBuf> {
-        project().map(|p| p.config_dir().to_path_buf())
+        directories::BaseDirs::new().map(|b| config_dir_in(b.config_dir()))
     }
 
     pub(crate) fn cache_dir() -> Option<PathBuf> {
-        project().map(|p| p.cache_dir().to_path_buf())
+        directories::BaseDirs::new().map(|b| cache_dir_in(b.cache_dir()))
+    }
+
+    /// The application's config folder under the OS config base folder.
+    pub(crate) fn config_dir_in(base: &Path) -> PathBuf {
+        app_dir_in(base, "config")
+    }
+
+    /// The application's cache folder under the OS cache base folder.
+    pub(crate) fn cache_dir_in(base: &Path) -> PathBuf {
+        app_dir_in(base, "cache")
+    }
+
+    #[cfg(target_os = "macos")]
+    fn app_dir_in(base: &Path, _kind: &str) -> PathBuf {
+        base.join(super::APP_ID)
+    }
+
+    #[cfg(windows)]
+    fn app_dir_in(base: &Path, kind: &str) -> PathBuf {
+        base.join(super::APP_ORGANIZATION)
+            .join(super::APP_NAME)
+            .join(kind)
+    }
+
+    #[cfg(not(any(target_os = "macos", windows)))]
+    fn app_dir_in(base: &Path, _kind: &str) -> PathBuf {
+        base.join(super::APP_NAME)
     }
 }
 
@@ -323,6 +364,46 @@ mod tests {
             Config::load_from(dir.path()),
             Err(ConfigError::Read { .. })
         ));
+    }
+
+    #[test]
+    fn app_id_is_its_parts() {
+        assert_eq!(
+            APP_ID,
+            format!("{APP_QUALIFIER}.{APP_ORGANIZATION}.{APP_NAME}")
+        );
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn app_dirs_sit_under_the_base_folders() {
+        let base = Path::new("base");
+        let (config, cache) = (dirs::config_dir_in(base), dirs::cache_dir_in(base));
+        if cfg!(target_os = "macos") {
+            assert_eq!(config, base.join("com.github.bakageddy.verne"));
+            assert_eq!(cache, base.join("com.github.bakageddy.verne"));
+        } else if cfg!(windows) {
+            assert_eq!(config, base.join("bakageddy").join("verne").join("config"));
+            assert_eq!(cache, base.join("bakageddy").join("verne").join("cache"));
+        } else {
+            assert_eq!(config, base.join("verne"));
+            assert_eq!(cache, base.join("verne"));
+        }
+    }
+
+    /// The layout above is the one `directories` uses for this identifier. Only compares
+    /// paths; reads the environment, writes nothing.
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn app_dirs_match_the_directories_crate() {
+        let (Some(base), Some(project)) = (
+            directories::BaseDirs::new(),
+            directories::ProjectDirs::from(APP_QUALIFIER, APP_ORGANIZATION, APP_NAME),
+        ) else {
+            return;
+        };
+        assert_eq!(dirs::config_dir_in(base.config_dir()), project.config_dir());
+        assert_eq!(dirs::cache_dir_in(base.cache_dir()), project.cache_dir());
     }
 
     #[test]
