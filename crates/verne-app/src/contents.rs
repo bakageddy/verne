@@ -6,11 +6,12 @@
 //! [`verne_engine::CONTENT_CHECKPOINT`] members reached (about 0.5 to 0.75 MB per million
 //! members reached), and the dump's layouts.
 
+use std::fmt::Write as _;
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
 use gpui_kit::SharedString;
-use verne_engine::{CollectionKind, ContentCursor, NotACollection, Query, RawMember};
+use verne_engine::{CollectionKind, ContentCursor, Query, RawMember};
 
 use crate::adapter::Heap;
 use crate::format::group_digits;
@@ -37,11 +38,8 @@ impl Contents {
             .with(|q| ContentCursor::new(&q.objects, id))
             .ok()?
             .ok()?;
-        let cursor = match cursor {
-            Ok(c) => c,
-            Err(NotACollection::Unknown | NotACollection::NoContent(_)) => return None,
-            Err(NotACollection::UnknownLayout(_)) => return None,
-        };
+        // Not a collection, or one verne cannot read (`NotACollection` says which).
+        let cursor: ContentCursor = cursor.ok()?;
         let kind = cursor.kind();
         let rows = cursor
             .counted()
@@ -83,13 +81,13 @@ fn summary(c: &ContentCursor, rows: u64) -> String {
     };
     let mut s = format!("{}: {} {what}", c.layout(), group_digits(rows));
     if let Some(cap) = c.capacity() {
-        s.push_str(&format!(", capacity {}", group_digits(cap.unsigned_abs())));
+        let _ = write!(s, ", capacity {}", group_digits(cap.unsigned_abs()));
     }
     if let Some(f) = c.fill_ratio() {
-        s.push_str(&format!(", fill {:.1}%", f * 100.0));
+        let _ = write!(s, ", fill {:.1}%", f * 100.0);
     }
     if let Some(r) = c.collision_ratio() {
-        s.push_str(&format!(", collisions {:.1}%", r * 100.0));
+        let _ = write!(s, ", collisions {:.1}%", r * 100.0);
     }
     s
 }

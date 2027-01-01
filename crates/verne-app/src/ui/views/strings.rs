@@ -845,7 +845,7 @@ impl PropsView {
         .detach();
     }
 
-    fn refilter(&mut self, text: &str, cx: &mut Context<Self>) {
+    pub(crate) fn refilter(&mut self, text: &str, cx: &mut Context<Self>) {
         let (Some(rows), Work::Done(t)) = (&self.rows, &self.table) else {
             return;
         };

@@ -428,6 +428,16 @@ impl MainView {
         })
     }
 
+    /// The view of the tab of `kind` opened for `arg`, as its own type.
+    pub(crate) fn body_for<V: 'static>(&self, kind: ViewKind, arg: Arg) -> Option<Entity<V>> {
+        let t = self.tabs.get(self.tab_of(kind, arg)?)?;
+        t.body
+            .as_ref()?
+            .as_any()
+            .downcast_ref::<Entity<V>>()
+            .cloned()
+    }
+
     /// The main table of the first tab of `kind`.
     pub(crate) fn table_of(&self, kind: ViewKind, cx: &App) -> Option<Rc<dyn AnyTable>> {
         self.tabs
@@ -978,7 +988,7 @@ impl MainView {
         for t in tables {
             t.reformat(cx);
         }
-        self.panel.update(cx, |p, cx| p.reformat(cx));
+        self.panel.update(cx, ObjectPanel::reformat);
         cx.notify();
     }
 

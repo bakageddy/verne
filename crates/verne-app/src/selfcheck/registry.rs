@@ -96,7 +96,7 @@ impl SelfCheck {
             // The last view's table would keep its dump's session alive past the reopen.
             self.rs.table = None;
             self.rs_step(0);
-            self.next(Phase::HistGroups);
+            self.next(Phase::Data);
             return;
         };
         let kind = spec.kind;

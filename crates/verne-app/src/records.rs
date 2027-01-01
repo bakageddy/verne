@@ -179,6 +179,22 @@ impl Records {
         }
     }
 
+    /// How many records there are (the self-check compares them with the engine's rows).
+    pub(crate) fn len(&self) -> usize {
+        self.recs.len()
+    }
+
+    /// The sum of the numbers in value column `col` (0: the column after the name).
+    pub(crate) fn sum(&self, col: usize) -> u64 {
+        self.recs
+            .iter()
+            .filter_map(|r| match r.vals.get(col)? {
+                Val::Num(n) | Val::Bytes(n) | Val::Share(n) | Val::Maybe(Some(n)) => Some(*n),
+                _ => None,
+            })
+            .sum()
+    }
+
     /// A flat list: every record on the first level, in order.
     pub(crate) fn list(
         heap: Arc<Heap>,

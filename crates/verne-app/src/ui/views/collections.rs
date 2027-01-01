@@ -238,6 +238,7 @@ pub(crate) fn build_collections(heap: &Arc<Heap>, arg: Arg, mode: usize) -> Resu
 
 /// The arrays view: mode 0 by length and size, 1 object arrays by fill ratio, 2 primitive
 /// arrays with one value throughout.
+#[allow(clippy::too_many_lines)] // one arm per mode, in the order of the switch
 pub(crate) fn build_arrays(heap: &Arc<Heap>, arg: Arg, mode: usize) -> Result<Built, String> {
     let threads = query_threads();
     match mode {

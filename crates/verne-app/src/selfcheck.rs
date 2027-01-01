@@ -14,6 +14,7 @@
 //! time. On a display without Wayland (the private X display), `VERNE_APP_SELFCHECK_LIMIT_S`
 //! raises the time limit.
 
+mod data;
 mod errors;
 mod registry;
 mod shots;
@@ -172,6 +173,8 @@ enum Phase {
     Threads,
     /// Every view of the registry, opened, scrolled, sorted.
     Registry,
+    /// The collection, array and string views against the engine.
+    Data,
     /// The histogram's groupings and regular expression filter.
     HistGroups,
     /// Row actions, history, tabs and the go-to box.
@@ -321,6 +324,7 @@ pub(crate) struct SelfCheck {
     anon_by_phase: Vec<(String, u64)>,
     vs: views::State,
     rs: registry::State,
+    ds: data::State,
     /// The instance table drawn last frame.
     drawn_table: Option<gpui_kit::EntityId>,
     /// Milliseconds the script took in the last frame.
@@ -530,6 +534,7 @@ impl SelfCheck {
             anon_by_phase: Vec::new(),
             vs: views::State::default(),
             rs: registry::State::default(),
+            ds: data::State::default(),
             tab_frames: 0,
             last_script: 0.0,
             drawn_table: None,
@@ -594,6 +599,7 @@ impl SelfCheck {
     }
 
     /// Called at the start of every frame of the shell.
+    #[allow(clippy::too_many_lines)] // one arm per phase
     pub(crate) fn on_frame(
         &mut self,
         shell: &mut Shell,
@@ -669,6 +675,7 @@ impl SelfCheck {
             (Phase::Reveal, Some(m)) => self.reveal(&m, window, cx),
             (Phase::Threads, Some(m)) => self.threads(&m, window, cx),
             (Phase::Registry, Some(m)) => self.registry(&m, window, cx),
+            (Phase::Data, Some(m)) => self.data(&m, window, cx),
             (Phase::HistGroups, Some(m)) => self.hist_groups(&m, window, cx),
             (Phase::RowActions, Some(m)) => self.row_actions(&m, window, cx),
             (Phase::Leaks, Some(m)) => self.leaks(&m, n, window, cx),

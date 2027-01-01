@@ -219,20 +219,17 @@ impl ObjectPanel {
                     return;
                 }
                 this.contents_pending = None;
-                match contents {
-                    Some(c) => {
-                        this.contents_summary = c.summary.clone();
-                        let table = cx.new(|cx| VTable::new(PagedModel::new(Arc::new(c)), cx));
-                        this.contents_sub =
-                            Some(cx.subscribe(&table, |_, _, e: &TableEvent, cx| cx.emit(*e)));
-                        this.contents = Some(table);
-                    }
-                    None => {
-                        this.contents = None;
-                        this.contents_sub = None;
-                        if this.tab == PanelTab::Contents {
-                            this.tab = PanelTab::Outgoing;
-                        }
+                if let Some(c) = contents {
+                    this.contents_summary = c.summary.clone();
+                    let table = cx.new(|cx| VTable::new(PagedModel::new(Arc::new(c)), cx));
+                    this.contents_sub =
+                        Some(cx.subscribe(&table, |_, _, e: &TableEvent, cx| cx.emit(*e)));
+                    this.contents = Some(table);
+                } else {
+                    this.contents = None;
+                    this.contents_sub = None;
+                    if this.tab == PanelTab::Contents {
+                        this.tab = PanelTab::Outgoing;
                     }
                 }
                 cx.notify();

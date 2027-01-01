@@ -176,11 +176,11 @@ impl SummaryView {
             shown.table.update(cx, |t, cx| {
                 t.status = status;
                 let records = match t.sort {
-                    Some((c, d)) => b.records.sorted_by(c, d).unwrap_or(b.records),
+                    Some((col, desc)) => b.records.sorted_by(col, desc).unwrap_or(b.records),
                     None => b.records,
                 };
                 t.mutate(Anchor::Keep, cx, |m, cx| {
-                    m.refresh_source(Arc::new(records), cx)
+                    m.refresh_source(Arc::new(records), cx);
                 });
             });
             return;
@@ -212,12 +212,18 @@ impl SummaryView {
         self.start(heap, false, cx);
     }
 
-    pub(crate) fn modes(&self) -> &'static [&'static str] {
-        self.modes
-    }
-
     pub(crate) fn table_entity(&self) -> Option<&Entity<RecTable>> {
         self.table.done().map(|s| &s.table)
+    }
+
+    /// The mode shown.
+    pub(crate) fn mode(&self) -> usize {
+        self.mode
+    }
+
+    /// Once computed: whether an explanation shows instead of the table.
+    pub(crate) fn explained(&self) -> Option<bool> {
+        self.table.done().map(|s| s.instead.is_some())
     }
 }
 
