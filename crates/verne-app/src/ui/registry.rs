@@ -58,9 +58,9 @@ impl Group {
     pub(crate) const ALL: [Self; 6] = [
         Self::Summary,
         Self::Memory,
-        Self::Collections,
         Self::Threads,
         Self::Classes,
+        Self::Collections,
         Self::Comparison,
     ];
 
