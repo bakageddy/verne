@@ -24,8 +24,8 @@ use std::path::PathBuf;
 
 use serde_json::Value as Json;
 use verne_engine::{
-    Body, CollectionScope, ContentItem, DumpReader, Objects, collection_contents,
-    collections_by_size,
+    Body, CollectionScope, ContentItem, DumpReader, Objects, Pattern, StringsIn,
+    collection_contents, collections_by_size, duplicate_strings, find_strings,
 };
 use verne_hprof::{BasicType, Value};
 use verne_index::{IndexOptions, build_index, scan};
@@ -166,6 +166,37 @@ fn check_variant(variant: &str) -> Option<usize> {
             checks += 1;
         }
     }
+    // Duplicate strings: each group of equal texts is found, with its arrays (the program's
+    // string literal may add one string and one array).
+    let dups = duplicate_strings(&objects, StringsIn::Heap, 2, 1_000_000, 1000, 4).unwrap();
+    for st in expected["structures"].as_array().unwrap() {
+        if st["kind"] != "strings" || st["same_text"] != true {
+            continue;
+        }
+        let text = st["text"].as_str().unwrap();
+        let n = st["length"].as_u64().unwrap();
+        let arrays = st["distinct_value_arrays"].as_u64().unwrap();
+        let row = dups
+            .rows
+            .iter()
+            .find(|r| r.text == text)
+            .unwrap_or_else(|| panic!("{variant}: no duplicate group for {text}"));
+        assert!(
+            (n..=n + 1).contains(&row.strings),
+            "{variant} {text}: {row:?}"
+        );
+        assert!(
+            (arrays..=arrays + 1).contains(&row.value_arrays),
+            "{variant} {text}: {row:?}"
+        );
+        assert!(row.complete);
+        checks += 1;
+    }
+    let p = Pattern::whole("verne-find-[0-9]+").unwrap();
+    let found = find_strings(&objects, StringsIn::Heap, &p, 0, 100, 100, 4).unwrap();
+    assert_eq!(found.matches, 12, "{variant}: find-strings");
+    checks += 1;
+
     // The whole-heap query sees every structure at its size.
     let by_size = collections_by_size(&objects, CollectionScope::Heap, 4).unwrap();
     assert!(by_size.counts.collections > 100);

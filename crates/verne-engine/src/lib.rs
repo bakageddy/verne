@@ -99,6 +99,8 @@ mod report;
 mod retained_set;
 mod session;
 mod sets;
+mod strings;
+mod strquery;
 mod text;
 mod top;
 mod totals;
@@ -174,6 +176,11 @@ pub use report::{
 pub use retained_set::{RetainedSet, retained_set_of};
 pub use session::{LOCATOR_POOL, Query, Session};
 pub use sets::{Iter as SetIter, ObjectSet, SetBuilder};
+pub use strings::StringKind;
+pub use strquery::{
+    DuplicateRow, DuplicateStrings, FIND_CHARS, FoundStrings, StringsIn, duplicate_strings,
+    find_strings,
+};
 pub use text::{At, Bytes, Count, TextReport, Verdict};
 pub use top::{TopConsumers, TopGroup, TopObject, TopPackage, top_consumers};
 pub use view::{Children, ClassLookup, HeapView, Stacks, Strings};
