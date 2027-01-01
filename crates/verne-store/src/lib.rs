@@ -8,6 +8,7 @@
 //! - Offsets and lengths are `u64` in every public signature (wasm32 is a target).
 //! - It must build for `wasm32-unknown-unknown` with no default features.
 
+mod column;
 pub mod config;
 pub mod cpu;
 mod element;
@@ -18,8 +19,11 @@ mod huge;
 pub mod index;
 pub mod mem;
 mod source;
+mod storage;
 
+pub use column::{Column, Outputs, Placement};
 pub use element::{Element, ElementType, as_bytes, as_bytes_mut, from_bytes, from_bytes_mut};
 pub use fingerprint::{EDGE_BYTES, Fingerprint, INDEX_FORMAT_VERSION, unix_nanos};
 pub use huge::{Backing, HugePageArray, Zeroable};
-pub use source::{DumpSource, FileSource, MemorySource, StoreError};
+pub use source::{DumpSource, FileSource, MemorySource, SourceStat, StoreError};
+pub use storage::{Borrowed, Item, Owned, Storage};

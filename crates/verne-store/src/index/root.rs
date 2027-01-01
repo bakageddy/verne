@@ -231,7 +231,7 @@ fn is_folder_name(name: &str) -> bool {
 /// deleted, then deletes it. Unix renames while still holding the lock and releases it after.
 /// Windows cannot rename a folder with an open file in it, so it releases the lock first;
 /// a writer that takes the folder in that instant has its folder moved away and fails.
-fn delete(root: &Path, name: &str, lock: std::fs::File) -> Result<(), IndexError> {
+pub(super) fn delete(root: &Path, name: &str, lock: std::fs::File) -> Result<(), IndexError> {
     let dir = root.join(name);
     let trash = root.join(format!("{TRASH_PREFIX}{name}-{}", std::process::id()));
     #[cfg(windows)]

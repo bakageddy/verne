@@ -130,6 +130,15 @@ impl IndexWriter {
         entry: ArrayEntry,
         init: impl FnOnce(&File) -> std::io::Result<Option<MmapMut>>,
     ) -> Result<Option<MmapMut>, IndexError> {
+        self.add_keep(entry, init).map(|(map, _)| map)
+    }
+
+    /// [`add`](Self::add), also returning the open file.
+    fn add_keep(
+        &self,
+        entry: ArrayEntry,
+        init: impl FnOnce(&File) -> std::io::Result<Option<MmapMut>>,
+    ) -> Result<(Option<MmapMut>, File), IndexError> {
         check_name(&entry.name)?;
         let too_large = || IndexError::TooLarge {
             name: entry.name.clone(),
@@ -156,7 +165,7 @@ impl IndexWriter {
         match init(&file) {
             Ok(map) => {
                 added.push(entry);
-                Ok(map)
+                Ok((map, file))
             }
             Err(e) => {
                 drop(file);
@@ -178,7 +187,11 @@ impl IndexWriter {
             len,
         };
         let bytes = entry.byte_len();
-        let map = self.add(entry, |file| {
+        let len_usize = usize::try_from(len).map_err(|_| IndexError::TooLarge {
+            name: name.to_owned(),
+            len,
+        })?;
+        let (map, file) = self.add_keep(entry, |file| {
             file.set_len(bytes)?;
             // A zero-length file cannot be mapped; an empty array needs no mapping.
             if bytes == 0 {
@@ -189,20 +202,27 @@ impl IndexWriter {
         })?;
         Ok(FileArray {
             map,
+            len: len_usize,
+            capacity: len_usize,
+            file,
+            writer: self,
+            name: name.to_owned(),
             _marker: PhantomData,
         })
     }
 
     /// Writes an array computed elsewhere to its file. The bytes go from `data` to the page
-    /// cache in one `write`; nothing else is copied.
+    /// cache and nothing else is copied. Large arrays are written by several threads at once,
+    /// each with positional writes to its own part of the file (copying into the page cache is
+    /// bound by one core's memory bandwidth otherwise).
     pub fn write_array<T: Element>(&self, name: &str, data: &[T]) -> Result<(), IndexError> {
         let entry = ArrayEntry {
             name: name.to_owned(),
             ty: T::TYPE,
             len: data.len() as u64,
         };
-        self.add(entry, |mut file| {
-            file.write_all(as_bytes(data))?;
+        self.add(entry, |file| {
+            write_parallel(file, as_bytes(data))?;
             Ok(None)
         })
         .map(drop)
@@ -233,6 +253,20 @@ impl IndexWriter {
         let added = added
             .into_inner()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // A `FileArray` that was truncated sets its file's length when dropped, where an error
+        // cannot be returned; check every new file here instead.
+        for a in &added {
+            let path = dir.join(array_file(&a.name));
+            let actual = std::fs::metadata(&path).map_err(io_err(&path))?.len();
+            if actual != a.byte_len() {
+                return Err(IndexError::ArraySize {
+                    dir: dir.clone(),
+                    name: a.name.clone(),
+                    expected: a.byte_len(),
+                    actual,
+                });
+            }
+        }
         if options.sync {
             for a in &added {
                 let path = dir.join(array_file(&a.name));
@@ -276,6 +310,20 @@ impl IndexWriter {
         super::read::touch_used(&dir);
         drop(lock);
         Ok(meta)
+    }
+}
+
+impl IndexWriter {
+    /// Gives up the stage and deletes the whole index folder, earlier stages included (for a
+    /// dump that changed while it was being indexed: nothing in the folder describes it any
+    /// more). Readers that have arrays mapped keep them on Unix.
+    pub fn discard(self) -> Result<(), IndexError> {
+        let Self { dir, lock, .. } = self;
+        let (Some(root), Some(name)) = (dir.parent(), dir.file_name().and_then(|n| n.to_str()))
+        else {
+            return Err(IndexError::Missing { dir });
+        };
+        super::root::delete(root, name, lock)
     }
 }
 
@@ -327,18 +375,60 @@ fn sync_dir(_dir: &Path) -> Result<(), IndexError> {
 /// A fixed-length, zero-initialised array mapped from its file in the index folder. Derefs to
 /// `&mut [T]`; writes go straight to the page cache of the file. Borrowing the writer keeps
 /// [`IndexWriter::finish`] from running before every array is dropped (unmapped).
+///
+/// An array allocated for an upper bound of its length can be [`truncate`](Self::truncate)d;
+/// the file is cut to the new length when the array is dropped.
 pub struct FileArray<'w, T: Element> {
     map: Option<MmapMut>,
-    _marker: PhantomData<(&'w IndexWriter, T)>,
+    /// Visible elements.
+    len: usize,
+    /// Elements the file was created with.
+    capacity: usize,
+    file: File,
+    writer: &'w IndexWriter,
+    name: String,
+    _marker: PhantomData<T>,
+}
+
+impl<T: Element> FileArray<'_, T> {
+    /// Shortens the array to `len` elements (no effect if it is not longer). The metadata
+    /// records the new length at once; the file is cut when the array is dropped.
+    pub fn truncate(&mut self, len: usize) {
+        if len >= self.len {
+            return;
+        }
+        self.len = len;
+        let mut added = self.writer.added();
+        if let Some(e) = added.iter_mut().find(|e| e.name == self.name) {
+            e.len = len as u64;
+        }
+    }
+
+    /// The array's name in the index.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+}
+
+impl<T: Element> Drop for FileArray<'_, T> {
+    fn drop(&mut self) {
+        if self.len < self.capacity {
+            // Unmap first: Windows refuses to shorten a mapped file. A failure leaves the file
+            // longer than its entry, which `finish` reports.
+            drop(self.map.take());
+            let _ = self.file.set_len(self.len as u64 * T::TYPE.size());
+        }
+    }
 }
 
 impl<T: Element> Deref for FileArray<'_, T> {
     type Target = [T];
     #[inline]
     fn deref(&self) -> &[T] {
-        // The mapping is page-aligned and exactly `len * size_of::<T>()` long, so the cast
+        // The mapping is page-aligned and exactly `capacity * size_of::<T>()` long, so the cast
         // cannot fail; the empty fallback is never taken.
-        self.map.as_deref().and_then(from_bytes).unwrap_or_default()
+        let all: &[T] = self.map.as_deref().and_then(from_bytes).unwrap_or_default();
+        all.get(..self.len).unwrap_or_default()
     }
 }
 
@@ -346,18 +436,81 @@ impl<T: Element> DerefMut for FileArray<'_, T> {
     #[inline]
     fn deref_mut(&mut self) -> &mut [T] {
         // As in `deref`.
-        self.map
+        let len = self.len;
+        let all: &mut [T] = self
+            .map
             .as_deref_mut()
             .and_then(from_bytes_mut)
-            .unwrap_or_default()
+            .unwrap_or_default();
+        all.get_mut(..len).unwrap_or_default()
     }
 }
 
 impl<T: Element> std::fmt::Debug for FileArray<'_, T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FileArray")
+            .field("name", &self.name)
             .field("type", &T::TYPE)
-            .field("len", &self.len())
-            .finish()
+            .field("len", &self.len)
+            .finish_non_exhaustive()
     }
+}
+
+/// Parts of at least this many bytes are written by one thread each.
+const WRITE_PART: usize = 32 << 20;
+/// Most threads writing one array.
+const WRITE_THREADS: usize = 8;
+
+/// Writes `data` to the start of `file` (which is empty), in parallel parts when it is large.
+fn write_parallel(file: &File, data: &[u8]) -> std::io::Result<()> {
+    let threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZero::get)
+        .min(WRITE_THREADS)
+        .min(data.len().div_ceil(WRITE_PART))
+        .max(1);
+    if threads == 1 || !cfg!(any(unix, windows)) {
+        let mut f = file;
+        return f.write_all(data);
+    }
+    file.set_len(data.len() as u64)?;
+    let part = data.len().div_ceil(threads);
+    std::thread::scope(|s| {
+        let handles: Vec<_> = data
+            .chunks(part)
+            .enumerate()
+            .map(|(i, chunk)| s.spawn(move || write_at(file, chunk, (i * part) as u64)))
+            .collect();
+        handles.into_iter().try_for_each(|h| {
+            h.join()
+                .unwrap_or_else(|_| Err(std::io::Error::other("writer panicked")))
+        })
+    })
+}
+
+#[cfg(unix)]
+fn write_at(file: &File, data: &[u8], offset: u64) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    file.write_all_at(data, offset)
+}
+
+#[cfg(windows)]
+fn write_at(file: &File, mut data: &[u8], mut offset: u64) -> std::io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    while !data.is_empty() {
+        match file.seek_write(data, offset) {
+            Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
+            Ok(n) => {
+                data = data.get(n..).unwrap_or_default();
+                offset += n as u64;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn write_at(_file: &File, _data: &[u8], _offset: u64) -> std::io::Result<()> {
+    Err(std::io::ErrorKind::Unsupported.into())
 }

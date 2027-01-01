@@ -23,6 +23,10 @@ pub enum StoreError {
         #[source]
         source: io::Error,
     },
+    /// An index file operation failed (creating an output array in an index folder).
+    #[cfg(not(target_family = "wasm"))]
+    #[error(transparent)]
+    Index(Box<crate::index::IndexError>),
     #[error("read of {len} bytes at offset {offset} failed")]
     Read {
         offset: u64,
@@ -30,6 +34,13 @@ pub enum StoreError {
         #[source]
         source: io::Error,
     },
+}
+
+/// Length and modification time of a dump, to tell whether it changed while it was read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SourceStat {
+    pub len: u64,
+    pub modified: Option<SystemTime>,
 }
 
 /// Random-access, read-only bytes of a dump.
@@ -48,6 +59,19 @@ pub trait DumpSource: Send + Sync {
     /// Fills `buf` with the bytes at `offset..offset + buf.len()`. A range past the end is
     /// [`StoreError::OutOfRange`] and leaves `buf` unspecified.
     fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), StoreError>;
+
+    /// The source's length and modification time as they are now (for a file: of the path, so
+    /// a file replaced under the same name counts as changed). `None` when the source cannot
+    /// change (memory) or the platform cannot tell. A file that is gone is an error.
+    fn stat_now(&self) -> Result<Option<SourceStat>, StoreError> {
+        Ok(None)
+    }
+
+    /// The length and modification time taken when the source was opened, to compare with
+    /// [`stat_now`](Self::stat_now). `None` as there.
+    fn stat_at_open(&self) -> Option<SourceStat> {
+        None
+    }
 }
 
 fn len_u64(n: usize) -> u64 {
@@ -74,6 +98,12 @@ impl<T: DumpSource + ?Sized> DumpSource for &T {
     fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), StoreError> {
         (**self).read_exact_at(offset, buf)
     }
+    fn stat_now(&self) -> Result<Option<SourceStat>, StoreError> {
+        (**self).stat_now()
+    }
+    fn stat_at_open(&self) -> Option<SourceStat> {
+        (**self).stat_at_open()
+    }
 }
 
 impl<T: DumpSource + ?Sized> DumpSource for Arc<T> {
@@ -83,6 +113,12 @@ impl<T: DumpSource + ?Sized> DumpSource for Arc<T> {
     fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), StoreError> {
         (**self).read_exact_at(offset, buf)
     }
+    fn stat_now(&self) -> Result<Option<SourceStat>, StoreError> {
+        (**self).stat_now()
+    }
+    fn stat_at_open(&self) -> Option<SourceStat> {
+        (**self).stat_at_open()
+    }
 }
 
 impl<T: DumpSource + ?Sized> DumpSource for Box<T> {
@@ -91,6 +127,12 @@ impl<T: DumpSource + ?Sized> DumpSource for Box<T> {
     }
     fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), StoreError> {
         (**self).read_exact_at(offset, buf)
+    }
+    fn stat_now(&self) -> Result<Option<SourceStat>, StoreError> {
+        (**self).stat_now()
+    }
+    fn stat_at_open(&self) -> Option<SourceStat> {
+        (**self).stat_at_open()
     }
 }
 
@@ -216,6 +258,24 @@ impl FileSource {
 impl DumpSource for FileSource {
     fn len(&self) -> u64 {
         self.len
+    }
+
+    fn stat_now(&self) -> Result<Option<SourceStat>, StoreError> {
+        let meta = std::fs::metadata(&self.path).map_err(|source| StoreError::Open {
+            path: self.path.clone(),
+            source,
+        })?;
+        Ok(Some(SourceStat {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        }))
+    }
+
+    fn stat_at_open(&self) -> Option<SourceStat> {
+        Some(SourceStat {
+            len: self.len,
+            modified: self.modified,
+        })
     }
 
     fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), StoreError> {
