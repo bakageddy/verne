@@ -1,7 +1,8 @@
-//! The seams between the app and the machine: file access, the file dialog, the clipboard and
-//! background work. Views call these and nothing else, so the browser build can swap them (no
-//! files and no blocking threads there; the dump arrives as bytes), and the self-check can
-//! stand in for the dialog and the clipboard without touching the user's desktop.
+//! The seams between the app and the machine: file access, the file dialog, the clipboard,
+//! the settings the app remembers, and background work. Views call these and nothing else, so
+//! the browser build can swap them (no files and no blocking threads there; the dump arrives
+//! as bytes), and the self-check can stand in for the dialog, the clipboard and the config
+//! file without touching the user's desktop.
 
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
@@ -32,6 +33,11 @@ pub(crate) struct Scripted {
     pub index_root: Option<PathBuf>,
     /// Make the next dump opened look changed while it is indexed.
     pub fake_change: Rc<Cell<bool>>,
+    /// Theme ids the app asked to remember: recorded here, never written to the config file.
+    pub themes_saved: Rc<RefCell<Vec<String>>>,
+    /// The theme the screenshot tour captures every stop in (`--theme <id>`); `None` captures
+    /// the app's own dark and light.
+    pub shots_theme: Option<crate::ui::style::Choice>,
 }
 
 impl Global for Scripted {}
@@ -51,6 +57,20 @@ pub(crate) fn quit_with(cx: &mut App, code: i32) {
     }
     crate::selfcheck::EXIT_CODE.store(code, std::sync::atomic::Ordering::Release);
     cx.quit();
+}
+
+/// Remembers the theme picked: `theme = "<id>"` in the config file (that one line rewritten or
+/// appended, the rest of the file kept). Under [`Scripted`] it is recorded instead, so an
+/// automated run never writes the user's config.
+pub(crate) fn save_theme(cx: &App, id: &str) -> anyhow::Result<()> {
+    if let Some(s) = cx.try_global::<Scripted>() {
+        s.themes_saved.borrow_mut().push(id.to_owned());
+        return Ok(());
+    }
+    let path = verne_store::config::config_path()
+        .ok_or_else(|| anyhow::anyhow!("there is no config directory"))?;
+    verne_store::config::save_key(&path, "theme", &format!("\"{id}\""))
+        .map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))
 }
 
 /// Runs `f` off the UI thread on GPUI's background executor.

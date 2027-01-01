@@ -1,12 +1,12 @@
 #![allow(clippy::unreadable_literal)] // colours read as #RRGGBB, as in a theme file
-//! The app's design system, in one place: the palette (dark and light, one accent, a few
+//! The app's design system, in one place: the themes (each a palette: one accent, a few
 //! semantic colours), the spacing scale, the type scale and fonts, the fixed sizes of the
 //! window's parts, and the small drawing helpers every view shares (kind markers, share bars,
 //! class names with their package dimmed, headings, centred states). Views take every colour,
 //! size and gap from here; none of them has a value of its own.
 //!
-//! The palette also drives gpui-kit's theme ([`install_themes`]), so the kit's inputs, buttons,
-//! menus and tooltips match the app's own parts.
+//! The palette also drives gpui-kit's theme ([`install_themes`], [`apply_theme`]), so the kit's
+//! inputs, buttons, menus and tooltips match the app's own parts.
 
 use std::rc::Rc;
 use std::sync::OnceLock;
@@ -15,9 +15,9 @@ use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::theme::{Theme, ThemeConfig, ThemeMode};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, Div, Font, FontWeight, HighlightStyle, Hsla, IntoElement, ParentElement as _,
-    SharedString, Styled as _, StyledText, TextRun, Window, WindowAppearance, WindowTextSystem,
-    div, font, px, rgb,
+    App, Div, Font, FontWeight, Global, HighlightStyle, Hsla, IntoElement, ParentElement as _,
+    SharedString, Styled as _, StyledText, TextRun, WindowAppearance, WindowTextSystem, div, font,
+    px, rgb,
 };
 
 // ---- sizes ----
@@ -102,6 +102,9 @@ pub(crate) struct Spec {
     pub accent: u32,
     /// Filled buttons and the active tab's marker (white text on it).
     pub accent_strong: u32,
+    /// A filled button hovered and pressed (white text on them too).
+    pub button_hover: u32,
+    pub button_active: u32,
     /// A share bar's track, and soft accent tints.
     pub track: u32,
     pub danger: u32,
@@ -130,6 +133,8 @@ pub(crate) const DARK: Spec = Spec {
     selected: 0x1f3354,
     accent: 0x5b9cff,
     accent_strong: 0x2a66c9,
+    button_hover: 0x3573d8,
+    button_active: 0x245bb5,
     track: 0x2a2e36,
     danger: 0xff7b7b,
     warning: 0xe5b454,
@@ -157,6 +162,8 @@ pub(crate) const LIGHT: Spec = Spec {
     selected: 0xe0eafc,
     accent: 0x1f63d6,
     accent_strong: 0x1f63d6,
+    button_hover: 0x1a56bd,
+    button_active: 0x174aa3,
     track: 0xe6e9ee,
     danger: 0xc4302b,
     warning: 0x935d00,
@@ -169,6 +176,543 @@ pub(crate) const LIGHT: Spec = Spec {
     kind_root: 0xc4302b,
     kind_package: 0x5d6673,
 };
+
+/// A theme the user can pick: its colours, and the id the config file names it by
+/// (`theme = "<id>"`).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ThemeDef {
+    /// Stable and kebab-case: it is written to the config file.
+    pub id: &'static str,
+    pub name: &'static str,
+    /// The menu groups the themes by family.
+    pub family: &'static str,
+    pub spec: Spec,
+}
+
+/// Every theme, grouped by family in menu order; the first two are the app's own, which
+/// "Follow system" picks between.
+///
+/// How a scheme maps onto the app: `canvas` is its main background, `surface` its dimmer
+/// chrome background (else the next step), `raised` the next step up, `hover` its cursor line.
+/// `selected` is the canvas tinted toward the accent (a scheme's grey or mid-tone selection
+/// leaves too little contrast for the dimmed text drawn on it). `accent_strong` is the accent
+/// darkened until white text on it reads, and `button_hover`/`button_active` are it 10% and
+/// 20% darker. Colours the contrast test rejects are moved by lightness only, as little as
+/// passes; each theme lists those fields with their source values.
+pub(crate) const THEMES: [ThemeDef; 15] = [
+    ThemeDef {
+        id: "verne-dark",
+        name: "Verne Dark",
+        family: "Verne",
+        spec: DARK,
+    },
+    ThemeDef {
+        id: "verne-light",
+        name: "Verne Light",
+        family: "Verne",
+        spec: LIGHT,
+    },
+    // Moved for contrast (lightness only): text_faint a89984, danger fb4934.
+    ThemeDef {
+        id: "gruvbox-dark",
+        name: "Gruvbox Dark",
+        family: "Gruvbox",
+        spec: Spec {
+            dark: true,
+            canvas: 0x282828,
+            surface: 0x1d2021,
+            raised: 0x32302f,
+            border: 0x3c3836,
+            border_strong: 0x504945,
+            text: 0xebdbb2,
+            text_muted: 0xbdae93,
+            text_faint: 0xafa18e,
+            hover: 0x32302f,
+            selected: 0x4a3626,
+            accent: 0xfe8019,
+            accent_strong: 0xaf3a03,
+            button_hover: 0x9e3403,
+            button_active: 0x8c2e02,
+            track: 0x3c3836,
+            danger: 0xfc7e6f,
+            warning: 0xfabd2f,
+            success: 0xb8bb26,
+            kind_class: 0x83a598,
+            kind_instance: 0x8ec07c,
+            kind_array: 0xfabd2f,
+            kind_thread: 0xd3869b,
+            kind_loader: 0xb8bb26,
+            kind_root: 0xfb4934,
+            kind_package: 0xa89984,
+        },
+    },
+    // Moved for contrast (lightness only): warning b57614, success 79740e, kind_array b57614.
+    ThemeDef {
+        id: "gruvbox-light",
+        name: "Gruvbox Light",
+        family: "Gruvbox",
+        spec: Spec {
+            dark: false,
+            canvas: 0xfbf1c7,
+            surface: 0xf2e5bc,
+            raised: 0xf9f5d7,
+            border: 0xebdbb2,
+            border_strong: 0xbdae93,
+            text: 0x3c3836,
+            text_muted: 0x504945,
+            text_faint: 0x665c54,
+            hover: 0xf2e5bc,
+            selected: 0xf6dcad,
+            accent: 0xaf3a03,
+            accent_strong: 0xaf3a03,
+            button_hover: 0x9e3403,
+            button_active: 0x8c2e02,
+            track: 0xebdbb2,
+            danger: 0x9d0006,
+            warning: 0x89590f,
+            success: 0x69650c,
+            kind_class: 0x076678,
+            kind_instance: 0x427b58,
+            kind_array: 0xaf7213,
+            kind_thread: 0x8f3f71,
+            kind_loader: 0x79740e,
+            kind_root: 0x9d0006,
+            kind_package: 0x7c6f64,
+        },
+    },
+    // Moved for contrast (lightness only): text_faint 6e7681.
+    ThemeDef {
+        id: "github-dark",
+        name: "GitHub Dark",
+        family: "GitHub",
+        spec: Spec {
+            dark: true,
+            canvas: 0x0d1117,
+            surface: 0x010409,
+            raised: 0x161b22,
+            border: 0x21262d,
+            border_strong: 0x30363d,
+            text: 0xe6edf3,
+            text_muted: 0x8b949e,
+            text_faint: 0x828a95,
+            hover: 0x161b22,
+            selected: 0x13233a,
+            accent: 0x58a6ff,
+            accent_strong: 0x1f6feb,
+            button_hover: 0x1c64d4,
+            button_active: 0x1959bc,
+            track: 0x21262d,
+            danger: 0xf85149,
+            warning: 0xd29922,
+            success: 0x3fb950,
+            kind_class: 0x79c0ff,
+            kind_instance: 0xf778ba,
+            kind_array: 0xffa657,
+            kind_thread: 0xd2a8ff,
+            kind_loader: 0x7ee787,
+            kind_root: 0xff7b72,
+            kind_package: 0x8b949e,
+        },
+    },
+    // Moved for contrast (lightness only): text_muted 656d76, text_faint 6e7781, accent 0969da, warning 9a6700, success 1a7f37.
+    ThemeDef {
+        id: "github-light",
+        name: "GitHub Light",
+        family: "GitHub",
+        spec: Spec {
+            dark: false,
+            canvas: 0xffffff,
+            surface: 0xf6f8fa,
+            raised: 0xf6f8fa,
+            border: 0xd8dee4,
+            border_strong: 0xd0d7de,
+            text: 0x1f2328,
+            text_muted: 0x646b74,
+            text_faint: 0x636b74,
+            hover: 0xf6f8fa,
+            selected: 0xe1edfb,
+            accent: 0x0967d6,
+            accent_strong: 0x0969da,
+            button_hover: 0x085ec4,
+            button_active: 0x0754ae,
+            track: 0xd8dee4,
+            danger: 0xcf222e,
+            warning: 0x916100,
+            success: 0x197b35,
+            kind_class: 0x0969da,
+            kind_instance: 0xbf3989,
+            kind_array: 0xbc4c00,
+            kind_thread: 0x8250df,
+            kind_loader: 0x1a7f37,
+            kind_root: 0xcf222e,
+            kind_package: 0x6e7781,
+        },
+    },
+    // Moved for contrast (lightness only): text_muted 9da9a0, text_faint 859289, danger e67e80, kind_package 859289, accent_strong a7c080.
+    ThemeDef {
+        id: "everforest-dark",
+        name: "Everforest Dark",
+        family: "Everforest",
+        spec: Spec {
+            dark: true,
+            canvas: 0x2d353b,
+            surface: 0x232a2e,
+            raised: 0x343f44,
+            border: 0x3d484d,
+            border_strong: 0x4f585e,
+            text: 0xd3c6aa,
+            text_muted: 0xb0bab2,
+            text_faint: 0xb1b9b3,
+            hover: 0x343f44,
+            selected: 0x414b46,
+            accent: 0xa7c080,
+            accent_strong: 0x657e3e,
+            button_hover: 0x5b7138,
+            button_active: 0x516532,
+            track: 0x3d484d,
+            danger: 0xeda4a5,
+            warning: 0xdbbc7f,
+            success: 0xa7c080,
+            kind_class: 0x7fbbb3,
+            kind_instance: 0x83c092,
+            kind_array: 0xdbbc7f,
+            kind_thread: 0xd699b6,
+            kind_loader: 0xa7c080,
+            kind_root: 0xe67e80,
+            kind_package: 0x8b988f,
+        },
+    },
+    // Moved for contrast (lightness only): text_muted 829181, text_faint 939f91, accent 8da101, danger f85552, warning dfa000, success 8da101, kind_class 3a94c5, kind_instance 35a77c, kind_array dfa000, kind_thread df69ba, kind_loader 8da101, kind_root f85552, kind_package 939f91, accent_strong 8da101.
+    ThemeDef {
+        id: "everforest-light",
+        name: "Everforest Light",
+        family: "Everforest",
+        spec: Spec {
+            dark: false,
+            canvas: 0xfdf6e3,
+            surface: 0xefebd4,
+            raised: 0xf4f0d9,
+            border: 0xe6e2cc,
+            border_strong: 0xbdc3af,
+            text: 0x5c6a72,
+            text_muted: 0x606d5f,
+            text_faint: 0x626d60,
+            hover: 0xf4f0d9,
+            selected: 0xeaedc8,
+            accent: 0x627001,
+            accent_strong: 0x6e7e01,
+            button_hover: 0x637101,
+            button_active: 0x586501,
+            track: 0xe6e2cc,
+            danger: 0xd40c09,
+            warning: 0x8a6300,
+            success: 0x627001,
+            kind_class: 0x388ebd,
+            kind_instance: 0x309770,
+            kind_array: 0xaf7e00,
+            kind_thread: 0xda52b0,
+            kind_loader: 0x7d8f01,
+            kind_root: 0xf7423e,
+            kind_package: 0x7b8a79,
+        },
+    },
+    // Moved for contrast (lightness only): text_muted 5c6370, text_faint 5c6370, accent 61afef, danger e06c75, kind_package 5c6370, accent_strong 61afef.
+    ThemeDef {
+        id: "one-dark",
+        name: "One Dark",
+        family: "One",
+        spec: Spec {
+            dark: true,
+            canvas: 0x282c34,
+            surface: 0x21252b,
+            raised: 0x2c323c,
+            border: 0x181a1f,
+            border_strong: 0x3e4451,
+            text: 0xabb2bf,
+            text_muted: 0xa5abb5,
+            text_faint: 0xa5abb5,
+            hover: 0x2c323c,
+            selected: 0x314152,
+            accent: 0x65b1ef,
+            accent_strong: 0x1579cc,
+            button_hover: 0x136db8,
+            button_active: 0x1161a3,
+            track: 0x3e4451,
+            danger: 0xe89399,
+            warning: 0xe5c07b,
+            success: 0x98c379,
+            kind_class: 0x61afef,
+            kind_instance: 0x56b6c2,
+            kind_array: 0xe5c07b,
+            kind_thread: 0xc678dd,
+            kind_loader: 0x98c379,
+            kind_root: 0xe06c75,
+            kind_package: 0x828a98,
+        },
+    },
+    // Moved for contrast (lightness only): text_muted a0a1a7, text_faint a0a1a7, accent 4078f2, danger e45649, warning c18401, success 50a14f, kind_array c18401, kind_loader 50a14f, kind_root e45649, kind_package a0a1a7, accent_strong 4078f2.
+    ThemeDef {
+        id: "one-light",
+        name: "One Light",
+        family: "One",
+        spec: Spec {
+            dark: false,
+            canvas: 0xfafafa,
+            surface: 0xeaeaeb,
+            raised: 0xf2f2f2,
+            border: 0xdbdbdc,
+            border_strong: 0xbebec2,
+            text: 0x383a42,
+            text_muted: 0x676870,
+            text_faint: 0x676870,
+            hover: 0xf2f2f2,
+            selected: 0xe0e8f9,
+            accent: 0x175bef,
+            accent_strong: 0x326ef1,
+            button_hover: 0x2d63d9,
+            button_active: 0x2858c1,
+            track: 0xdbdbdc,
+            danger: 0xc62c1d,
+            warning: 0x8c6001,
+            success: 0x3a753a,
+            kind_class: 0x4078f2,
+            kind_instance: 0x0184bc,
+            kind_array: 0xb27a01,
+            kind_thread: 0xa626a4,
+            kind_loader: 0x4a9549,
+            kind_root: 0xe45548,
+            kind_package: 0x83848c,
+        },
+    },
+    // Moved for contrast (lightness only): text_muted 908caa, text_faint 6e6a86, danger eb6f92, kind_instance 31748f, accent_strong c4a7e7.
+    ThemeDef {
+        id: "rose-pine",
+        name: "Ros\u{e9} Pine",
+        family: "Ros\u{e9} Pine",
+        spec: Spec {
+            dark: true,
+            canvas: 0x191724,
+            surface: 0x1f1d2e,
+            raised: 0x26233a,
+            border: 0x403d52,
+            border_strong: 0x524f67,
+            text: 0xe0def4,
+            text_muted: 0x9995b1,
+            text_faint: 0x9996ac,
+            hover: 0x21202e,
+            selected: 0x342e43,
+            accent: 0xc4a7e7,
+            accent_strong: 0x915cd2,
+            button_hover: 0x8253bd,
+            button_active: 0x744aa8,
+            track: 0x26233a,
+            danger: 0xeb7193,
+            warning: 0xf6c177,
+            success: 0x9ccfd8,
+            kind_class: 0x9ccfd8,
+            kind_instance: 0x3782a0,
+            kind_array: 0xf6c177,
+            kind_thread: 0xc4a7e7,
+            kind_loader: 0xebbcba,
+            kind_root: 0xeb6f92,
+            kind_package: 0x908caa,
+        },
+    },
+    // Moved for contrast (lightness only): text_muted 908caa, text_faint 6e6a86, danger eb6f92, accent_strong c4a7e7.
+    ThemeDef {
+        id: "rose-pine-moon",
+        name: "Ros\u{e9} Pine Moon",
+        family: "Ros\u{e9} Pine",
+        spec: Spec {
+            dark: true,
+            canvas: 0x232136,
+            surface: 0x2a273f,
+            raised: 0x393552,
+            border: 0x44415a,
+            border_strong: 0x56526e,
+            text: 0xe0def4,
+            text_muted: 0xa4a1b9,
+            text_faint: 0xa4a1b5,
+            hover: 0x2a283e,
+            selected: 0x3d3652,
+            accent: 0xc4a7e7,
+            accent_strong: 0x915cd2,
+            button_hover: 0x8253bd,
+            button_active: 0x744aa8,
+            track: 0x393552,
+            danger: 0xee82a0,
+            warning: 0xf6c177,
+            success: 0x9ccfd8,
+            kind_class: 0x9ccfd8,
+            kind_instance: 0x3e8fb0,
+            kind_array: 0xf6c177,
+            kind_thread: 0xc4a7e7,
+            kind_loader: 0xea9a97,
+            kind_root: 0xeb6f92,
+            kind_package: 0x908caa,
+        },
+    },
+    // Moved for contrast (lightness only): text_muted 797593, text_faint 9893a5, accent 907aa9, danger b4637a, warning ea9d34, kind_class 56949f, kind_array ea9d34, kind_thread 907aa9, kind_loader d7827e, kind_package 9893a5, accent_strong 907aa9.
+    ThemeDef {
+        id: "rose-pine-dawn",
+        name: "Ros\u{e9} Pine Dawn",
+        family: "Ros\u{e9} Pine",
+        spec: Spec {
+            dark: false,
+            canvas: 0xfaf4ed,
+            surface: 0xf2e9e1,
+            raised: 0xfffaf3,
+            border: 0xdfdad9,
+            border_strong: 0xcecacd,
+            text: 0x575279,
+            text_muted: 0x65627d,
+            text_faint: 0x686276,
+            hover: 0xf4ede8,
+            selected: 0xe9e0e2,
+            accent: 0x725b8d,
+            accent_strong: 0x856ca0,
+            button_hover: 0x786190,
+            button_active: 0x6a5680,
+            track: 0xf2e9e1,
+            danger: 0x9c4b62,
+            warning: 0x8f590f,
+            success: 0x286983,
+            kind_class: 0x508a94,
+            kind_instance: 0x286983,
+            kind_array: 0xb67113,
+            kind_thread: 0x8e78a8,
+            kind_loader: 0xcc605b,
+            kind_root: 0xb4637a,
+            kind_package: 0x847e94,
+        },
+    },
+    // Moved for contrast (lightness only): text_muted 7f7f7f, text_faint 505050, danger d64949, accent_strong 90a959.
+    ThemeDef {
+        id: "classic",
+        name: "Classic",
+        family: "Classic",
+        spec: Spec {
+            dark: true,
+            canvas: 0x151515,
+            surface: 0x202020,
+            raised: 0x202020,
+            border: 0x303030,
+            border_strong: 0x505050,
+            text: 0xa5a5a5,
+            text_muted: 0x929292,
+            text_faint: 0x929292,
+            hover: 0x202020,
+            selected: 0x292d20,
+            accent: 0x90a959,
+            accent_strong: 0x6a7d41,
+            button_hover: 0x5f703a,
+            button_active: 0x556434,
+            track: 0x303030,
+            danger: 0xdf7171,
+            warning: 0xa99872,
+            success: 0x90a959,
+            kind_class: 0x6a9fb5,
+            kind_instance: 0x75b5aa,
+            kind_array: 0xa99872,
+            kind_thread: 0xaa759f,
+            kind_loader: 0x90a959,
+            kind_root: 0xd64949,
+            kind_package: 0x7f7f7f,
+        },
+    },
+    // Moved for contrast (lightness only): text_muted 767676, text_faint 969896, danger e06c6c, warning a39a7e, kind_package 767676, accent_strong b5bd68.
+    ThemeDef {
+        id: "classic-tomorrow",
+        name: "Classic Tomorrow",
+        family: "Classic",
+        spec: Spec {
+            dark: true,
+            canvas: 0x1d1f21,
+            surface: 0x282a2e,
+            raised: 0x282a2e,
+            border: 0x373b41,
+            border_strong: 0x585c5f,
+            text: 0xaaaaaa,
+            text_muted: 0x9f9f9f,
+            text_faint: 0x9ea09e,
+            hover: 0x282a2e,
+            selected: 0x35382c,
+            accent: 0xb5bd68,
+            accent_strong: 0x747b36,
+            button_hover: 0x686f31,
+            button_active: 0x5d622b,
+            track: 0x373b41,
+            danger: 0xe58383,
+            warning: 0xa79f84,
+            success: 0xb5bd68,
+            kind_class: 0x81a2be,
+            kind_instance: 0x8abeb7,
+            kind_array: 0xa39a7e,
+            kind_thread: 0xb294bb,
+            kind_loader: 0xb5bd68,
+            kind_root: 0xe06c6c,
+            kind_package: 0x808080,
+        },
+    },
+];
+
+/// The app's own themes in [`THEMES`].
+pub(crate) const VERNE_DARK: usize = 0;
+pub(crate) const VERNE_LIGHT: usize = 1;
+
+/// The id that follows the system's appearance (also what an absent key means).
+pub(crate) const SYSTEM_ID: &str = "system";
+
+/// The theme asked for: the system's appearance (between the app's own dark and light), or one
+/// of [`THEMES`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum Choice {
+    #[default]
+    System,
+    Named(usize),
+}
+
+impl Choice {
+    /// The choice a config value names; `Err` with the value for an id no theme has.
+    pub(crate) fn parse(id: Option<&str>) -> Result<Self, &str> {
+        match id {
+            None | Some(SYSTEM_ID) => Ok(Self::System),
+            Some(id) => THEMES
+                .iter()
+                .position(|t| t.id == id)
+                .map(Self::Named)
+                .ok_or(id),
+        }
+    }
+
+    /// What the config file stores for it.
+    pub(crate) fn id(self) -> &'static str {
+        match self {
+            Self::System => SYSTEM_ID,
+            Self::Named(i) => THEMES[i].id,
+        }
+    }
+
+    /// The theme it shows under the system's appearance `a`.
+    pub(crate) fn resolve(self, a: WindowAppearance) -> usize {
+        match self {
+            Self::Named(i) => i,
+            Self::System => match a {
+                WindowAppearance::Light | WindowAppearance::VibrantLight => VERNE_LIGHT,
+                WindowAppearance::Dark | WindowAppearance::VibrantDark => VERNE_DARK,
+            },
+        }
+    }
+}
+
+/// The theme in force, and the fonts its kit theme names.
+struct Current {
+    choice: Choice,
+    index: usize,
+    fonts: (Option<&'static str>, Option<&'static str>),
+}
+
+impl Global for Current {}
 
 /// One theme's colours, ready to draw with.
 #[derive(Debug, Clone, Copy)]
@@ -238,16 +782,34 @@ impl Palette {
     }
 }
 
-static PALETTES: OnceLock<[Palette; 2]> = OnceLock::new();
+/// Every theme's palette, built once.
+static PALETTES: OnceLock<[Palette; THEMES.len()]> = OnceLock::new();
 
 /// The palette of the theme in force.
 pub(crate) fn pal(cx: &App) -> &'static Palette {
-    let p = PALETTES.get_or_init(|| [Palette::of(&DARK), Palette::of(&LIGHT)]);
-    if cx.theme().mode.is_dark() {
-        &p[0]
-    } else {
-        &p[1]
-    }
+    let p = PALETTES.get_or_init(|| std::array::from_fn(|i| Palette::of(&THEMES[i].spec)));
+    let i = cx.try_global::<Current>().map_or_else(
+        || {
+            if cx.theme().mode.is_dark() {
+                VERNE_DARK
+            } else {
+                VERNE_LIGHT
+            }
+        },
+        |c| c.index,
+    );
+    &p[i]
+}
+
+/// The theme in force.
+pub(crate) fn current_theme(cx: &App) -> &'static ThemeDef {
+    &THEMES[cx.try_global::<Current>().map_or(VERNE_DARK, |c| c.index)]
+}
+
+/// The theme asked for (the menu's check mark).
+pub(crate) fn theme_choice(cx: &App) -> Choice {
+    cx.try_global::<Current>()
+        .map_or_else(Choice::default, |c| c.choice)
 }
 
 // ---- fonts ----
@@ -294,16 +856,12 @@ fn pick_fonts(cx: &App) -> (Option<&'static str>, Option<&'static str>) {
 
 /// The kit's theme file for one palette: its components' colours come from ours.
 #[allow(clippy::too_many_lines)] // one line per colour of the kit's theme file
-fn theme_config(s: &Spec, fonts: (Option<&str>, Option<&str>)) -> Option<ThemeConfig> {
+fn theme_config(def: &ThemeDef, fonts: (Option<&str>, Option<&str>)) -> Option<ThemeConfig> {
+    let s = &def.spec;
     let h = |x: u32| format!("#{x:06x}");
     let a = |x: u32, alpha: u8| format!("#{x:06x}{alpha:02x}");
-    let (hover_btn, active_btn) = if s.dark {
-        (0x3573d8, 0x245bb5)
-    } else {
-        (0x1a56bd, 0x174aa3)
-    };
     let mut v = serde_json::json!({
-        "name": if s.dark { "verne dark" } else { "verne light" },
+        "name": def.name,
         "mode": if s.dark { "dark" } else { "light" },
         "font.size": TEXT_MD,
         "mono_font.size": TEXT_MD,
@@ -326,8 +884,8 @@ fn theme_config(s: &Spec, fonts: (Option<&str>, Option<&str>)) -> Option<ThemeCo
         ("popover.background", h(s.raised)),
         ("popover.foreground", h(s.text)),
         ("primary.background", h(s.accent_strong)),
-        ("primary.hover.background", h(hover_btn)),
-        ("primary.active.background", h(active_btn)),
+        ("primary.hover.background", h(s.button_hover)),
+        ("primary.active.background", h(s.button_active)),
         ("primary.foreground", "#ffffff".to_owned()),
         ("secondary.background", h(s.raised)),
         ("secondary.hover.background", h(s.hover)),
@@ -399,51 +957,85 @@ fn theme_config(s: &Spec, fonts: (Option<&str>, Option<&str>)) -> Option<ThemeCo
     serde_json::from_value(v).ok()
 }
 
-/// Installs the app's two themes and picks its fonts; the theme follows the system's light or
-/// dark appearance until the user picks one ([`set_mode`]).
-pub(crate) fn install_themes(cx: &mut App) {
+/// What the status bar says once about the configured theme (an id no theme has).
+struct ThemeNote(Option<SharedString>);
+
+impl Global for ThemeNote {}
+
+/// The theme the config file names (`theme = "<id>"`); an id no theme has follows the
+/// system, with a note for the status bar ([`take_theme_note`]).
+pub(crate) fn configured_theme(id: Option<&str>) -> (Choice, Option<SharedString>) {
+    match Choice::parse(id) {
+        Ok(c) => (c, None),
+        Err(id) => (
+            Choice::System,
+            Some(
+                format!(
+                    "No theme is called \"{id}\" (the config file's theme): following the system"
+                )
+                .into(),
+            ),
+        ),
+    }
+}
+
+/// The note about the configured theme, once.
+pub(crate) fn take_theme_note(cx: &mut App) -> Option<SharedString> {
+    cx.try_global::<ThemeNote>()?;
+    cx.global_mut::<ThemeNote>().0.take()
+}
+
+/// Picks the app's fonts and puts `choice` in force (the config file's, or the system's
+/// appearance); `note` is said once in the status bar.
+pub(crate) fn install_themes(choice: Choice, note: Option<SharedString>, cx: &mut App) {
     let fonts = pick_fonts(cx);
-    let (Some(dark), Some(light)) = (theme_config(&DARK, fonts), theme_config(&LIGHT, fonts))
-    else {
+    let appearance = cx.window_appearance();
+    cx.set_global(Current {
+        choice,
+        index: choice.resolve(appearance),
+        fonts,
+    });
+    cx.set_global(ThemeNote(note));
+    apply_theme(choice, appearance, cx);
+}
+
+/// Puts `choice` in force for every window: the app's palette ([`pal`]) and the kit's theme,
+/// rebuilt from the same colours. `appearance` is the system's, for [`Choice::System`].
+pub(crate) fn apply_theme(choice: Choice, appearance: WindowAppearance, cx: &mut App) {
+    let index = choice.resolve(appearance);
+    let fonts = cx.try_global::<Current>().map_or((None, None), |c| c.fonts);
+    cx.set_global(Current {
+        choice,
+        index,
+        fonts,
+    });
+    let def = &THEMES[index];
+    let Some(config) = theme_config(def, fonts) else {
         return;
     };
-    let mode = system_mode(cx.window_appearance());
-    {
-        let t = Theme::global_mut(cx);
-        t.dark_theme = Rc::new(dark);
-        t.light_theme = Rc::new(light);
-    }
-    Theme::change(mode, None, cx);
-    Theme::update(cx, |t| {
-        if let Some(f) = fonts.0 {
-            t.font_family = f.into();
-        }
-        if let Some(f) = fonts.1 {
-            t.mono_font_family = f.into();
-        }
-        t.font_size = px(TEXT_MD);
-        t.mono_font_size = px(TEXT_MD);
-    });
-}
-
-pub(crate) fn system_mode(a: WindowAppearance) -> ThemeMode {
-    match a {
-        WindowAppearance::Light | WindowAppearance::VibrantLight => ThemeMode::Light,
-        WindowAppearance::Dark | WindowAppearance::VibrantDark => ThemeMode::Dark,
-    }
-}
-
-/// Switches the theme (the menu's choice, or the system's appearance while none was made).
-pub(crate) fn set_mode(mode: ThemeMode, window: &mut Window, cx: &mut App) {
-    let fonts = (
+    let mode = if def.spec.dark {
+        ThemeMode::Dark
+    } else {
+        ThemeMode::Light
+    };
+    let kept = (
         cx.theme().font_family.clone(),
         cx.theme().mono_font_family.clone(),
     );
-    Theme::change(mode, Some(window), cx);
-    // The theme file sets the same families; keep them if the kit reset them.
+    {
+        let t = Theme::global_mut(cx);
+        if def.spec.dark {
+            t.dark_theme = Rc::new(config);
+        } else {
+            t.light_theme = Rc::new(config);
+        }
+    }
+    Theme::change(mode, None, cx);
     Theme::update(cx, |t| {
-        t.font_family = fonts.0;
-        t.mono_font_family = fonts.1;
+        t.font_family = fonts.0.map_or(kept.0, Into::into);
+        t.mono_font_family = fonts.1.map_or(kept.1, Into::into);
+        t.font_size = px(TEXT_MD);
+        t.mono_font_size = px(TEXT_MD);
     });
 }
 
@@ -790,11 +1382,11 @@ mod tests {
         (x.max(y) + 0.05) / (x.min(y) + 0.05)
     }
 
-    /// Every text colour on every background it is drawn on reaches WCAG AA (4.5:1), in both
-    /// themes; the markers' colours reach the 3:1 of graphics.
+    /// Every text colour on every background it is drawn on reaches WCAG AA (4.5:1), in every
+    /// theme; the markers' colours reach the 3:1 of graphics.
     #[test]
-    fn text_contrast_is_aa_in_both_themes() {
-        for s in [DARK, LIGHT] {
+    fn text_contrast_is_aa_in_every_theme() {
+        for ThemeDef { id, spec: s, .. } in THEMES {
             let grounds = [s.canvas, s.surface, s.raised, s.hover, s.selected];
             let texts = [
                 ("text", s.text),
@@ -808,14 +1400,12 @@ mod tests {
             for (name, t) in texts {
                 for g in grounds {
                     let c = contrast(t, g);
-                    assert!(
-                        c >= 4.5,
-                        "{name} {t:06x} on {g:06x}: {c:.2} (dark {})",
-                        s.dark
-                    );
+                    assert!(c >= 4.5, "{id}: {name} {t:06x} on {g:06x}: {c:.2}");
                 }
             }
-            assert!(contrast(0xffffff, s.accent_strong) >= 4.5, "button text");
+            for b in [s.accent_strong, s.button_hover, s.button_active] {
+                assert!(contrast(0xffffff, b) >= 4.5, "{id}: button text on {b:06x}");
+            }
             let kinds = [
                 s.kind_class,
                 s.kind_instance,
@@ -827,9 +1417,41 @@ mod tests {
             ];
             for k in kinds {
                 for g in grounds {
-                    assert!(contrast(k, g) >= 3.0, "marker {k:06x} on {g:06x}");
+                    assert!(contrast(k, g) >= 3.0, "{id}: marker {k:06x} on {g:06x}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn theme_ids_are_unique_kebab_case_and_parse() {
+        for (i, t) in THEMES.iter().enumerate() {
+            assert!(
+                t.id.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'),
+                "{}",
+                t.id
+            );
+            assert_ne!(t.id, SYSTEM_ID);
+            assert_eq!(Choice::parse(Some(t.id)), Ok(Choice::Named(i)));
+            assert_eq!(Choice::Named(i).id(), t.id);
+        }
+        assert_eq!(Choice::parse(None), Ok(Choice::System));
+        assert_eq!(Choice::parse(Some("system")), Ok(Choice::System));
+        assert_eq!(Choice::parse(Some("solarized")), Err("solarized"));
+        assert_eq!(Choice::System.resolve(WindowAppearance::Dark), VERNE_DARK);
+        assert_eq!(Choice::System.resolve(WindowAppearance::Light), VERNE_LIGHT);
+        // The families stay together, in menu order.
+        let mut seen: Vec<&str> = Vec::new();
+        for t in &THEMES {
+            if seen.last() != Some(&t.family) {
+                assert!(!seen.contains(&t.family), "{} split", t.family);
+                seen.push(t.family);
+            }
+        }
+        // Every theme's kit theme file is valid.
+        for t in &THEMES {
+            assert!(theme_config(t, (None, None)).is_some(), "{}", t.id);
         }
     }
 

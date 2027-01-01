@@ -2,12 +2,11 @@
 //! (`just app-shots`, fixture g1 only). At each stop the app prints
 //! `SHOT <name> <x> <y> <w> <h>` (the window's area on the screen, in pixels) and waits for a
 //! line on stdin, which the capturing script sends once it has the image; then the other theme,
-//! then the next stop. Nothing is timed by sleeping. The run ends with the usual JSON object.
+//! then the next stop. With `--theme <id>` every stop is captured once, in that theme. Nothing
+//! is timed by sleeping. The run ends with the usual JSON object.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use gpui_kit::component::ActiveTheme as _;
-use gpui_kit::component::theme::{Theme, ThemeMode};
 use gpui_kit::{App, Context, Window};
 
 use super::{Phase, SelfCheck};
@@ -21,6 +20,7 @@ use crate::ui::views::summary::SummaryView;
 
 use crate::ui::object_panel::PanelTab;
 use crate::ui::shell::{Screen, Shell};
+use crate::ui::style::{self, Choice};
 
 /// Lines read from stdin: one per capture done.
 static ACKS: AtomicUsize = AtomicUsize::new(0);
@@ -149,6 +149,21 @@ fn main_view(shell: &Shell) -> Option<gpui_kit::Entity<MainView>> {
     }
 }
 
+/// The theme every stop is captured in, when the tour was given one.
+fn shots_theme(cx: &App) -> Option<Choice> {
+    cx.try_global::<Scripted>().and_then(|s| s.shots_theme)
+}
+
+/// Switches between the app's own dark and light themes.
+fn flip(window: &Window, cx: &mut App) {
+    let other = if style::pal(cx).dark {
+        style::VERNE_LIGHT
+    } else {
+        style::VERNE_DARK
+    };
+    style::apply_theme(Choice::Named(other), window.appearance(), cx);
+}
+
 fn gates(
     cx: &App,
 ) -> (
@@ -164,10 +179,11 @@ impl SelfCheck {
     #[allow(clippy::too_many_lines)] // one arm per stop
     pub(super) fn tour(&mut self, shell: &mut Shell, window: &mut Window, cx: &mut Context<Shell>) {
         let all = stops();
+        let single = shots_theme(cx).is_some();
         let Some(&stop) = all.get(self.tour.stop) else {
             self.check(
                 "shots_taken",
-                self.tour.printed == 2 * all.len(),
+                self.tour.printed == if single { 1 } else { 2 } * all.len(),
                 format!("{}", self.tour.printed),
             );
             self.next(Phase::Done);
@@ -201,7 +217,9 @@ impl SelfCheck {
             }
             2 | 4 if frames < SETTLE_FRAMES => {}
             2 | 4 => {
-                let theme = if cx.theme().mode.is_dark() {
+                let theme = if single {
+                    style::current_theme(cx).id
+                } else if style::pal(cx).dark {
                     "dark"
                 } else {
                     "light"
@@ -221,23 +239,14 @@ impl SelfCheck {
                 self.tour.sub += 1;
             }
             3 | 5 if ACKS.load(Ordering::Acquire) < self.tour.printed => {}
+            3 if single => self.leave(name, main.as_ref(), cx),
             3 => {
-                let mode = if cx.theme().mode.is_dark() {
-                    ThemeMode::Light
-                } else {
-                    ThemeMode::Dark
-                };
-                Theme::change(mode, Some(window), cx);
+                flip(window, cx);
                 self.tour.sub = 4;
                 self.tour.since = self.n;
             }
             _ => {
-                let mode = if cx.theme().mode.is_dark() {
-                    ThemeMode::Light
-                } else {
-                    ThemeMode::Dark
-                };
-                Theme::change(mode, Some(window), cx);
+                flip(window, cx);
                 self.leave(name, main.as_ref(), cx);
             }
         }
