@@ -15,6 +15,8 @@
 
 use std::collections::BTreeMap;
 
+use verne_store::{Borrowed, Owned, Storage};
+
 /// log2 of the address range of one chunk (1 MiB).
 pub const CHUNK_SHIFT: u32 = 20;
 const CHUNK_BYTES: u64 = 1 << CHUNK_SHIFT;
@@ -114,30 +116,41 @@ impl FragmentMerger {
     }
 }
 
-/// How chunk keys (`address >> 20`) map to chunk indices.
-#[derive(Debug, Clone)]
-enum Directory {
-    /// `table[key - min_key]` is the chunk index, `u32::MAX` when absent.
-    Direct { min_key: u64, table: Vec<u32> },
-    /// Chunk keys are far apart: binary search in the sorted keys.
-    Sorted,
-}
-
 /// Sparse address bitmap with a rank directory: the set of non-class object addresses.
+///
+/// Its arrays are owned (built by pass 1) or borrowed (read from an index, or a
+/// [`view`](AddressBitmap::view) of an owned one); see [`Storage`].
 #[derive(Debug, Clone)]
-pub struct AddressBitmap {
+pub struct AddressBitmap<S: Storage = Owned> {
     shift: u32,
     words_per_chunk: usize,
-    /// Sorted chunk keys.
-    keys: Vec<u64>,
-    dir: Directory,
+    /// Sorted chunk keys (`address >> 20`).
+    keys: S::Arr<u64>,
+    /// Chunk directory: `dir_table[key - dir_min_key]` is the chunk index, `u32::MAX` when
+    /// absent. Empty when the keys are far apart; chunks are then found by binary search in
+    /// `keys`.
+    dir_min_key: u64,
+    dir_table: S::Arr<u32>,
     /// All chunk bitmaps back to back, starting at `bits[base]`, which is cache-line aligned.
-    bits: Vec<u64>,
+    bits: S::Arr<u64>,
     base: usize,
     /// Per block of eight words: set bits before the block, and the set bits before each of
     /// words 1..8 within the block, 9 bits each (rank9 layout: one popcount per lookup).
-    block_rank: Vec<[u64; 2]>,
+    block_rank: S::Arr<[u64; 2]>,
     len: u32,
+}
+
+/// The arrays and scalars of an [`AddressBitmap`], for storing it and reading it back.
+#[derive(Debug, Clone, Copy)]
+pub struct AddressBitmapParts<'a> {
+    pub shift: u32,
+    pub keys: &'a [u64],
+    pub dir_min_key: u64,
+    pub dir_table: &'a [u32],
+    /// The chunk bitmaps, exactly `keys.len()` chunks of words.
+    pub bits: &'a [u64],
+    pub block_rank: &'a [[u64; 2]],
+    pub len: u32,
 }
 
 impl AddressBitmap {
@@ -180,7 +193,7 @@ impl AddressBitmap {
         }
         let len = u32::try_from(running).map_err(|_| crate::IndexError::TooManyObjects)?;
         block_rank.push([running, 0]);
-        let dir = match (keys.first(), keys.last()) {
+        let (dir_min_key, dir_table) = match (keys.first(), keys.last()) {
             (Some(&lo), Some(&hi)) if hi - lo <= 4 * keys.len() as u64 + 4096 => {
                 let span = usize::try_from(hi - lo + 1).unwrap_or(0);
                 let mut table = vec![u32::MAX; span];
@@ -190,20 +203,93 @@ impl AddressBitmap {
                         *slot = u32::try_from(i).unwrap_or(u32::MAX);
                     }
                 }
-                Directory::Direct { min_key: lo, table }
+                (lo, table)
             }
-            _ => Directory::Sorted,
+            _ => (0, Vec::new()),
         };
         Ok(Self {
             shift,
             words_per_chunk,
             keys,
-            dir,
+            dir_min_key,
+            dir_table,
             bits,
             base,
             block_rank,
             len,
         })
+    }
+
+    /// The bitmap over borrowed arrays (nothing is copied).
+    pub fn view(&self) -> AddressBitmap<Borrowed<'_>> {
+        AddressBitmap {
+            shift: self.shift,
+            words_per_chunk: self.words_per_chunk,
+            keys: &self.keys,
+            dir_min_key: self.dir_min_key,
+            dir_table: &self.dir_table,
+            bits: &self.bits,
+            base: self.base,
+            block_rank: &self.block_rank,
+            len: self.len,
+        }
+    }
+}
+
+impl<'a> AddressBitmap<Borrowed<'a>> {
+    /// A bitmap over stored arrays. Fails if they do not fit together; a bitmap that passes
+    /// but holds wrong bits gives wrong answers, never a panic.
+    pub fn from_parts(p: AddressBitmapParts<'a>) -> Result<Self, crate::IndexError> {
+        let bad = |what| crate::IndexError::BadIndex(what);
+        if p.shift > 14 {
+            return Err(bad("address granule"));
+        }
+        let words_per_chunk = chunk_words(p.shift);
+        let total = p
+            .keys
+            .len()
+            .checked_mul(words_per_chunk)
+            .ok_or(bad("address chunks"))?;
+        if p.bits.len() != total {
+            return Err(bad("address bitmap length"));
+        }
+        if p.block_rank.len() != total.div_ceil(BLOCK_WORDS) + 1 {
+            return Err(bad("address rank directory length"));
+        }
+        if p.block_rank.last().map(|e| e[0]) != Some(u64::from(p.len)) {
+            return Err(bad("address count"));
+        }
+        Ok(Self {
+            shift: p.shift,
+            words_per_chunk,
+            keys: p.keys,
+            dir_min_key: p.dir_min_key,
+            dir_table: p.dir_table,
+            bits: p.bits,
+            base: 0,
+            block_rank: p.block_rank,
+            len: p.len,
+        })
+    }
+}
+
+impl<S: Storage> AddressBitmap<S> {
+    /// The arrays to store (the bitmap without its alignment padding).
+    pub fn parts(&self) -> AddressBitmapParts<'_> {
+        let total = self.keys.as_ref().len() * self.words_per_chunk;
+        AddressBitmapParts {
+            shift: self.shift,
+            keys: self.keys.as_ref(),
+            dir_min_key: self.dir_min_key,
+            dir_table: self.dir_table.as_ref(),
+            bits: self
+                .bits
+                .as_ref()
+                .get(self.base..self.base + total)
+                .unwrap_or_default(),
+            block_rank: self.block_rank.as_ref(),
+            len: self.len,
+        }
     }
 
     /// Number of addresses in the set.
@@ -217,7 +303,7 @@ impl AddressBitmap {
 
     /// Number of 1 MiB chunks.
     pub fn chunks(&self) -> usize {
-        self.keys.len()
+        self.keys.as_ref().len()
     }
 
     /// Granule size in bytes (`1 << shift`).
@@ -225,31 +311,31 @@ impl AddressBitmap {
         1 << self.shift
     }
 
-    /// Heap bytes held.
+    /// Bytes held by the arrays.
     pub fn heap_bytes(&self) -> u64 {
-        let dir = match &self.dir {
-            Directory::Direct { table, .. } => table.len() * 4,
-            Directory::Sorted => 0,
-        };
-        u64::try_from(self.bits.len() * 8 + self.block_rank.len() * 16 + self.keys.len() * 8 + dir)
-            .unwrap_or(u64::MAX)
+        u64::try_from(
+            self.bits.as_ref().len() * 8
+                + self.block_rank.as_ref().len() * 16
+                + self.keys.as_ref().len() * 8
+                + self.dir_table.as_ref().len() * 4,
+        )
+        .unwrap_or(u64::MAX)
     }
 
     #[inline]
     #[allow(clippy::cast_possible_truncation)]
     fn chunk_index(&self, key: u64) -> Option<usize> {
-        match &self.dir {
-            Directory::Direct { min_key, table } => {
-                let i = key.wrapping_sub(*min_key);
-                if i >= table.len() as u64 {
-                    return None;
-                }
-                // `i` is below the table length, so it fits a usize.
-                let c = *table.get(i as usize)?;
-                (c != u32::MAX).then_some(c as usize)
-            }
-            Directory::Sorted => self.keys.binary_search(&key).ok(),
+        let table = self.dir_table.as_ref();
+        if table.is_empty() {
+            return self.keys.as_ref().binary_search(&key).ok();
         }
+        let i = key.wrapping_sub(self.dir_min_key);
+        if i >= table.len() as u64 {
+            return None;
+        }
+        // `i` is below the table length, so it fits a usize.
+        let c = *table.get(i as usize)?;
+        (c != u32::MAX).then_some(c as usize)
     }
 
     /// Position of `addr`'s bit: (index into `bits`, bit within the word, block index).
@@ -272,11 +358,11 @@ impl AddressBitmap {
     #[allow(clippy::cast_possible_truncation)]
     pub fn rank(&self, addr: u64) -> Option<u32> {
         let (w, b, block) = self.locate(addr)?;
-        let word = *self.bits.get(w)?;
+        let word = *self.bits.as_ref().get(w)?;
         if (word >> b) & 1 == 0 {
             return None;
         }
-        let [abs, packed] = *self.block_rank.get(block)?;
+        let [abs, packed] = *self.block_rank.as_ref().get(block)?;
         let j = (w - self.base) % BLOCK_WORDS;
         let sub = if j == 0 {
             0
@@ -292,8 +378,8 @@ impl AddressBitmap {
     #[inline]
     pub fn prefetch(&self, addr: u64) {
         if let Some((w, _, block)) = self.locate(addr) {
-            verne_store::hint::prefetch_read(&self.bits, w);
-            verne_store::hint::prefetch_read(&self.block_rank, block);
+            verne_store::hint::prefetch_read(self.bits.as_ref(), w);
+            verne_store::hint::prefetch_read(self.block_rank.as_ref(), block);
         }
     }
 
@@ -310,14 +396,12 @@ impl AddressBitmap {
         }
         // Last block whose starting rank is <= rank.
         let r = u64::from(rank);
-        let block = self
-            .block_rank
-            .partition_point(|e| e[0] <= r)
-            .checked_sub(1)?;
-        let mut left = r - self.block_rank.get(block)?[0];
+        let block_rank = self.block_rank.as_ref();
+        let block = block_rank.partition_point(|e| e[0] <= r).checked_sub(1)?;
+        let mut left = r - block_rank.get(block)?[0];
         let start = block * BLOCK_WORDS;
         for rel in start..start + BLOCK_WORDS {
-            let mut word = *self.bits.get(self.base + rel)?;
+            let mut word = *self.bits.as_ref().get(self.base + rel)?;
             let ones = u64::from(word.count_ones());
             if left < ones {
                 for _ in 0..left {
@@ -333,14 +417,15 @@ impl AddressBitmap {
     fn address_of(&self, rel_word: usize, bit_in_word: u32) -> u64 {
         let chunk = rel_word / self.words_per_chunk;
         let word_in_chunk = u64::try_from(rel_word % self.words_per_chunk).unwrap_or(0);
-        let key = self.keys.get(chunk).copied().unwrap_or(0);
+        let key = self.keys.as_ref().get(chunk).copied().unwrap_or(0);
         (key << CHUNK_SHIFT) | ((word_in_chunk * 64 + u64::from(bit_in_word)) << self.shift)
     }
 
     /// All addresses in ascending order (rank order).
     pub fn iter(&self) -> impl Iterator<Item = u64> + '_ {
-        let total = self.keys.len() * self.words_per_chunk;
+        let total = self.keys.as_ref().len() * self.words_per_chunk;
         self.bits
+            .as_ref()
             .get(self.base..self.base + total)
             .unwrap_or_default()
             .iter()
@@ -361,9 +446,9 @@ impl AddressBitmap {
 
 /// Open-addressing table: class object address → class index.
 #[derive(Debug, Clone)]
-pub struct ClassAddressMap {
-    keys: Vec<u64>,
-    values: Vec<u32>,
+pub struct ClassAddressMap<S: Storage = Owned> {
+    keys: S::Arr<u64>,
+    values: S::Arr<u32>,
     mask: usize,
     /// Whether address 0 is a key (0 marks empty slots).
     zero: Option<u32>,
@@ -411,17 +496,53 @@ impl ClassAddressMap {
         m
     }
 
+    /// The map over borrowed arrays.
+    pub fn view(&self) -> ClassAddressMap<Borrowed<'_>> {
+        ClassAddressMap {
+            keys: &self.keys,
+            values: &self.values,
+            mask: self.mask,
+            zero: self.zero,
+        }
+    }
+}
+
+impl<'a> ClassAddressMap<Borrowed<'a>> {
+    /// A map over stored slots (`keys` and `values` of one power-of-two length).
+    pub fn from_parts(
+        keys: &'a [u64],
+        values: &'a [u32],
+        zero: Option<u32>,
+    ) -> Result<Self, crate::IndexError> {
+        if keys.len() != values.len() || !keys.len().is_power_of_two() {
+            return Err(crate::IndexError::BadIndex("class address table"));
+        }
+        // A full table would make a failed lookup loop forever; `new` keeps it half empty.
+        if !keys.contains(&0) {
+            return Err(crate::IndexError::BadIndex("class address table"));
+        }
+        Ok(Self {
+            keys,
+            values,
+            mask: keys.len() - 1,
+            zero,
+        })
+    }
+}
+
+impl<S: Storage> ClassAddressMap<S> {
     /// Class index of the class object at `addr`.
     #[inline]
     pub fn get(&self, addr: u64) -> Option<u32> {
         if addr == 0 {
             return self.zero;
         }
+        let (keys, values) = (self.keys.as_ref(), self.values.as_ref());
         let mut s = hash(addr, self.mask);
         loop {
-            let k = *self.keys.get(s)?;
+            let k = *keys.get(s)?;
             if k == addr {
-                return self.values.get(s).copied();
+                return values.get(s).copied();
             }
             if k == 0 {
                 return None;
@@ -430,18 +551,23 @@ impl ClassAddressMap {
         }
     }
 
+    /// The slots, and the index stored for address 0.
+    pub fn parts(&self) -> (&[u64], &[u32], Option<u32>) {
+        (self.keys.as_ref(), self.values.as_ref(), self.zero)
+    }
+
     pub fn heap_bytes(&self) -> u64 {
-        u64::try_from(self.keys.len() * 12).unwrap_or(u64::MAX)
+        u64::try_from(self.keys.as_ref().len() * 12).unwrap_or(u64::MAX)
     }
 }
 
 /// Rank → file order, for dumps whose objects are not in ascending address order.
 #[derive(Debug, Clone)]
-pub(crate) struct Permutation {
+pub(crate) struct Permutation<S: Storage = Owned> {
     /// `file_index[rank]`: position in file order of the object with that rank.
-    pub(crate) file_index: Vec<u32>,
+    pub(crate) file_index: S::Arr<u32>,
     /// `rank[file index]`, for raw id → address.
-    pub(crate) rank: Vec<u32>,
+    pub(crate) rank: S::Arr<u32>,
 }
 
 /// Address → raw id and back, for every object of the dump.
@@ -449,16 +575,84 @@ pub(crate) struct Permutation {
 /// Raw ids: class objects `0..classes` (class table order), non-class objects
 /// `classes..classes + n` in file order, then the synthetic system class loader (address 0).
 #[derive(Debug, Clone)]
-pub struct AddressIndex {
-    pub(crate) bitmap: AddressBitmap,
-    pub(crate) perm: Option<Permutation>,
-    pub(crate) classes: ClassAddressMap,
+pub struct AddressIndex<S: Storage = Owned> {
+    pub(crate) bitmap: AddressBitmap<S>,
+    pub(crate) perm: Option<Permutation<S>>,
+    pub(crate) classes: ClassAddressMap<S>,
     /// Addresses of the class objects by class index.
-    pub(crate) class_addresses: Vec<u64>,
+    pub(crate) class_addresses: S::Arr<u64>,
     pub(crate) class_count: u32,
 }
 
+/// The arrays and scalars of an [`AddressIndex`], for storing it and reading it back.
+#[derive(Debug, Clone, Copy)]
+pub struct AddressIndexParts<'a> {
+    pub bitmap: AddressBitmapParts<'a>,
+    /// Rank → file order and back; both empty when objects are in address order.
+    pub file_index: &'a [u32],
+    pub rank: &'a [u32],
+    pub class_keys: &'a [u64],
+    pub class_values: &'a [u32],
+    pub class_zero: Option<u32>,
+    pub class_addresses: &'a [u64],
+}
+
 impl AddressIndex {
+    /// The index over borrowed arrays (nothing is copied).
+    pub fn view(&self) -> AddressIndex<Borrowed<'_>> {
+        AddressIndex {
+            bitmap: self.bitmap.view(),
+            perm: self.perm.as_ref().map(|p| Permutation {
+                file_index: p.file_index.as_slice(),
+                rank: p.rank.as_slice(),
+            }),
+            classes: self.classes.view(),
+            class_addresses: &self.class_addresses,
+            class_count: self.class_count,
+        }
+    }
+}
+
+impl<'a> AddressIndex<Borrowed<'a>> {
+    /// An index over stored arrays, checking that they fit together.
+    pub fn from_parts(p: AddressIndexParts<'a>) -> Result<Self, crate::IndexError> {
+        let bitmap = AddressBitmap::from_parts(p.bitmap)?;
+        let n = bitmap.len() as usize;
+        let perm = match (p.file_index.len(), p.rank.len()) {
+            (0, 0) => None,
+            (a, b) if a == n && b == n => Some(Permutation {
+                file_index: p.file_index,
+                rank: p.rank,
+            }),
+            _ => return Err(crate::IndexError::BadIndex("address permutation")),
+        };
+        let class_count = u32::try_from(p.class_addresses.len())
+            .map_err(|_| crate::IndexError::BadIndex("class count"))?;
+        Ok(Self {
+            bitmap,
+            perm,
+            classes: ClassAddressMap::from_parts(p.class_keys, p.class_values, p.class_zero)?,
+            class_addresses: p.class_addresses,
+            class_count,
+        })
+    }
+}
+
+impl<S: Storage> AddressIndex<S> {
+    /// The arrays to store.
+    pub fn parts(&self) -> AddressIndexParts<'_> {
+        let (class_keys, class_values, class_zero) = self.classes.parts();
+        AddressIndexParts {
+            bitmap: self.bitmap.parts(),
+            file_index: self.perm.as_ref().map_or(&[], |p| p.file_index.as_ref()),
+            rank: self.perm.as_ref().map_or(&[], |p| p.rank.as_ref()),
+            class_keys,
+            class_values,
+            class_zero,
+            class_addresses: self.class_addresses.as_ref(),
+        }
+    }
+
     /// Number of class objects (placeholders included).
     pub const fn class_count(&self) -> u32 {
         self.class_count
@@ -488,7 +682,7 @@ impl AddressIndex {
         self.perm.is_none()
     }
 
-    pub const fn bitmap(&self) -> &AddressBitmap {
+    pub const fn bitmap(&self) -> &AddressBitmap<S> {
         &self.bitmap
     }
 
@@ -498,7 +692,7 @@ impl AddressIndex {
         if let Some(r) = self.bitmap.rank(addr) {
             let file = match &self.perm {
                 None => r,
-                Some(p) => *p.file_index.get(usize::try_from(r).ok()?)?,
+                Some(p) => *p.file_index.as_ref().get(usize::try_from(r).ok()?)?,
             };
             return Some(self.class_count + file);
         }
@@ -541,7 +735,11 @@ impl AddressIndex {
     /// Address of raw id `id` (0 for the synthetic system class loader).
     pub fn address(&self, id: u32) -> Option<u64> {
         if id < self.class_count {
-            return self.class_addresses.get(usize::try_from(id).ok()?).copied();
+            return self
+                .class_addresses
+                .as_ref()
+                .get(usize::try_from(id).ok()?)
+                .copied();
         }
         let file = id - self.class_count;
         if file == self.bitmap.len {
@@ -549,7 +747,7 @@ impl AddressIndex {
         }
         let rank = match &self.perm {
             None => file,
-            Some(p) => *p.rank.get(usize::try_from(file).ok()?)?,
+            Some(p) => *p.rank.as_ref().get(usize::try_from(file).ok()?)?,
         };
         self.bitmap.select(rank)
     }
@@ -559,7 +757,7 @@ impl AddressIndex {
     pub fn address_range(&self) -> Option<(u64, u64)> {
         let (mut lo, mut hi) = (u64::MAX, 0u64);
         let mut any = false;
-        for a in self.class_addresses.iter().copied().chain(
+        for a in self.class_addresses.as_ref().iter().copied().chain(
             self.bitmap.select(0).into_iter().chain(
                 self.bitmap
                     .len
@@ -576,26 +774,32 @@ impl AddressIndex {
 
     /// Every address in raw-id order.
     pub fn addresses(&self) -> Box<dyn Iterator<Item = u64> + '_> {
-        let classes = self.class_addresses.iter().copied();
+        let classes = self.class_addresses.as_ref().iter().copied();
         match &self.perm {
             None => Box::new(classes.chain(self.bitmap.iter()).chain(std::iter::once(0))),
             Some(p) => Box::new(
                 classes
-                    .chain(p.rank.iter().map(|&r| self.bitmap.select(r).unwrap_or(0)))
+                    .chain(
+                        p.rank
+                            .as_ref()
+                            .iter()
+                            .map(|&r| self.bitmap.select(r).unwrap_or(0)),
+                    )
                     .chain(std::iter::once(0)),
             ),
         }
     }
 
-    /// Heap bytes held by the index.
+    /// Bytes held by the index.
     pub fn heap_bytes(&self) -> u64 {
-        let perm = self
-            .perm
-            .as_ref()
-            .map_or(0, |p| (p.file_index.len() + p.rank.len()) * 4);
+        let perm = self.perm.as_ref().map_or(0, |p| {
+            (p.file_index.as_ref().len() + p.rank.as_ref().len()) * 4
+        });
         self.bitmap
             .heap_bytes()
             .saturating_add(self.classes.heap_bytes())
-            .saturating_add(u64::try_from(perm + self.class_addresses.len() * 8).unwrap_or(0))
+            .saturating_add(
+                u64::try_from(perm + self.class_addresses.as_ref().len() * 8).unwrap_or(0),
+            )
     }
 }

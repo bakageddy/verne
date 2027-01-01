@@ -296,6 +296,15 @@ impl Rng {
 }
 
 fn check_bitmap(sorted: &[u64], bm: &AddressBitmap) {
+    check_bitmap_any(sorted, bm);
+    check_bitmap_any(sorted, &bm.view());
+    // Stored without the alignment padding and read back: the same answers.
+    let stored = AddressBitmap::from_parts(bm.parts()).unwrap();
+    check_bitmap_any(sorted, &stored);
+    assert_eq!(stored.parts().bits, bm.parts().bits);
+}
+
+fn check_bitmap_any<S: verne_store::Storage>(sorted: &[u64], bm: &AddressBitmap<S>) {
     assert_eq!(bm.len() as usize, sorted.len());
     assert!(bm.iter().eq(sorted.iter().copied()));
     for (i, &a) in sorted.iter().enumerate() {

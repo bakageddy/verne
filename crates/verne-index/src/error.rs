@@ -33,6 +33,9 @@ pub enum IndexError {
     Graph(#[from] verne_graph::GraphError),
     #[error("cannot start thread pool: {0}")]
     ThreadPool(String),
+    /// A stored index whose arrays do not fit together (damaged, or written by a bug).
+    #[error("damaged index: {0}")]
+    BadIndex(&'static str),
     /// A broken internal invariant.
     #[error("internal error: {0}")]
     Internal(&'static str),

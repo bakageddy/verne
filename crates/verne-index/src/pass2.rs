@@ -62,7 +62,7 @@ use std::collections::BTreeMap;
 use std::sync::{Condvar, Mutex, PoisonError};
 
 use verne_hprof::{BasicType, IdSize, IdSlice};
-use verne_store::{DumpSource, HugePageArray};
+use verne_store::{Borrowed, DumpSource, HugePageArray, Owned, Storage};
 
 use crate::address::AddressIndex;
 use crate::classes::ClassTable;
@@ -169,40 +169,69 @@ pub struct RawGraph {
 /// (garbage still in the dump). They are therefore not MAT's class histogram, which counts
 /// reachable objects only; they match it on a dump without garbage.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ClassHistogram {
+pub struct ClassHistogram<S: Storage = Owned> {
     /// `[objects, shallow bytes]` per class index: the merged per-worker arrays, kept as they
     /// are.
-    per_class: Vec<[u64; 2]>,
+    per_class: S::Arr<[u64; 2]>,
 }
 
 impl ClassHistogram {
+    /// The histogram over a borrowed array.
+    pub fn view(&self) -> ClassHistogram<Borrowed<'_>> {
+        ClassHistogram {
+            per_class: &self.per_class,
+        }
+    }
+}
+
+impl<'a> ClassHistogram<Borrowed<'a>> {
+    /// A histogram over a stored `[objects, shallow bytes]` array, one entry per class.
+    pub fn from_parts(per_class: &'a [[u64; 2]]) -> Self {
+        Self { per_class }
+    }
+}
+
+impl<S: Storage> ClassHistogram<S> {
+    /// `[objects, shallow bytes]` per class index.
+    pub fn as_slice(&self) -> &[[u64; 2]] {
+        self.per_class.as_ref()
+    }
+
     /// Number of classes (the class table's length).
     pub fn len(&self) -> usize {
-        self.per_class.len()
+        self.per_class.as_ref().len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.per_class.is_empty()
+        self.per_class.as_ref().is_empty()
     }
 
     /// Objects of class `class` (0 for an unknown index).
     pub fn instances(&self, class: u32) -> u64 {
-        self.per_class.get(class as usize).map_or(0, |e| e[0])
+        self.per_class
+            .as_ref()
+            .get(class as usize)
+            .map_or(0, |e| e[0])
     }
 
     /// Sum of the shallow sizes of class `class`'s objects, in bytes.
     pub fn shallow_bytes(&self, class: u32) -> u64 {
-        self.per_class.get(class as usize).map_or(0, |e| e[1])
+        self.per_class
+            .as_ref()
+            .get(class as usize)
+            .map_or(0, |e| e[1])
     }
 
     /// `(class index, objects, shallow bytes)` for every class, in class index order.
     pub fn iter(&self) -> impl Iterator<Item = (u32, u64, u64)> + '_ {
-        (0u32..).zip(&self.per_class).map(|(c, e)| (c, e[0], e[1]))
+        (0u32..)
+            .zip(self.per_class.as_ref())
+            .map(|(c, e)| (c, e[0], e[1]))
     }
 
     /// Classes with at least one object.
     pub fn classes_with_instances(&self) -> usize {
-        self.per_class.iter().filter(|e| e[0] > 0).count()
+        self.per_class.as_ref().iter().filter(|e| e[0] > 0).count()
     }
 
     /// The `n` classes with the most shallow bytes (then the most instances, then the lowest
@@ -220,11 +249,11 @@ impl ClassHistogram {
     }
 
     pub fn total_instances(&self) -> u64 {
-        self.per_class.iter().map(|e| e[0]).sum()
+        self.per_class.as_ref().iter().map(|e| e[0]).sum()
     }
 
     pub fn total_shallow_bytes(&self) -> u64 {
-        self.per_class.iter().map(|e| e[1]).sum()
+        self.per_class.as_ref().iter().map(|e| e[1]).sum()
     }
 }
 
