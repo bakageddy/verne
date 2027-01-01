@@ -1,8 +1,9 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
-# Spikes and fuzz targets are separate workspaces so their dependencies never leak into the product.
-exclude = ["spikes", "fuzz"]
+# Spikes, fuzz targets and tools are separate workspaces so their dependencies never leak into
+# the product.
+exclude = ["spikes", "fuzz", "tools"]
 
 [workspace.package]
 version = "0.1.0"
