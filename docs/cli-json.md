@@ -592,6 +592,27 @@ of its non-null slots. Exits with code 1 when the object is no collection verne 
 |---|---|---|
 | `address` | integer | The member's address; 0 for null. |
 | `object` | Brief or null | The object there; `null` for null and for addresses that are no object of the dump. |
+| `label` | string or null | What the object holds, in a few words (see "Labels"); null when its class has no rule or the fields it needs are null. |
+
+### Labels
+
+A label says what an object holds, for the classes whose fields make that plain (MAT's
+"class specific name"). A rule applies to the class it names and its subclasses:
+
+- `String`, `StringBuilder`, `StringBuffer`, `char[]`: the first 1,024 characters, those
+  outside ASCII 32 to 126 written `\uXXXX`, then `...` if cut. None for a `char[]` of zeros.
+- `byte[]`: the first 1,024 bytes, those outside ASCII 32 to 126 written `.`, then `...` if
+  cut. None when all are zero.
+- `Byte`, `Short`, `Integer`, `Long`, `Float`, `Double`, `Character`, `Boolean`,
+  `AtomicInteger`, `AtomicLong`: the value as Java prints it (`7`, `1.0E10`, `true`).
+- `AtomicBoolean`: `true` or `false`.
+- `Enum`, `Thread`, `ThreadGroup`: the label of their `name`.
+- `java.io.File`: the label of its `path` (MAT has no rule for it).
+- `java.net.URL`: `protocol:`, then `//authority`, the path, `?query` and `#ref`, those
+  present.
+- `StackTraceElement`: `class.method()`, then ` (file:line)`, ` (file)` or ` line`, as the
+  file and a positive line number are present.
+- A class object: the name of the class.
 
 ### `CollectionsBySize`
 

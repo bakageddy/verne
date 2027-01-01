@@ -10,6 +10,7 @@ use serde::Serialize;
 
 use crate::colls::{ArrayStats, Facts, Member, ReadHeap, array_facts, facts};
 use crate::inspect::{ObjectBrief, brief};
+use crate::labels::Labeler;
 use crate::layouts::{CollectionKind, Layout, Layouts};
 use crate::objects::{Body, Objects, QueryError};
 
@@ -19,6 +20,8 @@ pub struct ContentItem<'v> {
     pub address: u64,
     /// The object at `address` (`None` for null and for addresses that are no object).
     pub object: Option<ObjectBrief<'v>>,
+    /// What the object holds, in a few words ([`crate::Labeler`]), when its class has a rule.
+    pub label: Option<String>,
 }
 
 /// An entry of a map, or an element (`key` is `None`).
@@ -122,12 +125,17 @@ pub fn collection_contents<'v>(
             }
         };
     let more = seen > want;
-    let item = |a: u64| -> Result<ContentItem<'v>, QueryError> {
-        let object = match objects.id_at(a) {
-            Some(i) if a != 0 => Some(brief(objects, i, string_chars)?),
-            _ => None,
+    let mut labels = Labeler::new(objects);
+    let mut item = |a: u64| -> Result<ContentItem<'v>, QueryError> {
+        let (object, label) = match objects.id_at(a) {
+            Some(i) if a != 0 => (Some(brief(objects, i, string_chars)?), labels.label(i)?),
+            _ => (None, None),
         };
-        Ok(ContentItem { address: a, object })
+        Ok(ContentItem {
+            address: a,
+            object,
+            label,
+        })
     };
     let members = members
         .into_iter()

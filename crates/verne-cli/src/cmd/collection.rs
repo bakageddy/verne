@@ -61,7 +61,11 @@ pub(crate) fn run(ctx: &Context, a: &Args<'_>) -> anyhow::Result<()> {
 
 fn item(i: &ContentItem<'_>) -> String {
     match &i.object {
-        Some(b) => brief(b),
+        // A string's brief shows its text already.
+        Some(b) => match &i.label {
+            Some(l) if b.string.is_none() && b.describes.is_none() => format!("{} {l:?}", brief(b)),
+            _ => brief(b),
+        },
         None if i.address == 0 => "null".to_owned(),
         None => format!("0x{:x} (not in the dump)", i.address),
     }

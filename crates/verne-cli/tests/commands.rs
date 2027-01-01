@@ -1506,6 +1506,7 @@ fn collection_commands_read_the_jdk_layouts() {
         (Some(2), Some(5))
     );
     assert_eq!(p["members"][0]["value"]["address"], ITEM_A);
+    assert!(p["members"][0]["value"]["label"].is_null());
     assert!(p["members"][0]["key"].is_null());
     assert_eq!(p["more"], true);
     let p = e.checked(&["collection", d, &list, "--offset", "1"]);
