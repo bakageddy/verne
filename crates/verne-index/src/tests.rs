@@ -1898,3 +1898,34 @@ fn thread_names_are_read_back_from_the_dump() {
     assert_eq!(name(0x4_0000), None, "not an instance");
     assert_eq!(name(C_THREAD), None, "class objects have no record");
 }
+
+#[test]
+fn placeholder_sized_from_a_bogus_instance_size_stays_small() {
+    // Found by fuzzing: a class dump declaring an instance size of 4 GiB whose superclass has
+    // no CLASS_DUMP. The placeholder superclass used to get one int field per 4 bytes of the
+    // declared size (a 16 GiB allocation from a 100-byte dump).
+    for id in [IdSize::U4, IdSize::U8] {
+        let mut b = HprofBuilder::new(id);
+        b.begin_segment();
+        plain_class(&mut b, C_OBJECT, 0);
+        for (k, sup) in [0x1700u64, 0x1740, 0x1780].into_iter().enumerate() {
+            b.class_dump(&ClassDumpSpec {
+                class_id: C_FOO + 0x40 * k as u64,
+                super_class_id: sup,
+                instance_size: u32::MAX,
+                ..ClassDumpSpec::default()
+            });
+        }
+        let data = b.finish();
+        let file_len = data.len();
+        let fe = build(data, &opts(1));
+        let fields: usize = fe
+            .classes
+            .classes
+            .iter()
+            .filter(|c| c.placeholder)
+            .map(|c| c.fields.len())
+            .sum();
+        assert!(fields <= file_len / 4 + 6, "{fields} placeholder fields");
+    }
+}

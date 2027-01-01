@@ -346,6 +346,10 @@ impl ClassTable {
                 required.push((id, payload));
             }
         }
+        // A declared instance size is not backed by bytes of the file, and a placeholder gets a
+        // field per 4 bytes of its size: the sizes derived from it are capped, together, at the
+        // file's length, so a bogus size cannot make the table allocate without bound.
+        let mut derived_budget = scan.file_len;
         for c in b.classes.iter().take(dumped) {
             if c.super_address == 0
                 || b.by_address.contains_key(&c.super_address)
@@ -355,6 +359,8 @@ impl ClassTable {
             }
             let own: u32 = c.fields.iter().map(|f| hprof_size(f.ty, id_size)).sum();
             let size = c.declared_instance_size.saturating_sub(own);
+            let size = u32::try_from(u64::from(size).min(derived_budget)).unwrap_or(0);
+            derived_budget -= u64::from(size);
             required_at.insert(c.super_address, required.len());
             required.push((c.super_address, size));
         }
