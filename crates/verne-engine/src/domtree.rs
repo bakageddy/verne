@@ -102,7 +102,7 @@ fn children_of<'a>(view: &HeapView<'a>, id: Option<u32>) -> crate::Children<'a> 
 }
 
 /// The package of a class name: up to its last `.`, after taking off array brackets.
-fn package(name: &str) -> &str {
+pub(crate) fn package(name: &str) -> &str {
     let base = name.trim_end_matches("[]");
     base.rfind('.').map_or("", |i| base.get(..i).unwrap_or(""))
 }

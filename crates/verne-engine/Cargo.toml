@@ -17,6 +17,7 @@ verne-hprof.workspace = true
 verne-store.workspace = true
 verne-graph.workspace = true
 verne-index.workspace = true
+regex-lite.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 rayon = { workspace = true, optional = true }

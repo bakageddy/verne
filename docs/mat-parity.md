@@ -8,7 +8,7 @@ annotations of each query class and the names in the `annotations.properties` fi
 definitions, the name resolvers and heap dump providers, the UI plugin's views, menus and
 preferences, and the bundled help. Descriptions are verne's own summaries, not MAT's text.
 
-Summary: 154 MAT features listed; 16 done, 36 partly, 89 not yet, 13 out of scope.
+Summary: 154 MAT features listed; 27 done, 35 partly, 79 not yet, 13 out of scope.
 
 Every query in MAT's registry (63: 60 in the `api` plugin, 2 in `report`, 1 in `hprof`) appears
 exactly once, in the section of its query browser category. Queries MAT hides from the query
@@ -27,7 +27,10 @@ Columns:
 - `Notes`: the verne command or app view that covers it, or what is missing.
 
 verne's commands referred to below: `index`, `info`, `cache`, `config`, `histogram`, `report`,
-`inspect`, `refs`, `path`, `dominators`, `instances`, `threads`, `sql`, `schema`. The desktop app (`verne-app`)
+`inspect`, `refs`, `path`, `dominators`, `instances`, `threads`, `sql`, `schema`, and the set
+and listing commands `retained`, `immediate-dominators`, `roots`, `loaders`,
+`duplicate-classes`, `big-drops`, `top` (sets of objects are chosen with `--object`, `--class`,
+`--loader` and `--ids-from`). The desktop app (`verne-app`)
 has an overview tab, the class histogram, the dominator tree and the leak report. `verne sql`
 answers SQL (Apache DataFusion's dialect) over the index's tables, in place of OQL; see the OQL
 section.
@@ -36,13 +39,13 @@ section.
 
 | MAT name | Category | What it answers | Needs | verne today | Notes |
 |---|---|---|---|---|---|
-| Class Loader Explorer `[classloaderexplorerquery]` | Java Basics | Which class loaders exist, their parents, the classes each defined and how many instances those have. | graph stage, class loader names | not yet | `dominators` can group by class loader, but there is no loader listing. |
+| Class Loader Explorer `[classloaderexplorerquery]` | Java Basics | Which class loaders exist, their parents, the classes each defined and how many instances those have. | graph stage, class loader names | done | `loaders`: each loader with its parent and name fields, classes defined, their objects and shallow bytes, and the loader's retained size. |
 | Customized Retained Set `customized_retained_set` | Java Basics | What a set of objects keeps alive when references through chosen fields or objects are ignored. | full stage, exclude lists, retained set of sets | not yet | |
-| Duplicate Classes `duplicate_classes` | Java Basics | Which class names are loaded by more than one class loader, and by which. | graph stage, class loader names | not yet | |
+| Duplicate Classes `duplicate_classes` | Java Basics | Which class names are loaded by more than one class loader, and by which. | graph stage, class loader names | done | `duplicate-classes`: each name with every definition's loader and object count. |
 | Find Strings `find_strings` | Java Basics | Which `String` objects have text matching a regular expression, optionally within a set. | object fields, string contents index | not yet | `inspect` shows one string's text. |
-| GC Roots `gc_roots` | Java Basics | All GC roots grouped by root kind and then by class, with the objects. | graph stage | not yet | `report` counts roots by kind in its summary; no listing command. |
+| GC Roots `gc_roots` | Java Basics | All GC roots grouped by root kind and then by class, with the objects. | graph stage | done | `roots`: by kind then class with records, objects, shallow and retained sizes; `--kind` lists one kind's objects. |
 | Group By Value `group_by_value` | Java Basics | Objects of a set grouped by their text label or a field value, with counts and sizes (finds duplicate strings). | object fields, name resolvers | not yet | |
-| Show As Histogram `histogram` | Java Basics | Class histogram of any object set, grouped by class, superclass, class loader or package. | graph stage, full stage for retained | partly | `histogram` and the app's histogram cover the whole heap by class; no object sets, no other groupings. |
+| Show As Histogram `histogram` | Java Basics | Class histogram of any object set, grouped by class, superclass, class loader or package. | graph stage, full stage for retained | done | `histogram` with the set selectors (`--object`, `--class`, `--loader`, `--ids-from`) and `--group-by class|superclass|loader|package`; the app's histogram is whole heap by class. |
 | OQL `oql` | Java Basics | Results of an Object Query Language statement. | OQL engine | partly | `verne sql`: SQL instead of OQL syntax, over index columns (no field values yet). See the OQL section. |
 | Open In Dominator Tree `show_dominator_tree` | Java Basics | The dominator subtree of chosen objects, optionally grouped by class, loader or package. | full stage | partly | `dominators <object>` for one object; no object sets. |
 | Select Objects by Field `select_objects_by_field` | Java Basics | The distinct objects reached from a set through a (nested) field path. | object fields | not yet | |
@@ -50,7 +53,7 @@ section.
 | System Properties `system_properties` | Java Basics | The JVM system properties at dump time, read from the properties object. | object fields | not yet | |
 | Thread Details `thread_details` | Java Basics | A report per chosen thread: attributes, stack and thread-specific extras from resolvers. | graph stage, object fields | partly | `threads <thread>`; no state, priority, daemon or context loader, no resolver extras. |
 | Thread Overview and Stacks `thread_overview` | Java Basics | Every thread with name, class, retained size, attributes, and expandable stack with frame locals. | graph stage, full stage | partly | `threads` lists name, class, retained; `threads <thread>` shows frames and locals. Missing columns: state, priority, daemon, context class loader, max locals retained. |
-| Unreachable Objects Histogram `unreachable_objects` | Java Basics | Per-class counts and sizes of the objects no GC root keeps alive. | full stage | partly | The full stage stores unreachable objects per class and `report` shows the total; no per-class listing command. |
+| Unreachable Objects Histogram `unreachable_objects` | Java Basics | Per-class counts and sizes of the objects no GC root keeps alive. | full stage | done | `histogram --unreachable`. |
 | Waste in Char Arrays `waste_in_char_arrays` | Java Basics | Strings whose backing char array is much longer than the text they use. | object fields | not yet | |
 | Finalizer Overview `finalizer_overview` | Java Basics | Objects waiting for finalization, the one being finalized, and the finalizer thread with its locals. | object fields, full stage | not yet | |
 
@@ -82,14 +85,14 @@ section.
 
 | MAT name | Category | What it answers | Needs | verne today | Notes |
 |---|---|---|---|---|---|
-| Big Drops in Dominator Tree `big_drops_in_dominator_tree` | Leak Identification | Dominator tree nodes whose retained size is much larger than any child's (accumulation points). | full stage | not yet | `report` finds the accumulation point below each suspect only. |
+| Big Drops in Dominator Tree `big_drops_in_dominator_tree` | Leak Identification | Dominator tree nodes whose retained size is much larger than any child's (accumulation points). | full stage | done | `big-drops` with MAT's defaults (1% threshold, JDK skip pattern for the dominator column). |
 | Compare Snapshots Leak Report `comparison_report` | Leak Identification | A report comparing two dumps: growth-based suspects plus an overview comparison. | second dump | not yet | |
 | Component Report `component_report` | Leak Identification | For a set of objects (a component): size, top consumers, duplicate strings, empty or sparse collections, soft/weak references, finalizers, maps. | full stage, object fields, collection layouts | not yet | |
 | Top Components Report `component_report_top` | Leak Identification | A component report for each class loader above a share of the heap. | full stage, class loader names, object fields | not yet | |
 | Find Leaks `leakhunter` | Leak Identification | Leak suspects (single objects and class groups above a threshold), their accumulation points, paths to GC roots and involved threads. | full stage, object fields | done | `report` and the app's leak report. No HTML, no custom exclude list or skip pattern option. |
 | Find Leaks between Snapshots `leakhunter2` | Leak Identification | Leak suspects from the growth of dominator tree nodes against a baseline dump. | second dump | not yet | |
 | Reference Leaks `reference_leak` | Leak Identification | Referents of weak/soft references that are also held strongly by the reference object's own graph, so they are never freed. | full stage, object fields | not yet | |
-| Top Consumers `top_consumers_html` | Leak Identification | Biggest objects, and biggest classes, class loaders and packages by retained size, for the heap or a set. | full stage | partly | `report` lists top classes and top objects; no class loader or package breakdown, no object sets. |
+| Top Consumers `top_consumers_html` | Leak Identification | Biggest objects, and biggest classes, class loaders and packages by retained size, for the heap or a set. | full stage | done | `top`, for the heap or a set (selectors): biggest objects, classes, class loaders and the package tree above the threshold. Text tables, no HTML. |
 
 ## Queries: Eclipse
 
@@ -104,10 +107,10 @@ These have no category, so MAT puts them at the top of the context menu of any o
 
 | MAT name | Category | What it answers | Needs | verne today | Notes |
 |---|---|---|---|---|---|
-| Path To GC Roots `path2gc` | Context menu > Path To GC Roots (8 exclude variants, plus custom excludes) | Why one object is alive: the paths from GC roots to it, shortest first, more on request. | full stage | partly | `path <object>`: shortest path with root kind, thread and frame; weak/soft/phantom referents excluded by default or all included. No further paths, no other exclude variants, no custom exclude lists. |
+| Path To GC Roots `path2gc` | Context menu > Path To GC Roots (8 exclude variants, plus custom excludes) | Why one object is alive: the paths from GC roots to it, shortest first, more on request. | full stage | partly | `path <object>`: shortest path with root kind, thread and frame; MAT's default excludes (weak, soft, phantom referents, the finalizer queue), `--include-weak`, and custom `--exclude class:field,...` entries. No further paths, no other named exclude variants. |
 | Merge Shortest Paths to GC Roots `merge_shortest_paths` | Context menu > Merge Shortest Paths to GC Roots (8 exclude variants, plus custom excludes) | The shortest paths of a set of objects merged into one tree, optionally grouped by class, in either direction. | full stage | partly | `path <object> --all` for one object; no object sets, no grouping, no reversed view. |
-| Immediate Dominators `immediate_dominators` | Context menu | For a set of objects, the classes of the objects that dominate them, aggregated, optionally skipping JDK classes. | full stage | not yet | `inspect` shows one object's immediate dominator. |
-| Show Retained Set `show_retained_set` | Context menu | The histogram of all objects a set keeps alive. | full stage, retained set of sets | not yet | `dominators <object>` shows one object's dominated children. |
+| Immediate Dominators `immediate_dominators` | Context menu | For a set of objects, the classes of the objects that dominate them, aggregated, optionally skipping JDK classes. | full stage | done | `immediate-dominators <selectors>`, skipping JDK classes by default (`--skip`, `--no-skip`). |
+| Show Retained Set `show_retained_set` | Context menu | The histogram of all objects a set keeps alive. | full stage, retained set of sets | done | `retained <selectors>`: the retained set's histogram (with the histogram's options) and its precise size. |
 | Compare Tables and Trees `[comparetablesquery]` | Compare Basket > Compare (4 variants) | Row-by-row differences of two or more result tables or trees, from one dump or several, with set operations. | second dump | not yet | |
 
 ## Queries MAT hides from the query browser
@@ -120,7 +123,7 @@ MAT runs these from its views, context menus, toolbar and reports.
 | List Objects `list_objects` | Context menu > List objects > with outgoing / incoming references | A set of objects as a tree expandable along outgoing or incoming references. | graph stage, full stage for incoming | partly | `refs <object> --out / --in` for one object, one level, paged; no multi-object tree. |
 | Show objects by class `class_references` | Context menu > Show objects by class > by outgoing / incoming references | Like List Objects, but referenced objects grouped by class per level. | graph stage, full stage for incoming | not yet | |
 | Heap Dump Overview `heap_dump_overview` | Overview pane, overview report | Dump facts: size, object/class/loader/root counts, format, identifier size, date, JVM info. | graph stage, object fields | partly | `info` and the app's overview tab; no JVM version or JVM arguments (needs system properties). |
-| Top Consumers `top_consumers` | Overview pane | Text-table version of Top Consumers. | full stage | partly | As Top Consumers above. |
+| Top Consumers `top_consumers` | Overview pane | Text-table version of Top Consumers. | full stage | done | `top`. |
 | Biggest Objects Pie Chart `pie_biggest_objects` | Overview pane | A pie chart of the largest top-level dominators. | full stage | partly | Data from `dominators`; no chart in the app. |
 | Find Leaks `find_leaks` | Leak suspects internals | The suspect search behind the leak report, as a table. | full stage | done | Part of `report`. |
 | Find Leaks by Snapshot Comparison `find_leaks2` | Comparison report internals | The suspect search against a baseline dump. | second dump | not yet | |
@@ -156,14 +159,14 @@ The queries behind these views are listed above; these rows are the view-level f
 | MAT name | Category | What it answers | Needs | verne today | Notes |
 |---|---|---|---|---|---|
 | Overview pane | Heap editor tab | First page of a dump: details, biggest objects chart, links to the main actions and reports. | graph stage, full stage | partly | The app's overview tab; `info`. |
-| Histogram: group by class loader / superclass / package | Histogram toolbar | The histogram regrouped by loader, superclass or package. | graph stage, class loader names | not yet | `dominators` groups by loader and package, the histogram does not. |
-| Histogram: retained size column | Histogram toolbar > Calculate retained size | Retained size per class (the objects all its instances keep alive together), as a quick lower bound or precisely. | full stage | partly | `histogram` with the full stage, and the app's histogram, show the lower bound (MAT's minimum retained size, its default `>=` figure); the precise size is not computed. |
+| Histogram: group by class loader / superclass / package | Histogram toolbar | The histogram regrouped by loader, superclass or package. | graph stage, class loader names | done | `histogram --group-by loader|superclass|package`. The app's histogram does not regroup. |
+| Histogram: retained size column | Histogram toolbar > Calculate retained size | Retained size per class (the objects all its instances keep alive together), as a quick lower bound or precisely. | full stage | partly | `histogram` with the full stage, and the app's histogram, show the lower bound (MAT's minimum retained size, its default `>=` figure), for any grouping and set; the precise size of a set is `retained`. |
 | Histogram: list instances of a row | Histogram context menu > List objects | The instances of a class, expandable. | graph stage | done | `instances <class>` (with subclasses, largest first, paged). |
-| Filter row (regex and numeric ranges) | All tables and trees | Only rows whose columns match a regex or a numeric condition. | none | not yet | No `--filter` on `histogram`, `dominators`, `instances`. |
+| Filter row (regex and numeric ranges) | All tables and trees | Only rows whose columns match a regex or a numeric condition. | none | partly | `histogram --filter <regex> --min-objects --min-retained`; not yet on `dominators` or `instances`. |
 | Quick search on typing | All tables and trees | Highlights rows matching the typed text. | none | not yet | App only. |
 | Sort by any column | All tables and trees | Reorders rows. | none | partly | `histogram` sorts by count, shallow or retained; other commands have fixed order. App histogram sorts. |
 | Calculate totals | Tree context menu | Sums of the visible rows of a tree level. | none | not yet | |
-| Show as Histogram | Result context menu | Turns any object list result into a class histogram. | graph stage | not yet | |
+| Show as Histogram | Result context menu | Turns any object list result into a class histogram. | graph stage | partly | Any list of ids or addresses can be piped into `histogram --ids-from -`; no command writes such lists directly yet. |
 | Inspector view | Window > Inspector | Selected object's class, loader, sizes, GC root status, fields, statics, class hierarchy and value. | graph stage, object fields | done | `inspect` (CLI). The app has no inspector. |
 | Find object by address | Toolbar / menu | Opens the object at a given address. | graph stage | done | `inspect`, `refs`, `path` accept `0x` addresses. |
 | Copy > Address / Class Name / Value | Object context menu | Copies an object's address, class name or label to the clipboard. | none | partly | CLI output is text to copy; the app has no copy menu. |
@@ -242,7 +245,7 @@ values and collection contents: those rows stay `not yet`.
 | MAT name | Category | What it answers | Needs | verne today | Notes |
 |---|---|---|---|---|---|
 | Retained size per object | Concept, every result | Bytes freed if the object were gone. | full stage | done | Matches MAT 1.17 exactly on a 46M-object dump. |
-| Calculate Precise Retained Size (rows, groups, object sets) | Result context menu | Exact combined retained size of all objects in a row or group. | full stage, retained set of sets | not yet | Needs the retained set of a set of objects (what stays alive only through the set as a whole). |
+| Calculate Precise Retained Size (rows, groups, object sets) | Result context menu | Exact combined retained size of all objects in a row or group. | full stage, retained set of sets | partly | `retained <selectors>` gives the precise size of any set (a row is `--class`); not as a column of other results. |
 | Calculate Minimum Retained Size (quick approx.) | Result context menu | A fast lower bound of a group's retained size. | full stage | partly | Stored per class in the full stage (the sum over instances no other instance of the class dominates) and shown by `histogram`; not for package, loader or arbitrary groups. |
 | Retained object count | Concept | How many objects an object keeps alive. | full stage | done | Stored per object in the full stage. |
 

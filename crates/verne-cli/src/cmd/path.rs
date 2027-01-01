@@ -1,13 +1,14 @@
 //! `verne path`: what keeps an object alive. The shortest path from a GC root, or with `--all`
 //! the merged tree of shortest paths from every root that reaches it. Weak, soft and phantom
-//! referents are left out as Eclipse MAT does by default, unless `--include-weak`.
+//! referents are left out as Eclipse MAT does by default, unless `--include-weak`; `--exclude`
+//! leaves out more references.
 
 use std::fmt::Write as _;
 use std::path::Path;
 
 use verne_engine::{
-    AllReferences, At, DumpReader, GcRootPath, HeapView, MatExcludes, MergedPaths, Objects,
-    PathFilter, PathOptions, PathThread, Stacks, merged_paths, path_to_root, thread_frame,
+    At, DumpReader, Excludes, GcRootPath, HeapView, MergedPaths, Objects, PATH_EXCLUDES,
+    PathOptions, PathThread, Stacks, merged_paths, path_to_root, thread_frame,
 };
 
 use super::{Context, Envelope, Needs, Opened, brief, object_id};
@@ -18,6 +19,7 @@ pub(crate) struct Args<'a> {
     pub(crate) object: &'a str,
     pub(crate) all: bool,
     pub(crate) include_weak: bool,
+    pub(crate) exclude: &'a [String],
     pub(crate) limit: usize,
     pub(crate) full: bool,
     pub(crate) threads: Option<usize>,
@@ -40,8 +42,18 @@ pub(crate) fn run(ctx: &Context, a: &Args<'_>) -> anyhow::Result<()> {
     let heap = HeapView::from_view(&view)?;
     let stacks = Stacks::from_tables(&view.strings, o.index.tables()?);
     let frames = |t: u32, d: u32| thread_frame(&heap, stacks, t, d);
-    let mat = MatExcludes::new(objects);
-    let filter: &dyn PathFilter = if a.include_weak { &AllReferences } else { &mat };
+    // MAT's list unless --include-weak, then the --exclude entries.
+    let entries: Vec<&str> = (if a.include_weak {
+        &[][..]
+    } else {
+        PATH_EXCLUDES
+    })
+    .iter()
+    .copied()
+    .chain(a.exclude.iter().map(String::as_str))
+    .collect();
+    let mat = Excludes::from_entries(objects, &entries)?;
+    let filter = &mat;
     let opts = PathOptions {
         max_paths: a.limit,
         ..PathOptions::default()

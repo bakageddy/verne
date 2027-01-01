@@ -10,10 +10,23 @@
 //! - [`inspect`]: one object in full (fields, array elements, statics, dominator).
 //! - [`outgoing`] and [`incoming`]: references with the field or index that holds each.
 //! - [`path_to_root`] and [`merged_paths`]: what keeps an object alive, leaving out weak,
-//!   soft and phantom referents as Eclipse MAT does ([`MatExcludes`]).
+//!   soft and phantom referents as Eclipse MAT does ([`Excludes`], with MAT's two default lists).
 //! - [`dominators`]: the dominator tree, optionally grouped by class, loader or package.
 //! - [`instances`]: the objects of a class, largest retained first.
 //! - [`threads`] and [`thread`]: the report's thread section on its own.
+//! - [`big_drops`]: accumulation points in the dominator tree.
+//! - [`gc_roots`]: the GC roots by kind and class.
+//! - [`class_loaders`], [`duplicate_classes`]: class loaders with what they defined, and
+//!   classes several loaders define.
+//! - [`histogram`]: objects, shallow and (lower-bound) retained bytes per class, superclass,
+//!   class loader or package, over the heap, a set or the unreachable objects.
+//! - [`immediate_dominators`]: who dominates the objects of a set, by class, skipping JDK
+//!   classes.
+//! - [`retained_set_of`]: what a set of objects keeps alive together, exactly.
+//! - [`top_consumers`]: the biggest objects, classes, loaders and packages at the top of the
+//!   dominator tree.
+//! - [`ObjectSet`]: a set of objects (explicit ids, the instances of classes or of a class
+//!   loader's classes, a dominator subtree), the input and output of the set queries.
 //!
 //! Queries return data (ids, borrowed names, decoded values); they never print.
 //!
@@ -25,7 +38,8 @@
 //! - Builds for wasm32 and gives the same result on one thread (the `parallel` feature only
 //!   splits the whole-heap pass across workers).
 //! - No allocation proportional to the object count: per-class arrays, and stacks as deep as
-//!   the dominator tree.
+//!   the dominator tree. The exceptions hold at most one bit per object: an [`ObjectSet`] in
+//!   its bitmap form, and the marks of the set queries' passes.
 //!
 //! # The report
 //!
@@ -56,19 +70,30 @@
 #![allow(clippy::many_single_char_names)]
 
 mod analyze;
+mod big_drops;
 mod domtree;
+mod gc_roots;
+mod histogram;
+mod immediate;
 mod inspect;
 mod instances;
+mod loaders;
 mod navigate;
 mod objects;
 mod par;
 mod paths;
+mod pattern;
 mod refs;
 mod report;
+mod retained_set;
+mod sets;
 mod text;
+mod top;
 mod totals;
 mod view;
 
+#[cfg(test)]
+mod testheap;
 #[cfg(test)]
 mod tests;
 
@@ -76,29 +101,42 @@ pub use analyze::{
     accumulation, analyze, analyze_with, kept_alive_by, path_to_gc_root, thread, thread_frame,
     thread_objects, threads, threshold_bytes,
 };
+pub use big_drops::{BigDrop, BigDrops, big_drops};
 pub use domtree::{DomGroup, DomOptions, DomRow, DomTree, Grouping, dominators};
+pub use gc_roots::{GcRoots, RootClassRow, RootKindRow, gc_roots, root_objects};
+pub use histogram::{
+    Histogram, HistogramGrouping, HistogramOptions, HistogramRow, HistogramScope, HistogramSort,
+    histogram,
+};
+pub use immediate::{DominatorClassRow, ImmediateDominators, immediate_dominators};
 pub use inspect::{
     ArrayContents, CharText, ClassDetails, Dominator, Element, FieldDecl, FieldValue,
     InspectOptions, Inspection, ObjectBrief, ValueView, brief, inspect, kind_of, static_value,
     thread_name,
 };
 pub use instances::{ClassCount, InstanceOptions, InstancePage, classes_named, instances};
+pub use loaders::{ClassDefinition, DuplicateClass, LoaderRow, class_loaders, duplicate_classes};
 pub use navigate::{dominator_chain, instances_of, root_kinds, sort_by_retained};
 pub use objects::{
     Body, DumpReader, Field, Fields, JavaString, Object, ObjectReader, Objects, QueryError,
     primitive_element,
 };
 pub use paths::{
-    AllReferences, FrameLookup, GcRootPath, MatExcludes, MergedPaths, PathFilter, PathNode,
-    PathOptions, PathStep, PathThread, merged_paths, path_to_root,
+    AllReferences, Excludes, FrameLookup, GcRootPath, LEAK_EXCLUDES, MatExcludes, MergedPaths,
+    PATH_EXCLUDES, PathFilter, PathNode, PathOptions, PathStep, PathThread, merged_paths,
+    path_to_root,
 };
+pub use pattern::{JDK_CLASSES, Pattern};
 pub use refs::{RefPage, Reference, Via, for_each_outgoing, incoming, outgoing};
 pub use report::{
     Accumulation, ChainLink, ClassRetained, ClassShare, FORMAT, Frame, FrameLocals, Group, JvmName,
     KeptAlive, LinkedRun, Local, ObjectKind, ObjectRef, Options, PathStatus, Report, Rest,
     RootCount, Summary, Suspect, SuspectKind, Text, Thread, ThreadHold, ThreadNames,
 };
+pub use retained_set::{RetainedSet, retained_set_of};
+pub use sets::{Iter as SetIter, ObjectSet, SetBuilder};
 pub use text::{At, Bytes, Count, TextReport, Verdict};
+pub use top::{TopConsumers, TopGroup, TopObject, TopPackage, top_consumers};
 pub use view::{Children, ClassLookup, HeapView, Stacks, Strings};
 
 /// Errors building a [`HeapView`].

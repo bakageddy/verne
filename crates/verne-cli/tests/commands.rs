@@ -557,6 +557,25 @@ fn json_matches_cli_json_md() {
         &["index", d, "--full"][..],
         &["info", d],
         &["histogram", d, "--sort", "retained"],
+        &["histogram", d, "--group-by", "superclass"],
+        &[
+            "histogram",
+            d,
+            "--group-by",
+            "loader",
+            "--class",
+            "java.lang.Object",
+            "--subclasses",
+        ],
+        &["histogram", d, "--unreachable"],
+        &["retained", d, "--class", "com.example.Holder"],
+        &["immediate-dominators", d, "--class", "java.lang.String"],
+        &["roots", d],
+        &["roots", d, "--kind", "java_frame"],
+        &["loaders", d],
+        &["duplicate-classes", d],
+        &["big-drops", d],
+        &["top", d, "--threshold", "0"],
         &["inspect", d, &holder],
         &["inspect", d, &holder_class],
         &["inspect", d, &thread],
@@ -580,7 +599,7 @@ fn json_matches_cli_json_md() {
     let rm = e.json(&["cache", "rm", "00000000000000000000000000000000"]);
     formats.insert(cli_schema::validate(&rm));
     // Every format of docs/cli-json.md and the report.
-    assert_eq!(formats.len(), 17, "{formats:?}");
+    assert_eq!(formats.len(), 25, "{formats:?}");
 }
 
 #[test]
@@ -641,6 +660,22 @@ fn queries_answer_about_objects() {
     let p = e.checked(&["path", d, &weak_only, "--include-weak"]);
     assert_eq!(p["status"], "found");
     assert_eq!(p["excludes_weak_references"], false);
+    // More excludes: the holder's references, then everything of its class.
+    let name = format!("0x{WEAK:x}");
+    assert_eq!(e.checked(&["path", d, &name])["status"], "found");
+    let p = e.checked(&[
+        "path",
+        d,
+        &name,
+        "--exclude",
+        "com.example.Holder:label,weak",
+    ]);
+    assert_eq!(p["status"], "not_found");
+    let p = e.checked(&["path", d, &name, "--exclude", r"com\.example\.Holder"]);
+    assert_eq!(p["status"], "not_found");
+    let p = e.checked(&["path", d, &name, "--exclude", "com.example.Holder:count"]);
+    assert_eq!(p["status"], "found");
+    assert_eq!(e.code(&["path", d, &name, "--exclude", "(:x"]), Some(2));
 
     // A frame's local: the thread, its name and frame.
     let p = e.checked(&["path", d, &format!("0x{LOCAL:x}")]);
@@ -701,4 +736,262 @@ fn report_builds_the_full_stage() {
     let info = e.json(&["info", d]);
     assert_eq!(info["index"]["state"], "full");
     assert_eq!(info["header"]["written"], "1970-01-01T00:00:00.000Z");
+}
+
+#[test]
+fn histogram_of_sets_groupings_and_filters() {
+    let e = Env::new();
+    let d = e.dump_arg();
+    e.json(&["index", d, "--full"]);
+    let a = format!("0x{:x}", 0x2_0000);
+    let c = format!("0x{:x}", 0x2_0300);
+    // Graph-stage objects counted by set: an unreachable member counts too.
+    let h = e.checked(&["histogram", d, "--object", &a, "--object", &c]);
+    assert_eq!(h["objects_counted"], "set");
+    assert_eq!(h["set"]["objects"], 2);
+    assert_eq!(h["set"]["reachable_objects"], 1);
+    let node = class(&h, "com.example.Node");
+    assert_eq!(node["objects"], 2);
+    // Only the reachable member retains: itself, b and the bytes.
+    let whole = e.json(&["histogram", d]);
+    assert_eq!(
+        node["retained_bytes"],
+        class(&whole, "com.example.Node")["retained_bytes"]
+    );
+
+    // The same set from a file and from stdin.
+    let ids = e.tmp.path().join("ids.txt");
+    std::fs::write(&ids, format!("# two objects\n{a}\n\n{c}\n")).unwrap();
+    let f = e.json(&["histogram", d, "--ids-from", ids.to_str().unwrap()]);
+    assert_eq!(f["classes"], h["classes"]);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_verne"))
+        .args(["histogram", d, "--ids-from", "-", "--format", "json"])
+        .env("VERNE_INDEX_DIR", e.root())
+        .env("VERNE_CONFIG", e.tmp.path().join("none.toml"))
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write as _;
+        let mut stdin = child.stdin.take().unwrap();
+        writeln!(stdin, "{a}\n{c}").unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let piped: Json = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(piped["classes"], h["classes"]);
+
+    // Groupings add up to the whole.
+    let total = whole["totals"]["objects"].as_u64().unwrap();
+    for g in ["class", "loader", "package"] {
+        let h = e.checked(&["histogram", d, "--group-by", g]);
+        let sum: u64 = h["classes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["objects"].as_u64().unwrap())
+            .sum();
+        assert_eq!(sum, total, "{g}");
+    }
+    let sup = e.checked(&["histogram", d, "--group-by", "superclass"]);
+    assert_eq!(
+        class(&sup, "java.lang.Object")["objects"].as_u64(),
+        Some(total)
+    );
+    assert!(class(&sup, "java.lang.Object")["retained_bytes"].is_null());
+
+    // Filters.
+    let f = e.checked(&["histogram", d, "--filter", "^com\\.", "--min-objects", "2"]);
+    assert_eq!(f["matching_groups"], 1);
+    assert_eq!(f["classes"][0]["class"], "com.example.Node");
+    let un = e.checked(&["histogram", d, "--unreachable"]);
+    assert_eq!(un["totals"]["objects"], 2);
+
+    // Usage errors, unknown classes and objects.
+    assert_eq!(e.code(&["histogram", d, "--filter", "("]), Some(2));
+    assert_eq!(
+        e.code(&[
+            "histogram",
+            d,
+            "--group-by",
+            "superclass",
+            "--sort",
+            "retained"
+        ]),
+        Some(2)
+    );
+    assert_eq!(
+        e.code(&["histogram", d, "--class", "no.such.Class"]),
+        Some(1)
+    );
+    assert_eq!(e.code(&["histogram", d, "--object", "0x1"]), Some(1));
+    assert_eq!(
+        e.code(&["histogram", d, "--ids-from", "/no/such/file"]),
+        Some(1)
+    );
+
+    // Tables.
+    let out = e.run(&[
+        "histogram",
+        d,
+        "--class",
+        "com.example.Node",
+        "--format",
+        "table",
+    ]);
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("set: 2 objects"), "{text}");
+    assert!(text.contains("lower bound"), "{text}");
+}
+
+#[test]
+fn histogram_needs_the_full_stage_for_unreachable_objects() {
+    let e = Env::new();
+    let d = e.dump_arg();
+    assert_eq!(e.code(&["histogram", d, "--unreachable"]), Some(5));
+    let h = e.checked(&["histogram", d, "--unreachable", "--full"]);
+    assert_eq!(h["stage"], "full");
+}
+
+#[test]
+fn retained_sets_of_sets() {
+    let e = Env::new();
+    let d = e.dump_arg();
+    let a = format!("0x{:x}", 0x2_0000);
+    assert_eq!(e.code(&["retained", d, "--object", &a]), Some(5));
+    let r = e.checked(&["retained", d, "--object", &a, "--full"]);
+    let one = e.json(&["inspect", d, &a]);
+    assert_eq!(r["retained_bytes"], one["object"]["retained_bytes"]);
+    assert_eq!(r["lower_bound_bytes"], r["retained_bytes"]);
+    let all = e.checked(&["retained", d, "--class", "com.example.Node"]);
+    assert!(all["retained_bytes"].as_u64() >= all["lower_bound_bytes"].as_u64());
+    assert_eq!(e.code(&["retained", d]), Some(2));
+    assert_eq!(e.code(&["retained", d, "--class", "no.Such"]), Some(1));
+    let out = e.run(&["retained", d, "--object", &a, "--format", "table"]);
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("retains: "), "{text}");
+}
+
+#[test]
+fn immediate_dominators_of_sets() {
+    let e = Env::new();
+    let d = e.dump_arg();
+    e.json(&["index", d, "--full"]);
+    let r = e.checked(&["immediate-dominators", d, "--class", "com.example.Node"]);
+    let dominated: u64 = r["classes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["dominated"].as_u64().unwrap())
+        .sum();
+    let reachable = r["set"]["reachable_objects"].as_u64().unwrap();
+    assert_eq!(dominated, reachable);
+    assert_eq!(
+        r["unreachable_members"].as_u64().unwrap() + reachable,
+        r["set"]["objects"].as_u64().unwrap()
+    );
+    let n = e.checked(&[
+        "immediate-dominators",
+        d,
+        "--class",
+        "com.example.Node",
+        "--no-skip",
+    ]);
+    assert!(n["skip"].is_null());
+    assert_eq!(
+        e.code(&["immediate-dominators", d, "--class", "x", "--skip", "("]),
+        Some(2)
+    );
+    assert_eq!(e.code(&["immediate-dominators", d]), Some(2));
+    let out = e.run(&[
+        "immediate-dominators",
+        d,
+        "--class",
+        "com.example.Node",
+        "--format",
+        "table",
+    ]);
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("dominator class"), "{text}");
+}
+
+#[test]
+fn roots_by_kind_and_of_one_kind() {
+    let e = Env::with(&query_dump());
+    let d = e.dump_arg();
+    let r = e.checked(&["roots", d]);
+    assert_eq!(r["stage"], "graph");
+    let kinds = r["kinds"].as_array().unwrap();
+    let records: u64 = kinds.iter().map(|k| k["records"].as_u64().unwrap()).sum();
+    assert_eq!(records, r["records"].as_u64().unwrap());
+    let frame = kinds.iter().find(|k| k["kind"] == "java_frame").unwrap();
+    let objs = e.checked(&["roots", d, "--kind", "java_frame"]);
+    assert_eq!(objs["total"], frame["objects"]);
+    assert_eq!(objs["objects"][0]["address"], LOCAL);
+    assert_eq!(e.code(&["roots", d, "--kind", "nope"]), Some(2));
+    for cmd in ["roots", "loaders", "duplicate-classes"] {
+        assert_eq!(e.code(&[cmd, d, "--no-mmap"]), Some(0), "{cmd}");
+    }
+    let out = e.run(&["roots", d, "--format", "table"]);
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("java_frame"), "{text}");
+}
+
+#[test]
+fn loaders_list_what_they_defined() {
+    let e = Env::with(&query_dump());
+    let d = e.dump_arg();
+    let l = e.checked(&["loaders", d]);
+    let loaders = l["loaders"].as_array().unwrap();
+    assert_eq!(l["total"].as_u64(), Some(loaders.len() as u64));
+    let classes: u64 = loaders.iter().map(|x| x["classes"].as_u64().unwrap()).sum();
+    let info = e.json(&["info", d]);
+    assert_eq!(Some(classes), info["counts"]["classes"].as_u64());
+    let out = e.run(&["loaders", d, "--format", "table"]);
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("class loaders shown"), "{text}");
+    let dup = e.checked(&["duplicate-classes", d]);
+    assert_eq!(dup["total"], 0);
+    let out = e.run(&["duplicate-classes", d, "--format", "table"]);
+    assert!(out.status.success());
+}
+
+#[test]
+fn big_drops_need_the_full_stage() {
+    let e = Env::with(&query_dump());
+    let d = e.dump_arg();
+    assert_eq!(e.code(&["big-drops", d]), Some(5));
+    let b = e.checked(&["big-drops", d, "--full", "--threshold", "5"]);
+    assert_eq!(b["threshold_percent"], 5);
+    for x in b["drops"].as_array().unwrap() {
+        assert!(x["object"]["retained_bytes"].as_u64() > b["threshold_bytes"].as_u64());
+    }
+    assert_eq!(e.code(&["big-drops", d, "--threshold", "101"]), Some(2));
+    let out = e.run(&["big-drops", d, "--format", "table"]);
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("accumulation points"), "{text}");
+}
+
+#[test]
+fn top_consumers_of_the_heap_and_a_set() {
+    let e = Env::with(&query_dump());
+    let d = e.dump_arg();
+    assert_eq!(e.code(&["top", d]), Some(5));
+    let t = e.checked(&["top", d, "--full", "--threshold", "0"]);
+    let total = t["total_retained_bytes"].as_u64().unwrap();
+    let classes: u64 = t["classes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["retained_bytes"].as_u64().unwrap())
+        .sum();
+    assert_eq!(classes, total);
+    let holder = format!("0x{HOLDER:x}");
+    let s = e.checked(&["top", d, "--object", &holder, "--threshold", "0"]);
+    assert_eq!(s["objects"], 1);
+    assert_eq!(s["biggest_objects"][0]["address"], HOLDER);
+    let out = e.run(&["top", d, "--format", "table"]);
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("biggest objects"), "{text}");
 }

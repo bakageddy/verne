@@ -6,22 +6,29 @@
 //! prints its result on stdout in the chosen [`Format`], and reports failures through
 //! [`CliError`] kinds that map to stable exit codes ([`exit_code`]).
 
+pub(crate) mod big_drops;
 pub(crate) mod cache;
 pub(crate) mod config;
 pub(crate) mod dominators;
 pub(crate) mod histogram;
+pub(crate) mod immediate;
 pub(crate) mod index;
 pub(crate) mod info;
 pub(crate) mod inspect;
 pub(crate) mod instances;
+pub(crate) mod loaders;
 pub(crate) mod path;
 pub(crate) mod refs;
 pub(crate) mod report;
+pub(crate) mod retained;
+pub(crate) mod roots;
 #[cfg(feature = "sql")]
 pub(crate) mod schema;
+pub(crate) mod select;
 #[cfg(feature = "sql")]
 pub(crate) mod sql;
 pub(crate) mod threads;
+pub(crate) mod top;
 
 use std::path::{Path, PathBuf};
 
@@ -83,6 +90,9 @@ pub(crate) enum CliError {
     NeedsFull(&'static str, String),
     #[error("not an object: {0:?} (give a decimal object id or a 0x address)")]
     BadObject(String),
+    /// Options that do not go together (exit code 2, as the argument parser's errors).
+    #[error("{0}")]
+    Usage(String),
 }
 
 /// The exit code for an error: the first known kind in its chain.
@@ -112,6 +122,14 @@ pub(crate) fn exit_code(err: &anyhow::Error) -> u8 {
             cause.downcast_ref::<verne_engine::QueryError>()
         {
             return exit::NEEDS_FULL;
+        }
+        if let Some(CliError::Usage(_)) = cause.downcast_ref::<CliError>() {
+            return exit::USAGE;
+        }
+        if let Some(verne_engine::QueryError::BadPattern { .. }) =
+            cause.downcast_ref::<verne_engine::QueryError>()
+        {
+            return exit::USAGE;
         }
     }
     exit::FAILURE

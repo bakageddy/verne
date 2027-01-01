@@ -31,8 +31,8 @@ Types: `integer`, `number`, `string`, `boolean`; `scalar` is a number, boolean o
 below (or of `docs/report-json.md`); `array of T`; `map of T` is an object whose keys are
 names and whose values are `T`; `T or null`.
 
-The query commands (`inspect`, `refs`, `path`, `dominators`, `instances`, `threads`) start with
-the same three fields, `format`, `dump` (the path as given) and `stage` (`"graph"` or `"full"`,
+The query commands (`inspect`, `refs`, `path`, `dominators`, `instances`, `threads`, and the
+set and listing commands below) start with the same three fields, `format`, `dump` (the path as given) and `stage` (`"graph"` or `"full"`,
 the stage of the index used).
 
 ## Queries
@@ -497,36 +497,286 @@ content as `docs/sql-schema.md` (which `--format table` prints).
 
 ### `Histogram`
 
-`verne histogram <dump>`.
+`verne histogram <dump> [<selectors>]`: objects and bytes per class, superclass, class loader or
+package, over the heap, a set of objects (the selectors of `SetSummary`) or the unreachable
+objects (`--unreachable`).
 
 | Field | Type | Meaning |
 |---|---|---|
-| `format` | string ("verne-histogram/1") | Version of this structure. |
+| `format` | string ("verne-histogram/2") | Version of this structure. |
 | `dump` | string | The dump's path. |
 | `stage` | string ("graph", "full") | The index stage used. |
-| `objects_counted` | string ("all", "reachable") | As in `Instances`. |
+| `objects_counted` | string ("all", "reachable", "set", "unreachable") | `all`: every object (graph stage); `reachable`: the objects reachable from the GC roots (full stage, as Eclipse MAT counts); `set`: the set's members, reachable or not; `unreachable`: the objects no GC root keeps alive. |
 | `sort` | string ("shallow", "count", "retained") | `--sort`. |
-| `totals` | HistogramTotals | Over every class, before `--limit`. |
-| `classes` | array of HistogramClass | Largest first, at most `--limit`. |
+| `grouping` | string ("class", "superclass", "class_loader", "package") | `--group-by`. With `superclass`, a class's row counts its own objects and its subclasses', so rows overlap. |
+| `filter` | string or null | `--filter`: only groups whose name matches this regular expression (anywhere in the name). |
+| `set` | SetSummary or null | The set counted, when selectors were given. |
+| `totals` | HistogramTotals | Over every object counted, before the filters and `--limit`. |
+| `matching_groups` | integer | Groups that pass `--filter`, `--min-objects` and `--min-retained` (the rows before `--limit`). |
+| `classes` | array of HistogramClass | The groups, largest first, at most `--limit`. |
 
 ### `HistogramTotals`
 
 | Field | Type | Meaning |
 |---|---|---|
-| `classes` | integer | Classes with objects counted. |
+| `classes` | integer | Groups (classes by default) with objects counted. |
 | `objects` | integer | Objects counted. |
 | `shallow_bytes` | integer | Their shallow sizes. |
-| `unreachable_objects` | integer or null | Full stage: objects not counted. |
+| `unreachable_objects` | integer or null | Full stage: the heap's unreachable objects. |
 | `unreachable_bytes` | integer or null | Full stage: their bytes. |
 
 ### `HistogramClass`
 
 | Field | Type | Meaning |
 |---|---|---|
-| `class` | string | The class. |
+| `class` | string | The group's name: the class; the class loader's class; or the package (`""` for none). |
+| `key_id` | integer or null | The class id (class and superclass groups) or the loader's object id; `null` for packages. |
+| `parent_id` | integer or null | With `superclass`, the superclass's class id; otherwise `null`. |
 | `objects` | integer | Its objects counted. |
 | `shallow_bytes` | integer | Their shallow sizes. |
-| `retained_bytes` | integer or null | The class's retained size (full stage): a lower bound, the sum over instances that no other instance of the class dominates (Eclipse MAT's minimum retained size). |
+| `retained_bytes` | integer or null | The group's retained size (full stage): a lower bound, the sum over the group's reachable objects that no other object of the group dominates (Eclipse MAT's minimum retained size). For whole-heap classes it is stored; other groups and sets cost a pass. `null` with the graph stage, for superclass groups, for unreachable objects and with `--no-retained`. |
+
+### `Retained`
+
+`verne retained <dump> <selectors>`: the retained set of a set of objects, the objects that
+would become unreachable if every member went (Eclipse MAT's "Show Retained Set" and precise
+retained size), and the histogram of those objects, with the options of `verne histogram`.
+Needs the full stage.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `format` | string ("verne-retained/1") | Version of this structure. |
+| `dump` | string | The dump's path. |
+| `stage` | string ("full") | The index stage used. |
+| `set` | SetSummary | The set. |
+| `retained_objects` | integer | Objects in the retained set: the reachable objects every path from a GC root to which enters the set (the set's reachable members among them). |
+| `retained_bytes` | integer | Their shallow sizes added up: the set's precise retained size. |
+| `lower_bound_bytes` | integer | The retained sizes of the members no other member dominates, added up (what `histogram` shows as a group's retained size); never more than `retained_bytes`. |
+| `sort` | string ("shallow", "count", "retained") | `--sort`. |
+| `grouping` | string ("class", "superclass", "class_loader", "package") | `--group-by`. |
+| `filter` | string or null | `--filter`. |
+| `matching_groups` | integer | Groups of the retained set that pass the filters. |
+| `classes` | array of HistogramClass | The retained set's groups, at most `--limit`. |
+
+### `ImmediateDominators`
+
+`verne immediate-dominators <dump> <selectors>`: each member's immediate dominator, skipping up
+the dominator tree while the dominator's class matches the skip pattern (Eclipse MAT's
+"Immediate Dominators"), grouped by the dominator's class. Needs the full stage.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `format` | string ("verne-immediate-dominators/1") | Version of this structure. |
+| `dump` | string | The dump's path. |
+| `stage` | string ("full") | The index stage used. |
+| `set` | SetSummary | The set. |
+| `skip` | string or null | The skip pattern, matched against the whole class name (default `java\..*\|javax\..*\|com\.sun\..*\|sun\..*\|jdk\..*`, MAT's; class objects have class `java.lang.Class`); `null` with `--no-skip`. |
+| `unreachable_members` | integer | Members not reachable from the GC roots: they have no dominator and are in no row. |
+| `matching_classes` | integer | Rows before `--limit`. |
+| `classes` | array of DominatorClass | By `dominated_shallow_bytes`, largest first. |
+
+### `DominatorClass`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `class_id` | integer or null | The dominators' class; `null` for `<ROOT>`. |
+| `class` | string | Its name, or `<ROOT>` for members whose dominator chain reaches the GC roots without a dominator that is not skipped. |
+| `dominators` | integer | Distinct dominators of this class (0 for `<ROOT>`). |
+| `dominators_shallow_bytes` | integer | Their shallow sizes. |
+| `dominated` | integer | Members they dominate. |
+| `dominated_shallow_bytes` | integer | The members' shallow sizes. |
+
+### `Roots`
+
+`verne roots <dump>`: the GC roots by kind, then class (Eclipse MAT's "GC Roots"). Thread-scoped
+roots (Java frames, JNI locals, native stacks, thread blocks) count under their kinds too.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `format` | string ("verne-roots/1") | Version of this structure. |
+| `dump` | string | The dump's path. |
+| `stage` | string ("graph", "full") | The index stage used. |
+| `records` | integer | Root records, thread-scoped ones included. |
+| `objects` | integer | Distinct objects held by a root of any kind. |
+| `missing_objects` | integer | Root records whose object is not in the dump (dropped). |
+| `lost_thread_locals` | integer | Thread-scoped records whose thread object is not in the dump (dropped, as MAT). |
+| `synthesized_sticky_classes` | integer | Sticky-class roots added because the dump had none. |
+| `kinds` | array of RootKind | Most objects first. |
+
+### `RootKind`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `kind` | string | The root kind (`sticky_class`, `jni_global`, `java_frame`, `thread_object`, ...). |
+| `records` | integer | Root records of this kind. |
+| `objects` | integer | Distinct objects they hold. |
+| `shallow_bytes` | integer | Their shallow sizes. |
+| `retained_bytes` | integer or null | Their retained sizes added up (an object another root of the row dominates counts twice); `null` with the graph stage. |
+| `classes` | array of RootClass | By class, most objects first. |
+
+### `RootClass`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `class_id` | integer | The class. |
+| `class` | string | Its name. |
+| `objects` | integer | Distinct objects of this class held by roots of the kind. |
+| `shallow_bytes` | integer | Their shallow sizes. |
+| `retained_bytes` | integer or null | Their retained sizes added up; `null` with the graph stage. |
+
+### `RootObjects`
+
+`verne roots <dump> --kind <kind>`: the objects of one kind, a page at a time.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `format` | string ("verne-root-objects/1") | Version of this structure. |
+| `dump` | string | The dump's path. |
+| `stage` | string ("graph", "full") | The index stage used. |
+| `kind` | string | `--kind`. |
+| `total` | integer | Distinct objects held by roots of the kind. |
+| `offset` | integer | `--offset`. |
+| `objects` | array of Brief | Largest retained size first with the full stage, ascending id otherwise. |
+
+### `Loaders`
+
+`verne loaders <dump>`: the class loaders (Eclipse MAT's "Class Loader Explorer"): the loaders of
+every class (the bootstrap loader is the synthetic system class loader object, address 0, as
+in MAT) and every instance of `java.lang.ClassLoader` and its subclasses. Most objects first.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `format` | string ("verne-loaders/1") | Version of this structure. |
+| `dump` | string | The dump's path. |
+| `stage` | string ("graph", "full") | The index stage used. |
+| `total` | integer | Loaders. |
+| `loaders` | array of Loader | At most `--limit`. |
+
+### `Loader`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `loader` | Brief | The loader object (its `retained_bytes` the loader's retained size). |
+| `name` | string or null | Its `name` field (JDK 9 and later), when set. |
+| `parent` | integer or null | Its `parent` field's object id, when set. |
+| `classes` | integer | Classes it defined. |
+| `instances` | integer | Objects of those classes (reachable ones with the full stage, as `histogram`). |
+| `instances_shallow_bytes` | integer | Their shallow sizes. |
+
+### `DuplicateClasses`
+
+`verne duplicate-classes <dump>`: class names defined by more than one class loader (Eclipse
+MAT's "Duplicate Classes"), most definitions first.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `format` | string ("verne-duplicate-classes/1") | Version of this structure. |
+| `dump` | string | The dump's path. |
+| `stage` | string ("graph", "full") | The index stage used. |
+| `total` | integer | Class names defined more than once. |
+| `classes` | array of DuplicateClass | At most `--limit`. |
+
+### `DuplicateClass`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `name` | string | The class name. |
+| `definitions` | array of ClassDefinition | One per class, in class id order. |
+
+### `ClassDefinition`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `class_id` | integer | The class. |
+| `loader` | integer or null | The loader object that defined it. |
+| `loader_class` | string | The loader's class. |
+| `instances` | integer | Objects of this class (reachable ones with the full stage). |
+
+### `BigDrops`
+
+`verne big-drops <dump>`: accumulation points in the dominator tree (Eclipse MAT's "Big Drops in
+Dominator Tree"): walking down from the root, a node whose retained size exceeds its largest
+child's by more than the threshold is a drop, and its children above the threshold are walked,
+their drops nested under it; otherwise the walk continues at the largest child. Leaves above
+the threshold are listed too; nodes on the single path down from the root are not (as MAT).
+Needs the full stage.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `format` | string ("verne-big-drops/1") | Version of this structure. |
+| `dump` | string | The dump's path. |
+| `stage` | string ("full") | The index stage used. |
+| `threshold_percent` | integer | `--threshold` (default 1, MAT's). |
+| `threshold_bytes` | integer | That share of the used heap. |
+| `used_heap_bytes` | integer | The reachable objects' shallow sizes. |
+| `skip` | string or null | The dominators' skip pattern (MAT's default: JDK classes); `null` with `--no-skip`. |
+| `drops` | array of BigDrop | In walk order, a drop before those nested in it. |
+
+### `BigDrop`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `object` | Brief | The accumulation point (its `retained_bytes` its retained size). |
+| `children` | integer | Objects it dominates directly. |
+| `dominator` | Brief or null | The first object, from the accumulation point itself up the dominator tree, whose technical name (`class @ 0xaddress`; `class name @ 0xaddress` for class objects) the skip pattern does not match (MAT's definition); `null` for the root. |
+| `dominator_retained_bytes` | integer | The dominator's retained size (the used heap for the root). |
+| `depth` | integer | Nesting, 0 for the outermost drops. |
+| `parent` | integer or null | Index in `drops` of the drop this one is nested under. |
+
+### `Top`
+
+`verne top <dump> [<selectors>]`: the top consumers (Eclipse MAT's "Top Consumers"). The objects
+considered are the top-level dominators, or for a set its members that no other member
+dominates; they retain disjoint sets, so the sums below are exact. Needs the full stage.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `format` | string ("verne-top/1") | Version of this structure. |
+| `dump` | string | The dump's path. |
+| `stage` | string ("full") | The index stage used. |
+| `set` | SetSummary or null | The set, when selectors were given. |
+| `threshold_percent` | integer | `--threshold` (default 1, MAT's). |
+| `threshold_bytes` | integer | That share of `total_retained_bytes`. |
+| `objects` | integer | Objects considered. |
+| `total_retained_bytes` | integer | What they retain: the used heap for the whole heap. |
+| `biggest_objects` | array of Brief | Objects retaining more than the threshold, largest first. |
+| `classes` | array of TopGroup | By class (class objects under `java.lang.Class`), groups retaining more than the threshold. |
+| `class_loaders` | array of TopGroup | By loader: a class object under its loader, a class loader under itself, anything else under its class's loader; more than the threshold. |
+| `packages` | array of TopPackage | The class names split at `.` as a tree (class objects by the class they are; the class itself the last level), nodes retaining at least the threshold, in preorder, largest first. |
+
+### `TopGroup`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `key_id` | integer or null | The class, or the loader object. |
+| `label` | string | The class name, or the loader's class name. |
+| `objects` | integer | Objects in the group. |
+| `shallow_bytes` | integer | Their shallow sizes. |
+| `retained_bytes` | integer | Their retained sizes added up. |
+
+### `TopPackage`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `name` | string | The name part: a package, or the class's own name at the last level. |
+| `parent` | integer or null | Index in `packages` of the node above. |
+| `depth` | integer | 0 at the top. |
+| `objects` | integer | Objects below this node. |
+| `retained_bytes` | integer | Their retained sizes added up. |
+
+### `SetSummary`
+
+The set of objects a command worked on: the union of its selectors, `--object <id|0xADDR>`,
+`--class <name>` (with `--subclasses`; the reachable instances when the index has the full
+stage, as the histogram counts them), `--loader <id|0xADDR>` (the instances of the classes
+that loader defined) and `--ids-from <file|->` (one id or `0x` address per line).
+
+| Field | Type | Meaning |
+|---|---|---|
+| `objects` | integer | Members. |
+| `reachable_objects` | integer or null | Members reachable from the GC roots (full stage). |
+| `shallow_bytes` | integer | The members' shallow sizes added up. |
+| `selectors` | array of string | The selectors as given (`object 123`, `class java.util.HashMap (with subclasses)`, `loader 0x7f00`, `ids-from ids.txt`). |
 
 ### `CacheList`
 

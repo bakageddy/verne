@@ -29,3 +29,26 @@ where
         (0..tasks).map(f).collect()
     }
 }
+
+/// Calls `f(chunk index, chunk)` for every `chunk`-element piece of `data`, possibly in
+/// parallel.
+pub(crate) fn for_chunks_mut<T, F>(data: &mut [T], chunk: usize, f: F)
+where
+    T: Send,
+    F: Fn(usize, &mut [T]) + Sync + Send,
+{
+    let chunk = chunk.max(1);
+    #[cfg(feature = "parallel")]
+    {
+        use rayon::prelude::*;
+        data.par_chunks_mut(chunk)
+            .enumerate()
+            .for_each(|(i, c)| f(i, c));
+    }
+    #[cfg(not(feature = "parallel"))]
+    {
+        for (i, c) in data.chunks_mut(chunk).enumerate() {
+            f(i, c);
+        }
+    }
+}

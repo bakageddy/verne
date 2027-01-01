@@ -46,6 +46,9 @@ pub enum QueryError {
     /// No class has this name.
     #[error("there is no class named {0:?}")]
     NoClass(String),
+    /// A regular expression that does not compile.
+    #[error("not a valid regular expression: {pattern:?} ({reason})")]
+    BadPattern { pattern: String, reason: String },
 }
 
 /// Where the engine reads object records from.

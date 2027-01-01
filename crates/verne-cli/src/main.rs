@@ -101,26 +101,25 @@ enum Command {
         #[command(flatten)]
         common: CommonArgs,
     },
-    /// Objects and bytes per class. Builds the graph stage if there is no index. With the
-    /// graph stage only, every object is counted, unreachable ones included; with the full
-    /// stage, reachable objects only (as Eclipse MAT) and each class's retained size.
-    #[command(after_help = cmd::EXIT_CODES_HELP)]
+    /// Objects and bytes per class, superclass, class loader or package, over the heap, a set
+    /// of objects (the selectors) or the unreachable objects. Builds the graph stage if there
+    /// is no index. With the graph stage only, every object is counted, unreachable ones
+    /// included; with the full stage, reachable objects only (as Eclipse MAT) and each
+    /// group's retained size, a lower bound: what the group's objects that no other object of
+    /// the group dominates retain (MAT's minimum retained size).
+    #[command(after_help = SET_HELP)]
     Histogram {
         /// Path to the `.hprof` file (read only).
         dump: PathBuf,
-        /// Show at most this many classes.
-        #[arg(long)]
-        limit: Option<usize>,
-        /// Order of the classes, largest first.
-        #[arg(long, value_enum, default_value_t = cmd::histogram::Sort::Shallow)]
-        sort: cmd::histogram::Sort,
-        /// Worker threads, if the index has to be built.
-        #[arg(long)]
-        threads: Option<usize>,
         #[command(flatten)]
-        read: ReadArgs,
+        hist: cmd::histogram::HistArgs,
+        /// The unreachable objects per class, as the full stage stores them.
+        #[arg(long)]
+        unreachable: bool,
         #[command(flatten)]
-        common: CommonArgs,
+        set: cmd::select::SetArgs,
+        #[command(flatten)]
+        query: QueryArgs,
     },
     /// The leak report: suspects, where their memory accumulates, what keeps them alive,
     /// threads and the top consumers. Builds the full stage if it is missing. JSON:
@@ -196,9 +195,15 @@ enum Command {
         /// The merged tree of shortest paths from every GC root that reaches the object.
         #[arg(long)]
         all: bool,
-        /// Also follow the referents of weak, soft and phantom references.
+        /// Also follow the referents of weak, soft and phantom references and the finalizer
+        /// queue (MAT's default excludes).
         #[arg(long)]
         include_weak: bool,
+        /// Leave out more references, as `class:field,field` (the class a regular expression
+        /// matched against the whole name, with subclasses; no fields: every reference of its
+        /// objects). Repeatable.
+        #[arg(long, value_name = "CLASS[:FIELD,...]")]
+        exclude: Vec<String>,
         /// With --all: paths (GC roots) collected at most.
         #[arg(long, default_value_t = 100)]
         limit: usize,
@@ -268,6 +273,137 @@ enum Command {
         #[arg(long, value_enum)]
         format: Option<Format>,
     },
+    /// The retained set of a set of objects: what would be freed if they all went, exactly
+    /// (Eclipse MAT's precise retained size), the lower bound for comparison (what the members
+    /// no other member dominates retain), and the histogram of the retained objects. Needs the
+    /// full stage.
+    #[command(after_help = SET_HELP)]
+    Retained {
+        /// Path to the `.hprof` file (read only).
+        dump: PathBuf,
+        #[command(flatten)]
+        set: cmd::select::SetArgs,
+        #[command(flatten)]
+        hist: cmd::histogram::HistArgs,
+        #[command(flatten)]
+        query: QueryArgs,
+    },
+    /// Who keeps a set of objects alive: each member's immediate dominator, skipping up the
+    /// dominator tree while the dominator's class matches --skip (by default JDK classes, as
+    /// Eclipse MAT's Immediate Dominators), grouped by the dominator's class. Needs the full
+    /// stage.
+    #[command(name = "immediate-dominators", after_help = SET_HELP)]
+    ImmediateDominators {
+        /// Path to the `.hprof` file (read only).
+        dump: PathBuf,
+        #[command(flatten)]
+        set: cmd::select::SetArgs,
+        /// Skip dominators whose class name matches this regular expression (the whole name).
+        /// Default: java\..*|javax\..*|com\.sun\..*|sun\..*|jdk\..*
+        #[arg(long, value_name = "REGEX", conflicts_with = "no_skip")]
+        skip: Option<String>,
+        /// Skip no dominators.
+        #[arg(long)]
+        no_skip: bool,
+        /// Show at most this many classes.
+        #[arg(long)]
+        limit: Option<usize>,
+        #[command(flatten)]
+        query: QueryArgs,
+    },
+    /// The GC roots by kind, then class: root records, distinct objects, shallow and (full
+    /// stage) retained sizes; with --kind, the objects of one kind, largest retained first.
+    #[command(after_help = cmd::EXIT_CODES_HELP)]
+    Roots {
+        /// Path to the `.hprof` file (read only).
+        dump: PathBuf,
+        /// List the objects of this kind (`jni_global`, `java_frame`, `sticky_class`,
+        /// `thread_object`, ...).
+        #[arg(long)]
+        kind: Option<String>,
+        /// Rows skipped (with --kind).
+        #[arg(long, default_value_t = 0)]
+        offset: u64,
+        /// Objects shown (with --kind), or classes per kind.
+        #[arg(long, default_value_t = 25)]
+        limit: usize,
+        /// Worker threads, if the index has to be built.
+        #[arg(long)]
+        threads: Option<usize>,
+        #[command(flatten)]
+        read: ReadArgs,
+        #[command(flatten)]
+        common: CommonArgs,
+    },
+    /// The class loaders: each loader object, its parent and name, the classes it defined and
+    /// the objects of those classes (Eclipse MAT's Class Loader Explorer).
+    #[command(after_help = cmd::EXIT_CODES_HELP)]
+    Loaders {
+        /// Path to the `.hprof` file (read only).
+        dump: PathBuf,
+        /// Show at most this many loaders.
+        #[arg(long)]
+        limit: Option<usize>,
+        /// Worker threads, if the index has to be built.
+        #[arg(long)]
+        threads: Option<usize>,
+        #[command(flatten)]
+        read: ReadArgs,
+        #[command(flatten)]
+        common: CommonArgs,
+    },
+    /// Class names defined by more than one class loader, with each definition's loader and
+    /// object count (Eclipse MAT's Duplicate Classes).
+    #[command(name = "duplicate-classes", after_help = cmd::EXIT_CODES_HELP)]
+    DuplicateClasses {
+        /// Path to the `.hprof` file (read only).
+        dump: PathBuf,
+        /// Show at most this many class names.
+        #[arg(long)]
+        limit: Option<usize>,
+        /// Worker threads, if the index has to be built.
+        #[arg(long)]
+        threads: Option<usize>,
+        #[command(flatten)]
+        read: ReadArgs,
+        #[command(flatten)]
+        common: CommonArgs,
+    },
+    /// Accumulation points in the dominator tree: objects that retain much more than any one
+    /// of their children, where many small objects add up (Eclipse MAT's Big Drops in
+    /// Dominator Tree, with its defaults). Needs the full stage.
+    #[command(name = "big-drops", after_help = cmd::EXIT_CODES_HELP)]
+    BigDrops {
+        /// Path to the `.hprof` file (read only).
+        dump: PathBuf,
+        /// A drop is more than this percent of the used heap.
+        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(0..=100))]
+        threshold: u32,
+        /// Dominators skip objects whose technical name (`class @ 0xaddress`) matches this
+        /// regular expression. Default: JDK classes, as MAT.
+        #[arg(long, value_name = "REGEX", conflicts_with = "no_skip")]
+        skip: Option<String>,
+        /// Skip no dominators.
+        #[arg(long)]
+        no_skip: bool,
+        #[command(flatten)]
+        query: QueryArgs,
+    },
+    /// The top consumers: the biggest objects, classes, class loaders and packages by retained
+    /// size, from the top of the dominator tree (Eclipse MAT's Top Consumers), for the heap or
+    /// a set of objects. Needs the full stage.
+    #[command(after_help = SET_HELP)]
+    Top {
+        /// Path to the `.hprof` file (read only).
+        dump: PathBuf,
+        /// List what retains more than this percent of the total.
+        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(0..=100))]
+        threshold: u32,
+        #[command(flatten)]
+        set: cmd::select::SetArgs,
+        #[command(flatten)]
+        query: QueryArgs,
+    },
     /// The indexes in the index root.
     #[command(subcommand)]
     Cache(CacheCommand),
@@ -318,6 +454,17 @@ address (0x...).
 
 Exit codes: 0 success, 1 failure, 2 wrong usage, 3 the dump changed, 4 the index is
 locked, 5 the command needs the full stage (pass --full to build it).";
+
+/// `--help` text of commands that take a set of objects.
+const SET_HELP: &str = "\
+Sets of objects: the union of every --object (id or 0x address), --class (reachable
+instances with the full stage; --subclasses for theirs too), --loader (the instances of
+the classes a loader defined) and --ids-from (a file, or - for stdin, with one id or
+0x address per line).
+
+Exit codes: 0 success, 1 failure (also unknown classes and objects), 2 wrong usage,
+3 the dump changed, 4 the index is locked, 5 the command needs the full stage (pass
+--full to build it).";
 
 #[derive(Debug, Subcommand)]
 enum CacheCommand {
@@ -508,20 +655,20 @@ fn main() -> ExitCode {
             .and_then(|ctx| cmd::info::run(&ctx, &dump, read.no_mmap)),
         Command::Histogram {
             dump,
-            limit,
-            sort,
-            threads,
-            read,
-            common,
-        } => common.context().and_then(|ctx| {
+            hist,
+            unreachable,
+            set,
+            query,
+        } => query.context().and_then(|ctx| {
             cmd::histogram::run(
                 &ctx,
                 &cmd::histogram::Args {
                     dump: &dump,
-                    limit,
-                    sort,
-                    threads,
-                    no_mmap: read.no_mmap,
+                    hist: &hist,
+                    unreachable,
+                    set: &set,
+                    full: query.full,
+                    threads: query.threads,
                 },
             )
         }),
@@ -590,6 +737,7 @@ fn main() -> ExitCode {
             object,
             all,
             include_weak,
+            exclude,
             limit,
             query,
         } => query.context().and_then(|ctx| {
@@ -600,6 +748,7 @@ fn main() -> ExitCode {
                     object: &object,
                     all,
                     include_weak,
+                    exclude: &exclude,
                     limit,
                     full: query.full,
                     threads: query.threads,
@@ -668,6 +817,132 @@ fn main() -> ExitCode {
         Command::Sql(args) => return cmd::sql::main(&args),
         #[cfg(feature = "sql")]
         Command::Schema { format } => cmd::schema::run(format),
+        Command::Retained {
+            dump,
+            set,
+            hist,
+            query,
+        } => query.context().and_then(|ctx| {
+            cmd::retained::run(
+                &ctx,
+                &cmd::retained::Args {
+                    dump: &dump,
+                    hist: &hist,
+                    set: &set,
+                    full: query.full,
+                    threads: query.threads,
+                },
+            )
+        }),
+        Command::ImmediateDominators {
+            dump,
+            set,
+            skip,
+            no_skip,
+            limit,
+            query,
+        } => query.context().and_then(|ctx| {
+            cmd::immediate::run(
+                &ctx,
+                &cmd::immediate::Args {
+                    dump: &dump,
+                    set: &set,
+                    skip: skip.as_deref(),
+                    no_skip,
+                    limit,
+                    full: query.full,
+                    threads: query.threads,
+                },
+            )
+        }),
+        Command::Roots {
+            dump,
+            kind,
+            offset,
+            limit,
+            threads,
+            read,
+            common,
+        } => read.context(&common).and_then(|ctx| {
+            cmd::roots::run(
+                &ctx,
+                &cmd::roots::Args {
+                    dump: &dump,
+                    kind: kind.as_deref(),
+                    offset,
+                    limit,
+                    threads,
+                },
+            )
+        }),
+        Command::Loaders {
+            dump,
+            limit,
+            threads,
+            read,
+            common,
+        } => read.context(&common).and_then(|ctx| {
+            cmd::loaders::loaders(
+                &ctx,
+                &cmd::loaders::Args {
+                    dump: &dump,
+                    limit,
+                    threads,
+                },
+            )
+        }),
+        Command::DuplicateClasses {
+            dump,
+            limit,
+            threads,
+            read,
+            common,
+        } => read.context(&common).and_then(|ctx| {
+            cmd::loaders::duplicates(
+                &ctx,
+                &cmd::loaders::Args {
+                    dump: &dump,
+                    limit,
+                    threads,
+                },
+            )
+        }),
+        Command::BigDrops {
+            dump,
+            threshold,
+            skip,
+            no_skip,
+            query,
+        } => query.context().and_then(|ctx| {
+            cmd::big_drops::run(
+                &ctx,
+                &cmd::big_drops::Args {
+                    dump: &dump,
+                    threshold,
+                    skip: skip.as_deref(),
+                    no_skip,
+                    full: query.full,
+                    threads: query.threads,
+                },
+            )
+        }),
+        Command::Top {
+            dump,
+            threshold,
+            set,
+            query,
+        } => query.context().and_then(|ctx| {
+            cmd::top::run(
+                &ctx,
+                &cmd::top::Args {
+                    dump: &dump,
+                    threshold,
+                    set: &set,
+                    full: query.full,
+                    threads: query.threads,
+                },
+            )
+        }),
         Command::Cache(CacheCommand::Ls { common }) => {
             common.context().and_then(|ctx| cmd::cache::ls(&ctx))
         }
