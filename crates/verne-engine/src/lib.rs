@@ -16,6 +16,7 @@
 //! - [`threads`] and [`thread`]: the report's thread section on its own.
 //! - [`histogram`]: objects, shallow and (lower-bound) retained bytes per class, superclass,
 //!   class loader or package, over the heap, a set or the unreachable objects.
+//! - [`retained_set_of`]: what a set of objects keeps alive together, exactly.
 //! - [`ObjectSet`]: a set of objects (explicit ids, the instances of classes or of a class
 //!   loader's classes, a dominator subtree), the input and output of the set queries.
 //!
@@ -72,6 +73,7 @@ mod paths;
 mod pattern;
 mod refs;
 mod report;
+mod retained_set;
 mod sets;
 mod text;
 mod totals;
@@ -113,6 +115,7 @@ pub use report::{
     KeptAlive, LinkedRun, Local, ObjectKind, ObjectRef, Options, PathStatus, Report, Rest,
     RootCount, Summary, Suspect, SuspectKind, Text, Thread, ThreadHold, ThreadNames,
 };
+pub use retained_set::{RetainedSet, retained_set_of};
 pub use sets::{Iter as SetIter, ObjectSet, SetBuilder};
 pub use text::{At, Bytes, Count, TextReport, Verdict};
 pub use view::{Children, ClassLookup, HeapView, Stacks, Strings};

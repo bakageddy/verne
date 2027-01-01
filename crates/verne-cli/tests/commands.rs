@@ -568,6 +568,7 @@ fn json_matches_cli_json_md() {
             "--subclasses",
         ],
         &["histogram", d, "--unreachable"],
+        &["retained", d, "--class", "com.example.Holder"],
         &["inspect", d, &holder],
         &["inspect", d, &holder_class],
         &["inspect", d, &thread],
@@ -591,7 +592,7 @@ fn json_matches_cli_json_md() {
     let rm = e.json(&["cache", "rm", "00000000000000000000000000000000"]);
     formats.insert(cli_schema::validate(&rm));
     // Every format of docs/cli-json.md and the report.
-    assert_eq!(formats.len(), 17, "{formats:?}");
+    assert_eq!(formats.len(), 18, "{formats:?}");
 }
 
 #[test]
@@ -828,4 +829,23 @@ fn histogram_needs_the_full_stage_for_unreachable_objects() {
     assert_eq!(e.code(&["histogram", d, "--unreachable"]), Some(5));
     let h = e.checked(&["histogram", d, "--unreachable", "--full"]);
     assert_eq!(h["stage"], "full");
+}
+
+#[test]
+fn retained_sets_of_sets() {
+    let e = Env::new();
+    let d = e.dump_arg();
+    let a = format!("0x{:x}", 0x2_0000);
+    assert_eq!(e.code(&["retained", d, "--object", &a]), Some(5));
+    let r = e.checked(&["retained", d, "--object", &a, "--full"]);
+    let one = e.json(&["inspect", d, &a]);
+    assert_eq!(r["retained_bytes"], one["object"]["retained_bytes"]);
+    assert_eq!(r["lower_bound_bytes"], r["retained_bytes"]);
+    let all = e.checked(&["retained", d, "--class", "com.example.Node"]);
+    assert!(all["retained_bytes"].as_u64() >= all["lower_bound_bytes"].as_u64());
+    assert_eq!(e.code(&["retained", d]), Some(2));
+    assert_eq!(e.code(&["retained", d, "--class", "no.Such"]), Some(1));
+    let out = e.run(&["retained", d, "--object", &a, "--format", "table"]);
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("retains: "), "{text}");
 }

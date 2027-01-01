@@ -536,6 +536,28 @@ objects (`--unreachable`).
 | `shallow_bytes` | integer | Their shallow sizes. |
 | `retained_bytes` | integer or null | The group's retained size (full stage): a lower bound, the sum over the group's reachable objects that no other object of the group dominates (Eclipse MAT's minimum retained size). For whole-heap classes it is stored; other groups and sets cost a pass. `null` with the graph stage, for superclass groups, for unreachable objects and with `--no-retained`. |
 
+### `Retained`
+
+`verne retained <dump> <selectors>`: the retained set of a set of objects, the objects that
+would become unreachable if every member went (Eclipse MAT's "Show Retained Set" and precise
+retained size), and the histogram of those objects, with the options of `verne histogram`.
+Needs the full stage.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `format` | string ("verne-retained/1") | Version of this structure. |
+| `dump` | string | The dump's path. |
+| `stage` | string ("full") | The index stage used. |
+| `set` | SetSummary | The set. |
+| `retained_objects` | integer | Objects in the retained set: the reachable objects every path from a GC root to which enters the set (the set's reachable members among them). |
+| `retained_bytes` | integer | Their shallow sizes added up: the set's precise retained size. |
+| `lower_bound_bytes` | integer | The retained sizes of the members no other member dominates, added up (what `histogram` shows as a group's retained size); never more than `retained_bytes`. |
+| `sort` | string ("shallow", "count", "retained") | `--sort`. |
+| `grouping` | string ("class", "superclass", "class_loader", "package") | `--group-by`. |
+| `filter` | string or null | `--filter`. |
+| `matching_groups` | integer | Groups of the retained set that pass the filters. |
+| `classes` | array of HistogramClass | The retained set's groups, at most `--limit`. |
+
 ### `SetSummary`
 
 The set of objects a command worked on: the union of its selectors, `--object <id|0xADDR>`,

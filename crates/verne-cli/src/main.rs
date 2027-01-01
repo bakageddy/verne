@@ -111,31 +111,11 @@ enum Command {
     Histogram {
         /// Path to the `.hprof` file (read only).
         dump: PathBuf,
-        /// Show at most this many groups.
-        #[arg(long)]
-        limit: Option<usize>,
-        /// Order of the groups, largest first.
-        #[arg(long, value_enum, default_value_t = cmd::histogram::Sort::Shallow)]
-        sort: cmd::histogram::Sort,
-        /// Group the objects (superclass: a class's row counts its subclasses' objects too).
-        #[arg(long, value_enum, default_value_t = cmd::histogram::GroupBy::Class)]
-        group_by: cmd::histogram::GroupBy,
-        /// Only groups whose name matches this regular expression (anywhere in the name).
-        #[arg(long, value_name = "REGEX")]
-        filter: Option<String>,
-        /// Only groups with at least this many objects.
-        #[arg(long, default_value_t = 0)]
-        min_objects: u64,
-        /// Only groups whose retained size (the lower bound) is at least this many bytes.
-        #[arg(long, default_value_t = 0)]
-        min_retained: u64,
+        #[command(flatten)]
+        hist: cmd::histogram::HistArgs,
         /// The unreachable objects per class, as the full stage stores them.
         #[arg(long)]
         unreachable: bool,
-        /// Do not compute retained sizes (they cost a pass over the heap for groupings other
-        /// than classes).
-        #[arg(long)]
-        no_retained: bool,
         #[command(flatten)]
         set: cmd::select::SetArgs,
         #[command(flatten)]
@@ -286,6 +266,21 @@ enum Command {
         /// Output format (default: table on a terminal, json otherwise).
         #[arg(long, value_enum)]
         format: Option<Format>,
+    },
+    /// The retained set of a set of objects: what would be freed if they all went, exactly
+    /// (Eclipse MAT's precise retained size), the lower bound for comparison (what the members
+    /// no other member dominates retain), and the histogram of the retained objects. Needs the
+    /// full stage.
+    #[command(after_help = SET_HELP)]
+    Retained {
+        /// Path to the `.hprof` file (read only).
+        dump: PathBuf,
+        #[command(flatten)]
+        set: cmd::select::SetArgs,
+        #[command(flatten)]
+        hist: cmd::histogram::HistArgs,
+        #[command(flatten)]
+        query: QueryArgs,
     },
     /// The indexes in the index root.
     #[command(subcommand)]
@@ -538,14 +533,8 @@ fn main() -> ExitCode {
             .and_then(|ctx| cmd::info::run(&ctx, &dump, read.no_mmap)),
         Command::Histogram {
             dump,
-            limit,
-            sort,
-            group_by,
-            filter,
-            min_objects,
-            min_retained,
+            hist,
             unreachable,
-            no_retained,
             set,
             query,
         } => query.context().and_then(|ctx| {
@@ -553,14 +542,8 @@ fn main() -> ExitCode {
                 &ctx,
                 &cmd::histogram::Args {
                     dump: &dump,
-                    limit,
-                    sort,
-                    group_by,
-                    filter: filter.as_deref(),
-                    min_objects,
-                    min_retained,
+                    hist: &hist,
                     unreachable,
-                    no_retained,
                     set: &set,
                     full: query.full,
                     threads: query.threads,
@@ -710,6 +693,23 @@ fn main() -> ExitCode {
         Command::Sql(args) => return cmd::sql::main(&args),
         #[cfg(feature = "sql")]
         Command::Schema { format } => cmd::schema::run(format),
+        Command::Retained {
+            dump,
+            set,
+            hist,
+            query,
+        } => query.context().and_then(|ctx| {
+            cmd::retained::run(
+                &ctx,
+                &cmd::retained::Args {
+                    dump: &dump,
+                    hist: &hist,
+                    set: &set,
+                    full: query.full,
+                    threads: query.threads,
+                },
+            )
+        }),
         Command::Cache(CacheCommand::Ls { common }) => {
             common.context().and_then(|ctx| cmd::cache::ls(&ctx))
         }

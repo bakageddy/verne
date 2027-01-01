@@ -426,6 +426,37 @@ pub(crate) fn set_bit(words: &mut [u64], i: u32) {
     }
 }
 
+pub(crate) fn get_bit(words: &[u64], i: u32) -> bool {
+    words
+        .get(i as usize / 64)
+        .is_some_and(|w| w >> (i % 64) & 1 == 1)
+}
+
+/// Sets bits `lo..hi`.
+pub(crate) fn set_range(words: &mut [u64], lo: u32, hi: u32) {
+    if lo >= hi {
+        return;
+    }
+    let (a, b) = (lo as usize / 64, (hi as usize - 1) / 64);
+    let first = u64::MAX << (lo % 64);
+    let last = u64::MAX >> (63 - (hi - 1) % 64);
+    if a == b {
+        if let Some(w) = words.get_mut(a) {
+            *w |= first & last;
+        }
+        return;
+    }
+    if let Some(w) = words.get_mut(a) {
+        *w |= first;
+    }
+    for w in words.get_mut(a + 1..b).unwrap_or_default() {
+        *w = u64::MAX;
+    }
+    if let Some(w) = words.get_mut(b) {
+        *w |= last;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]

@@ -39,16 +39,117 @@ pub(crate) enum GroupBy {
     Package,
 }
 
+/// The histogram options, shared by the commands that show one (`histogram`, `retained`).
+#[derive(Debug, Clone, clap::Args)]
+pub(crate) struct HistArgs {
+    /// Show at most this many groups.
+    #[arg(long)]
+    pub(crate) limit: Option<usize>,
+    /// Order of the groups, largest first.
+    #[arg(long, value_enum, default_value_t = Sort::Shallow)]
+    pub(crate) sort: Sort,
+    /// Group the objects (superclass: a class's row counts its subclasses' objects too).
+    #[arg(long, value_enum, default_value_t = GroupBy::Class)]
+    pub(crate) group_by: GroupBy,
+    /// Only groups whose name matches this regular expression (anywhere in the name).
+    #[arg(long, value_name = "REGEX")]
+    pub(crate) filter: Option<String>,
+    /// Only groups with at least this many objects.
+    #[arg(long, default_value_t = 0)]
+    pub(crate) min_objects: u64,
+    /// Only groups whose retained size (the lower bound) is at least this many bytes.
+    #[arg(long, default_value_t = 0)]
+    pub(crate) min_retained: u64,
+    /// Do not compute retained sizes (they cost a pass over the heap for groupings other
+    /// than classes).
+    #[arg(long)]
+    pub(crate) no_retained: bool,
+}
+
+impl HistArgs {
+    /// What needs the full stage, if anything; usage errors for options that do not go
+    /// together.
+    pub(crate) fn check(&self) -> Result<Option<&'static str>, CliError> {
+        let retained = self.sort == Sort::Retained || self.min_retained > 0;
+        if self.no_retained && retained {
+            return Err(usage(
+                "--no-retained cannot be combined with retained sizes",
+            ));
+        }
+        if self.group_by == GroupBy::Superclass && retained {
+            return Err(usage("superclass groups overlap and have no retained size"));
+        }
+        Ok(if self.sort == Sort::Retained {
+            Some("sorting by retained size")
+        } else if self.min_retained > 0 {
+            Some("--min-retained")
+        } else {
+            None
+        })
+    }
+
+    /// The histogram of `scope`.
+    pub(crate) fn query<'v>(
+        &self,
+        view: &verne_index::HeapView<'v>,
+        scope: HistogramScope<'_>,
+    ) -> anyhow::Result<Histogram<'v>> {
+        let filter = self.filter.as_deref().map(Pattern::find).transpose()?;
+        Ok(histogram(
+            view,
+            scope,
+            &HistogramOptions {
+                grouping: grouping(self.group_by),
+                sort: match self.sort {
+                    Sort::Shallow => HistogramSort::Shallow,
+                    Sort::Count => HistogramSort::Count,
+                    Sort::Retained => HistogramSort::Retained,
+                },
+                filter: filter.as_ref(),
+                min_objects: self.min_objects,
+                min_retained: self.min_retained,
+                retained: !self.no_retained,
+            },
+        )?)
+    }
+
+    /// The JSON fields of a histogram: `sort`, `grouping`, `filter`, `matching_groups` and
+    /// `classes` (at most `--limit`).
+    pub(crate) fn json_fields(&self, h: &Histogram<'_>) -> serde_json::Map<String, Json> {
+        let mut m = serde_json::Map::new();
+        m.insert(
+            "sort".into(),
+            json!(format!("{:?}", self.sort).to_lowercase()),
+        );
+        m.insert("grouping".into(), json!(h.grouping));
+        m.insert("filter".into(), json!(self.filter));
+        m.insert("matching_groups".into(), json!(h.rows.len()));
+        m.insert(
+            "classes".into(),
+            h.rows
+                .iter()
+                .take(self.limit.unwrap_or(usize::MAX))
+                .map(|r| {
+                    json!({
+                        "class": r.label,
+                        "key_id": r.key_id,
+                        "parent_id": r.parent_id,
+                        "objects": r.objects,
+                        "shallow_bytes": r.shallow_bytes,
+                        "retained_bytes": r.retained_bytes,
+                    })
+                })
+                .collect::<Vec<Json>>()
+                .into(),
+        );
+        m
+    }
+}
+
 pub(crate) struct Args<'a> {
     pub(crate) dump: &'a Path,
-    pub(crate) limit: Option<usize>,
-    pub(crate) sort: Sort,
-    pub(crate) group_by: GroupBy,
-    pub(crate) filter: Option<&'a str>,
-    pub(crate) min_objects: u64,
-    pub(crate) min_retained: u64,
+    pub(crate) hist: &'a HistArgs,
     pub(crate) unreachable: bool,
-    pub(crate) no_retained: bool,
     pub(crate) set: &'a SetArgs,
     pub(crate) full: bool,
     pub(crate) threads: Option<usize>,
@@ -63,25 +164,13 @@ fn grouping(g: GroupBy) -> HistogramGrouping {
     }
 }
 
-#[allow(clippy::too_many_lines)] // the checks of the options, then one output per format
 pub(crate) fn run(ctx: &Context, a: &Args<'_>) -> anyhow::Result<()> {
+    let needs_full = a.hist.check()?;
     let needs_full = if a.unreachable {
         Some("--unreachable")
-    } else if a.sort == Sort::Retained {
-        Some("sorting by retained size")
-    } else if a.min_retained > 0 {
-        Some("--min-retained")
     } else {
-        None
+        needs_full
     };
-    if a.no_retained && (a.sort == Sort::Retained || a.min_retained > 0) {
-        anyhow::bail!(usage(
-            "--no-retained cannot be combined with retained sizes"
-        ));
-    }
-    if a.group_by == GroupBy::Superclass && (a.sort == Sort::Retained || a.min_retained > 0) {
-        anyhow::bail!(usage("superclass groups overlap and have no retained size"));
-    }
     if a.unreachable && !a.set.is_empty() {
         anyhow::bail!(usage("--unreachable takes no object selectors"));
     }
@@ -98,7 +187,6 @@ pub(crate) fn run(ctx: &Context, a: &Args<'_>) -> anyhow::Result<()> {
     };
     let o = Opened::open(ctx, a.dump, needs, a.threads)?;
     let view = o.index.view()?;
-    let filter = a.filter.map(Pattern::find).transpose()?;
     let set = if a.set.is_empty() {
         None
     } else {
@@ -109,60 +197,36 @@ pub(crate) fn run(ctx: &Context, a: &Args<'_>) -> anyhow::Result<()> {
         None if a.unreachable => HistogramScope::Unreachable,
         None => HistogramScope::Heap,
     };
-    let h = histogram(
-        &view,
-        scope,
-        &HistogramOptions {
-            grouping: grouping(a.group_by),
-            sort: match a.sort {
-                Sort::Shallow => HistogramSort::Shallow,
-                Sort::Count => HistogramSort::Count,
-                Sort::Retained => HistogramSort::Retained,
-            },
-            filter: filter.as_ref(),
-            min_objects: a.min_objects,
-            min_retained: a.min_retained,
-            retained: !a.no_retained,
-        },
-    )?;
+    let h = a.hist.query(&view, scope)?;
     let summary = set.as_ref().map(|s| a.set.summary(&view, s));
     let full = o.index.meta().full.as_ref();
-    let mut rows = h.rows.clone();
-    let matching = rows.len();
-    rows.truncate(a.limit.unwrap_or(usize::MAX));
     match ctx.format {
-        Format::Json => output::json(&json!({
-            "format": "verne-histogram/2",
-            "dump": a.dump.display().to_string(),
-            "stage": o.stage(),
-            "objects_counted": h.objects_counted,
-            "sort": format!("{:?}", a.sort).to_lowercase(),
-            "grouping": h.grouping,
-            "filter": a.filter,
-            "set": summary,
-            "totals": {
-                "classes": h.groups,
-                "objects": h.objects,
-                "shallow_bytes": h.shallow_bytes,
-                "unreachable_objects": full.map(|f| f.unreachable_objects),
-                "unreachable_bytes": full.map(|f| f.unreachable_bytes),
-            },
-            "matching_groups": matching,
-            "classes": rows.iter().map(|r| json!({
-                "class": r.label,
-                "key_id": r.key_id,
-                "parent_id": r.parent_id,
-                "objects": r.objects,
-                "shallow_bytes": r.shallow_bytes,
-                "retained_bytes": r.retained_bytes,
-            })).collect::<Vec<Json>>(),
-        })),
+        Format::Json => {
+            let mut m = serde_json::Map::new();
+            m.insert("format".into(), json!("verne-histogram/2"));
+            m.insert("dump".into(), json!(a.dump.display().to_string()));
+            m.insert("stage".into(), json!(o.stage()));
+            m.insert("objects_counted".into(), json!(h.objects_counted));
+            m.insert("set".into(), json!(summary));
+            m.insert(
+                "totals".into(),
+                json!({
+                    "classes": h.groups,
+                    "objects": h.objects,
+                    "shallow_bytes": h.shallow_bytes,
+                    "unreachable_objects": full.map(|f| f.unreachable_objects),
+                    "unreachable_bytes": full.map(|f| f.unreachable_bytes),
+                }),
+            );
+            m.extend(a.hist.json_fields(&h));
+            output::json(&Json::Object(m))
+        }
         Format::Table => {
             let mut s = String::new();
             if let Some(sum) = &summary {
                 let _ = writeln!(s, "{}\n", summary_line(sum));
             }
-            s.push_str(&table(&h, &rows, matching, full));
+            s.push_str(&table(&h, a.hist.limit, full));
             output::text(&s)
         }
     }
@@ -173,12 +237,16 @@ fn usage(msg: &str) -> CliError {
 }
 
 /// The rows as a table, with a line of totals saying which objects were counted.
-fn table(
+pub(crate) fn table(
     h: &Histogram<'_>,
-    rows: &[verne_engine::HistogramRow<'_>],
-    matching: usize,
+    limit: Option<usize>,
     full: Option<&verne_index::disk::FullSummary>,
 ) -> String {
+    let matching = h.rows.len();
+    let rows = h
+        .rows
+        .get(..limit.unwrap_or(usize::MAX).min(matching))
+        .unwrap_or_default();
     let with_retained = rows.iter().any(|r| r.retained_bytes.is_some());
     let mut cols = vec![("objects", Align::Right), ("shallow", Align::Right)];
     if with_retained {
@@ -219,7 +287,7 @@ fn table(
         output::bytes(h.shallow_bytes)
     );
     match (h.objects_counted, full) {
-        ("set", _) => s.push_str(" in the set"),
+        ("set", _) => s.push_str(" counted"),
         ("unreachable", _) => s.push_str("; unreachable objects only"),
         (_, Some(f)) => {
             let _ = write!(
