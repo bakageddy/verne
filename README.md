@@ -188,6 +188,12 @@ The desktop app is `verne-app`: `just app` opens the start screen (with a file d
 platform and a GPU that GPUI can use (Vulkan on Linux). If no frame appears within 8 seconds it
 says why and, when `VK_ICD_FILENAMES` is set, restarts once without it.
 
+The theme button in the top bar opens a menu of colour themes: Verne (the default, which follows
+the system's light or dark appearance), Gruvbox, GitHub, Everforest, One, Rosé Pine and Classic.
+A pick applies at once and is remembered as `theme = "<id>"` in the config file (`verne config`
+shows it; `theme = "system"` or no key follows the system). Figures and addresses are set in
+the bundled Geist Mono.
+
 The app's views are listed in a sidebar (overview, leak report, system properties, histogram,
 dominator tree, top consumers, big drops, unreachable objects, collections, arrays, duplicate
 strings, find strings, waste in char arrays, threads, GC roots, class loaders, duplicate
