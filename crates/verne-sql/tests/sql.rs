@@ -183,10 +183,16 @@ fn paths_to_roots_match_the_engine() {
     let ix = small();
     let sql = ix.sql(true);
     let stored = ix.stored(true);
-    let v = stored.view().unwrap();
-    let view = verne_engine::HeapView::from_view(&v).unwrap();
+    let view = stored.view().unwrap();
+    let reader = verne_engine::DumpReader::new(&view, &*ix.src);
+    let objects = verne_engine::Objects::new(&view, &reader);
+    let mat = verne_engine::MatExcludes::new(objects);
+    let opts = verne_engine::PathOptions::default();
     for id in numbers(&sql, "SELECT id FROM objects") {
-        let (_, path) = verne_engine::path_to_gc_root(&view, id as u32, 1 << 20);
+        // What `verne path` prints.
+        let p = verne_engine::path_to_root(&objects, &mat, true, &|_, _| None, id as u32, &opts)
+            .unwrap();
+        let path: Vec<u32> = p.steps.iter().map(|s| s.object.id).collect();
         let got: Vec<u32> = numbers(
             &sql,
             &format!("SELECT id FROM path_to_root({id}) ORDER BY ord"),
@@ -195,9 +201,13 @@ fn paths_to_roots_match_the_engine() {
         .map(|x| x as u32)
         .collect();
         assert_eq!(got, path, "object {id}");
+        assert_ne!(got, [] as [u32; 0]);
     }
     // Unreachable: no path.
-    assert!(query(&sql, "SELECT * FROM path_to_root(49)").is_empty());
+    assert_eq!(
+        query(&sql, "SELECT * FROM path_to_root(49)"),
+        [] as [std::vec::Vec<std::string::String>; 0]
+    );
 }
 
 #[test]
@@ -261,14 +271,17 @@ fn filters_projections_and_limits_reach_the_scans() {
         numbers(&sql, "SELECT count(*) FROM objects WHERE class_id = 5"),
         [40]
     );
-    assert!(
+    assert_eq!(
         query(
             &sql,
             "SELECT * FROM objects WHERE class_id = 5 AND class_id = 6"
-        )
-        .is_empty()
+        ),
+        [] as [std::vec::Vec<std::string::String>; 0]
     );
-    assert!(query(&sql, "SELECT * FROM objects WHERE id < 0").is_empty());
+    assert_eq!(
+        query(&sql, "SELECT * FROM objects WHERE id < 0"),
+        [] as [std::vec::Vec<std::string::String>; 0]
+    );
 }
 
 #[test]
@@ -390,8 +403,12 @@ fn row_limits_cut_and_say_so() {
         max_rows: Some(5),
         timeout: None,
     };
-    sql.run("EXPLAIN ANALYZE SELECT count(*) FROM all_objects", &q, &mut c)
-        .unwrap();
+    sql.run(
+        "EXPLAIN ANALYZE SELECT count(*) FROM all_objects",
+        &q,
+        &mut c,
+    )
+    .unwrap();
     assert!(c.0 > 0);
 }
 
@@ -488,9 +505,9 @@ fn errors_name_what_exists() {
     let m = err(&sql, "SELECT * FROM instances_of('java.util.Nope')").to_string();
     assert!(m.contains("no class is named"), "{m}");
     let m = err(&sql, "CREATE TABLE t AS SELECT 1").to_string();
-    assert!(!m.is_empty());
+    assert_ne!(m, "");
     let m = err(&sql, "COPY (SELECT 1) TO '/tmp/x.csv'").to_string();
-    assert!(!m.is_empty());
+    assert_ne!(m, "");
 }
 
 #[test]
@@ -689,10 +706,11 @@ fn dropped_and_timed_out_queries_stop() {
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(sql.scan_batches(), a, "the timed-out query still scans");
     // Dropping a stream stops its scans.
+    let start = sql.scan_batches();
     let stream = sql.stream(SLOW);
     std::thread::sleep(Duration::from_millis(300));
     let running = sql.scan_batches();
-    assert!(running > a, "the query did not start");
+    assert!(running > start, "the query did not start");
     drop(stream);
     std::thread::sleep(Duration::from_millis(200));
     let a = sql.scan_batches();
@@ -700,7 +718,7 @@ fn dropped_and_timed_out_queries_stop() {
     assert_eq!(sql.scan_batches(), a, "the dropped query still scans");
     // A query long enough for the above to mean something: it had not finished.
     assert!(
-        a < 300_000 / 64,
+        a - start < 300_000 / 64,
         "{a} batches: the query finished before it was dropped"
     );
 }

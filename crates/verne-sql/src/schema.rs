@@ -242,8 +242,10 @@ static CLASS_COLUMNS: &[ColumnDoc] = &[
     fcol(
         "retained_bytes",
         UInt64,
-        "MAT's retained size of the class: retained bytes of its instances that no other \
-         instance of the class dominates.",
+        "A lower bound of what the class's instances retain together (MAT's minimum retained \
+         size): the retained bytes of the instances that no other instance of the class \
+         dominates. Objects kept alive only by several instances together are not counted; \
+         the exact figure is a query over the dominator tree.",
     ),
 ];
 
@@ -566,9 +568,11 @@ pub static FUNCTIONS: &[FunctionDoc] = &[
         signature: "path_to_root(id) -> ord, objects columns",
         table: true,
         full: true,
-        doc: "A shortest path of references from a GC root to id: ord 0 is the root (a thread \
-              object when a thread's stack holds the path), the last row is id. No rows if \
-              id is unreachable.",
+        doc: "A shortest path of references from a GC root to id, the one verne path prints: \
+              ord 0 is the root (a thread object when a thread's stack holds the path), the \
+              last row is id. As Eclipse MAT, it leaves out the referents of weak, soft and \
+              phantom references and finalizer links when the dump can be read (always in \
+              verne sql). No rows if id is unreachable.",
     },
     FunctionDoc {
         name: "instances_of",
@@ -576,7 +580,8 @@ pub static FUNCTIONS: &[FunctionDoc] = &[
         table: true,
         full: false,
         doc: "The objects (rows of objects) whose class has that exact name, or with \
-              include_subclasses = true, that name or a subclass of it.",
+              include_subclasses = true, that name or a subclass of it (the classes verne \
+              instances counts).",
     },
     FunctionDoc {
         name: "class_name",
@@ -647,7 +652,7 @@ pub static EXAMPLES: &[Example] = &[
         full: false,
     },
     Example {
-        question: "Which classes retain the most (MAT's class retained size)?",
+        question: "Which classes retain the most (at least; MAT's minimum retained size)?",
         sql: "SELECT name, reachable_instances, human_bytes(retained_bytes) AS retained \
               FROM classes ORDER BY retained_bytes DESC LIMIT 20",
         full: true,
@@ -740,7 +745,7 @@ pub fn table(name: &str) -> Option<&'static TableDoc> {
     TABLES.iter().find(|t| t.name == name)
 }
 
-/// SQL name of an Arrow type, as DataFusion spells it in `information_schema`.
+/// SQL name of an Arrow type, as `DataFusion` spells it in `information_schema`.
 fn sql_type(ty: &DataType) -> &'static str {
     match ty {
         DataType::UInt32 => "INT UNSIGNED",
@@ -844,7 +849,7 @@ pub fn markdown() -> String {
 /// The schema as JSON (`verne schema --format json`).
 pub fn json() -> Json {
     json!({
-        "format": "verne-sql-schema/1",
+        "format": "verne-schema/1",
         "rules": PREAMBLE,
         "tables": TABLES.iter().map(|t| json!({
             "name": t.name,

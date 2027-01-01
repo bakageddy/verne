@@ -341,7 +341,10 @@ fn check(variant: &str, dump: &Path, expected: &Json, tmp: &Path) {
                 (_, Json::Bool(b)) => assert_eq!(value, &b.to_string()),
                 (_, Json::Number(n)) => {
                     let (a, b): (f64, f64) = (value.parse().unwrap(), n.as_f64().unwrap());
-                    assert!(a == b, "{variant}: {class}.{field} = {value}, expected {n}");
+                    assert!(
+                        a.total_cmp(&b).is_eq(),
+                        "{variant}: {class}.{field} = {value}, expected {n}"
+                    );
                 }
                 other => panic!("{variant}: {class}.{field}: {other:?}"),
             }

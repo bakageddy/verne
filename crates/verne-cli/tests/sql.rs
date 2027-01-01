@@ -4,6 +4,8 @@
 #![cfg(feature = "sql")]
 #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
 
+mod cli_schema;
+
 use std::io::Write as _;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
@@ -218,7 +220,7 @@ fn full_stage_queries_exit_5_until_built() {
         e["error"]["message"].as_str().unwrap().contains("--full"),
         "{e}"
     );
-    assert!(out.stdout.is_empty());
+    assert_eq!(out.stdout, b"");
     // Text errors for people.
     let out = env.sql(&["--format", "table"], q);
     assert_eq!(out.status.code(), Some(5));
@@ -368,6 +370,55 @@ fn the_schema_command_prints_the_schema_document() {
         tables.contains(&"objects") && tables.contains(&"refs"),
         "{tables:?}"
     );
-    assert!(!j["functions"].as_array().unwrap().is_empty());
-    assert!(!j["examples"].as_array().unwrap().is_empty());
+    assert_ne!(j["functions"].as_array().unwrap().len(), 0);
+    assert_ne!(j["examples"].as_array().unwrap().len(), 0);
+}
+
+#[test]
+fn json_matches_cli_json_md() {
+    let env = Env::new();
+    let d = env.dump.to_str().unwrap();
+    let j = env.json(
+        &[],
+        "SELECT id, class_name(class_id) AS class, NULL AS nothing FROM objects",
+    );
+    assert_eq!(cli_schema::validate(&j), "verne-sql/1");
+    assert_eq!(j["stage"], "graph");
+    let j: Json = serde_json::from_slice(&env.run(&["schema", "--format", "json"]).stdout).unwrap();
+    assert_eq!(cli_schema::validate(&j), "verne-schema/1");
+    assert!(env.run(&["index", "--full", d]).status.success());
+    let j = env.json(&[], "SELECT * FROM objects LIMIT 2");
+    assert_eq!(cli_schema::validate(&j), "verne-sql/1");
+    assert_eq!(j["stage"], "full");
+}
+
+#[test]
+fn path_to_root_is_verne_path() {
+    let env = Env::new();
+    let d = env.dump.to_str().unwrap();
+    assert!(env.run(&["index", "--full", d]).status.success());
+    for id in 0..11u32 {
+        let out = env.run(&["path", d, &id.to_string(), "--format", "json"]);
+        let sql = env.json(
+            &[],
+            &format!("SELECT id FROM path_to_root({id}) ORDER BY ord"),
+        );
+        let got: Vec<u64> = sql["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["id"].as_u64().unwrap())
+            .collect();
+        if !out.status.success() {
+            continue;
+        }
+        let p: Json = serde_json::from_slice(&out.stdout).unwrap();
+        let want: Vec<u64> = p["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["object"]["id"].as_u64().unwrap())
+            .collect();
+        assert_eq!(got, want, "object {id}");
+    }
 }

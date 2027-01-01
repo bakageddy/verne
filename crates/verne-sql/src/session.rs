@@ -1,9 +1,9 @@
-//! [`Sql`]: an opened index with a DataFusion session and the Tokio runtime it runs on.
+//! [`Sql`]: an opened index with a `DataFusion` session and the Tokio runtime it runs on.
 //!
 //! Blocking calls ([`Sql::run`], [`Sql::collect`]) run the query on the runtime and hand the
 //! batches to the caller on its own thread; [`Sql::stream`] returns a stream any executor can
 //! drive. Either way, dropping the call (a timeout, a dropped future or stream) stops the
-//! query: DataFusion's tasks are aborted and the scans yield at every batch.
+//! query: `DataFusion`'s tasks are aborted and the scans yield at every batch.
 
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
@@ -28,11 +28,11 @@ use crate::error::Error;
 use crate::heap::Heap;
 
 /// Settings of a [`Sql`] session.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Options {
     /// Worker threads and scan partitions; 0 = one per physical core.
     pub threads: usize,
-    /// Memory DataFusion may hold for sorts, joins and aggregations before it spills
+    /// Memory `DataFusion` may hold for sorts, joins and aggregations before it spills
     /// (`None`: no limit). Batches that point into the index's mappings count too.
     pub memory_limit: Option<u64>,
     /// Folder for spill files: a folder of this process is made inside it and removed when
@@ -40,6 +40,21 @@ pub struct Options {
     pub scratch_dir: PathBuf,
     /// Rows per batch.
     pub batch_size: usize,
+    /// The dump the index was built from, for what needs object contents: `path_to_root`
+    /// leaves out weak references as `verne path` does only when it can read them.
+    pub dump: Option<Arc<dyn verne_store::DumpSource>>,
+}
+
+impl std::fmt::Debug for Options {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Options")
+            .field("threads", &self.threads)
+            .field("memory_limit", &self.memory_limit)
+            .field("scratch_dir", &self.scratch_dir)
+            .field("batch_size", &self.batch_size)
+            .field("dump", &self.dump.is_some())
+            .finish()
+    }
 }
 
 impl Options {
@@ -50,6 +65,7 @@ impl Options {
             memory_limit: None,
             scratch_dir,
             batch_size: 8192,
+            dump: None,
         }
     }
 }
@@ -86,7 +102,7 @@ struct Scratch {
     dir: PathBuf,
 }
 
-const STALE: Duration = Duration::from_secs(24 * 3600);
+const STALE: Duration = Duration::from_hours(24);
 
 impl Scratch {
     fn new(root: &Path) -> Result<Self, Error> {
@@ -159,7 +175,9 @@ impl Sql {
     /// A session over `index`: maps its arrays (nothing is read), registers the tables and
     /// functions, starts the runtime.
     pub fn open(index: Arc<StoredIndex>, opts: &Options) -> Result<Self, Error> {
-        let heap = Arc::new(Heap::open(index)?);
+        let mut heap = Heap::open(index)?;
+        heap.dump.clone_from(&opts.dump);
+        let heap = Arc::new(heap);
         let threads = if opts.threads == 0 {
             verne_store::cpu::physical_cores().max(1)
         } else {
@@ -199,7 +217,7 @@ impl Sql {
         }
         let env = env
             .build_arc()
-            .map_err(|e| Error::from_datafusion(e, Stage::Graph))?;
+            .map_err(|e| Error::from_datafusion(&e, Stage::Graph))?;
         let ctx = SessionContext::new_with_config_rt(config, env);
         crate::register(&ctx, &heap);
         Ok(Self {
@@ -226,7 +244,7 @@ impl Sql {
         &self.scratch.dir
     }
 
-    /// The DataFusion session, for callers that want its full API.
+    /// The `DataFusion` session, for callers that want its full API.
     pub fn context(&self) -> &SessionContext {
         &self.ctx
     }
@@ -269,7 +287,7 @@ impl Sql {
         let mut query = self.spawn(sql, max);
         // The deadline is kept by a thread of its own: Tokio's timers run on the worker
         // threads, which may all be busy in the query's long batches.
-        let timer = q.timeout.map(|t| Deadline::start(t));
+        let timer = q.timeout.map(Deadline::start);
         let _enter = self.rt().enter();
         self.rt().block_on(async {
             let schema = match next(&mut query.rx, timer.as_ref()).await? {
@@ -345,10 +363,10 @@ impl Sql {
             let stream: Result<SendableRecordBatchStream, Error> = async {
                 let df = Self::plan(ctx, sql, max)
                     .await
-                    .map_err(|e| Error::from_datafusion(e, stage))?;
+                    .map_err(|e| Error::from_datafusion(&e, stage))?;
                 df.execute_stream()
                     .await
-                    .map_err(|e| Error::from_datafusion(e, stage))
+                    .map_err(|e| Error::from_datafusion(&e, stage))
             }
             .await;
             let mut stream = match stream {
@@ -363,7 +381,7 @@ impl Sql {
             }
             while let Some(b) = stream.next().await {
                 let m = b.map_or_else(
-                    |e| Msg::Failed(Error::from_datafusion(e, stage)),
+                    |e| Msg::Failed(Error::from_datafusion(&e, stage)),
                     Msg::Batch,
                 );
                 if tx.send(m).await.is_err() {

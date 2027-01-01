@@ -1,5 +1,5 @@
-//! Turning DataFusion's logical filters into id ranges, id lists and class equality, which the
-//! scans apply exactly (so DataFusion does not filter again).
+//! Turning `DataFusion`'s logical filters into id ranges, id lists and class equality, which the
+//! scans apply exactly (so `DataFusion` does not filter again).
 
 use datafusion::logical_expr::{Between, BinaryExpr, Expr, Operator};
 use datafusion::scalar::ScalarValue;
@@ -109,7 +109,7 @@ fn as_range(e: &Expr, column: &str) -> Option<Range> {
     }
 }
 
-/// If `e` is `column IN (literals)`, or `column = a OR column = b OR ...` (what DataFusion
+/// If `e` is `column IN (literals)`, or `column = a OR column = b OR ...` (what `DataFusion`
 /// makes of short IN lists), the values (any order, repeats allowed).
 fn as_list(e: &Expr, column: &str) -> Option<Vec<i128>> {
     match e {
@@ -156,6 +156,7 @@ pub(crate) struct Pushed {
     /// The key must be one of these (sorted, distinct, in `range`), if a list was pushed.
     pub(crate) list: Option<Vec<u32>>,
     /// `Some(None)`: contradictory equalities on `eq` (no row matches).
+    #[allow(clippy::option_option)] // none pushed, one value, or contradictory
     pub(crate) eq: Option<Option<u32>>,
 }
 

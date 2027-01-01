@@ -27,7 +27,7 @@ use crate::output;
 pub(crate) enum Format {
     /// Aligned columns for people.
     Table,
-    /// One JSON document: columns, rows (objects), row_count, truncated, limit.
+    /// One JSON document (`docs/cli-json.md`): columns, rows (objects), the row count.
     Json,
     /// One JSON object per row.
     Ndjson,
@@ -163,7 +163,9 @@ fn run(a: &Args, format: Format) -> anyhow::Result<()> {
     let want = if a.full { Stage::Full } else { Stage::Graph };
     let report = dump.ensure(want, false, ctx.threads(a.threads), PlacementPolicy::Auto)?;
     let index = Arc::new(StoredIndex::open(&report.dir)?);
-    let sql = open(&ctx, index, a.threads)?;
+    let src = verne_store::FileSource::open(&dump.path)
+        .with_context(|| format!("opening {}", dump.path.display()))?;
+    let sql = open(&ctx, index, Arc::new(src), a.threads)?;
     let limit = (a.limit > 0).then_some(a.limit);
     let q = Query {
         max_rows: limit,
@@ -175,7 +177,9 @@ fn run(a: &Args, format: Format) -> anyhow::Result<()> {
         Format::Ndjson => SqlFormat::Ndjson,
         Format::Csv => SqlFormat::Csv,
     };
-    let mut writer = Writer::new(fmt, output::stdout());
+    let mut writer = Writer::new(fmt, output::stdout())
+        .with_field("dump", json!(dump.path.display().to_string()))
+        .with_field("stage", json!(sql.stage().name()));
     let outcome = sql.run(&sql_text, &q, &mut writer)?;
     writer.finish(&outcome, limit)?;
     if outcome.truncated {
@@ -194,11 +198,17 @@ fn run(a: &Args, format: Format) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A session over `index` with the configured threads and memory budget; spill files go
-/// under the index root.
-fn open(ctx: &Context, index: Arc<StoredIndex>, threads: Option<usize>) -> anyhow::Result<Sql> {
+/// A session over `index` (and its dump, for object contents) with the configured threads
+/// and memory budget; spill files go under the index root.
+fn open(
+    ctx: &Context,
+    index: Arc<StoredIndex>,
+    dump: Arc<dyn verne_store::DumpSource>,
+    threads: Option<usize>,
+) -> anyhow::Result<Sql> {
     let budget = ctx.config.memory_budget.resolve();
     let mut opts = Options::new(scratch_dir(ctx.root.dir()));
+    opts.dump = Some(dump);
     opts.threads = ctx.threads(threads);
     opts.memory_limit = (budget != u64::MAX).then_some(budget);
     Ok(Sql::open(index, &opts)?)

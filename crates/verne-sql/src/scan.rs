@@ -49,7 +49,7 @@ use crate::heap::Heap;
 
 /// Batches of an iterator as a stream that gives its thread back every few milliseconds.
 ///
-/// DataFusion's cooperative scheduling yields after 128 batches, which is seconds when the
+/// `DataFusion`'s cooperative scheduling yields after 128 batches, which is seconds when the
 /// operators above do much per batch; a query is only aborted (a timeout, a dropped stream)
 /// when its task yields. So the scans yield themselves: at a poll that comes more than
 /// [`Yielding::SLICE`] after the last yield, they return `Pending` once (waking the task
@@ -512,20 +512,17 @@ impl ObjectBatches {
             _ => return,
         };
         let (a, b) = (pa.max(lo), pb.min(hi).max(pa.max(lo)));
-        match list {
-            Some(mut l) => {
-                l.retain(|&x| x >= a && x < b);
-                l.sort_unstable();
-                l.dedup();
-                self.cursor = 0;
-                self.end = l.len();
-                self.source = IdSource::List(l.into());
-            }
-            None => {
-                self.source = IdSource::Range { lo: a, hi: b };
-                self.cursor = 0;
-                self.end = (b - a) as usize;
-            }
+        if let Some(mut l) = list {
+            l.retain(|&x| x >= a && x < b);
+            l.sort_unstable();
+            l.dedup();
+            self.cursor = 0;
+            self.end = l.len();
+            self.source = IdSource::List(l.into());
+        } else {
+            self.source = IdSource::Range { lo: a, hi: b };
+            self.cursor = 0;
+            self.end = (b - a) as usize;
         }
     }
 
@@ -540,6 +537,7 @@ impl ObjectBatches {
         })
     }
 
+    #[allow(clippy::cast_possible_truncation)] // positions of ids, which are u32
     fn next_batch(&mut self) -> Option<Result<RecordBatch>> {
         if !self.narrowed && self.filters_final() {
             self.narrow();
@@ -551,7 +549,7 @@ impl ObjectBatches {
         let dom_pos = h.full.as_ref().map(|f| f.dom_pos.as_slice());
         let keep = |id: u32| -> bool {
             if exec.reachable_only
-                && !dom_pos.is_some_and(|p| p.get(id as usize).is_some_and(|&x| x != NONE))
+                && dom_pos.is_none_or(|p| p.get(id as usize).is_none_or(|&x| x == NONE))
             {
                 return false;
             }
@@ -602,18 +600,14 @@ impl ObjectBatches {
                     return Some(exec.batch(Ids::Dom(base + a, base + b), &mut self.left));
                 }
                 IdSource::DomOrder { a: base, .. } => {
-                    let order = h
-                        .full
-                        .as_ref()
-                        .map(|f| f.dom_order.as_slice())
-                        .unwrap_or_default();
+                    let order = h.full.as_ref().map_or_default(|f| f.dom_order.as_slice());
                     let b = (a + want).min(self.end);
                     for i in a..b {
-                        if let Some(&id) = order.get(base + i) {
-                            if keep(id) {
-                                picked.push(id);
-                                ords.push(i as u64);
-                            }
+                        if let Some(&id) = order.get(base + i)
+                            && keep(id)
+                        {
+                            picked.push(id);
+                            ords.push(i as u64);
                         }
                     }
                     self.cursor = b;
@@ -737,6 +731,7 @@ fn nullable_u32(values: ScalarBuffer<u32>) -> ArrayRef {
 
 impl ObjectsExec {
     /// One batch of `ids`; counts its rows against `left`.
+    #[allow(clippy::too_many_lines)] // one arm per column
     fn batch(&self, ids: Ids<'_>, left: &mut usize) -> Result<RecordBatch> {
         let h = &*self.heap;
         let ai = h.address_index().ok();
@@ -814,7 +809,7 @@ impl ObjectsExec {
                     None => u64_array(vec![0; rows]),
                 },
                 ObjCol::Reachable => {
-                    let pos = full.map(|f| f.dom_pos.as_slice()).unwrap_or_default();
+                    let pos = full.map_or_default(|f| f.dom_pos.as_slice());
                     let v: BooleanArray = match ids {
                         Ids::Range(a, b) => pos
                             .get(a as usize..b as usize)
@@ -850,14 +845,11 @@ impl ObjectsExec {
                         ObjCol::Dominator => &f.idom,
                         _ => &f.dom_pos,
                     };
-                    let values = match ids {
-                        Ids::Range(a, b) => column.buffer(a as usize, b as usize),
-                        _ => {
-                            let s = column.as_slice();
-                            ScalarBuffer::from(each32(&|i| {
-                                s.get(i as usize).copied().unwrap_or(NONE)
-                            }))
-                        }
+                    let values = if let Ids::Range(a, b) = ids {
+                        column.buffer(a as usize, b as usize)
+                    } else {
+                        let s = column.as_slice();
+                        ScalarBuffer::from(each32(&|i| s.get(i as usize).copied().unwrap_or(NONE)))
                     };
                     if *c == ObjCol::RetainedObjects {
                         Arc::new(PrimitiveArray::<UInt32Type>::new(values, None))
@@ -1118,16 +1110,16 @@ struct RefBatches {
 }
 
 impl RefBatches {
-    fn finish(&mut self, src: ArrayRef, dst: ArrayRef, rows: usize) -> Result<RecordBatch> {
+    fn finish(&mut self, src: &ArrayRef, dst: &ArrayRef, rows: usize) -> Result<RecordBatch> {
         let arrays: Vec<ArrayRef> = self
             .exec
             .cols
             .iter()
             .map(|&c| {
                 if c == 0 {
-                    Arc::clone(&src)
+                    Arc::clone(src)
                 } else {
-                    Arc::clone(&dst)
+                    Arc::clone(dst)
                 }
             })
             .collect();
@@ -1141,6 +1133,7 @@ impl RefBatches {
         )?)
     }
 
+    #[allow(clippy::cast_possible_truncation)] // edge counts of one batch
     fn next_batch(&mut self) -> Option<Result<RecordBatch>> {
         let exec = self.exec.clone();
         let h = &*exec.heap;
@@ -1175,12 +1168,12 @@ impl RefBatches {
                         usize::try_from(b).unwrap_or(usize::MAX),
                     );
                     if all_kept {
-                        let dst = Arc::new(PrimitiveArray::<UInt32Type>::new(
+                        let dst: ArrayRef = Arc::new(PrimitiveArray::<UInt32Type>::new(
                             h.graph.out_targets.buffer(ea, eb),
                             None,
                         ));
                         let rows = srcs.len();
-                        return Some(self.finish(u32_array(srcs), dst, rows));
+                        return Some(self.finish(&u32_array(srcs), &dst, rows));
                     }
                     // Some sources are unreachable: keep the others' edges (a copy).
                     let targets = h.graph.out_targets.as_slice();
@@ -1193,7 +1186,7 @@ impl RefBatches {
                     }
                     if !s2.is_empty() {
                         let rows = s2.len();
-                        return Some(self.finish(u32_array(s2), u32_array(d2), rows));
+                        return Some(self.finish(&u32_array(s2), &u32_array(d2), rows));
                     }
                 }
                 RefSource::SourceList(list) | RefSource::Targets(list) => {
@@ -1220,7 +1213,7 @@ impl RefBatches {
                     }
                     if !s2.is_empty() {
                         let rows = s2.len();
-                        return Some(self.finish(u32_array(s2), u32_array(d2), rows));
+                        return Some(self.finish(&u32_array(s2), &u32_array(d2), rows));
                     }
                 }
             }

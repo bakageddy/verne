@@ -17,11 +17,11 @@ pub(crate) mod instances;
 pub(crate) mod path;
 pub(crate) mod refs;
 pub(crate) mod report;
-pub(crate) mod threads;
 #[cfg(feature = "sql")]
 pub(crate) mod schema;
 #[cfg(feature = "sql")]
 pub(crate) mod sql;
+pub(crate) mod threads;
 
 use std::path::{Path, PathBuf};
 

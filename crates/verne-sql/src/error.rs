@@ -51,22 +51,22 @@ impl Error {
         }
     }
 
-    /// Into a DataFusion error (from inside a table provider or function), so that it comes
+    /// Into a `DataFusion` error (from inside a table provider or function), so that it comes
     /// back out of the query as itself ([`Error::from_datafusion`]).
     pub(crate) fn into_datafusion(self) -> DataFusionError {
         DataFusionError::External(Box::new(self))
     }
 
-    /// Out of a DataFusion error: our own errors are found wherever DataFusion wrapped them;
+    /// Out of a `DataFusion` error: our own errors are found wherever `DataFusion` wrapped them;
     /// anything else becomes [`Error::Sql`] with its message, plus hints for names.
-    pub(crate) fn from_datafusion(e: DataFusionError, stage: Stage) -> Self {
-        if let Some(own) = find_own(&e) {
+    pub(crate) fn from_datafusion(e: &DataFusionError, stage: Stage) -> Self {
+        if let Some(own) = find_own(e) {
             return own;
         }
-        if stage < Stage::Full {
-            if let Some(what) = full_only_name(&e) {
-                return Self::NeedsFull { what };
-            }
+        if stage < Stage::Full
+            && let Some(what) = full_only_name(e)
+        {
+            return Self::NeedsFull { what };
         }
         let message = strip_noise(&e.to_string());
         Self::Sql {
@@ -75,7 +75,7 @@ impl Error {
     }
 }
 
-/// Takes one of our errors out of a DataFusion error chain.
+/// Takes one of our errors out of a `DataFusion` error chain.
 fn find_own(e: &DataFusionError) -> Option<Error> {
     let mut cur: &(dyn std::error::Error + 'static) = e;
     loop {
@@ -118,23 +118,23 @@ fn find_own(e: &DataFusionError) -> Option<Error> {
 fn full_only_name(e: &DataFusionError) -> Option<String> {
     let mut cur: &(dyn std::error::Error + 'static) = e;
     loop {
-        if let Some(DataFusionError::SchemaError(err, _)) = cur.downcast_ref::<DataFusionError>() {
-            if let SchemaError::FieldNotFound { field, .. } = err.as_ref() {
-                let table = field.relation.as_ref().map(|r| r.table().to_owned());
-                let hit = TABLES.iter().find_map(|t| {
-                    if table
-                        .as_deref()
-                        .is_some_and(|q| TABLES.iter().any(|x| x.name == q) && q != t.name)
-                    {
-                        return None;
-                    }
-                    t.columns
-                        .iter()
-                        .find(|c| c.full && c.name == field.name)
-                        .map(|c| format!("column {}.{}", t.name, c.name))
-                });
-                return hit;
-            }
+        if let Some(DataFusionError::SchemaError(err, _)) = cur.downcast_ref::<DataFusionError>()
+            && let SchemaError::FieldNotFound { field, .. } = err.as_ref()
+        {
+            let table = field.relation.as_ref().map(|r| r.table().to_owned());
+            let hit = TABLES.iter().find_map(|t| {
+                if table
+                    .as_deref()
+                    .is_some_and(|q| TABLES.iter().any(|x| x.name == q) && q != t.name)
+                {
+                    return None;
+                }
+                t.columns
+                    .iter()
+                    .find(|c| c.full && c.name == field.name)
+                    .map(|c| format!("column {}.{}", t.name, c.name))
+            });
+            return hit;
         }
         cur = match cur.downcast_ref::<DataFusionError>() {
             Some(DataFusionError::Context(_, inner) | DataFusionError::Diagnostic(_, inner)) => {
@@ -145,7 +145,7 @@ fn full_only_name(e: &DataFusionError) -> Option<String> {
     }
 }
 
-/// DataFusion prefixes some messages with where they come from and a backtrace hint; an
+/// `DataFusion` prefixes some messages with where they come from and a backtrace hint; an
 /// agent needs neither.
 fn strip_noise(msg: &str) -> String {
     let mut m = msg.trim().to_owned();

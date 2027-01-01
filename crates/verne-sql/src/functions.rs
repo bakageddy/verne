@@ -76,9 +76,8 @@ fn id_arg(heap: &Heap, name: &str, args: &[Expr]) -> Result<u32> {
         return Err(usage());
     };
     let v = literal(arg).ok_or_else(usage)?;
-    let id = match v.cast_to(&DataType::Int64) {
-        Ok(ScalarValue::Int64(Some(x))) => x,
-        _ => return Err(usage()),
+    let Ok(ScalarValue::Int64(Some(id))) = v.cast_to(&DataType::Int64) else {
+        return Err(usage());
     };
     match u32::try_from(id) {
         Ok(id) if id < heap.objects => Ok(id),
@@ -119,12 +118,12 @@ impl TableFunctionImpl for ListFunction {
             },
             ListKind::Dominated => {
                 let f = need(self.name)?;
-                let (a, b) = h.retained_positions(f, id);
+                let (a, b) = Heap::retained_positions(f, id);
                 IdSource::DomOrder { a, b }
             }
             ListKind::Children => {
                 let f = need(self.name)?;
-                let (a, b) = h.retained_positions(f, id);
+                let (a, b) = Heap::retained_positions(f, id);
                 let order = f.dom_order.as_slice();
                 let subtree = f.subtree.as_slice();
                 let mut kids = Vec::new();
@@ -193,20 +192,34 @@ fn referrers_by_scan(h: &Heap, id: u32) -> Vec<u32> {
         .collect()
 }
 
-/// The engine's shortest path from a GC root to `id`, root first.
+/// The engine's shortest path from a GC root to `id`, root first: `verne path`'s, which
+/// leaves out weak, soft and phantom referents as MAT does, when the dump can be read; else
+/// over every reference.
 fn path_to_root(h: &Heap, id: u32) -> Result<Vec<u32>> {
-    let view = h
-        .index
-        .view()
-        .map_err(|e| Error::Index(e).into_datafusion())?;
-    let view = verne_engine::HeapView::from_view(&view).map_err(|e| {
-        Error::Sql {
-            message: e.to_string(),
+    let index_err = |e| Error::Index(e).into_datafusion();
+    let query_err = |e: verne_engine::QueryError| plan_error(format!("path_to_root({id}): {e}"));
+    let view = h.index.view().map_err(index_err)?;
+    let opts = verne_engine::PathOptions::default();
+    let limit = opts.search_limit;
+    let (status, path) = if let Some(src) = &h.dump {
+        let reader = verne_engine::DumpReader::new(&view, &**src);
+        let objects = verne_engine::Objects::new(&view, &reader);
+        let mat = verne_engine::MatExcludes::new(objects);
+        let p = verne_engine::path_to_root(&objects, &mat, true, &|_, _| None, id, &opts)
+            .map_err(query_err)?;
+        if let Some(e) = mat.take_error() {
+            return Err(query_err(e));
         }
-        .into_datafusion()
-    })?;
-    let limit = verne_engine::Options::default().path_search_limit;
-    let (status, path) = verne_engine::path_to_gc_root(&view, id, limit);
+        (p.status, p.steps.iter().map(|s| s.object.id).collect())
+    } else {
+        let heap = verne_engine::HeapView::from_view(&view).map_err(|e| {
+            Error::Sql {
+                message: e.to_string(),
+            }
+            .into_datafusion()
+        })?;
+        verne_engine::path_to_gc_root(&heap, id, limit)
+    };
     match status {
         verne_engine::PathStatus::SearchLimit => Err(plan_error(format!(
             "path_to_root({id}): the search stopped after {limit} objects without reaching a \
@@ -236,13 +249,13 @@ impl TableFunctionImpl for InstancesOf {
             [n, s] => (n, Some(s)),
             _ => return Err(usage()),
         };
-        let name = match literal(name) {
-            Some(
-                ScalarValue::Utf8(Some(s))
-                | ScalarValue::LargeUtf8(Some(s))
-                | ScalarValue::Utf8View(Some(s)),
-            ) => s,
-            _ => return Err(usage()),
+        let Some(
+            ScalarValue::Utf8(Some(name))
+            | ScalarValue::LargeUtf8(Some(name))
+            | ScalarValue::Utf8View(Some(name)),
+        ) = literal(name)
+        else {
+            return Err(usage());
         };
         let subclasses = match subclasses.map(literal) {
             None => false,
@@ -250,48 +263,24 @@ impl TableFunctionImpl for InstancesOf {
             Some(_) => return Err(usage()),
         };
         let h = &self.heap;
-        let t = h.tables().map_err(Error::into_datafusion)?;
-        let classes = &t.classes;
-        let n = classes.classes.len();
-        let mut keep = vec![false; n];
-        for c in classes.by_name(name) {
-            if let Some(k) = keep.get_mut(c as usize) {
-                *k = true;
-            }
-        }
-        if !keep.contains(&true) {
+        let view = h
+            .index
+            .view()
+            .map_err(|e| Error::Index(e).into_datafusion())?;
+        // The classes `verne instances` counts.
+        let matched = verne_engine::classes_named(&view, name, subclasses);
+        if matched.is_empty() {
             return Err(plan_error(format!(
                 "instances_of: no class is named {name:?} (names are Java names such as \
                  java.util.HashMap$Node or int[]; find one with SELECT name FROM classes \
                  WHERE name LIKE '%HashMap%')"
             )));
         }
-        if subclasses {
-            // A class is kept if a superclass is; superclass chains are short, memoised here.
-            let mut state: Vec<Option<bool>> = keep.iter().map(|&k| k.then_some(true)).collect();
-            for c in 0..n {
-                let mut chain = Vec::new();
-                let mut x = Some(u32::try_from(c).unwrap_or(NONE));
-                let verdict = loop {
-                    let Some(xc) = x else { break false };
-                    match state.get(xc as usize).copied().flatten() {
-                        Some(v) => break v,
-                        None => {
-                            if chain.len() > n {
-                                break false;
-                            }
-                            chain.push(xc);
-                            x = classes.get(xc).and_then(|i| i.super_index);
-                        }
-                    }
-                };
-                for y in chain {
-                    if let Some(s) = state.get_mut(y as usize) {
-                        *s = Some(verdict);
-                    }
-                }
+        let mut keep = vec![false; view.classes.len()];
+        for c in matched {
+            if let Some(k) = keep.get_mut(c as usize) {
+                *k = true;
             }
-            keep = state.into_iter().map(|s| s.unwrap_or(false)).collect();
         }
         Ok(Arc::new(ObjectsTable::of_classes(
             Arc::clone(h),

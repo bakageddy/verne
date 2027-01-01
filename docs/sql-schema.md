@@ -68,7 +68,7 @@ One row per class.
 | shallow_bytes | BIGINT UNSIGNED | no | graph | Shallow bytes of those instances. |
 | reachable_instances | BIGINT UNSIGNED | no | full | Reachable instances (what verne histogram and Eclipse MAT count). |
 | reachable_shallow_bytes | BIGINT UNSIGNED | no | full | Shallow bytes of the reachable instances. |
-| retained_bytes | BIGINT UNSIGNED | no | full | MAT's retained size of the class: retained bytes of its instances that no other instance of the class dominates. |
+| retained_bytes | BIGINT UNSIGNED | no | full | A lower bound of what the class's instances retain together (MAT's minimum retained size): the retained bytes of the instances that no other instance of the class dominates. Objects kept alive only by several instances together are not counted; the exact figure is a query over the dominator tree. |
 
 ### refs
 
@@ -203,8 +203,8 @@ The object-list table functions return `ord` (below) and then the columns of `ob
 | `referrers(id) -> ord, objects columns` | table | graph | The objects that refer to id, ascending ids, one row per reference. With the full stage, reachable referrers only and read from the inbound graph; with the graph stage, every referrer, found by scanning all references (slower). |
 | `dominated(id) -> ord, objects columns` | table | full | The retained set of id: everything that would be freed with it, itself first, in dominator-tree preorder. sum(shallow_size) is its retained_size. |
 | `dominator_children(id) -> ord, objects columns` | table | full | The objects id immediately dominates, largest retained size first. |
-| `path_to_root(id) -> ord, objects columns` | table | full | A shortest path of references from a GC root to id: ord 0 is the root (a thread object when a thread's stack holds the path), the last row is id. No rows if id is unreachable. |
-| `instances_of(class_name [, include_subclasses BOOLEAN]) -> objects columns` | table | graph | The objects (rows of objects) whose class has that exact name, or with include_subclasses = true, that name or a subclass of it. |
+| `path_to_root(id) -> ord, objects columns` | table | full | A shortest path of references from a GC root to id, the one verne path prints: ord 0 is the root (a thread object when a thread's stack holds the path), the last row is id. As Eclipse MAT, it leaves out the referents of weak, soft and phantom references and finalizer links when the dump can be read (always in verne sql). No rows if id is unreachable. |
+| `instances_of(class_name [, include_subclasses BOOLEAN]) -> objects columns` | table | graph | The objects (rows of objects) whose class has that exact name, or with include_subclasses = true, that name or a subclass of it (the classes verne instances counts). |
 | `class_name(class_id) -> VARCHAR` | scalar | graph | The name of a class id; NULL if it is not one. |
 | `object_class(id) -> INT UNSIGNED` | scalar | graph | The class id of an object id (objects.class_id without a join); NULL if no such object. |
 | `address_to_id(address) -> INT UNSIGNED` | scalar | graph | The id of the object at an address (as MAT shows them, 0x7ff0012a8); NULL if no object starts there. Write hex addresses as integers: address_to_id(0x7ff0012a8) does not parse, use address_to_id(34342113960) or the hex string form address_to_id('0x7ff0012a8'). |
@@ -232,7 +232,7 @@ The same, from the stored per-class totals (instant)
 SELECT name, instances, human_bytes(shallow_bytes) AS shallow FROM classes ORDER BY shallow_bytes DESC LIMIT 20
 ```
 
-Which classes retain the most (MAT's class retained size)? (full)
+Which classes retain the most (at least; MAT's minimum retained size)? (full)
 
 ```sql
 SELECT name, reachable_instances, human_bytes(retained_bytes) AS retained FROM classes ORDER BY retained_bytes DESC LIMIT 20

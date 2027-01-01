@@ -1,4 +1,4 @@
-//! SQL over a verne index, on Apache DataFusion: what `verne sql` and `verne schema` run.
+//! SQL over a verne index, on Apache `DataFusion`: what `verne sql` and `verne schema` run.
 //!
 //! Rules for this crate:
 //! - No `unsafe`. Arrow buffers point into the index's mappings through
@@ -18,6 +18,9 @@
 //! them as another scan over objects (the object ids, classes and `instance_fields` are what
 //! they need) and a scalar function registered next to the others.
 
+// Offsets, positions and counts of id ranges are short-lived locals.
+#![allow(clippy::many_single_char_names)]
+
 mod error;
 pub mod format;
 mod functions;
@@ -34,7 +37,7 @@ use std::sync::Arc;
 
 use datafusion::prelude::SessionContext;
 
-/// Arrow, as DataFusion pins it (the batches [`Sql`] produces are of this version).
+/// Arrow, as `DataFusion` pins it (the batches [`Sql`] produces are of this version).
 pub use datafusion::arrow;
 pub use error::Error;
 pub use session::{Options, Outcome, Query, QueryStream, Sink, Sql};

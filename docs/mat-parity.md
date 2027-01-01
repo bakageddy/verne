@@ -8,7 +8,7 @@ annotations of each query class and the names in the `annotations.properties` fi
 definitions, the name resolvers and heap dump providers, the UI plugin's views, menus and
 preferences, and the bundled help. Descriptions are verne's own summaries, not MAT's text.
 
-Summary: 154 MAT features listed; 15 done, 29 partly, 97 not yet, 13 out of scope.
+Summary: 154 MAT features listed; 16 done, 36 partly, 89 not yet, 13 out of scope.
 
 Every query in MAT's registry (63: 60 in the `api` plugin, 2 in `report`, 1 in `hprof`) appears
 exactly once, in the section of its query browser category. Queries MAT hides from the query
@@ -27,9 +27,10 @@ Columns:
 - `Notes`: the verne command or app view that covers it, or what is missing.
 
 verne's commands referred to below: `index`, `info`, `cache`, `config`, `histogram`, `report`,
-`inspect`, `refs`, `path`, `dominators`, `instances`, `threads`. The desktop app (`verne-app`)
-has an overview tab, the class histogram, the dominator tree and the leak report. SQL over the
-index (an OQL equivalent) is being built on another branch and counts as `not yet` here.
+`inspect`, `refs`, `path`, `dominators`, `instances`, `threads`, `sql`, `schema`. The desktop app (`verne-app`)
+has an overview tab, the class histogram, the dominator tree and the leak report. `verne sql`
+answers SQL (Apache DataFusion's dialect) over the index's tables, in place of OQL; see the OQL
+section.
 
 ## Queries: Java Basics
 
@@ -42,7 +43,7 @@ index (an OQL equivalent) is being built on another branch and counts as `not ye
 | GC Roots `gc_roots` | Java Basics | All GC roots grouped by root kind and then by class, with the objects. | graph stage | not yet | `report` counts roots by kind in its summary; no listing command. |
 | Group By Value `group_by_value` | Java Basics | Objects of a set grouped by their text label or a field value, with counts and sizes (finds duplicate strings). | object fields, name resolvers | not yet | |
 | Show As Histogram `histogram` | Java Basics | Class histogram of any object set, grouped by class, superclass, class loader or package. | graph stage, full stage for retained | partly | `histogram` and the app's histogram cover the whole heap by class; no object sets, no other groupings. |
-| OQL `oql` | Java Basics | Results of an Object Query Language statement. | OQL engine | not yet | SQL over the index is on another branch. See the OQL section. |
+| OQL `oql` | Java Basics | Results of an Object Query Language statement. | OQL engine | partly | `verne sql`: SQL instead of OQL syntax, over index columns (no field values yet). See the OQL section. |
 | Open In Dominator Tree `show_dominator_tree` | Java Basics | The dominator subtree of chosen objects, optionally grouped by class, loader or package. | full stage | partly | `dominators <object>` for one object; no object sets. |
 | Select Objects by Field `select_objects_by_field` | Java Basics | The distinct objects reached from a set through a (nested) field path. | object fields | not yet | |
 | Simple Comparison `[simplecomparison]` | Java Basics | The difference between one query's results on this dump and on a baseline dump. | second dump | not yet | |
@@ -168,7 +169,7 @@ The queries behind these views are listed above; these rows are the view-level f
 | Copy > Address / Class Name / Value | Object context menu | Copies an object's address, class name or label to the clipboard. | none | partly | CLI output is text to copy; the app has no copy menu. |
 | Copy > OQL Query | Object context menu | Copies an OQL statement that selects the chosen objects. | OQL engine | not yet | |
 | Save Value To File | Object context menu | Writes a string's or primitive array's contents to a file. | object fields | not yet | `inspect` shows the first elements only. |
-| OQL studio | Toolbar > OQL | Editor to type and run OQL with syntax colors, content assist, and results as tables. | OQL engine | not yet | SQL over the index is on another branch. |
+| OQL studio | Toolbar > OQL | Editor to type and run OQL with syntax colors, content assist, and results as tables. | OQL engine | not yet | No editor; `verne sql` runs queries on the command line and `verne schema` lists what they can use. |
 | Thread overview view | Toolbar > thread overview | Thread table with expandable stacks and locals. | graph stage, full stage | partly | `threads`; no thread view in the app. |
 | Dominator tree view | Toolbar | Lazy tree of the whole heap by retained size, with grouping. | full stage | done | `dominators` and the app's dominator tree. |
 | Leak suspects in the UI | Getting started wizard, toolbar | The leak suspects report opened inside the tool. | full stage | done | The app's leak report. |
@@ -220,19 +221,21 @@ Value, Find Strings and the reports. Resolvers registered in the `api` plugin un
 
 ## OQL
 
-MAT's OQL is a SQL-like language over heap objects. All of it needs an `OQL engine`; verne's SQL
-over the index (another branch) would cover part of it with different syntax.
+MAT's OQL is a SQL-like language over heap objects. verne has no OQL; `verne sql` answers SQL
+over tables of the index (objects, classes, references, GC roots, threads, frames, statics;
+`docs/sql-schema.md`) with table functions for graph navigation. What it lacks is object field
+values and collection contents: those rows stay `not yet`.
 
 | MAT name | Category | What it answers | Needs | verne today | Notes |
 |---|---|---|---|---|---|
-| SELECT with columns, DISTINCT, AS RETAINED SET, OBJECTS | OQL | Which objects or values to return, optionally their retained set. | OQL engine | not yet | SQL branch. |
-| FROM class name, regex, INSTANCEOF, addresses, object ids, subqueries | OQL | Which objects to start from. | OQL engine | not yet | SQL branch. |
-| WHERE with comparisons, LIKE, IN, logical operators | OQL | Which objects to keep. | OQL engine, object fields | not yet | SQL branch. |
-| UNION | OQL | Concatenates query results. | OQL engine | not yet | |
-| Property accessors (fields, bean properties, `@` attributes such as sizes, ids, class, GC root info) | OQL | Values of objects in expressions. | OQL engine, object fields | not yet | |
+| SELECT with columns, DISTINCT, AS RETAINED SET, OBJECTS | OQL | Which objects or values to return, optionally their retained set. | OQL engine | partly | `verne sql`: SELECT, DISTINCT; a retained set is `dominated(id)` (or a `dom_pos` range). No OBJECTS view (results are tables). |
+| FROM class name, regex, INSTANCEOF, addresses, object ids, subqueries | OQL | Which objects to start from. | OQL engine | partly | `verne sql`: `instances_of(name, include_subclasses)`, a regex on `classes.name` joined to `objects`, `address_to_id('0x...')`, ids, subqueries. |
+| WHERE with comparisons, LIKE, IN, logical operators | OQL | Which objects to keep. | OQL engine, object fields | partly | `verne sql`, on index columns (ids, classes, sizes, reachability, dominators); not on field values. |
+| UNION | OQL | Concatenates query results. | OQL engine | done | `verne sql` (UNION, UNION ALL). |
+| Property accessors (fields, bean properties, `@` attributes such as sizes, ids, class, GC root info) | OQL | Values of objects in expressions. | OQL engine, object fields | partly | `verne sql`: the `@` attributes are columns (`shallow_size`, `retained_size`, `id`, `address`, `class_id`, `gc_roots`); static field values are in `static_fields`. Instance fields and bean properties: not yet. |
 | Array and collection access, subarrays | OQL | Elements of arrays and collections in expressions. | OQL engine, object fields, collection layouts | not yet | |
-| Built-in functions (text of object, dominators, referrers, referees, class of, dominator of, and others) | OQL | Graph navigation and conversions in expressions. | OQL engine, full stage | not yet | |
-| Results as object list, table, or histogram | OQL | How to view the result. | OQL engine | not yet | |
+| Built-in functions (text of object, dominators, referrers, referees, class of, dominator of, and others) | OQL | Graph navigation and conversions in expressions. | OQL engine, full stage | partly | `verne sql`: `dominated`, `dominator_children`, `referrers`, `referents`, `path_to_root`, `object_class`, `class_name`, `dominator_id`. No text of object (`toString`). |
+| Results as object list, table, or histogram | OQL | How to view the result. | OQL engine | partly | `verne sql`: tables (and JSON, NDJSON, CSV); a histogram is a GROUP BY. No object list tree. |
 
 ## Retained sizes
 

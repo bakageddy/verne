@@ -4,7 +4,7 @@
 //! Every large array is held as a [`Column`]: a [`bytes::Bytes`] owning a
 //! [`verne_store::index::SharedArray`], that is a reference count on the index's own mapping.
 //! Scans cut one Arrow buffer per batch out of it ([`Column::buffer`]), so a batch points into
-//! the mapping and reports exactly its own bytes to DataFusion's memory accounting.
+//! the mapping and reports exactly its own bytes to `DataFusion`'s memory accounting.
 
 use std::marker::PhantomData;
 use std::sync::Arc;
@@ -87,7 +87,6 @@ pub(crate) struct FullColumns {
 }
 
 /// An opened index, shared by every table, function and scan of a session.
-#[derive(Debug)]
 pub(crate) struct Heap {
     pub(crate) index: Arc<StoredIndex>,
     /// Object ids are `0..objects`.
@@ -98,6 +97,19 @@ pub(crate) struct Heap {
     pub(crate) reachable: Option<u64>,
     /// Batches the scans of `objects` and `refs` tables made (tests watch queries stop).
     pub(crate) batches: std::sync::atomic::AtomicU64,
+    /// The dump, when the session was given it ([`crate::Options::dump`]).
+    pub(crate) dump: Option<Arc<dyn verne_store::DumpSource>>,
+}
+
+impl std::fmt::Debug for Heap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Heap")
+            .field("index", &self.index.dir())
+            .field("objects", &self.objects)
+            .field("full", &self.full.is_some())
+            .field("dump", &self.dump.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Heap {
@@ -168,6 +180,7 @@ impl Heap {
             full,
             reachable,
             batches: std::sync::atomic::AtomicU64::new(0),
+            dump: None,
         })
     }
 
@@ -265,7 +278,7 @@ impl Heap {
 
     /// The objects `id` retains, itself first, in dominator-tree preorder: a range of
     /// positions in `dom.order` (empty if unreachable or no such object).
-    pub(crate) fn retained_positions(&self, f: &FullColumns, id: u32) -> (usize, usize) {
+    pub(crate) fn retained_positions(f: &FullColumns, id: u32) -> (usize, usize) {
         let (Some(&pos), Some(&n)) = (
             f.dom_pos.as_slice().get(id as usize),
             f.subtree.as_slice().get(id as usize),

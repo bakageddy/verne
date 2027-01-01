@@ -22,8 +22,11 @@ Conventions:
   that need it are `null` with the graph stage only; commands that cannot answer without it
   exit with code 5 (or build it, given `--full`).
 - Errors go to stderr as text, with the exit codes of `verne --help`; stdout is then empty.
+  `verne sql` is the exception: with `--format json` or `ndjson` its errors are JSON on stderr
+  (`SqlError`).
 
 Types: `integer`, `number`, `string`, `boolean`; `scalar` is a number, boolean or string;
+`any` is any JSON value;
 `string ("a", "b")` is one of those strings; a capitalised name is one of the object types
 below (or of `docs/report-json.md`); `array of T`; `map of T` is an object whose keys are
 names and whose values are `T`; `T or null`.
@@ -309,6 +312,108 @@ the object (at most `--limit` roots).
 | `dump` | string | The dump's path. |
 | `stage` | string ("full") | The index stage used. |
 | `thread` | Thread | The thread, `detailed`: its frames and what each holds. |
+
+## SQL
+
+### `Sql`
+
+`verne sql <dump> "<query>"` with `--format json`: the result of one query. The rows are
+written as they are produced, so the document is complete only when the command succeeds.
+With `--format ndjson` each row is one line (the objects of `rows`, nothing else). The
+tables, columns and functions are in `docs/sql-schema.md` (`verne schema`).
+
+| Field | Type | Meaning |
+|---|---|---|
+| `format` | string ("verne-sql/1") | Version of this structure. |
+| `dump` | string | The dump's path. |
+| `stage` | string ("graph", "full") | The index stage used. |
+| `columns` | array of SqlColumn | The result's columns, in order. |
+| `rows` | array of map of any | One object per row: column name to value, in column order. Integers are numbers, NULL is `null`, lists are arrays; other types (timestamps, decimals) are their text. |
+| `row_count` | integer | Rows in `rows`. |
+| `truncated` | boolean | Whether the result had more rows than `limit` (they were not printed). |
+| `limit` | integer or null | The `--limit` applied; `null` with `--limit 0`. |
+
+### `SqlColumn`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `name` | string | The column's name. |
+| `type` | string | Its SQL type, as `docs/sql-schema.md` writes it (`INT UNSIGNED`, `BIGINT UNSIGNED`, `VARCHAR`, ...). |
+
+### `SqlError`
+
+What `verne sql --format json` (or `ndjson`) prints on stderr when it fails.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `error` | SqlErrorBody | The error. |
+
+### `SqlErrorBody`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `kind` | string ("sql", "needs_full", "timeout", "index", "io", "failure") | `sql`: the query is wrong (exit code 2; the message lists the valid names when a name is unknown). `needs_full`: it needs the full stage (exit code 5; run with `--full`). `timeout`: `--timeout` passed (exit code 1). The others are failures to read the dump or the index. |
+| `message` | string | What went wrong, for a person or an agent. |
+| `exit_code` | integer | The command's exit code. |
+
+### `Schema`
+
+`verne schema`: the tables, columns, functions and example queries of `verne sql`, the same
+content as `docs/sql-schema.md` (which `--format table` prints).
+
+| Field | Type | Meaning |
+|---|---|---|
+| `format` | string ("verne-schema/1") | Version of this structure. |
+| `rules` | string | How ids, stages and reachability work in the tables (the document's preamble). |
+| `tables` | array of SchemaTable | Every table. |
+| `list_column` | SchemaListColumn | The column the table functions add to keep their rows' order. |
+| `functions` | array of SchemaFunction | Every table and scalar function. |
+| `examples` | array of SchemaExample | Example queries. |
+
+### `SchemaTable`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `name` | string | The table's name. |
+| `needs_full_stage` | boolean | Whether the table needs the full stage. |
+| `description` | string | What its rows are. |
+| `columns` | array of SchemaColumn | Its columns, in order. |
+
+### `SchemaColumn`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `name` | string | The column's name. |
+| `type` | string | Its SQL type. |
+| `nullable` | boolean | Whether it can be NULL. |
+| `needs_full_stage` | boolean | Whether it needs the full stage (with the graph stage only, the column is absent). |
+| `description` | string | What it holds. |
+
+### `SchemaListColumn`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `name` | string | The column's name (`ord`). |
+| `type` | string | Its SQL type. |
+| `description` | string | What it holds. |
+
+### `SchemaFunction`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `name` | string | The function's name. |
+| `signature` | string | How it is called, with its result. |
+| `kind` | string ("table", "scalar") | A table function (in `FROM`) or a scalar one. |
+| `needs_full_stage` | boolean | Whether it needs the full stage. |
+| `description` | string | What it does. |
+
+### `SchemaExample`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `question` | string | The question the query answers. |
+| `sql` | string | The query. |
+| `needs_full_stage` | boolean | Whether it needs the full stage. |
 
 ## Index and settings
 

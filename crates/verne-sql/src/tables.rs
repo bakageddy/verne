@@ -48,7 +48,7 @@ pub(crate) fn scan_options(state: &dyn Session) -> ScanOptions {
     let cfg = state.config().options();
     ScanOptions {
         batch_size: cfg.execution.batch_size.into(),
-        partitions: cfg.execution.target_partitions.into(),
+        partitions: cfg.execution.target_partitions,
     }
 }
 
@@ -152,36 +152,34 @@ impl TableProvider for ObjectsTable {
             .filter_map(|&i| self.cols.get(i).copied())
             .collect();
         let n = self.heap.objects;
-        let (source, classes) = match &self.source {
-            Some(s) => (s.clone(), self.classes.clone()),
-            None => {
-                let p = pushdown::collect(filters, "id", Some("class_id"));
-                if p.is_empty() {
+        let (source, classes) = if let Some(s) = &self.source {
+            (s.clone(), self.classes.clone())
+        } else {
+            let p = pushdown::collect(filters, "id", Some("class_id"));
+            if p.is_empty() {
+                return Ok(Arc::new(EmptyExec::new(schema)));
+            }
+            let classes = match (p.eq, &self.classes) {
+                (Some(Some(c)), ClassFilter::All) => ClassFilter::One(c),
+                (Some(Some(c)), ClassFilter::One(x)) if *x != c => {
                     return Ok(Arc::new(EmptyExec::new(schema)));
                 }
-                let classes = match (p.eq, &self.classes) {
-                    (Some(Some(c)), ClassFilter::All) => ClassFilter::One(c),
-                    (Some(Some(c)), ClassFilter::One(x)) if *x != c => {
+                (Some(Some(c)), ClassFilter::Set(s)) => {
+                    if s.get(c as usize).copied().unwrap_or(false) {
+                        ClassFilter::One(c)
+                    } else {
                         return Ok(Arc::new(EmptyExec::new(schema)));
                     }
-                    (Some(Some(c)), ClassFilter::Set(s)) => {
-                        if s.get(c as usize).copied().unwrap_or(false) {
-                            ClassFilter::One(c)
-                        } else {
-                            return Ok(Arc::new(EmptyExec::new(schema)));
-                        }
-                    }
-                    (_, other) => other.clone(),
-                };
-                let source = match p.list {
-                    Some(l) => IdSource::List(l.into_iter().filter(|&x| x < n).collect()),
-                    None => {
-                        let (lo, hi) = p.range.clamp(n);
-                        IdSource::Range { lo, hi }
-                    }
-                };
-                (source, classes)
-            }
+                }
+                (_, other) => other.clone(),
+            };
+            let source = if let Some(l) = p.list {
+                IdSource::List(l.into_iter().filter(|&x| x < n).collect())
+            } else {
+                let (lo, hi) = p.range.clamp(n);
+                IdSource::Range { lo, hi }
+            };
+            (source, classes)
         };
         Ok(Arc::new(ObjectsExec::new(
             Arc::clone(&self.heap),
@@ -279,24 +277,22 @@ impl TableProvider for RefsTable {
             if p.is_empty() {
                 return Ok(Arc::new(EmptyExec::new(schema)));
             }
-            match p.list {
-                Some(l) => RefSource::SourceList(l.into_iter().filter(|&x| x < n).collect()),
-                None => {
-                    let (lo, hi) = p.range.clamp(n);
-                    RefSource::Sources { lo, hi }
-                }
+            if let Some(l) = p.list {
+                RefSource::SourceList(l.into_iter().filter(|&x| x < n).collect())
+            } else {
+                let (lo, hi) = p.range.clamp(n);
+                RefSource::Sources { lo, hi }
             }
         } else {
             let p = pushdown::collect(filters, "dst_id", None);
             if p.is_empty() {
                 return Ok(Arc::new(EmptyExec::new(schema)));
             }
-            match p.list {
-                Some(l) => RefSource::Targets(l.into_iter().filter(|&x| x < n).collect()),
-                None => {
-                    let (lo, hi) = p.range.clamp(n);
-                    RefSource::Targets((lo..hi).collect())
-                }
+            if let Some(l) = p.list {
+                RefSource::Targets(l.into_iter().filter(|&x| x < n).collect())
+            } else {
+                let (lo, hi) = p.range.clamp(n);
+                RefSource::Targets((lo..hi).collect())
             }
         };
         Ok(Arc::new(RefsExec::new(

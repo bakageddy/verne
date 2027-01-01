@@ -49,6 +49,7 @@ pub const ARRAY: u64 = 0x3_0000;
 /// `nodes` nodes in chains of ten; an array (a JNI global) holds the heads of all chains but
 /// the first; a thread holds the first chain and a leaf through frame roots; two leaves
 /// refer to each other and are unreachable; `Node` has statics `COUNT = 42` and `HEAD`.
+#[allow(clippy::too_many_lines)] // one record after another
 pub fn dump(nodes: u64) -> Vec<u8> {
     let mut b = HprofBuilder::new(IdSize::U8);
     for (serial, (c, n)) in (1u32..).zip([
@@ -177,18 +178,18 @@ pub fn dump(nodes: u64) -> Vec<u8> {
 /// The dump indexed twice: once at the graph stage only, once at the full stage.
 pub struct Indexed {
     pub tmp: tempfile::TempDir,
-    pub src: MemorySource,
+    pub src: Arc<MemorySource>,
     pub graph: PathBuf,
     pub full: PathBuf,
 }
 
 pub fn indexed(nodes: u64) -> Indexed {
-    let src = MemorySource::new(dump(nodes));
+    let src = Arc::new(MemorySource::new(dump(nodes)));
     let tmp = tempfile::tempdir().unwrap();
-    let fp = Fingerprint::compute(&src, UNIX_EPOCH).unwrap();
+    let fp = Fingerprint::compute(&*src, UNIX_EPOCH).unwrap();
     let build = |dir: &Path, want| {
         ensure_index(
-            &src,
+            &*src,
             Path::new("/dumps/t.hprof"),
             &fp,
             dir,
@@ -220,6 +221,7 @@ impl Indexed {
         let dir = if full { &self.full } else { &self.graph };
         let idx = Arc::new(StoredIndex::open(dir).unwrap());
         let mut o = Options::new(self.tmp.path().join("scratch"));
+        o.dump = Some(Arc::clone(&self.src) as Arc<dyn verne_store::DumpSource>);
         f(&mut o);
         Sql::open(idx, &o).unwrap()
     }

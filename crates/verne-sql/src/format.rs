@@ -27,6 +27,9 @@ pub enum Format {
     Csv,
 }
 
+/// The `format` of the JSON document.
+pub const FORMAT: &str = "verne-sql/1";
+
 /// A [`Sink`] that writes in a [`Format`]. Call [`Writer::finish`] after the query.
 pub struct Writer<W: Write> {
     format: Format,
@@ -36,6 +39,8 @@ pub struct Writer<W: Write> {
     cells: Vec<Vec<String>>,
     right: Vec<bool>,
     rows: u64,
+    /// Fields of the JSON document before `columns` (`format` first).
+    fields: Vec<(&'static str, Json)>,
 }
 
 impl<W: Write> std::fmt::Debug for Writer<W> {
@@ -114,12 +119,21 @@ impl<W: Write> Writer<W> {
             cells: Vec::new(),
             right: Vec::new(),
             rows: 0,
+            fields: vec![("format", Json::from(FORMAT))],
         }
+    }
+
+    /// Adds a field to the JSON document, after `format` and before `columns` (the CLI adds
+    /// `dump` and `stage`).
+    #[must_use]
+    pub fn with_field(mut self, name: &'static str, value: Json) -> Self {
+        self.fields.push((name, value));
+        self
     }
 
     /// Each row as a JSON object, its keys in column order (a `serde_json::Map` would sort
     /// them).
-    fn row_objects(&self, batch: &RecordBatch) -> Result<Vec<String>, Error> {
+    fn row_objects(batch: &RecordBatch) -> Result<Vec<String>, Error> {
         let opts = FormatOptions::default().with_null("");
         let fmts: Vec<ArrayFormatter<'_>> = batch
             .columns()
@@ -224,9 +238,13 @@ impl<W: Write> Sink for Writer<W> {
                         |f| serde_json::json!({"name": f.name(), "type": type_name(f.data_type())}),
                     )
                     .collect();
+                writeln!(self.out, "{{").map_err(io)?;
+                for (name, value) in &self.fields {
+                    writeln!(self.out, "  {}: {value},", Json::from(*name)).map_err(io)?;
+                }
                 write!(
                     self.out,
-                    "{{\n  \"columns\": {},\n  \"rows\": [",
+                    "  \"columns\": {},\n  \"rows\": [",
                     Json::Array(cols)
                 )
                 .map_err(io)?;
@@ -280,7 +298,7 @@ impl<W: Write> Sink for Writer<W> {
                 }
             }
             Format::Json | Format::Ndjson => {
-                for text in self.row_objects(batch)? {
+                for text in Self::row_objects(batch)? {
                     if self.format == Format::Ndjson {
                         writeln!(self.out, "{text}").map_err(io)?;
                     } else {
