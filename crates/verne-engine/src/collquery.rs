@@ -660,6 +660,113 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_maps_add_their_counter_cells() {
+        let mut h = TestHeap::new();
+        let node = h.typed_class(
+            "java.util.concurrent.ConcurrentHashMap$Node",
+            C_OBJECT,
+            &[
+                ("hash", BasicType::Int),
+                ("key", BasicType::Object),
+                ("val", BasicType::Object),
+                ("next", BasicType::Object),
+            ],
+        );
+        let chm = h.typed_class(
+            "java.util.concurrent.ConcurrentHashMap",
+            C_OBJECT,
+            &[
+                ("baseCount", BasicType::Long),
+                ("table", BasicType::Object),
+                ("counterCells", BasicType::Object),
+            ],
+        );
+        let cell = h.typed_class(
+            "java.util.concurrent.ConcurrentHashMap$CounterCell",
+            C_OBJECT,
+            &[("value", BasicType::Long)],
+        );
+        let key_set = h.typed_class(
+            "java.util.concurrent.ConcurrentHashMap$KeySetView",
+            C_OBJECT,
+            &[("map", BasicType::Object)],
+        );
+        let cells = |h: &mut TestHeap, values: &[i64]| {
+            let c: Vec<u64> = values
+                .iter()
+                .map(|&v| h.typed_object(cell, &[Value::Long(v)]))
+                .collect();
+            let mut slots = c;
+            slots.push(0);
+            h.array(&slots)
+        };
+        // 192 entries: baseCount 184, cells 3 and 5.
+        let mut slots = Vec::new();
+        for _ in 0..192 {
+            let k = h.object(C_OBJECT, &[]);
+            slots.push(h.typed_object(
+                node,
+                &[
+                    Value::Int(0),
+                    Value::Object(k),
+                    Value::Object(k),
+                    Value::Object(0),
+                ],
+            ));
+        }
+        slots.resize(256, 0);
+        let table = h.array(&slots);
+        let adding = cells(&mut h, &[3, 5]);
+        let full = h.typed_object(
+            chm,
+            &[
+                Value::Long(184),
+                Value::Object(table),
+                Value::Object(adding),
+            ],
+        );
+        let keys = h.typed_object(key_set, &[Value::Object(full)]);
+        // Emptied under contention: baseCount 95, cells -40 and -55, an empty table.
+        let empty_table = h.array(&[0; 64]);
+        let cancelling = cells(&mut h, &[-40, -55]);
+        let empty = h.typed_object(
+            chm,
+            &[
+                Value::Long(95),
+                Value::Object(empty_table),
+                Value::Object(cancelling),
+            ],
+        );
+        for r in [keys, empty] {
+            h.root(GcRootKind::StickyClass, r);
+        }
+        let built = h.build();
+        let v = built.view();
+        let reader = DumpReader::new(&v, &built.src);
+        let objects = Objects::new(&v, &reader);
+        let by_size = collections_by_size(&objects, CollectionScope::Heap, 2).unwrap();
+        let sizes: Vec<(i64, u64)> = by_size.rows.iter().map(|r| (r.size, r.objects)).collect();
+        // The full map, its key set and its table (object arrays are read as collections
+        // too); the empty map and its table; the two cell arrays.
+        assert_eq!(sizes, [(192, 3), (0, 2), (2, 2)]);
+        assert!(!sizes.iter().any(|r| r.0 == 184 || r.0 == 95), "{sizes:?}");
+        let collisions = map_collision_ratio(&objects, CollectionScope::Heap, 10, 2).unwrap();
+        assert!(
+            !collisions.rows.iter().any(|r| r.upper == 1.0),
+            "{:?}",
+            collisions.rows
+        );
+        for (map, size, members) in [(full, 192, 192), (keys, 192, 192), (empty, 0, 0)] {
+            let c = crate::contents::collection_contents(&objects, built.id(map), 0, 1000, 0)
+                .unwrap()
+                .unwrap();
+            assert_eq!((c.size, c.members.len()), (Some(size), members));
+            // The emptied map collides nowhere (not 1.0 over its 95 missing entries).
+            assert!(c.collision_ratio.is_some_and(|r| r < 1.0));
+        }
+    }
+
+    #[test]
     fn passes_agree_with_reading_each_collection() {
         let mut h = TestHeap::new();
         let items: Vec<u64> = (0..6).map(|_| h.object(C_OBJECT, &[])).collect();

@@ -5,7 +5,9 @@
 //!
 //! MAT's rules, kept as MAT has them (including two quirks noted in `docs/mat-parity.md`):
 //! - Size: the size field (MAT's `intValue`, so a `long` is cut to 32 bits); without one, the
-//!   non-null slots of the array, or the elements counted.
+//!   non-null slots of the array, or the elements counted. One deliberate difference: a
+//!   `ConcurrentHashMap`'s size adds its counter cells to `baseCount`, as its `size()` does
+//!   (MAT reads `baseCount` alone; see [`counted_size`]).
 //! - Capacity: the array's length (the table of a hash map, half the table of an identity
 //!   map); none for linked lists and trees.
 //! - Fill ratio: size / capacity, and 1 when both are 0. Hash maps: 1 when the table is null.
@@ -172,6 +174,38 @@ fn non_null(s: Option<ArrayStats>) -> Option<i64> {
     s.map(|s| i64::try_from(s.non_null).unwrap_or(i64::MAX))
 }
 
+/// A `ConcurrentHashMap`'s size as its `size()` gives it: `baseCount` plus the `value` of
+/// each counter cell, at least 0. MAT reads `baseCount` alone, which is wrong once threads
+/// contended on the map: cells then hold part of the count, and can be negative (a map
+/// emptied under contention keeps a positive `baseCount`). The cells are read only when
+/// `counterCells` is not null.
+fn counted_size(
+    h: &mut dyn Heap,
+    address: u64,
+    base: Option<i64>,
+    cells: FieldAt,
+) -> Result<Option<i64>, Miss> {
+    let c = addr(h.value(address, cells)?);
+    if c == 0 {
+        return Ok(base);
+    }
+    let mut sum = base.unwrap_or(0);
+    for cell in h.elements(c)? {
+        if cell != 0 {
+            sum = sum.saturating_add(long(h.named(cell, "value")?).unwrap_or(0));
+        }
+    }
+    Ok(Some(sum.clamp(0, i64::from(i32::MAX))))
+}
+
+/// A number as a long (the cells' counts are longs).
+fn long(v: Option<Value>) -> Option<i64> {
+    match v? {
+        Value::Long(x) => Some(x),
+        other => int(Some(other)),
+    }
+}
+
 /// The facts of the collection at `address` read with layout `layout`; `None` when MAT skips
 /// it (no content, an unknown layout, a wrapper of nothing known).
 pub(crate) fn facts(
@@ -237,8 +271,13 @@ fn facts_at(
             let s = int(h.value(address, size)?);
             Facts::rule_a(s, s, false)
         }
-        Shape::Hash { size, table, .. } => {
-            let s = int(h.value(address, size)?);
+        Shape::Hash {
+            size, table, cells, ..
+        } => {
+            let mut s = int(h.value(address, size)?);
+            if let Some(c) = cells {
+                s = counted_size(h, address, s, c)?;
+            }
             let t = addr(h.value(address, table)?);
             let stats = h.array(t)?;
             hash_facts(s, stats)

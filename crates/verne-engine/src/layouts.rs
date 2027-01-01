@@ -10,6 +10,10 @@
 //! first matching entry has no fields that resolve (and no later entry that does) has an
 //! *unknown layout*, counted apart instead of giving wrong numbers.
 //!
+//! Two entries differ from MAT on purpose: `ImmutableCollections$Map1` (MAT has none, so reads
+//! it as no content) and `ConcurrentHashMap`, whose size includes its counter cells
+//! (`counterCells`; MAT reads `baseCount` only).
+//!
 //! Field paths of one step are resolved here; a path of two steps (`count.value`) is its
 //! first field here and the second by name in the object it leads to.
 
@@ -82,6 +86,9 @@ pub(crate) enum Shape {
         table: FieldAt,
         key: &'static str,
         value: &'static str,
+        /// `ConcurrentHashMap.counterCells`: cells whose `value`s add to `size` (see
+        /// [`crate::colls`]).
+        cells: Option<FieldAt>,
     },
     /// JDK 7 `ConcurrentHashMap`: segments, each a [`Shape::Hash`].
     Segments { segments: FieldAt },
@@ -163,6 +170,14 @@ enum Spec {
     ),
     SubList,
     Hash(&'static str, &'static str, &'static str, &'static str),
+    /// A hash table whose size is a base count plus counter cells (`ConcurrentHashMap`).
+    CountedHash(
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+    ),
     Segments,
     Identity(&'static str, &'static str),
     Linked(Option<P>, P),
@@ -447,7 +462,7 @@ const KNOWN: &[Known] = &[
     k(
         "java.util.concurrent.ConcurrentHashMap",
         M,
-        Spec::Hash("baseCount", "table", "key", "val"),
+        Spec::CountedHash("baseCount", "table", "key", "val", "counterCells"),
     ),
     k("java.util.concurrent.ConcurrentHashMap", M, Spec::Segments),
     k(
@@ -871,6 +886,14 @@ fn shape_of(view: &IndexView<'_>, class: u32, from: &str, spec: Spec) -> Option<
             table: obj(table)?,
             key,
             value,
+            cells: None,
+        },
+        Spec::CountedHash(size, table, key, value, cells) => Shape::Hash {
+            size: num(size)?,
+            table: obj(table)?,
+            key,
+            value,
+            cells: obj(cells),
         },
         Spec::Segments => Shape::Segments {
             segments: obj("segments")?,
@@ -962,9 +985,12 @@ impl Shape {
             }
             | Self::Small(Small::Singleton(a)) => (one(a), NONE),
             Self::Hash {
-                size: a, table: b, ..
-            }
-            | Self::Identity { size: a, table: b }
+                size: a,
+                table: b,
+                cells,
+                ..
+            } => ([Some(a), Some(b), cells, None], SECOND),
+            Self::Identity { size: a, table: b }
             | Self::EnumMap { size: a, values: b }
             | Self::EnumSet {
                 bits: a,
