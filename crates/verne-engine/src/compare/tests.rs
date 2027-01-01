@@ -10,10 +10,13 @@
 
 use verne_hprof::GcRootKind;
 
+use crate::tests::schema;
+
 use super::*;
 use crate::histogram::HistogramGrouping as G;
 use crate::pattern::Pattern;
 use crate::testheap::{Built, C_LOADER, C_OBJECT, Rng, TestHeap, random_heap};
+use crate::view::HeapView;
 
 /// The shape both heaps share, with `grow` instances of `Grow` (each holding a `byte[64]`),
 /// `gone` of `Gone`, `new` of `New`, `dup_a`/`dup_b` instances of the two `Dup` classes, and
@@ -350,6 +353,25 @@ fn a_dump_against_itself_is_all_zeros() {
             .unwrap();
             assert_eq!(changed.rows, []);
         }
+        let heap = HeapView::from_view(&v).unwrap();
+        let t = dominator_diff(
+            &heap,
+            &heap,
+            &DomDiffOptions {
+                depth: 3,
+                limit: 100,
+            },
+        );
+        assert!(t.nodes.iter().all(|n| n.retained_delta == 0
+            && n.objects_delta == 0
+            && n.baseline.map(|s| s.retained_bytes) == n.current.map(|s| s.retained_bytes)));
+        let top: u64 = t
+            .nodes
+            .iter()
+            .filter(|n| n.depth == 1)
+            .map(|n| n.current.unwrap().objects)
+            .sum();
+        assert_eq!(top, t.current_top_level);
     }
 }
 
@@ -359,6 +381,65 @@ fn empty_dumps() {
     let v = b.view();
     let d = histogram_diff(&v, &v, &DiffOptions::default()).unwrap();
     assert!(d.rows.iter().all(|r| r.objects_delta == 0));
+    let heap = HeapView::from_view(&v).unwrap();
+    let t = dominator_diff(&heap, &heap, &DomDiffOptions::default());
+    assert!(t.nodes.iter().all(|n| n.retained_delta == 0));
+}
+
+#[test]
+fn dominator_tree_by_class() {
+    let (b, _) = build(&BASE);
+    let (c, _) = build(&CURRENT);
+    let (bv, cv) = (b.view(), c.view());
+    let (bh, ch) = (
+        HeapView::from_view(&bv).unwrap(),
+        HeapView::from_view(&cv).unwrap(),
+    );
+    let t = dominator_diff(
+        &bh,
+        &ch,
+        &DomDiffOptions {
+            depth: 2,
+            limit: 50,
+        },
+    );
+    let top = &t.nodes[0];
+    assert_eq!((top.label, top.depth), ("com.example.Grow", 1));
+    assert_eq!(top.objects_delta, 7);
+    assert_eq!(
+        top.retained_delta,
+        signed_i(top.current.unwrap().retained_bytes)
+            - signed_i(top.baseline.unwrap().retained_bytes)
+    );
+    // Its child: the byte[] of each.
+    let kid = &t.nodes[1];
+    assert_eq!((kid.label, kid.depth, kid.parent), ("byte[]", 2, Some(0)));
+    assert_eq!(kid.objects_delta, 7);
+    let gone = t
+        .nodes
+        .iter()
+        .find(|n| n.label == "com.example.Gone")
+        .unwrap();
+    assert!(gone.current.is_none() && gone.retained_delta < 0);
+    let new = t
+        .nodes
+        .iter()
+        .find(|n| n.label == "com.example.other.New")
+        .unwrap();
+    assert!(new.baseline.is_none());
+    // Siblings largest growth first.
+    let level1: Vec<i64> = t
+        .nodes
+        .iter()
+        .filter(|n| n.depth == 1)
+        .map(|n| n.retained_delta)
+        .collect();
+    assert!(level1.is_sorted_by(|x, y| x >= y));
+    let limited = dominator_diff(&bh, &ch, &DomDiffOptions { depth: 1, limit: 2 });
+    assert_eq!(limited.nodes.len(), 2);
+    for n in &t.nodes {
+        schema::validate_type(&serde_json::to_value(n).unwrap(), "DomDiffNode");
+    }
 }
 
 #[test]

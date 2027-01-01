@@ -1,13 +1,15 @@
 //! `verne diff <baseline> <dump>`: two dumps of one program compared (the older one is the
 //! baseline). Objects cannot be matched between dumps, so the comparison is by class name
-//! (the histogram's difference, Eclipse MAT's "Compare Snapshots").
+//! (the histogram's difference, Eclipse MAT's "Compare Snapshots") or by the path of class
+//! names in the class-grouped dominator tree (`--dominators`).
 
 use std::fmt::Write as _;
 use std::path::Path;
 
 use serde::Serialize;
 use verne_engine::{
-    DiffOptions, DiffRow, DiffSort, HistogramDiff, Pattern, SignedBytes, histogram_diff,
+    DiffOptions, DiffRow, DiffSort, DomDiff, DomDiffOptions, HeapView, HistogramDiff, Pattern,
+    SignedBytes, dominator_diff, histogram_diff,
 };
 
 use super::histogram::GroupBy;
@@ -29,8 +31,16 @@ pub(crate) enum Sort {
 
 /// The options of `verne diff`.
 #[derive(Debug, Clone, clap::Args)]
+#[allow(clippy::struct_excessive_bools)] // command-line flags
 pub(crate) struct DiffArgs {
-    /// Show at most this many rows.
+    /// Compare the top of the dominator tree grouped by class, matched by the path of class
+    /// names (needs the full stage of both).
+    #[arg(long)]
+    pub(crate) dominators: bool,
+    /// With --dominators: levels listed.
+    #[arg(long, default_value_t = 1)]
+    pub(crate) depth: u32,
+    /// Show at most this many rows (with --dominators: per parent; default 25 there).
     #[arg(long)]
     pub(crate) limit: Option<usize>,
     /// Order of the groups, largest growth first.
@@ -96,7 +106,9 @@ impl DiffArgs {
         if self.group_by == GroupBy::Superclass && retained {
             return Err(usage("superclass groups overlap and have no retained size"));
         }
-        Ok(if self.sort == Sort::Retained {
+        Ok(if self.dominators {
+            Some("diff --dominators")
+        } else if self.sort == Sort::Retained {
             Some("sorting by retained size")
         } else if self.min_retained.is_some() {
             Some("--min-retained")
@@ -122,7 +134,39 @@ pub(crate) fn run(ctx: &Context, a: &Args<'_>) -> anyhow::Result<()> {
     };
     let base = Opened::open(ctx, a.baseline, needs, a.workers)?;
     let cur = Opened::open(ctx, a.dump, needs, a.workers)?;
+    if d.dominators {
+        return dominators(ctx, a, base, cur);
+    }
     histogram(ctx, a, base, cur)
+}
+
+fn dominators(ctx: &Context, a: &Args<'_>, base: &Opened, cur: &Opened) -> anyhow::Result<()> {
+    let d = a.diff;
+    let (bv, cv) = (base.index.view()?, cur.index.view()?);
+    let env = |format: &'static str| (format, base.stage(), cur.stage());
+    {
+        let (bh, ch) = (HeapView::from_view(&bv)?, HeapView::from_view(&cv)?);
+        let t = dominator_diff(
+            &bh,
+            &ch,
+            &DomDiffOptions {
+                depth: d.depth.max(1),
+                limit: d.limit.unwrap_or(25),
+            },
+        );
+        let (format, bs, cs) = env("verne-diff-dominators/1");
+        match ctx.format {
+            Format::Json => output::serialize(&Envelope {
+                format,
+                baseline: a.baseline,
+                dump: a.dump,
+                baseline_stage: bs,
+                stage: cs,
+                result: &t,
+            }),
+            Format::Table => output::text(&dominator_table(&t)),
+        }
+    }
 }
 
 fn histogram(ctx: &Context, a: &Args<'_>, base: &Opened, cur: &Opened) -> anyhow::Result<()> {
@@ -303,4 +347,43 @@ fn group_label(g: verne_engine::HistogramGrouping) -> &'static str {
         G::ClassLoader => "class loader (by class)",
         G::Package => "package",
     }
+}
+
+fn indent(depth: u32) -> String {
+    "  ".repeat(usize::try_from(depth.saturating_sub(1).min(40)).unwrap_or(40))
+}
+
+fn dominator_table(t: &DomDiff<'_>) -> String {
+    let mut s = format!(
+        "top of the dominator tree by class: {} -> {} objects, reachable heap {} -> {}\n\n",
+        output::count(t.baseline_top_level),
+        output::count(t.current_top_level),
+        output::bytes(t.baseline_reachable_bytes),
+        output::bytes(t.current_reachable_bytes),
+    );
+    let mut tb = Table::new(&[
+        ("retained", Align::Right),
+        ("+/- retained", Align::Right),
+        ("objects", Align::Right),
+        ("+/- objects", Align::Right),
+        ("class", Align::Left),
+    ]);
+    for n in &t.nodes {
+        let mut label = format!("{}{}", indent(n.depth), n.label);
+        if n.current.is_none() {
+            label.push_str(" (gone)");
+        } else if n.baseline.is_none() {
+            label.push_str(" (new)");
+        }
+        tb.row(vec![
+            output::count(n.current.map_or(0, |c| c.retained_bytes)),
+            signed_count(n.retained_delta),
+            output::count(n.current.map_or(0, |c| c.objects)),
+            signed_count(n.objects_delta),
+            label,
+        ]);
+    }
+    s.push_str(&tb.render());
+    s.push_str("\nlargest growth first; --depth for more levels, --limit for more rows\n");
+    s
 }

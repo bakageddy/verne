@@ -603,6 +603,7 @@ fn json_matches_cli_json_md() {
         &["threads", d, "worker"],
         &["report", d],
         &["diff", d, d, "--all"],
+        &["diff", d, d, "--dominators", "--depth", "2"],
         &["cache", "gc", "--max-size", "1GiB"],
     ] {
         formats.insert(cli_schema::validate(&e.json(args)));
@@ -610,7 +611,7 @@ fn json_matches_cli_json_md() {
     let rm = e.json(&["cache", "rm", "00000000000000000000000000000000"]);
     formats.insert(cli_schema::validate(&rm));
     // Every format of docs/cli-json.md and the report.
-    assert_eq!(formats.len(), 26, "{formats:?}");
+    assert_eq!(formats.len(), 27, "{formats:?}");
 }
 
 #[test]
@@ -1090,6 +1091,7 @@ fn diff_compares_two_dumps() {
     for args in [
         &["diff", base, cur, "--sort", "retained"][..],
         &["diff", base, cur, "--min-retained", "1"],
+        &["diff", base, cur, "--dominators"],
     ] {
         assert_eq!(e.code(args), Some(5), "{args:?}");
     }
@@ -1102,6 +1104,9 @@ fn diff_compares_two_dumps() {
     let node = row(&r, "rows", "com.example.Node");
     assert_eq!(node["objects_delta"], 3);
     assert!(node["retained_delta"].as_i64().unwrap() > 0);
+    let t = e.checked(&["diff", base, cur, "--dominators", "--depth", "2"]);
+    let top = row(&t, "nodes", "com.example.Node");
+    assert_eq!(top["objects_delta"], 3);
     // Tables.
     let out = e.run(&["diff", base, cur, "--format", "table"]);
     assert!(out.status.success());
@@ -1109,6 +1114,15 @@ fn diff_compares_two_dumps() {
     assert!(
         text.contains("com.example.Node") && text.contains("+3"),
         "{text}"
+    );
+    let table = |args: &[&str]| {
+        let out = e.run(args);
+        assert!(out.status.success(), "{args:?}");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    assert!(
+        table(&["diff", base, cur, "--dominators", "--format", "table"])
+            .contains("com.example.Node")
     );
     // Failures.
     let missing = e.tmp.path().join("missing.hprof");
@@ -1130,6 +1144,10 @@ fn diff_compares_two_dumps() {
             "--min-retained",
             "0"
         ]),
+        Some(2)
+    );
+    assert_eq!(
+        e.code(&["diff", base, cur, "--dominators", "--threads"]),
         Some(2)
     );
 }

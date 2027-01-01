@@ -1,8 +1,11 @@
 //! Two dumps compared. Objects cannot be matched between dumps (the collector moves them), so
-//! every comparison is by name; the older dump is the baseline.
+//! every comparison is by class name, by the path of class names in the class-grouped
+//! dominator tree, or by thread name; the older dump is the baseline.
 //!
 //! - [`histogram_diff`]: the histograms' difference (Eclipse MAT's "Compare Snapshots").
+//! - [`dominator_diff`]: the class-grouped top of both dominator trees, matched by path.
 
+mod dominators;
 mod histogram;
 
 #[cfg(test)]
@@ -45,6 +48,7 @@ impl std::fmt::Display for SignedBytes {
     }
 }
 
+pub use dominators::{DomDiff, DomDiffNode, DomDiffOptions, DomSide, dominator_diff};
 pub use histogram::{
     DiffOptions, DiffRow, DiffSide, DiffSort, DiffTotals, HistogramDiff, histogram_diff,
 };

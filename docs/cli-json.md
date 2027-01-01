@@ -319,10 +319,10 @@ the object (at most `--limit` roots).
 cannot be matched between dumps (the collector moves them), so rows are matched by name: class
 names (the classes of one name defined by several loaders are one row, as in Eclipse MAT's
 delta histogram; hidden classes without the address in their name), packages, loaders by their
-class name. Every
+class name, the path of class names in the class-grouped dominator tree. Every
 difference is the newer dump's figure minus the baseline's. The documents start with `format`,
 `baseline` and `dump` (the paths as given), `baseline_stage` and `stage`. The row types
-`DiffRow` and `DiffSide` are defined in `docs/report-json.md`.
+`DiffRow`, `DiffSide`, `DomDiffNode` and `DomSide` are defined in `docs/report-json.md`.
 
 ### `Diff`
 
@@ -356,6 +356,25 @@ out unless `--all`.
 | `groups` | integer | Groups with objects (same-named classes counted once). |
 | `objects` | integer | Objects counted. |
 | `shallow_bytes` | integer | Their shallow sizes. |
+
+### `DiffDominators`
+
+`verne diff <baseline> <dump> --dominators [--depth N] [--limit N]`: the top of both dominator
+trees grouped by class (as `verne dominators --group-by class`), matched by the path of class
+names; per parent the `--limit` nodes that grew most, in preorder. Needs the full stage of both.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `format` | string ("verne-diff-dominators/1") | Version of this structure. |
+| `baseline` | string | The older dump's path. |
+| `dump` | string | The newer dump's path. |
+| `baseline_stage` | string ("full") | The baseline's index stage used. |
+| `stage` | string ("full") | The newer dump's index stage used. |
+| `baseline_top_level` | integer | Top-level objects of the baseline. |
+| `current_top_level` | integer | Of the newer dump. |
+| `baseline_reachable_bytes` | integer | The baseline's reachable heap. |
+| `current_reachable_bytes` | integer | The newer dump's. |
+| `nodes` | array of DomDiffNode | In preorder; siblings largest growth in retained size first. |
 
 ## SQL
 

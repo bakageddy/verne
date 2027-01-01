@@ -250,3 +250,29 @@ One group of two dumps' histograms (a class, a superclass, a class loader's clas
 | `objects` | integer | Objects counted. |
 | `shallow_bytes` | integer | Their shallow sizes. |
 | `retained_bytes` | integer or null | The definitions' retained lower bounds added up (Eclipse MAT's minimum retained size); `null` without retained sizes. |
+
+### `DomDiffNode`
+
+A node of the class-grouped dominator tree compared between two dumps: the objects of one
+class among the children of the parent node's objects (at the first level, the top-level
+objects), matched by the path of class names.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `parent` | integer or null | Index of the parent node in the list; `null` at the first level. |
+| `depth` | integer | 1 at the first level. |
+| `label` | string | The class name. |
+| `baseline` | DomSide or null | The node in the baseline; `null` when it is new. |
+| `current` | DomSide or null | The node in the newer dump; `null` when it is gone. |
+| `retained_delta` | integer | Retained bytes: newer minus baseline (a missing side counts 0). |
+| `objects_delta` | integer | Objects: newer minus baseline. |
+
+### `DomSide`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `objects` | integer | Objects of the node. |
+| `shallow_bytes` | integer | Their shallow sizes. |
+| `retained_bytes` | integer | Their retained sizes added up (siblings in the dominator tree retain disjoint sets). |
+| `retained_percent` | number | Of that dump's reachable heap. |
+| `largest` | integer | The id, in that dump, of the node's object that retains most. |
