@@ -71,12 +71,7 @@ pub fn collection_contents<'v>(
     limit: usize,
     string_chars: usize,
 ) -> Result<Result<CollectionContents<'v>, NotACollection>, QueryError> {
-    let view = objects.view;
-    let layouts = Layouts::resolve(view);
-    let address = view.address_of(id).ok_or(QueryError::NoObject(id))?;
     let collection = brief(objects, id, string_chars)?;
-    let class = view.class_of(id).ok_or(QueryError::NoObject(id))?;
-    let mut heap = ReadHeap::new(objects, &layouts);
     let mut members = Vec::new();
     let mut seen = 0u64;
     let want = offset.saturating_add(limit as u64);
@@ -88,42 +83,10 @@ pub fn collection_contents<'v>(
         // One more than the page, to tell whether more follow.
         seen <= want
     };
-    let (layout, kind, f): (&'static str, CollectionKind, Option<Facts>) =
-        match layouts.of(class).copied() {
-            Some(l @ Layout::Known { name, kind, .. }) => {
-                let f = match facts(&mut heap, address, &l) {
-                    Ok(None) => return Ok(Err(NotACollection::NoContent(name))),
-                    Ok(Some(f)) => Some(f),
-                    Err(crate::colls::Miss::Query(e)) => return Err(e),
-                    Err(crate::colls::Miss::NeedsRead) => None,
-                };
-                heap.members(address, &mut take)?;
-                (name, kind, f)
-            }
-            Some(Layout::Unknown { name, .. }) => {
-                return Ok(Err(NotACollection::UnknownLayout(name)));
-            }
-            None => {
-                let mut buf = Vec::new();
-                let Ok(o) = objects.read(id, u64::MAX, &mut buf) else {
-                    return Ok(Err(NotACollection::Unknown));
-                };
-                let Body::ObjectArray { length, elements } = o.body else {
-                    return Ok(Err(NotACollection::Unknown));
-                };
-                let stats = ArrayStats::of(length, elements.as_bytes(), view.layout.id_size);
-                for e in &elements {
-                    if e != 0 && !take(Member::Element(e)) {
-                        break;
-                    }
-                }
-                (
-                    "java.lang.Object[]",
-                    CollectionKind::List,
-                    Some(array_facts(stats)),
-                )
-            }
-        };
+    let (layout, kind, f) = match walk(objects, id, &mut take)? {
+        Ok(w) => w,
+        Err(e) => return Ok(Err(e)),
+    };
     let more = seen > want;
     let mut labels = Labeler::new(objects);
     let mut item = |a: u64| -> Result<ContentItem<'v>, QueryError> {
@@ -166,6 +129,76 @@ pub fn collection_contents<'v>(
     }))
 }
 
+/// What a collection was read as: its layout's class name, its kind, and its numbers (when
+/// they could be told without reading more).
+type Walked = (&'static str, CollectionKind, Option<Facts>);
+
+/// Reads collection `id` with its layout (an object array as a list of its non-null slots),
+/// handing each member to `take` until it returns `false`; then what it was read as.
+fn walk(
+    objects: &Objects<'_, '_>,
+    id: u32,
+    take: &mut dyn FnMut(Member) -> bool,
+) -> Result<Result<Walked, NotACollection>, QueryError> {
+    let view = objects.view;
+    let layouts = Layouts::resolve(view);
+    let address = view.address_of(id).ok_or(QueryError::NoObject(id))?;
+    let class = view.class_of(id).ok_or(QueryError::NoObject(id))?;
+    let mut heap = ReadHeap::new(objects, &layouts);
+    Ok(Ok(match layouts.of(class).copied() {
+        Some(l @ Layout::Known { name, kind, .. }) => {
+            let f = match facts(&mut heap, address, &l) {
+                Ok(None) => return Ok(Err(NotACollection::NoContent(name))),
+                Ok(Some(f)) => Some(f),
+                Err(crate::colls::Miss::Query(e)) => return Err(e),
+                Err(crate::colls::Miss::NeedsRead) => None,
+            };
+            heap.members(address, take)?;
+            (name, kind, f)
+        }
+        Some(Layout::Unknown { name, .. }) => {
+            return Ok(Err(NotACollection::UnknownLayout(name)));
+        }
+        None => {
+            let mut buf = Vec::new();
+            let Ok(o) = objects.read(id, u64::MAX, &mut buf) else {
+                return Ok(Err(NotACollection::Unknown));
+            };
+            let Body::ObjectArray { length, elements } = o.body else {
+                return Ok(Err(NotACollection::Unknown));
+            };
+            let stats = ArrayStats::of(length, elements.as_bytes(), view.layout.id_size);
+            for e in &elements {
+                if e != 0 && !take(Member::Element(e)) {
+                    break;
+                }
+            }
+            (
+                "java.lang.Object[]",
+                CollectionKind::List,
+                Some(array_facts(stats)),
+            )
+        }
+    }))
+}
+
+/// Calls `f(key, value)` for the members of collection `id` in the order
+/// [`collection_contents`] lists them, as addresses (0 for null; `key` is `None` for lists
+/// and sets), until `f` returns `false`. Nothing is described or labelled, and nothing is
+/// kept: the walk reads one member's objects at a time. `Ok(Err(_))` when `id` is no
+/// collection verne can read; else what it was read as.
+pub fn collection_members(
+    objects: &Objects<'_, '_>,
+    id: u32,
+    f: &mut dyn FnMut(Option<u64>, u64) -> bool,
+) -> Result<Result<(&'static str, CollectionKind), NotACollection>, QueryError> {
+    let mut take = |m: Member| match m {
+        Member::Element(e) => f(None, e),
+        Member::Entry { key, value } => f(Some(key), value),
+    };
+    Ok(walk(objects, id, &mut take)?.map(|(layout, kind, _)| (layout, kind)))
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
@@ -178,6 +211,7 @@ mod tests {
     use crate::testheap::{C_OBJECT, TestHeap};
 
     #[test]
+    #[allow(clippy::too_many_lines)] // the heap, then each collection
     fn pages_of_lists_maps_and_arrays() {
         let mut h = TestHeap::new();
         let items: Vec<u64> = (0..5).map(|_| h.object(C_OBJECT, &[])).collect();
@@ -258,6 +292,29 @@ mod tests {
         );
         assert_eq!(
             collection_contents(&objects, built.id(plain), 0, 10, 0).unwrap(),
+            Err(NotACollection::Unknown)
+        );
+        // The bare walk: the same members, as addresses, and it stops when asked.
+        let mut got = Vec::new();
+        let read = super::collection_members(&objects, built.id(map), &mut |k, v| {
+            got.push((k, v));
+            true
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(read, ("java.util.HashMap", CollectionKind::Map));
+        assert_eq!(got, [(Some(0), items[4])]);
+        let mut n = 0;
+        super::collection_members(&objects, built.id(list), &mut |k, _| {
+            assert!(k.is_none());
+            n += 1;
+            n < 2
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(n, 2);
+        assert_eq!(
+            super::collection_members(&objects, built.id(plain), &mut |_, _| true).unwrap(),
             Err(NotACollection::Unknown)
         );
     }

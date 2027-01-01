@@ -11,17 +11,18 @@
 //! strings. Memory: 16 bytes per string (hash, string, array) in one table made once the
 //! strings are counted, sorted in place, then the groups.
 
-use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 
 use serde::Serialize;
 
 use crate::inspect::{ObjectBrief, brief};
-use crate::objects::{Objects, QueryError};
+use crate::objects::{JavaString, Objects, QueryError};
 use crate::pattern::Pattern;
 use crate::sets::ObjectSet;
 use crate::strings::{
-    StrText, StringKind, StringLayout, StringScope, for_each_string, string_text,
+    StrText, StringKind, StringLayout, StringScope, Visit, for_each_string, for_each_string_until,
+    string_text, write_string_text,
 };
 
 /// Which strings a query reads.
@@ -88,7 +89,6 @@ fn layout_of(objects: &Objects<'_, '_>) -> Result<StringLayout, QueryError> {
 
 /// Texts held by at least `min_count` strings (at least 2), with their counts and waste; the
 /// `limit` groups wasting most, texts cut at `max_chars`.
-#[allow(clippy::too_many_lines)] // the table, then the groups
 pub fn duplicate_strings(
     objects: &Objects<'_, '_>,
     scope: StringsIn<'_>,
@@ -97,16 +97,56 @@ pub fn duplicate_strings(
     max_chars: usize,
     threads: usize,
 ) -> Result<DuplicateStrings, QueryError> {
-    let view = objects.view;
     let layout = layout_of(objects)?;
+    let never = AtomicBool::new(false);
+    let mut d = duplicate_groups(objects, &layout, scope, min_count, threads, &never)?
+        .ok_or(QueryError::NoDump)?;
+    d.rows.truncate(limit);
+    for g in &mut d.rows {
+        if let Some((text, length, complete)) = string_text(objects, &layout, g.example, max_chars)?
+        {
+            g.text = text;
+            g.length = length;
+            g.complete = complete;
+        }
+    }
+    Ok(d)
+}
+
+/// Every group of [`duplicate_strings`] without its text (`text` empty, `length` 0,
+/// `complete` false: read them with [`StringReader`] from `example`, for the groups wanted),
+/// most waste first; `Ok(None)` when `stop` was set before the pass ended (it is checked at
+/// every record).
+pub fn duplicate_string_groups(
+    objects: &Objects<'_, '_>,
+    scope: StringsIn<'_>,
+    min_count: u64,
+    threads: usize,
+    stop: &AtomicBool,
+) -> Result<Option<DuplicateStrings>, QueryError> {
+    let layout = layout_of(objects)?;
+    duplicate_groups(objects, &layout, scope, min_count, threads, stop)
+}
+
+#[allow(clippy::too_many_lines)] // the table, then the groups
+fn duplicate_groups(
+    objects: &Objects<'_, '_>,
+    layout: &StringLayout,
+    scope: StringsIn<'_>,
+    min_count: u64,
+    threads: usize,
+    stop: &AtomicBool,
+) -> Result<Option<DuplicateStrings>, QueryError> {
+    let view = objects.view;
     // One slot per string, made once its count is known and filled in place by the workers:
     // the hash of its text, then its id plus one (0: no text) and its array.
     let table: std::sync::OnceLock<Vec<[AtomicU64; 2]>> = std::sync::OnceLock::new();
-    let (_, counts) = for_each_string(
+    let Some((_, counts)) = for_each_string_until(
         objects,
-        &layout,
+        layout,
         scope.into(),
         threads,
+        stop,
         |n| {
             let _ = table.set(
                 (0..n)
@@ -124,7 +164,10 @@ pub fn duplicate_strings(
                 );
             }
         },
-    )?;
+    )?
+    else {
+        return Ok(None);
+    };
     // The same memory as plain pairs (an in-place collect), sorted by hash, then array.
     let mut all: Vec<(u64, u64)> = table
         .into_inner()
@@ -186,16 +229,7 @@ pub fn duplicate_strings(
             .then(b.strings.cmp(&a.strings))
             .then(a.example.cmp(&b.example))
     });
-    groups.truncate(limit);
-    for g in &mut groups {
-        if let Some((text, length, complete)) = string_text(objects, &layout, g.example, max_chars)?
-        {
-            g.text = text;
-            g.length = length;
-            g.complete = complete;
-        }
-    }
-    Ok(DuplicateStrings {
+    Ok(Some(DuplicateStrings {
         layout: layout.kind(),
         strings: counts.strings,
         unreadable: counts.unreadable,
@@ -203,7 +237,109 @@ pub fn duplicate_strings(
         duplicated_strings: n_strings,
         wasted_bytes: waste,
         rows: groups,
-    })
+    }))
+}
+
+/// Reads the text of `java.lang.String`s one at a time, in every layout the passes know (the
+/// JDK 6 slices of a shared `char[]` included, which [`Objects::string`] does not read).
+#[derive(Debug, Clone, Copy)]
+pub struct StringReader {
+    layout: StringLayout,
+}
+
+impl StringReader {
+    /// `None` when the dump has no `java.lang.String` of a known layout.
+    pub fn new(objects: &Objects<'_, '_>) -> Option<Self> {
+        StringLayout::of(objects.view).map(|layout| Self { layout })
+    }
+
+    /// `java.lang.String`'s class id.
+    pub fn class(&self) -> u32 {
+        self.layout.class
+    }
+
+    /// How the dump's strings hold their text.
+    pub fn kind(&self) -> StringKind {
+        self.layout.kind()
+    }
+
+    /// The text of string `id`, at most `max_chars` characters (`usize::MAX`: all of it);
+    /// `None` if `id` is no string or its characters cannot be read.
+    pub fn text(
+        &self,
+        objects: &Objects<'_, '_>,
+        id: u32,
+        max_chars: usize,
+    ) -> Result<Option<JavaString>, QueryError> {
+        Ok(
+            string_text(objects, &self.layout, id, max_chars)?.map(|(text, length, complete)| {
+                JavaString {
+                    text,
+                    length,
+                    complete,
+                }
+            }),
+        )
+    }
+
+    /// [`StringReader::text`] written to `out` with no buffer in between (nothing is written
+    /// when it returns `None`): the string's length in UTF-16 units, and whether all of it was
+    /// written.
+    pub fn write_text(
+        &self,
+        objects: &Objects<'_, '_>,
+        id: u32,
+        max_chars: usize,
+        out: &mut dyn std::fmt::Write,
+    ) -> Result<Option<(u64, bool)>, QueryError> {
+        write_string_text(objects, &self.layout, id, max_chars, out)
+    }
+}
+
+/// What [`visit_strings`] read.
+#[derive(Debug)]
+pub struct VisitedStrings<W> {
+    /// The workers' states.
+    pub states: Vec<W>,
+    /// Strings read, and those whose characters could not be (no array, or not in the dump),
+    /// which are not visited.
+    pub strings: u64,
+    pub unreadable: u64,
+}
+
+/// Calls `visit(state, string)` for every `java.lang.String` of `scope` whose characters can
+/// be read, with its text as the dump holds it ([`StrText`], borrowed: nothing is decoded
+/// unless the visitor does), from the workers of the two passes over records (each with a
+/// state from `init`; `threads` 0 is one per core). Strings arrive grouped by the array that
+/// holds their characters, in no particular order otherwise. `Ok(None)` when `stop` was set
+/// before the passes ended (it is checked at every record).
+///
+/// Memory: 12 bytes per string (16 with the oldest layout) while the passes run, and the
+/// visitor's states.
+pub fn visit_strings<W: Send>(
+    objects: &Objects<'_, '_>,
+    scope: StringsIn<'_>,
+    threads: usize,
+    stop: &AtomicBool,
+    init: impl Fn() -> W + Sync,
+    visit: impl Fn(&mut W, Visit<'_>) + Sync,
+) -> Result<Option<VisitedStrings<W>>, QueryError> {
+    let layout = layout_of(objects)?;
+    let r = for_each_string_until(
+        objects,
+        &layout,
+        scope.into(),
+        threads,
+        stop,
+        |_| {},
+        init,
+        visit,
+    )?;
+    Ok(r.map(|(states, c)| VisitedStrings {
+        states,
+        strings: c.strings,
+        unreadable: c.unreadable,
+    }))
 }
 
 /// Strings matching a pattern, a page of them.
@@ -497,6 +633,108 @@ mod tests {
         assert_eq!(d.wasted_bytes, hello.wasted_bytes + d.rows[1].wasted_bytes);
         let only = duplicate_strings(&objects, StringsIn::Heap, 3, 10, 10, 1).unwrap();
         assert_eq!(only.groups, 1);
+    }
+
+    #[test]
+    fn visits_groups_and_readers_agree_with_the_queries() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let mut h = TestHeap::new();
+        h.set_fields(
+            C_STRING,
+            &[
+                ("value", BasicType::Object),
+                ("offset", BasicType::Int),
+                ("count", BasicType::Int),
+            ],
+        );
+        // JDK 6 slices of one shared array, and a string of its own.
+        let shared = h.chars("hello world");
+        let mut ids = Vec::new();
+        for (o, c) in [(0, 5), (6, 5), (0, 5)] {
+            ids.push(h.typed_object(
+                C_STRING,
+                &[Value::Object(shared), Value::Int(o), Value::Int(c)],
+            ));
+        }
+        let own = h.chars("caf\u{e9}");
+        ids.push(h.typed_object(
+            C_STRING,
+            &[Value::Object(own), Value::Int(0), Value::Int(4)],
+        ));
+        let built = h.build();
+        let v = built.graph_view();
+        let reader = DumpReader::new(&v, &built.src);
+        let objects = Objects::new(&v, &reader);
+        let r = super::StringReader::new(&objects).unwrap();
+        let texts: Vec<String> = ids
+            .iter()
+            .map(|&a| {
+                r.text(&objects, built.id(a), usize::MAX)
+                    .unwrap()
+                    .unwrap()
+                    .text
+            })
+            .collect();
+        assert_eq!(texts, ["hello", "world", "hello", "caf\u{e9}"]);
+        let cut = r.text(&objects, built.id(ids[1]), 2).unwrap().unwrap();
+        assert_eq!(
+            (cut.text.as_str(), cut.length, cut.complete),
+            ("wo", 5, false)
+        );
+        let mut w = String::new();
+        let (len, all) = r
+            .write_text(&objects, built.id(ids[3]), 3, &mut w)
+            .unwrap()
+            .unwrap();
+        assert_eq!((w.as_str(), len, all), ("caf", 4, false));
+        assert!(r.text(&objects, built.id(shared), 10).unwrap().is_none());
+        // Every string visited once, with its text.
+        let never = AtomicBool::new(false);
+        let got = super::visit_strings(
+            &objects,
+            StringsIn::Heap,
+            2,
+            &never,
+            Vec::new,
+            |out: &mut Vec<(u32, String)>, x| {
+                let mut s = String::new();
+                assert!(x.text.write_to(&mut s, usize::MAX).unwrap());
+                out.push((x.string, s));
+            },
+        )
+        .unwrap()
+        .unwrap();
+        let mut all: Vec<(u32, String)> = got.states.concat();
+        all.sort();
+        assert_eq!(all.len(), 4);
+        assert_eq!((got.strings, got.unreadable), (4, 0));
+        for (id, t) in &all {
+            assert_eq!(&r.text(&objects, *id, usize::MAX).unwrap().unwrap().text, t);
+        }
+        // A stopped pass says so.
+        let stop = AtomicBool::new(false);
+        let r = super::visit_strings(
+            &objects,
+            StringsIn::Heap,
+            1,
+            &stop,
+            || (),
+            |(), _| {
+                stop.store(true, Ordering::Relaxed);
+            },
+        )
+        .unwrap();
+        assert!(r.is_none());
+        // The groups are duplicate_strings' rows, without their texts.
+        let d = duplicate_strings(&objects, StringsIn::Heap, 2, 10, 100, 2).unwrap();
+        let g = super::duplicate_string_groups(&objects, StringsIn::Heap, 2, 2, &never)
+            .unwrap()
+            .unwrap();
+        assert_eq!((d.groups, d.wasted_bytes), (g.groups, g.wasted_bytes));
+        assert_eq!(d.rows.len(), 1);
+        assert_eq!(d.rows[0].text, "hello");
+        assert_eq!(g.rows[0].example, d.rows[0].example);
+        assert_eq!(g.rows[0].text, "");
     }
 
     #[test]

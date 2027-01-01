@@ -19,13 +19,14 @@
 //! 36 per object array they refer to, and the buckets.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::Serialize;
 use verne_hprof::{BasicType, Value};
 
 use crate::colls::{ArrayStats, Facts, Heap, Miss, ReadHeap, array_facts, facts};
 use crate::fields::{ArrayRecord, FieldAt, array_record, instance_data};
-use crate::layouts::{Layout, Layouts};
+use crate::layouts::{CollectionKind, Layout, Layouts};
 use crate::objects::{Objects, QueryError};
 use crate::sets::ObjectSet;
 
@@ -81,15 +82,19 @@ fn value_of(ty: BasicType, b: u64) -> Value {
     crate::inspect::static_value(ty, b)
 }
 
+/// What the record visitors of a stopped pass return, to end the walk.
+const STOPPED: verne_index::IndexError = verne_index::IndexError::Internal("stopped by the caller");
+
 /// The two passes. The object arrays of the scope are visited in the second (as MAT, which
 /// reads any `Object[]` it is given as a collection of its non-null slots); their states are
-/// returned with what the passes kept.
+/// returned with what the passes kept. Both end early (an error) once `stop` is set.
 #[allow(clippy::too_many_lines)] // the two passes
 fn keep<W: Send>(
     objects: &Objects<'_, '_>,
     layouts: &Layouts,
     scope: CollectionScope<'_>,
     threads: usize,
+    stop: &AtomicBool,
     init: &(impl Fn() -> W + Sync),
     visit: &(impl Fn(&mut W, u32, &Facts) + Sync),
 ) -> Result<(Kept, Vec<W>, u64), QueryError> {
@@ -106,6 +111,9 @@ fn keep<W: Send>(
         threads,
         || (Vec::new(), Vec::new(), 0u64),
         |(recs, vals, unknown), rec| {
+            if stop.load(Ordering::Relaxed) {
+                return Err(STOPPED);
+            }
             let Some(layout) = layouts.of(rec.class) else {
                 return Ok(());
             };
@@ -166,6 +174,9 @@ fn keep<W: Send>(
         threads,
         || (Vec::new(), init(), 0u64),
         |(out, state, seen): &mut (Vec<(u32, ArrayStats)>, W, u64), rec| {
+            if stop.load(Ordering::Relaxed) {
+                return Err(STOPPED);
+            }
             let want = wanted.binary_search(&rec.id).is_ok();
             let mine = in_scope(rec.id);
             if !want && !mine {
@@ -296,9 +307,30 @@ fn for_each_facts<W: Send>(
     init: impl Fn() -> W + Sync,
     visit: impl Fn(&mut W, u32, &Facts) + Sync,
 ) -> Result<(Vec<W>, CollectionCounts), QueryError> {
+    let layouts = Layouts::resolve(objects.view);
+    let never = AtomicBool::new(false);
+    for_each_facts_until(objects, &layouts, scope, threads, &never, init, visit)?
+        .ok_or(QueryError::Index(STOPPED))
+}
+
+/// [`for_each_facts`] with the layouts resolved, ending soon after `stop` is set (`Ok(None)`).
+#[allow(clippy::too_many_lines)] // the passes, the facts, what they left
+fn for_each_facts_until<W: Send>(
+    objects: &Objects<'_, '_>,
+    layouts: &Layouts,
+    scope: CollectionScope<'_>,
+    threads: usize,
+    stop: &AtomicBool,
+    init: impl Fn() -> W + Sync,
+    visit: impl Fn(&mut W, u32, &Facts) + Sync,
+) -> Result<Option<(Vec<W>, CollectionCounts)>, QueryError> {
     let view = objects.view;
-    let layouts = Layouts::resolve(view);
-    let (kept, array_states, arrays_seen) = keep(objects, &layouts, scope, threads, &init, &visit)?;
+    let stopped = || stop.load(Ordering::Relaxed);
+    let (kept, array_states, arrays_seen) =
+        match keep(objects, layouts, scope, threads, stop, &init, &visit) {
+            Err(_) if stopped() => return Ok(None),
+            r => r?,
+        };
     let full = view.full.as_ref();
     let in_scope = |id: u32| match scope {
         CollectionScope::Heap => full.is_none_or(|f| f.is_reachable(id)),
@@ -308,7 +340,7 @@ fn for_each_facts<W: Send>(
     let parts = crate::par::map_tasks(chunks, |t| {
         let mut heap = PassHeap {
             kept: &kept,
-            layouts: &layouts,
+            layouts,
             view,
         };
         let mut state = init();
@@ -316,6 +348,9 @@ fn for_each_facts<W: Send>(
         let mut later = Vec::new();
         let lo = t * CHUNK;
         let hi = (lo + CHUNK).min(kept.recs.len());
+        if stopped() {
+            return Ok((state, seen, skipped, later));
+        }
         for &(id, class) in kept.recs.get(lo..hi).unwrap_or_default() {
             if !in_scope(id) {
                 continue;
@@ -351,9 +386,15 @@ fn for_each_facts<W: Send>(
         later.extend(l);
     }
     // What the passes could not answer, and a set's plain object arrays.
+    if stopped() {
+        return Ok(None);
+    }
     let mut state = init();
-    let mut heap = ReadHeap::new(objects, &layouts);
+    let mut heap = ReadHeap::new(objects, layouts);
     for id in later {
+        if stopped() {
+            return Ok(None);
+        }
         let Some(layout) = view.class_of(id).and_then(|c| layouts.of(c)).copied() else {
             continue;
         };
@@ -368,7 +409,70 @@ fn for_each_facts<W: Send>(
         }
     }
     states.push(state);
-    Ok((states, counts))
+    Ok(Some((states, counts)))
+}
+
+/// One collection as [`visit_collections`] hands it over: MAT's numbers for it, as the
+/// collection queries count them.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct CollectionRow {
+    pub id: u32,
+    /// Its class.
+    pub class: u32,
+    /// The class whose layout it is read with (itself or an ancestor; `java.lang.Object[]`
+    /// for object arrays).
+    pub layout: &'static str,
+    pub kind: CollectionKind,
+    /// Elements or entries (`None`: cannot be told): what `collections_by_size` groups by.
+    pub size: Option<i64>,
+    /// Slots of its backing array.
+    pub capacity: Option<i64>,
+    /// What `collection_fill_ratio` buckets.
+    pub fill_ratio: Option<f64>,
+    /// Maps only (as MAT reads them, key sets included): what `map_collision_ratio` buckets,
+    /// 0 when it cannot be told (as that query counts it); `None` for other collections.
+    pub collision_ratio: Option<f64>,
+}
+
+/// Calls `visit(state, row)` for every collection of `scope` (the objects the collection
+/// queries count: those with a layout, and object arrays), from the workers of the passes
+/// (each with a state from `init`; `threads` 0 is one per core), in no particular order.
+/// Returns the states and the counts; `Ok(None)` when `stop` was set before the passes
+/// ended (it is checked at every record).
+///
+/// Memory: what the passes keep (see the module documentation: 40 bytes per collection of
+/// the dump, 36 per object array they refer to), and the visitor's states.
+pub fn visit_collections<W: Send>(
+    objects: &Objects<'_, '_>,
+    scope: CollectionScope<'_>,
+    threads: usize,
+    stop: &AtomicBool,
+    init: impl Fn() -> W + Sync,
+    visit: impl Fn(&mut W, &CollectionRow) + Sync,
+) -> Result<Option<(Vec<W>, CollectionCounts)>, QueryError> {
+    let view = objects.view;
+    let layouts = Layouts::resolve(view);
+    let layouts = &layouts;
+    for_each_facts_until(objects, layouts, scope, threads, stop, init, |w, id, f| {
+        let class = view.class_of(id).unwrap_or(u32::MAX);
+        let (layout, kind) = match layouts.of(class) {
+            Some(l) => (l.name(), l.kind()),
+            None => ("java.lang.Object[]", CollectionKind::List),
+        };
+        visit(
+            w,
+            &CollectionRow {
+                id,
+                class,
+                layout,
+                kind,
+                size: f.size,
+                capacity: f.capacity,
+                fill_ratio: f.fill,
+                collision_ratio: f.map.then(|| f.collision.unwrap_or(0.0)),
+            },
+        );
+    })
 }
 
 /// One size of [`collections_by_size`].
@@ -767,6 +871,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)] // the heap, then each query
     fn passes_agree_with_reading_each_collection() {
         let mut h = TestHeap::new();
         let items: Vec<u64> = (0..6).map(|_| h.object(C_OBJECT, &[])).collect();
@@ -838,6 +943,47 @@ mod tests {
             assert_eq!(half.objects, 2 * (lists_read - 1));
             let c = map_collision_ratio(&objects, CollectionScope::Heap, 5, 1).unwrap();
             assert_eq!(c.bucketed, 0);
+        }
+        // The visitor's rows are what the queries count.
+        for v in [built.view(), built.graph_view()] {
+            let reader = DumpReader::new(&v, &built.src);
+            let objects = Objects::new(&v, &reader);
+            let never = std::sync::atomic::AtomicBool::new(false);
+            let (states, counts) = super::visit_collections(
+                &objects,
+                CollectionScope::Heap,
+                2,
+                &never,
+                Vec::new,
+                |out: &mut Vec<super::CollectionRow>, r| out.push(*r),
+            )
+            .unwrap()
+            .unwrap();
+            let rows: Vec<super::CollectionRow> = states.concat();
+            let s = collections_by_size(&objects, CollectionScope::Heap, 1).unwrap();
+            assert_eq!(counts, s.counts);
+            assert_eq!(rows.len() as u64, s.counts.collections);
+            for r in &s.rows {
+                let n = rows.iter().filter(|x| x.size == Some(r.size)).count() as u64;
+                assert_eq!(n, r.objects, "size {}", r.size);
+            }
+            let lists = rows
+                .iter()
+                .filter(|r| r.layout == "java.util.ArrayList")
+                .count();
+            assert_eq!(lists as u64, if v.full.is_some() { 4 } else { 6 });
+            assert!(rows.iter().all(|r| r.collision_ratio.is_none()));
+            let stop = std::sync::atomic::AtomicBool::new(true);
+            let r = super::visit_collections(
+                &objects,
+                CollectionScope::Heap,
+                2,
+                &stop,
+                || (),
+                |(), _| {},
+            )
+            .unwrap();
+            assert!(r.is_none());
         }
         // A set of one list: that list alone.
         let v = built.view();
