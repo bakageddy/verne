@@ -15,7 +15,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::ui::object_panel::NEEDS_FULL;
 
@@ -68,6 +68,16 @@ const TAB_NAMES: [&str; 6] = [
 ];
 /// Selections remembered for Back.
 const HISTORY: usize = 1000;
+/// How often the overview reads the process's memory.
+const MEMORY_EVERY: Duration = Duration::from_secs(2);
+
+/// Resident memory: allocated, of mapped files, and the peak.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Memory {
+    anon: Option<u64>,
+    file: Option<u64>,
+    peak: Option<u64>,
+}
 
 actions!(
     main_view,
@@ -139,6 +149,8 @@ pub(crate) struct MainView {
     pub leak: Option<Result<Entity<LeakTable>, SharedString>>,
     pub leak_lines: usize,
     pub leak_seconds: Option<f64>,
+    /// The process's memory, last read (see `watch_memory`).
+    memory: Option<Memory>,
     pub threads: Option<Result<Entity<ThreadTable>, SharedString>>,
     pub threads_seconds: Option<f64>,
     pub instances: Option<Entity<InstTable>>,
@@ -220,6 +232,7 @@ impl MainView {
             leak: None,
             leak_lines: 0,
             leak_seconds: None,
+            memory: None,
             threads: None,
             threads_seconds: None,
             instances: None,
@@ -236,7 +249,42 @@ impl MainView {
         if this.heap.has_full() {
             this.start_full_views(window, cx);
         }
+        Self::watch_memory(window, cx);
         this
+    }
+
+    /// Reads the process's memory every two seconds while the overview shows, off the UI
+    /// thread: `/proc/self/smaps_rollup` walks every mapping, tens of milliseconds with a large
+    /// index mapped, too slow for a frame.
+    fn watch_memory(window: &mut Window, cx: &mut Context<Self>) {
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                let Ok(overview) = this.update(cx, |this, _| this.tab == TAB_OVERVIEW) else {
+                    return;
+                };
+                if overview {
+                    let read = cx
+                        .background_executor()
+                        .spawn(async { (metrics::rss_split(), metrics::peak_rss_bytes()) });
+                    let (split, peak) = read.await;
+                    if this
+                        .update(cx, |this, cx| {
+                            this.memory = Some(Memory {
+                                anon: split.map(|s| s.0),
+                                file: split.map(|s| s.1),
+                                peak,
+                            });
+                            cx.notify();
+                        })
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+                cx.background_executor().timer(MEMORY_EVERY).await;
+            }
+        })
+        .detach();
     }
 
     /// Swaps in the full stage: the histogram gains its retained column and reachable counts
@@ -922,7 +970,8 @@ impl MainView {
             total += s;
             col = col.child(line(&stage.replace('_', " "), seconds(*s)));
         }
-        let (anon, file) = metrics::rss_split().map_or((None, None), |(a, f)| (Some(a), Some(f)));
+        let m = self.memory.unwrap_or_default();
+        let (anon, file) = (m.anon, m.file);
         col = col
             .child(line("total", seconds(total)))
             .child(line("opened in", seconds(h.run.open_seconds)))
@@ -945,7 +994,7 @@ impl MainView {
             ))
             .child(line(
                 "Peak resident",
-                metrics::peak_rss_bytes().map_or_else(|| "n/a".into(), bytes),
+                m.peak.map_or_else(|| "n/a".into(), bytes),
             ));
         div()
             .size_full()
