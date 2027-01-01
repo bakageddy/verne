@@ -20,6 +20,12 @@ const BASIC_TYPES: usize = BasicType::ALL.len();
 /// Slots of the per-unit cache of recently seen instance class ids.
 const CLASS_CACHE: usize = 256;
 
+/// An empty class cache. Every id is a valid class id, so no single value can mark an empty
+/// slot; slot `s` starts with an id that hashes to slot `s + 1`, which no lookup in `s` matches.
+fn empty_class_cache() -> [u64; CLASS_CACHE] {
+    std::array::from_fn(|s| (((s + 1) % CLASS_CACHE) as u64) << 3)
+}
+
 /// Options for [`pass1`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Pass1Options {
@@ -338,7 +344,7 @@ impl P1Visitor {
             id8: id_size == IdSize::U8,
             r: UnitResult::default(),
             frag: FragmentBuilder::new(shift),
-            class_cache: [u64::MAX; CLASS_CACHE],
+            class_cache: empty_class_cache(),
             inst: IdSet::default(),
             inst_order: Vec::new(),
             prev_array_class: None,
@@ -352,7 +358,7 @@ impl P1Visitor {
             non_class_sorted: true,
             ..UnitResult::default()
         };
-        self.class_cache = [u64::MAX; CLASS_CACHE];
+        self.class_cache = empty_class_cache();
         self.prev_array_class = None;
         self.inst.clear();
         self.inst_order.clear();

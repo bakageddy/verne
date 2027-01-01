@@ -1953,3 +1953,29 @@ fn address_gcd_does_not_depend_on_unit_cuts() {
     }
     assert_eq!(seen, [4, 4]);
 }
+
+#[test]
+fn instance_class_id_of_all_ones_is_recorded() {
+    // Found by fuzzing: pass 1's cache of recent instance class ids marked empty slots with
+    // u64::MAX, so an instance whose class id is 0xffff_ffff_ffff_ffff was never recorded as
+    // needing a class, and pass 2 then failed with an internal error.
+    let mut b = HprofBuilder::new(IdSize::U8);
+    b.begin_segment();
+    plain_class(&mut b, C_OBJECT, 0);
+    b.instance(0x4_0000, 0, u64::MAX, &[]);
+    b.instance(0x4_0040, 0, 0, &[]);
+    b.simple_root(GcRootKind::JniGlobal, 0x4_0000);
+    let src = MemorySource::new(b.finish());
+    let s = scan(&src).unwrap();
+    let p = pass1(
+        &src,
+        IdSize::U8,
+        units_of(&src, &s),
+        &Pass1Options::default(),
+    )
+    .unwrap();
+    assert_eq!(p.instance_classes, [u64::MAX, 0]);
+    let fe = build_raw_graph(&src, &s, &opts(1)).unwrap();
+    let class = fe.index.class_index(u64::MAX).unwrap();
+    assert_eq!(edges(&fe, id_of(&fe, 0x4_0000)), [class]);
+}
