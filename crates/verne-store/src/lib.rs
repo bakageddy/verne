@@ -8,9 +8,11 @@
 //! - It must build for `wasm32-unknown-unknown` with no default features.
 
 pub mod cpu;
+mod element;
 pub mod hint;
 mod huge;
 mod source;
 
+pub use element::{Element, ElementType, as_bytes, as_bytes_mut, from_bytes, from_bytes_mut};
 pub use huge::{Backing, HugePageArray, Zeroable};
 pub use source::{DumpSource, FileSource, MemorySource, StoreError};
