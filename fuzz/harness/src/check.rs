@@ -664,6 +664,44 @@ pub fn index(data: &[u8]) {
         let fe = build_raw_graph(&src, &s, &front).expect("front end ran once already");
         check_index_naive(&fe, &hi);
     }
+    report(&src, &s, &hi);
+}
+
+/// The leak report over the index, as `verne debug report` computes it (thread names read back
+/// from the dump, stack traces from the scan), at the default and a low threshold, formatted as
+/// text and JSON.
+fn report(src: &MemorySource, s: &Scan, hi: &HeapIndex) {
+    use verne_engine::{
+        HeapView, Options, Stacks, TextReport, ThreadNames, analyze, thread_objects,
+    };
+
+    let view = HeapView::from_index(hi)
+        .and_then(HeapView::checked)
+        .expect("the view of a freshly built index is consistent");
+    let threads = thread_objects(&view);
+    let mut buf = Vec::new();
+    // Reading a name back may fail on a broken dump; the report then goes without names.
+    let names = ThreadNames::resolve(&threads, |id| match hi.address_of(id) {
+        Some(a) => hi.thread_name(src, s, a, &mut buf),
+        None => Ok(None),
+    })
+    .unwrap_or_else(|_| ThreadNames::none());
+    for opts in [
+        Options::default(),
+        Options {
+            threshold_percent: 0.5,
+            thread_details: 100,
+            min_run: 2,
+            ..Options::default()
+        },
+    ] {
+        for stacks in [Some(Stacks::from_scan(s)), None] {
+            let r = analyze(&view, stacks, &names, &opts);
+            let text = TextReport::new(&r).to_string();
+            assert!(!text.is_empty());
+            serde_json::to_string(&r).expect("report serializes");
+        }
+    }
 }
 
 fn check_index_basic(hi: &HeapIndex) {

@@ -32,6 +32,11 @@ fn seeds_pass_every_check() {
             verne_fuzz_harness::layout::layout(&data).id_size.is_some(),
             "{name} is not a dump"
         );
+        // Every seed is a valid dump, so the targets see the whole pipeline on it.
+        let src = verne_store::MemorySource::new(data.clone());
+        let s = verne_index::scan(&src).expect(&name);
+        verne_index::build_index(&src, &s, &verne_index::IndexOptions::default(), &mut |_| {})
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
     }
 }
 

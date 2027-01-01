@@ -11,3 +11,5 @@ verne-hprof = { path = "../../crates/verne-hprof", features = ["testkit"] }
 verne-index = { path = "../../crates/verne-index" }
 verne-store = { path = "../../crates/verne-store" }
 verne-graph = { path = "../../crates/verne-graph" }
+verne-engine = { path = "../../crates/verne-engine" }
+serde_json = "1"

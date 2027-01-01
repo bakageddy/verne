@@ -369,6 +369,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
+name = "verne-engine"
+version = "0.1.0"
+dependencies = [
+ "rayon",
+ "serde",
+ "thiserror",
+ "verne-graph",
+ "verne-hprof",
+ "verne-index",
+ "verne-store",
+]
+
+[[package]]
 name = "verne-fuzz"
 version = "0.0.0"
 dependencies = [
@@ -380,6 +393,8 @@ dependencies = [
 name = "verne-fuzz-harness"
 version = "0.0.0"
 dependencies = [
+ "serde_json",
+ "verne-engine",
  "verne-graph",
  "verne-hprof",
  "verne-index",

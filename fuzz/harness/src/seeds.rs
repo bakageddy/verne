@@ -425,6 +425,123 @@ fn hierarchy(id: IdSize) -> Vec<u8> {
     b.finish()
 }
 
+/// Shapes for the leak report: threads with and without stack traces, a trace serial that
+/// points nowhere, frames with bogus class serials and frame numbers past the trace, a linked
+/// list that drains memory and one array that retains most of the heap.
+fn threads(id: IdSize) -> Vec<u8> {
+    let mut b = HprofBuilder::new(id);
+    names(&mut b);
+    for (frame, class_serial) in [(0x900u64, 1u32), (0x901, 999), (0x902, 0)] {
+        b.stack_frame(&StackFrame {
+            frame_id: frame,
+            method_name_id: S_FIELD,
+            method_signature_id: 0x5555,
+            source_file_id: 0,
+            class_serial,
+            line: -1,
+        });
+    }
+    b.stack_trace(1, 1, &[0x900, 0x901, 0x902, 0x903]);
+    b.stack_trace(2, 2, &[]);
+    for (serial, thread, trace) in [(1u32, THREAD, 1u32), (2, 0x2_1000, 2), (3, 0x2_1040, 77)] {
+        b.start_thread(&StartThread {
+            thread_serial: serial,
+            thread_id: thread,
+            stack_trace_serial: trace,
+            name_id: S_FIELD,
+            group_name_id: 0,
+            parent_group_name_id: 0,
+        });
+    }
+    b.begin_segment();
+    plain_class(&mut b, C_OBJECT, 0);
+    b.class_dump(&ClassDumpSpec {
+        class_id: C_THREAD,
+        super_class_id: C_OBJECT,
+        instance_size: 2 * u32::try_from(id.bytes()).unwrap_or(8),
+        instance_fields: &[(S_FIELD, BasicType::Object), (S_VALUE, BasicType::Object)],
+        ..ClassDumpSpec::default()
+    });
+    b.class_dump(&ClassDumpSpec {
+        class_id: C_FOO,
+        super_class_id: C_OBJECT,
+        instance_size: u32::try_from(id.bytes()).unwrap_or(8),
+        instance_fields: &[(S_FIELD, BasicType::Object)],
+        ..ClassDumpSpec::default()
+    });
+    b.class_dump(&ClassDumpSpec {
+        class_id: C_STRING,
+        super_class_id: C_OBJECT,
+        instance_size: u32::try_from(id.bytes()).unwrap_or(8),
+        instance_fields: &[(S_VALUE, BasicType::Object)],
+        ..ClassDumpSpec::default()
+    });
+    plain_class(&mut b, C_OBJ_ARR, C_OBJECT);
+    b.begin_segment();
+    // Thread 1 holds a linked list of Foo, thread 2 a big array, thread 3 nothing.
+    b.instance(
+        THREAD,
+        0,
+        C_THREAD,
+        &[Value::Object(0x3_0000), Value::Object(NAME)],
+    );
+    b.instance(
+        0x2_1000,
+        0,
+        C_THREAD,
+        &[Value::Object(INT_ARR), Value::Object(0)],
+    );
+    b.instance(
+        0x2_1040,
+        0,
+        C_THREAD,
+        &[Value::Object(THREAD), Value::Object(0x1234)],
+    );
+    for k in 0..12u64 {
+        let next = if k == 11 {
+            0
+        } else {
+            0x3_0000 + (k + 1) * 0x20
+        };
+        b.instance(0x3_0000 + k * 0x20, 0, C_FOO, &[Value::Object(next)]);
+    }
+    b.instance(NAME, 0, C_STRING, &[Value::Object(NAME_CHARS)]);
+    b.primitive_array(
+        NAME_CHARS,
+        0,
+        BasicType::Char,
+        &[Value::Char(0x61), Value::Char(0x62)],
+    );
+    let big: Vec<Value> = (0..300).map(Value::Int).collect();
+    b.primitive_array(INT_ARR, 0, BasicType::Int, &big);
+    b.object_array(OBJ_ARR, 0, C_OBJ_ARR, &[THREAD, THREAD, 0x3_0040]);
+    b.begin_segment();
+    b.root(&GcRoot {
+        kind: GcRootKind::ThreadObject,
+        object_id: THREAD,
+        thread_serial: Some(1),
+        frame: None,
+        jni_global_ref_id: None,
+        stack_trace_serial: Some(1),
+    });
+    b.root(&GcRoot {
+        kind: GcRootKind::ThreadObject,
+        object_id: 0x2_1000,
+        thread_serial: Some(2),
+        frame: None,
+        jni_global_ref_id: None,
+        stack_trace_serial: Some(77),
+    });
+    b.root(&thread_root(GcRootKind::JavaFrame, 0x3_0000, 1, 0));
+    b.root(&thread_root(GcRootKind::JavaFrame, 0x3_0080, 1, 9));
+    b.root(&thread_root(GcRootKind::JavaFrame, INT_ARR, 2, u32::MAX));
+    b.root(&thread_root(GcRootKind::JniLocal, OBJ_ARR, 1, 2));
+    b.root(&thread_root(GcRootKind::JavaFrame, 0x2_1040, 3, 0));
+    b.simple_root(GcRootKind::JniGlobal, 0x2_1040);
+    b.end_segment().heap_dump_end();
+    b.finish()
+}
+
 /// Edge cases of the empty heap.
 fn empty() -> Vec<Vec<u8>> {
     let header_only = HprofBuilder::new(IdSize::U8).finish();
@@ -449,6 +566,7 @@ pub fn all() -> Vec<(String, Vec<u8>)> {
         out.push((format!("metadata-{suffix}"), metadata(id)));
         out.push((format!("descending-{suffix}"), descending(id)));
         out.push((format!("hierarchy-{suffix}"), hierarchy(id)));
+        out.push((format!("threads-{suffix}"), threads(id)));
     }
     out.push(("compressed-id8".to_owned(), compressed()));
     out.push(("android-id4".to_owned(), android()));
