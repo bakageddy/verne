@@ -231,10 +231,6 @@ impl Sql {
         &self.ctx
     }
 
-    fn err(&self, e: datafusion::error::DataFusionError) -> Error {
-        Error::from_datafusion(e, self.stage())
-    }
-
     /// Plans `sql`: one query statement (SELECT, WITH, EXPLAIN, SHOW, DESCRIBE); statements
     /// that change anything or touch files are refused.
     async fn plan(
@@ -247,7 +243,14 @@ impl Sql {
             .with_allow_dml(false)
             .with_allow_statements(false);
         let df = ctx.sql_with_options(&sql, opts).await?;
+        // EXPLAIN [ANALYZE] must stay the root of its plan.
+        let explain = matches!(
+            df.logical_plan(),
+            datafusion::logical_expr::LogicalPlan::Explain(_)
+                | datafusion::logical_expr::LogicalPlan::Analyze(_)
+        );
         match max_rows {
+            _ if explain => Ok(df),
             None => Ok(df),
             Some(n) => {
                 let fetch = usize::try_from(n.saturating_add(1)).unwrap_or(usize::MAX);

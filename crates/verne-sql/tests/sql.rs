@@ -384,6 +384,15 @@ fn row_limits_cut_and_say_so() {
     assert_eq!((o.rows, o.truncated), (all, false));
     let o = run(None);
     assert_eq!((o.rows, o.truncated), (all, false));
+    // EXPLAIN ANALYZE stays the root of its plan under a row limit.
+    let mut c = Count(0);
+    let q = Query {
+        max_rows: Some(5),
+        timeout: None,
+    };
+    sql.run("EXPLAIN ANALYZE SELECT count(*) FROM all_objects", &q, &mut c)
+        .unwrap();
+    assert!(c.0 > 0);
 }
 
 fn written(sql: &verne_sql::Sql, q: &str, f: Format, max: Option<u64>) -> String {
