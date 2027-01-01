@@ -47,6 +47,12 @@ impl DumpMap {
         if map.len() != want {
             return None;
         }
+        // Indexing reads the dump front to back (each thread its own units), so ask for
+        // aggressive readahead. On the 2.7 GB sample dump with a cold page cache this halved
+        // pass 1 (1.9-2.1 s to 0.8-1.1 s); with a warm cache it made no measurable difference.
+        // Only a hint: if refused, reads stay correct, just slower when cold.
+        #[cfg(unix)]
+        let _ = map.advise(memmap2::Advice::Sequential);
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         let registration = crate::sigbus::register(map.as_ptr().addr(), map.len())?;
         Some(Self {
