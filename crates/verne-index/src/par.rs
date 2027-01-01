@@ -26,7 +26,6 @@ pub(crate) fn worker_count(requested: usize, units: usize) -> usize {
 ///
 /// On error, workers stop claiming new units and the error of the lowest failing unit is
 /// returned, so the reported error does not depend on scheduling.
-#[cfg(feature = "parallel")]
 pub(crate) fn run_units<W, T>(
     threads: usize,
     units: usize,
@@ -35,6 +34,24 @@ pub(crate) fn run_units<W, T>(
     sink: impl Fn(usize, T) -> Result<(), IndexError> + Sync,
 ) -> Result<usize, IndexError>
 where
+    W: Send,
+    T: Send,
+{
+    run_units_keep(threads, units, init, work, sink).map(|states| states.len())
+}
+
+/// [`run_units`], returning every worker's final state (one per worker used), for results a
+/// worker accumulates over all its units.
+#[cfg(feature = "parallel")]
+pub(crate) fn run_units_keep<W, T>(
+    threads: usize,
+    units: usize,
+    init: impl Fn() -> W + Sync,
+    work: impl Fn(&mut W, usize) -> Result<T, IndexError> + Sync,
+    sink: impl Fn(usize, T) -> Result<(), IndexError> + Sync,
+) -> Result<Vec<W>, IndexError>
+where
+    W: Send,
     T: Send,
 {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -42,8 +59,7 @@ where
 
     let workers = worker_count(threads, units);
     if workers == 1 {
-        run_sequential(units, &init, &work, &sink)?;
-        return Ok(1);
+        return run_sequential(units, &init, &work, &sink).map(|w| vec![w]);
     }
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(workers)
@@ -52,6 +68,7 @@ where
         .map_err(|e| IndexError::ThreadPool(e.to_string()))?;
     let next = AtomicUsize::new(0);
     let stop = AtomicBool::new(false);
+    let states: Mutex<Vec<W>> = Mutex::new(Vec::with_capacity(workers));
     let failure: Mutex<Option<(usize, IndexError)>> = Mutex::new(None);
     let fail = |unit: usize, e: IndexError| {
         stop.store(true, Ordering::Relaxed);
@@ -74,28 +91,32 @@ where
                         break;
                     }
                 }
+                states
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(state);
             });
         }
     });
     match failure.into_inner().unwrap_or_else(PoisonError::into_inner) {
         Some((_, e)) => Err(e),
-        None => Ok(workers),
+        None => Ok(states.into_inner().unwrap_or_else(PoisonError::into_inner)),
     }
 }
 
 #[cfg(not(feature = "parallel"))]
-pub(crate) fn run_units<W, T>(
+pub(crate) fn run_units_keep<W, T>(
     _threads: usize,
     units: usize,
     init: impl Fn() -> W + Sync,
     work: impl Fn(&mut W, usize) -> Result<T, IndexError> + Sync,
     sink: impl Fn(usize, T) -> Result<(), IndexError> + Sync,
-) -> Result<usize, IndexError>
+) -> Result<Vec<W>, IndexError>
 where
+    W: Send,
     T: Send,
 {
-    run_sequential(units, &init, &work, &sink)?;
-    Ok(1)
+    run_sequential(units, &init, &work, &sink).map(|w| vec![w])
 }
 
 fn run_sequential<W, T>(
@@ -103,11 +124,11 @@ fn run_sequential<W, T>(
     init: &impl Fn() -> W,
     work: &impl Fn(&mut W, usize) -> Result<T, IndexError>,
     sink: &impl Fn(usize, T) -> Result<(), IndexError>,
-) -> Result<(), IndexError> {
+) -> Result<W, IndexError> {
     let mut state = init();
     for unit in 0..units {
         let t = work(&mut state, unit)?;
         sink(unit, t)?;
     }
-    Ok(())
+    Ok(state)
 }
