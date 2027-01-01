@@ -12,9 +12,10 @@ use verne_index::HeapView as IndexView;
 use crate::adapter::{DOM_ROOT, DomNode, Heap};
 use crate::format::{group_digits, percent};
 use crate::lazy_tree::ChildList;
-use crate::objects::{object_label, size_cells, target_in};
+use crate::objects::{size_cells, target_in};
 use crate::ui::paged::RowSource;
 use crate::ui::tree_table::TreeSource;
+use crate::ui::style::Kind;
 use crate::ui::vtable::{ColumnSpec, Row, Target};
 
 /// Histogram columns.
@@ -169,11 +170,11 @@ impl Histogram {
 impl RowSource for Histogram {
     fn columns(&self) -> Vec<ColumnSpec> {
         vec![
-            ColumnSpec::text("Class name", 520.),
+            ColumnSpec::name("Class name", 320.),
             ColumnSpec::number("Objects", 120.),
             ColumnSpec::number("Shallow bytes", 150.),
             ColumnSpec::number("Retained bytes (min)", 190.),
-            ColumnSpec::number("% of heap", 100.),
+            ColumnSpec::share("% of heap", 150.),
         ]
     }
 
@@ -196,7 +197,7 @@ impl RowSource for Histogram {
                     retained.into(),
                     percent(shallow, self.total).into(),
                 ];
-                Row::from(cells)
+                Row::from(cells).with_kind(Some(Kind::Class))
             })
             .collect()
     }
@@ -335,10 +336,10 @@ impl TreeSource for Dominators {
 
     fn columns(&self) -> Vec<ColumnSpec> {
         vec![
-            ColumnSpec::text("Class name", 620.),
+            ColumnSpec::name("Class name", 360.),
             ColumnSpec::number("Shallow bytes", 140.),
             ColumnSpec::number("Retained bytes", 170.),
-            ColumnSpec::number("% of reachable", 130.),
+            ColumnSpec::share("% of reachable", 150.),
         ]
     }
 
@@ -410,8 +411,9 @@ impl TreeSource for Dominators {
 
 fn dom_row(q: &Query<'_, '_>, node: DomNode, base: u64) -> Row {
     let [a, b, c] = size_cells(q, node, base);
-    let cells: [SharedString; 4] = [object_label(q, node, 0).into(), a, b, c];
-    Row::from(cells)
+    let (label, kind) = crate::objects::labelled(q, node, 0);
+    let cells: [SharedString; 4] = [label.into(), a, b, c];
+    Row::from(cells).with_kind(kind)
 }
 
 #[cfg(test)]

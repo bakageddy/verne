@@ -46,6 +46,7 @@ pub(super) struct State {
     thumb_from: Option<Point<Pixels>>,
     thumb_to_fraction: f64,
     copied_before: usize,
+    menu_downs: usize,
     expect_copy: Option<String>,
     /// Column and direction of the sort being checked.
     sort: (usize, bool),
@@ -368,7 +369,7 @@ impl SelfCheck {
                 );
                 self.step_to(7);
             }
-            // Context menu: right-click a row, pick the first item (Copy cell) with the keys.
+            // Context menu: right-click a row, pick "Copy cell" with the keys.
             7 => {
                 let Some(&(row, b)) = rows.get(2).or(rows.first()) else {
                     let _ = self.timed_out("context_menu_copy_cell");
@@ -380,12 +381,22 @@ impl SelfCheck {
                 let at = point(x, b.center().y);
                 self.vs.copied_before = s.copied.borrow().len();
                 self.vs.expect_copy = h.read(cx).cell_text(row, 0).map(|t| t.to_string());
+                // Down once per item up to "Copy cell" (separators are skipped).
+                self.vs.menu_downs = h
+                    .read(cx)
+                    .menu_items(row, 0)
+                    .iter()
+                    .flatten()
+                    .position(|(l, _)| l.as_ref() == "Copy cell")
+                    .map_or(1, |i| i + 1);
                 mouse_down(window, cx, at, MouseButton::Right);
                 mouse_up(window, cx, at, MouseButton::Right);
                 self.step_to(8);
             }
             8 => {
-                key(window, cx, "down");
+                for _ in 0..self.vs.menu_downs {
+                    key(window, cx, "down");
+                }
                 self.step_to(9);
             }
             9 => {

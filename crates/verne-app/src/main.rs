@@ -113,7 +113,7 @@ fn main() {
         metrics::mark("event_loop_started");
         gpui_kit::init(cx);
         metrics::mark("kit_initialized");
-        ui::style::pick_ui_font(cx);
+        ui::style::install_themes(cx);
         metrics::mark("ui_font_picked");
         ui::style::warm_first_font(cx);
         ui::vtable::bind_keys(cx);

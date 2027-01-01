@@ -21,6 +21,7 @@ use crate::lazy_tree::ChildList;
 use crate::sources::Window;
 use crate::ui::paged::RowSource;
 use crate::ui::tree_table::TreeSource;
+use crate::ui::style::Kind;
 use crate::ui::vtable::{ColumnSpec, Row, TableModel, Target, VTable};
 
 /// Characters of a string shown in a row that names an object.
@@ -46,7 +47,15 @@ pub(crate) fn brief_label(b: &ObjectBrief<'_>) -> String {
 /// The label of object `id` ([`brief_label`]); strings show up to `string_chars` characters
 /// (reads the dump; 0 reads nothing).
 pub(crate) fn object_label(q: &Query<'_, '_>, id: u32, string_chars: usize) -> String {
-    brief(&q.objects, id, string_chars).map_or_else(|_| format!("object {id}"), |b| brief_label(&b))
+    labelled(q, id, string_chars).0
+}
+
+/// The label of object `id` with its kind (what its row's marker shows).
+pub(crate) fn labelled(q: &Query<'_, '_>, id: u32, string_chars: usize) -> (String, Option<Kind>) {
+    brief(&q.objects, id, string_chars).map_or_else(
+        |_| (format!("object {id}"), None),
+        |b| (brief_label(&b), Some(Kind::of(b.kind))),
+    )
 }
 
 /// The object `id` as a row target.
@@ -75,7 +84,7 @@ pub(crate) fn size_columns() -> [ColumnSpec; 3] {
     [
         ColumnSpec::number("Shallow bytes", 130.),
         ColumnSpec::number("Retained bytes", 150.),
-        ColumnSpec::number("% of reachable", 120.),
+        ColumnSpec::share("% of reachable", 150.),
     ]
 }
 
@@ -100,7 +109,7 @@ pub(crate) fn size_cells(q: &Query<'_, '_>, id: u32, base: u64) -> [SharedString
 }
 
 fn empty_row(n: usize) -> Row {
-    vec![SharedString::default(); n].into_boxed_slice()
+    vec![SharedString::default(); n].into()
 }
 
 // ---- references ----
@@ -321,7 +330,7 @@ impl TreeSource for RefTree {
             Dir::Incoming => ("Referred to by", "Through"),
         };
         vec![
-            ColumnSpec::text(first, 520.),
+            ColumnSpec::name(first, 360.),
             ColumnSpec::mono(how, 170.),
             s,
             r,
@@ -390,14 +399,9 @@ impl TreeSource for RefTree {
                     .zip(how)
                     .map(|((n, _), h)| {
                         let [a, b, c] = size_cells(q, n.id, self.base);
-                        let cells: [SharedString; 5] = [
-                            object_label(q, n.id, ROW_STRING_CHARS).into(),
-                            h.into(),
-                            a,
-                            b,
-                            c,
-                        ];
-                        Row::from(cells)
+                        let (label, kind) = labelled(q, n.id, ROW_STRING_CHARS);
+                        let cells: [SharedString; 5] = [label.into(), h.into(), a, b, c];
+                        Row::from(cells).with_kind(kind)
                     })
                     .collect()
             })
@@ -476,7 +480,11 @@ fn path_rows(q: &Query<'_, '_>, m: &MergedPaths<'_, '_>, base: u64) -> Vec<PathR
             PathRow {
                 id,
                 parent: n.parent.and_then(|p| u32::try_from(p).ok()),
-                cells: Row::from(cells),
+                cells: Row::from(cells).with_kind(Some(if n.root_kinds.is_empty() {
+                    Kind::of(n.object.kind)
+                } else {
+                    Kind::GcRoot
+                })),
             }
         })
         .collect()
@@ -616,7 +624,7 @@ impl TreeSource for PathTree {
     fn columns(&self) -> Vec<ColumnSpec> {
         let [s, r, p] = size_columns();
         vec![
-            ColumnSpec::text("Object, then what refers to it", 480.),
+            ColumnSpec::name("Object, then what refers to it", 360.),
             ColumnSpec::mono("Through", 150.),
             ColumnSpec::text("GC root", 280.),
             s,
@@ -783,7 +791,7 @@ impl Instances {
 impl RowSource for Instances {
     fn columns(&self) -> Vec<ColumnSpec> {
         let [s, r, p] = size_columns();
-        vec![ColumnSpec::text("Object", 560.), s, r, p]
+        vec![ColumnSpec::name("Object", 360.), s, r, p]
     }
 
     fn row_count(&self) -> u64 {
@@ -796,9 +804,9 @@ impl RowSource for Instances {
                 rows.filter_map(|r| self.ids.get(usize::try_from(r).ok()?).copied())
                     .map(|id| {
                         let [a, b, c] = size_cells(q, id, self.base);
-                        let cells: [SharedString; 4] =
-                            [object_label(q, id, ROW_STRING_CHARS).into(), a, b, c];
-                        Row::from(cells)
+                        let (label, kind) = labelled(q, id, ROW_STRING_CHARS);
+                        let cells: [SharedString; 4] = [label.into(), a, b, c];
+                        Row::from(cells).with_kind(kind)
                     })
                     .collect()
             })
@@ -944,6 +952,12 @@ impl ThreadTree {
 
     fn row(&self, q: &Query<'_, '_>, node: ThreadNode) -> Row {
         let empty = SharedString::default;
+        let kind = match node {
+            ThreadNode::Root => None,
+            ThreadNode::Thread(_) => Some(Kind::Thread),
+            ThreadNode::Frame(..) => Some(Kind::Group),
+            ThreadNode::Held(..) => Some(Kind::GcRoot),
+        };
         let cells: [SharedString; 5] = match node {
             ThreadNode::Root => [empty(), empty(), empty(), empty(), empty()],
             ThreadNode::Thread(t) => {
@@ -989,7 +1003,7 @@ impl ThreadTree {
                 ]
             }
         };
-        Row::from(cells)
+        Row::from(cells).with_kind(kind)
     }
 }
 
@@ -1004,7 +1018,7 @@ impl TreeSource for ThreadTree {
     fn columns(&self) -> Vec<ColumnSpec> {
         let [s, r, p] = size_columns();
         vec![
-            ColumnSpec::text("Thread / frame / object held", 560.),
+            ColumnSpec::name("Thread / frame / object held", 360.),
             ColumnSpec::text("Class / root", 260.),
             s,
             r,
@@ -1076,7 +1090,7 @@ pub(crate) struct Lines {
 
 impl TableModel for Lines {
     fn columns(&self) -> Vec<ColumnSpec> {
-        vec![ColumnSpec::mono("Leak report", 1600.)]
+        vec![ColumnSpec::mono("Leak report", 600.).flexible()]
     }
 
     fn row_count(&self) -> u64 {

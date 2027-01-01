@@ -215,7 +215,7 @@ impl RowSource for Fields {
         vec![
             ColumnSpec::mono("Name", 200.),
             ColumnSpec::mono("Type", 140.),
-            ColumnSpec::text("Value", 620.),
+            ColumnSpec::text("Value", 360.).flexible(),
             ColumnSpec::text("Declared in", 260.),
         ]
     }

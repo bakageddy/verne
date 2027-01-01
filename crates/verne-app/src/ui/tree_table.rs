@@ -176,6 +176,11 @@ impl<S: TreeSource> TableModel for TreeModel<S> {
         self.shown.get(&r.node).map(|c| &c[..])
     }
 
+    fn kind(&self, row: u64) -> Option<crate::ui::style::Kind> {
+        let r = self.tree.row(row)?;
+        self.shown.get(&r.node)?.kind
+    }
+
     fn tree_info(&self, row: u64) -> Option<TreeInfo> {
         let r = self.tree.row(row)?;
         Some(TreeInfo {
@@ -265,10 +270,6 @@ impl<S: TreeSource> TableModel for TreeModel<S> {
 
     fn target(&self, row: u64) -> Option<Target> {
         self.src.target(self.tree.row(row)?.node)
-    }
-
-    fn is_tree(&self) -> bool {
-        true
     }
 }
 

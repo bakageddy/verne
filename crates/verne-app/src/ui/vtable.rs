@@ -9,29 +9,39 @@
 //! them from a lazy tree ([`crate::ui::tree_table`]). Selection and the scroll anchor are kept as
 //! model keys across structural changes ([`VTable::mutate`]), so expanding a tree node above the
 //! viewport does not move what is on screen.
+//!
+//! How a cell is drawn comes from its column ([`ColKind`]): names with their kind marker and
+//! their package dimmed, numbers right-aligned in the monospace font, shares with a bar. The
+//! name column ([`ColumnSpec::flex`]) takes the width the others leave. A row that stands for
+//! an object or a class has a menu of actions (right click, the Menu key or Shift+F10), which
+//! the table reports to its owner ([`TableEvent::Object`]).
 
 use std::cell::{Cell, RefCell};
-use std::ops::Range;
+use std::ops::{Deref, Range};
 use std::rc::Rc;
 
 use gpui_kit::component::{
-    ActiveTheme as _, ElementExt as _, h_flex,
-    menu::{ContextMenuExt as _, PopupMenuItem},
+    ActiveTheme as _, ElementExt as _, Icon, IconName, h_flex,
+    menu::{PopupMenu, PopupMenuItem},
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Bounds, Context, DragMoveEvent, Empty, EventEmitter,
-    FocusHandle, InteractiveElement as _, IntoElement, KeyBinding, MouseButton, MouseDownEvent,
-    ParentElement as _, Pixels, Render, ScrollEvent, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Window, actions, div, px,
+    AnyElement, App, AppContext as _, Bounds, Context, DismissEvent, DragMoveEvent, Empty, Entity,
+    EventEmitter, FocusHandle, Focusable as _, FontWeight, InteractiveElement as _, IntoElement, KeyBinding,
+    MouseButton, MouseDownEvent, ParentElement as _, Pixels, Point, Render, ScrollEvent,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window, actions,
+    anchored, deferred, div, point, px,
 };
 
 use crate::format::group_digits;
 use crate::platform;
 use crate::scroll::Scroll;
 pub(crate) use crate::ui::style::ROW_H;
-use crate::ui::style::{DISCLOSURE_W, INDENT, MIN_COL_W, SCROLLBAR_W, STATUS_H};
+use crate::ui::style::{
+    DISCLOSURE_W, INDENT, Kind, MARKER, MIN_COL_W, RADIUS, SCROLLBAR_W, SHARE_TEXT_W, STATUS_H,
+    TEXT_MD, TEXT_SM, marker, name_runs, pal, share_bar, share_of, sp,
+};
 
 actions!(
     vtable,
@@ -47,9 +57,11 @@ actions!(
         Copy,
         CopyRow,
         Toggle,
+        Open,
         Inspect,
         ShowInDominatorTree,
-        ListInstances
+        ListInstances,
+        RowMenu
     ]
 );
 
@@ -70,11 +82,13 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-c", Copy, ctx),
         KeyBinding::new("cmd-c", Copy, ctx),
         KeyBinding::new("ctrl-shift-c", CopyRow, ctx),
-        KeyBinding::new("enter", Toggle, ctx),
+        KeyBinding::new("enter", Open, ctx),
         KeyBinding::new("space", Toggle, ctx),
         KeyBinding::new("ctrl-enter", Inspect, ctx),
         KeyBinding::new("ctrl-d", ShowInDominatorTree, ctx),
         KeyBinding::new("ctrl-i", ListInstances, ctx),
+        KeyBinding::new("menu", RowMenu, ctx),
+        KeyBinding::new("shift-f10", RowMenu, ctx),
     ]);
 }
 
@@ -84,14 +98,29 @@ pub(crate) fn px64(x: f64) -> Pixels {
     px(x as f32)
 }
 
+/// How a column's cells are drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ColKind {
+    /// Plain text.
+    Text,
+    /// A class name or an object's label: the row's kind marker, the package dimmed.
+    Name,
+    /// A count or a size: right-aligned, monospace.
+    Number,
+    /// A share of the heap (`"39.36%"`): a bar, then the figure.
+    Share,
+    /// Monospace text (field names, report lines).
+    Mono,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct ColumnSpec {
     pub name: SharedString,
+    /// The width; for the flex column, the least it takes.
     pub width: f32,
-    /// Right-aligned, in the monospace font, and sorted largest first on the first click.
-    pub numeric: bool,
-    /// Text in the monospace font (report lines).
-    pub mono: bool,
+    pub kind: ColKind,
+    /// Takes the width the other columns leave.
+    pub flex: bool,
 }
 
 impl ColumnSpec {
@@ -99,8 +128,18 @@ impl ColumnSpec {
         Self {
             name: name.into(),
             width,
-            numeric: false,
-            mono: false,
+            kind: ColKind::Text,
+            flex: false,
+        }
+    }
+
+    /// The name column: marker, package dimmed, takes the slack.
+    pub(crate) fn name(name: &'static str, width: f32) -> Self {
+        Self {
+            name: name.into(),
+            width,
+            kind: ColKind::Name,
+            flex: true,
         }
     }
 
@@ -108,8 +147,17 @@ impl ColumnSpec {
         Self {
             name: name.into(),
             width,
-            numeric: true,
-            mono: true,
+            kind: ColKind::Number,
+            flex: false,
+        }
+    }
+
+    pub(crate) fn share(name: &'static str, width: f32) -> Self {
+        Self {
+            name: name.into(),
+            width,
+            kind: ColKind::Share,
+            flex: false,
         }
     }
 
@@ -117,9 +165,24 @@ impl ColumnSpec {
         Self {
             name: name.into(),
             width,
-            numeric: false,
-            mono: true,
+            kind: ColKind::Mono,
+            flex: false,
         }
+    }
+
+    /// A text column that takes the slack (no marker).
+    pub(crate) fn flexible(mut self) -> Self {
+        self.flex = true;
+        self
+    }
+
+    /// Right-aligned, and sorted largest first on the first click.
+    pub(crate) fn numeric(&self) -> bool {
+        matches!(self.kind, ColKind::Number | ColKind::Share)
+    }
+
+    fn mono_font(&self) -> bool {
+        matches!(self.kind, ColKind::Number | ColKind::Share | ColKind::Mono)
     }
 }
 
@@ -138,14 +201,70 @@ pub(crate) struct Target {
 pub(crate) enum ObjectAction {
     /// The row became the selected one.
     Select,
-    /// Open it in the object panel (double click, Ctrl+Enter).
+    /// Open it in the object panel (double click, Enter, Ctrl+Enter).
     Inspect,
     ShowInDominatorTree,
     ListInstances,
+    RetainedSet,
+    ImmediateDominators,
+    PathsFromRoots,
+    CopyAddress,
+    CopyClassName,
 }
 
-/// The formatted cells of one row.
-pub(crate) type Row = Box<[SharedString]>;
+impl ObjectAction {
+    /// The actions a row's menu offers, in order, with their labels and keys.
+    pub(crate) const MENU: [(Self, &'static str, Option<&'static str>); 8] = [
+        (Self::Inspect, "Open in the object panel", Some("Enter")),
+        (Self::ListInstances, "List instances of the class", Some("Ctrl+I")),
+        (Self::RetainedSet, "Retained set", None),
+        (Self::ImmediateDominators, "Immediate dominators", None),
+        (Self::ShowInDominatorTree, "Show in dominator tree", Some("Ctrl+D")),
+        (Self::PathsFromRoots, "Paths from GC roots", None),
+        (Self::CopyAddress, "Copy address", None),
+        (Self::CopyClassName, "Copy class name", None),
+    ];
+}
+
+/// The formatted cells of one row, with what the row stands for.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Row {
+    pub cells: Box<[SharedString]>,
+    pub kind: Option<Kind>,
+}
+
+impl Row {
+    pub(crate) fn with_kind(mut self, kind: Option<Kind>) -> Self {
+        self.kind = kind;
+        self
+    }
+}
+
+impl<const N: usize> From<[SharedString; N]> for Row {
+    fn from(cells: [SharedString; N]) -> Self {
+        Self {
+            cells: Box::new(cells),
+            kind: None,
+        }
+    }
+}
+
+impl From<Vec<SharedString>> for Row {
+    fn from(cells: Vec<SharedString>) -> Self {
+        Self {
+            cells: cells.into_boxed_slice(),
+            kind: None,
+        }
+    }
+}
+
+impl Deref for Row {
+    type Target = [SharedString];
+
+    fn deref(&self) -> &[SharedString] {
+        &self.cells
+    }
+}
 
 /// A row's identity that survives sorting, filtering and tree expansion (a class index, a tree
 /// path).
@@ -166,6 +285,10 @@ pub(crate) trait TableModel: Sized + 'static {
     fn row_count(&self) -> u64;
     /// The row's cells, or `None` while it loads (a placeholder is drawn).
     fn cells(&self, row: u64) -> Option<&[SharedString]>;
+    /// What the row stands for (its marker), once its cells are there.
+    fn kind(&self, _row: u64) -> Option<Kind> {
+        None
+    }
     fn tree_info(&self, _row: u64) -> Option<TreeInfo> {
         None
     }
@@ -185,8 +308,9 @@ pub(crate) trait TableModel: Sized + 'static {
     fn target(&self, _row: u64) -> Option<Target> {
         None
     }
-    /// Whether the rows are a tree (the context menu offers expand and collapse).
-    fn is_tree(&self) -> bool {
+    /// Sorts by column `col` itself (in the background); `false` leaves the sort to the
+    /// table's owner ([`TableEvent::Sort`]).
+    fn sort_by(&mut self, _col: usize, _descending: bool, _cx: &mut Context<VTable<Self>>) -> bool {
         false
     }
 }
@@ -194,7 +318,8 @@ pub(crate) trait TableModel: Sized + 'static {
 /// What the table reports to its owner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TableEvent {
-    /// A header was clicked. The owner sorts; the table only shows the arrow.
+    /// A header was clicked and the model does not sort itself. The owner sorts; the table
+    /// only shows the indicator.
     Sort { col: usize, descending: bool },
     /// An action on a row's object (selection included).
     Object {
@@ -234,24 +359,43 @@ pub(crate) enum Anchor {
     Top,
 }
 
+/// What a row menu item does to its table.
+pub(crate) type RowFn<T> = Rc<dyn Fn(&mut T, &mut Context<T>)>;
+
+/// An open row menu.
+struct OpenMenu {
+    view: Entity<PopupMenu>,
+    at: Point<Pixels>,
+    _dismiss: Subscription,
+}
+
 pub(crate) struct VTable<M: TableModel> {
     pub model: M,
     pub focus: FocusHandle,
     pub scroll: Scroll,
+    /// Column widths as the user left them (the flex column's is its least width).
     pub widths: Vec<f32>,
     pub columns: Vec<ColumnSpec>,
     pub selected: Option<u64>,
     pub sel_col: usize,
     pub sort: Option<(usize, bool)>,
+    /// The footer's note (what the rows are, why an action did nothing).
     pub status: SharedString,
-    ctx_cell: Rc<Cell<Option<(u64, usize)>>>,
+    /// What Enter does on a row with an object.
+    pub default_action: ObjectAction,
+    /// The width the columns have to fill (the body's, less the scrollbar), known after layout.
+    pub avail_w: f32,
     pub track_bounds: Rc<Cell<Bounds<Pixels>>>,
     pub header_bounds: Rc<Cell<Bounds<Pixels>>>,
+    body_bounds: Rc<Cell<Bounds<Pixels>>>,
     thumb_grab: f64,
     resize_start: (Pixels, f32),
     pub probe: Option<Rc<RefCell<LayoutProbe>>>,
     /// The target last reported as selected (so a re-selection is not reported again).
     reported: Option<Target>,
+    menu: Option<OpenMenu>,
+    /// The row and column the open menu is for.
+    pub menu_row: Option<(u64, usize)>,
 }
 
 impl<M: TableModel> EventEmitter<TableEvent> for VTable<M> {}
@@ -270,13 +414,17 @@ impl<M: TableModel> VTable<M> {
             sel_col: 0,
             sort: None,
             status: SharedString::default(),
-            ctx_cell: Rc::default(),
+            default_action: ObjectAction::Inspect,
+            avail_w: 0.0,
             track_bounds: Rc::default(),
             header_bounds: Rc::default(),
+            body_bounds: Rc::default(),
             thumb_grab: 0.0,
             resize_start: (px(0.), 0.0),
             probe: None,
             reported: None,
+            menu: None,
+            menu_row: None,
         }
     }
 
@@ -306,6 +454,23 @@ impl<M: TableModel> VTable<M> {
     pub(crate) fn set_fraction(&mut self, f: f64) {
         let n = self.count();
         self.scroll.set_fraction(f, n);
+    }
+
+    /// The widths the columns are drawn at: the flex column takes what the others leave.
+    pub(crate) fn drawn_widths(&self) -> Vec<f32> {
+        let mut w = self.widths.clone();
+        if let Some(i) = self.columns.iter().position(|c| c.flex) {
+            let others: f32 = w
+                .iter()
+                .enumerate()
+                .filter(|(j, _)| *j != i)
+                .map(|(_, x)| x)
+                .sum();
+            if let Some(x) = w.get_mut(i) {
+                *x = x.max(self.avail_w - others);
+            }
+        }
+        w
     }
 
     /// Changes the model's rows and keeps the selection and the view on the same rows (by key).
@@ -381,6 +546,16 @@ impl<M: TableModel> VTable<M> {
         }
     }
 
+    /// Enter: the row's default action, or opening and closing a tree row without an object.
+    fn open_row(&mut self, cx: &mut Context<Self>) {
+        let Some(r) = self.selected else { return };
+        if self.model.target(r).is_some() {
+            self.act(self.default_action, Some(r), cx);
+        } else if self.model.tree_info(r).is_some_and(|t| t.expandable) {
+            self.toggle(r, cx);
+        }
+    }
+
     fn move_sel(&mut self, delta: i64, cx: &mut Context<Self>) {
         let cur = self.selected.unwrap_or(self.scroll.first);
         let next = cur.saturating_add_signed(delta);
@@ -403,13 +578,20 @@ impl<M: TableModel> VTable<M> {
         cx.notify();
     }
 
-    pub(crate) fn copy_row(&mut self, row: u64, cx: &mut Context<Self>) {
-        if let Some(cells) = self.model.cells(row) {
-            let text = cells
+    /// The row as text: its cells, tab separated.
+    pub(crate) fn row_text(&self, row: u64) -> Option<String> {
+        let cells = self.model.cells(row)?;
+        Some(
+            cells
                 .iter()
                 .map(SharedString::as_ref)
                 .collect::<Vec<&str>>()
-                .join("\t");
+                .join("\t"),
+        )
+    }
+
+    pub(crate) fn copy_row(&mut self, row: u64, cx: &mut Context<Self>) {
+        if let Some(text) = self.row_text(row) {
             platform::copy_text(cx, text);
             self.status = format!("Copied row {}", group_digits(row + 1)).into();
             cx.notify();
@@ -420,68 +602,171 @@ impl<M: TableModel> VTable<M> {
         let descending = match self.sort {
             Some((c, d)) if c == col => !d,
             // Numbers start with the largest; text starts at A.
-            _ => self.columns.get(col).is_some_and(|c| c.numeric),
+            _ => self.columns.get(col).is_some_and(ColumnSpec::numeric),
         };
         self.sort = Some((col, descending));
-        cx.emit(TableEvent::Sort { col, descending });
+        let handled = self.model.sort_by(col, descending, cx);
+        if !handled {
+            cx.emit(TableEvent::Sort { col, descending });
+        }
         cx.notify();
     }
 
-    fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement + use<M> {
-        let theme = cx.theme();
+    /// The items of `row`'s menu (`None` is a separator): the object actions when the row has
+    /// an object, the copies, and expanding or collapsing a tree row.
+    pub(crate) fn menu_items(&self, row: u64, col: usize) -> Vec<Option<(SharedString, RowFn<Self>)>> {
+        let mut items: Vec<Option<(SharedString, RowFn<Self>)>> = Vec::new();
+        if self.model.target(row).is_some() {
+            for (action, label, _) in ObjectAction::MENU {
+                if action == ObjectAction::CopyAddress {
+                    items.push(None);
+                }
+                items.push(Some((
+                    label.into(),
+                    Rc::new(move |t, cx| t.act(action, Some(row), cx)),
+                )));
+            }
+        }
+        items.push(Some((
+            "Copy row as text".into(),
+            Rc::new(move |t, cx| t.copy_row(row, cx)),
+        )));
+        items.push(Some((
+            "Copy cell".into(),
+            Rc::new(move |t, cx| t.copy_cell(row, col, cx)),
+        )));
+        if let Some(t) = self.model.tree_info(row).filter(|t| t.expandable) {
+            items.push(None);
+            let label = if t.expanded { "Collapse" } else { "Expand" };
+            items.push(Some((label.into(), Rc::new(move |t, cx| t.toggle(row, cx)))));
+        }
+        items
+    }
+
+    /// Opens the row menu of `row` at `at` (a window position).
+    pub(crate) fn open_menu(
+        &mut self,
+        row: u64,
+        col: usize,
+        at: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let items = self.menu_items(row, col);
+        let this = cx.entity().downgrade();
+        let menu = PopupMenu::build(window, cx, move |mut menu, _, _| {
+            for item in items {
+                menu = menu.item(match item {
+                    None => PopupMenuItem::separator(),
+                    Some((label, f)) => {
+                        let this = this.clone();
+                        PopupMenuItem::new(label).on_click(move |_, _, cx| {
+                            let f = f.clone();
+                            let _ = this.update(cx, |t, cx| f(t, cx));
+                        })
+                    }
+                });
+            }
+            menu
+        });
+        let dismiss = cx.subscribe_in(&menu, window, |this, _, _: &DismissEvent, window, cx| {
+            this.menu = None;
+            this.menu_row = None;
+            this.focus.focus(window, cx);
+            cx.notify();
+        });
+        menu.read(cx).focus_handle(cx).focus(window, cx);
+        self.menu = Some(OpenMenu {
+            view: menu,
+            at,
+            _dismiss: dismiss,
+        });
+        self.menu_row = Some((row, col));
+        cx.notify();
+    }
+
+    /// The Menu key: the selected row's menu, under the row.
+    fn menu_from_keyboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(row) = self.selected else { return };
+        let b = self.body_bounds.get();
+        let first = self.scroll.first;
+        #[allow(clippy::cast_precision_loss)] // rows on screen
+        let y = (row.saturating_sub(first) + 1) as f64 * ROW_H - self.scroll.offset;
+        let at = point(b.origin.x + px(sp::XXXL), b.origin.y + px64(y));
+        let col = self.sel_col;
+        self.open_menu(row, col, at, window, cx);
+    }
+
+    fn render_header(&self, widths: &[f32], cx: &mut Context<Self>) -> impl IntoElement + use<M> {
+        let p = pal(cx);
         let header_bounds = self.header_bounds.clone();
         let probe = self.probe.clone();
-        if let Some(p) = &probe {
-            p.borrow_mut().header_cells.clear();
+        if let Some(pr) = &probe {
+            pr.borrow_mut().header_cells.clear();
         }
         h_flex()
             .id("vtable-header")
             .h(px64(ROW_H))
             .flex_shrink_0()
-            .bg(theme.table_head)
-            .text_color(theme.table_head_foreground)
+            .bg(p.raised)
+            .text_color(p.text_muted)
             .border_b_1()
-            .border_color(theme.border)
-            .text_sm()
+            .border_color(p.border)
+            .text_size(px(TEXT_SM))
+            .font_weight(FontWeight::MEDIUM)
             .on_prepaint(move |b, _, _| header_bounds.set(b))
             .children(self.columns.iter().enumerate().map(|(ix, col)| {
-                let arrow = match self.sort {
-                    Some((c, true)) if c == ix => " \u{25BC}",
-                    Some((c, false)) if c == ix => " \u{25B2}",
-                    _ => "",
+                let sorted = match self.sort {
+                    Some((c, d)) if c == ix => Some(d),
+                    _ => None,
                 };
+                let numeric = col.numeric();
+                let indicator = sorted.map(|d| {
+                    Icon::new(if d {
+                        IconName::ArrowDown
+                    } else {
+                        IconName::ArrowUp
+                    })
+                    .size(px(12.))
+                    .text_color(p.accent)
+                });
                 h_flex()
                     .id(("th", ix))
-                    .w(px(self.widths[ix]))
+                    .w(px(widths.get(ix).copied().unwrap_or(col.width)))
                     .flex_shrink_0()
                     .h_full()
                     .relative()
-                    .px_2()
+                    .px(px(sp::M))
+                    .gap(px(sp::S))
                     .overflow_hidden()
                     .whitespace_nowrap()
-                    .when(col.numeric, gpui_kit::Styled::justify_end)
+                    .when(numeric, gpui_kit::Styled::justify_end)
+                    .when(sorted.is_some(), |d| d.text_color(p.text))
                     .cursor_pointer()
-                    .hover(|s| s.bg(theme.table_hover))
-                    .child(format!("{}{arrow}", col.name))
-                    .when_some(probe.clone(), |d, p| {
-                        d.on_prepaint(move |b, _, _| p.borrow_mut().header_cells.push(b))
+                    .hover(|s| s.bg(p.hover).text_color(p.text))
+                    .when(numeric, |d| d.children(indicator.clone()))
+                    .child(col.name.clone())
+                    .when(!numeric, |d| d.children(indicator))
+                    .when_some(probe.clone(), |d, pr| {
+                        d.on_prepaint(move |b, _, _| pr.borrow_mut().header_cells.push(b))
                     })
                     .on_click(cx.listener(move |this, _, _, cx| this.header_click(ix, cx)))
                     .child(
                         div()
                             .id(("resize", ix))
                             .absolute()
-                            .top_0()
+                            .top(px(sp::S))
+                            .bottom(px(sp::S))
                             .right_0()
                             .w(px(5.))
-                            .h_full()
                             .cursor_col_resize()
                             .border_r_1()
-                            .border_color(theme.border)
+                            .border_color(p.border)
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, e: &MouseDownEvent, _, cx| {
-                                    this.resize_start = (e.position.x, this.widths[ix]);
+                                    let w = this.drawn_widths().get(ix).copied().unwrap_or(0.0);
+                                    this.resize_start = (e.position.x, w);
                                     cx.stop_propagation();
                                 }),
                             )
@@ -491,66 +776,126 @@ impl<M: TableModel> VTable<M> {
             }))
     }
 
+    /// One cell's content.
+    fn cell_content(
+        col: &ColumnSpec,
+        text: SharedString,
+        kind: Option<Kind>,
+        p: &crate::ui::style::Palette,
+        mono: &SharedString,
+    ) -> AnyElement {
+        match col.kind {
+            ColKind::Name => h_flex()
+                .gap(px(sp::M))
+                .min_w_0()
+                .overflow_hidden()
+                .when_some(kind, |d, k| d.child(marker(k, p, mono)))
+                .child(
+                    div()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .child(name_runs(text, p)),
+                )
+                .into_any_element(),
+            ColKind::Share => {
+                let f = share_of(&text);
+                h_flex()
+                    .w_full()
+                    .gap(px(sp::M))
+                    .when_some(f, |d, f| d.child(share_bar(f, p)))
+                    .child(
+                        div()
+                            .w(px(SHARE_TEXT_W))
+                            .flex_shrink_0()
+                            .flex()
+                            .justify_end()
+                            .child(text),
+                    )
+                    .into_any_element()
+            }
+            _ => div()
+                .overflow_hidden()
+                .text_ellipsis()
+                .child(text)
+                .into_any_element(),
+        }
+    }
+
     #[allow(clippy::too_many_lines)] // one row builder: cells, disclosure, placeholders, probe
-    fn render_rows(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn render_rows(&mut self, widths: &[f32], window: &Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let rows = self.visible_rows();
         self.model.rows_needed(rows.clone(), cx);
-        let theme = cx.theme().clone();
-        let mono = theme.mono_font_family.clone();
+        let p = pal(cx);
+        let mono = cx.theme().mono_font_family.clone();
+        let focused = self.focus.contains_focused(window, cx);
         let probe = self.probe.clone();
-        if let Some(p) = &probe {
-            let mut p = p.borrow_mut();
-            p.rows.clear();
-            p.first_row_cells.clear();
-            p.placeholders = 0;
-            p.first = self.scroll.first;
-            p.offset = self.scroll.offset;
-            p.row_count = self.count();
+        if let Some(pr) = &probe {
+            let mut pr = pr.borrow_mut();
+            pr.rows.clear();
+            pr.first_row_cells.clear();
+            pr.placeholders = 0;
+            pr.first = self.scroll.first;
+            pr.offset = self.scroll.offset;
+            pr.row_count = self.count();
         }
         let row_h = px64(ROW_H);
+        let menu_row = self.menu_row.map(|m| m.0);
         let mut out = Vec::with_capacity(usize::try_from(rows.end - rows.start).unwrap_or(0));
         for (i, r) in rows.enumerate() {
             let tree = self.model.tree_info(r);
             let cells = self.model.cells(r);
+            let kind = self.model.kind(r);
             let selected = self.selected == Some(r);
             let mut row = h_flex()
                 .id(("row", i))
                 .h(row_h)
                 .flex_shrink_0()
                 .w_full()
-                .border_b_1()
-                .border_color(theme.table_row_border)
-                .when(r % 2 == 1, |d| d.bg(theme.tokens.table_even))
-                .when(!selected, |d| d.hover(|s| s.bg(theme.table_hover)))
-                .when(selected, |d| d.bg(theme.table_active))
-                .on_mouse_down(MouseButton::Right, {
-                    let ctx_cell = self.ctx_cell.clone();
-                    cx.listener(move |this, _: &MouseDownEvent, window, cx| {
-                        ctx_cell.set(Some((r, this.sel_col)));
+                .relative()
+                .when(!selected, |d| d.hover(|s| s.bg(p.hover)))
+                .when(menu_row == Some(r) && !selected, |d| d.bg(p.hover))
+                .when(selected, |d| d.bg(if focused { p.selected } else { p.hover }))
+                .when(selected && focused, |d| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .top_0()
+                            .bottom_0()
+                            .w(px(2.))
+                            .bg(p.accent),
+                    )
+                })
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, e: &MouseDownEvent, window, cx| {
                         this.set_selected(r, cx);
                         this.focus.focus(window, cx);
-                        cx.notify();
-                    })
-                });
+                        let col = this.sel_col;
+                        this.open_menu(r, col, e.position, window, cx);
+                        cx.stop_propagation();
+                    }),
+                );
             if cells.is_none()
-                && let Some(p) = &probe
+                && let Some(pr) = &probe
             {
-                p.borrow_mut().placeholders += 1;
+                pr.borrow_mut().placeholders += 1;
             }
             for (c, col) in self.columns.iter().enumerate() {
                 let text = cells.and_then(|cs| cs.get(c)).cloned();
-                let cell_sel = selected && self.sel_col == c;
+                let cell_sel = selected && focused && self.sel_col == c;
                 let mut cell = h_flex()
                     .id(("td", c))
-                    .w(px(self.widths[c]))
+                    .w(px(widths.get(c).copied().unwrap_or(col.width)))
                     .flex_shrink_0()
                     .h_full()
-                    .px_2()
+                    .px(px(sp::M))
                     .overflow_hidden()
                     .whitespace_nowrap()
-                    .text_sm()
+                    .text_size(px(TEXT_MD))
                     .when(cell_sel, |d| {
-                        d.border_1().border_color(theme.table_active_border)
+                        d.border_1().border_color(p.accent_soft).rounded(px(RADIUS))
                     })
                     .on_mouse_down(
                         MouseButton::Left,
@@ -559,7 +904,7 @@ impl<M: TableModel> VTable<M> {
                             this.set_selected(r, cx);
                             this.focus.focus(window, cx);
                             if e.click_count == 2 {
-                                this.act(ObjectAction::Inspect, Some(r), cx);
+                                this.open_row(cx);
                             }
                             cx.notify();
                         }),
@@ -570,55 +915,69 @@ impl<M: TableModel> VTable<M> {
                             this.sel_col = c;
                         }),
                     );
-                if col.numeric {
+                if col.numeric() {
                     cell = cell.justify_end();
                 }
-                if col.mono {
+                if col.mono_font() {
                     cell = cell.font_family(mono.clone());
                 }
                 if i == 0
-                    && let Some(p) = &probe
+                    && let Some(pr) = &probe
                 {
-                    let p = p.clone();
-                    cell = cell.on_prepaint(move |b, _, _| p.borrow_mut().first_row_cells.push(b));
+                    let pr = pr.clone();
+                    cell = cell.on_prepaint(move |b, _, _| pr.borrow_mut().first_row_cells.push(b));
                 }
                 if c == 0
                     && let Some(t) = tree
                 {
-                    let arrow = match (t.expandable, t.expanded, t.loading) {
-                        (_, _, true) => "\u{2026}",
-                        (true, true, _) => "\u{25BE}",
-                        (true, false, _) => "\u{25B8}",
-                        (false, _, _) => " ",
-                    };
                     #[allow(clippy::cast_precision_loss)] // tree depth, far below 2^24
                     let indent = INDENT * t.depth as f32;
-                    cell = cell.child(div().w(px(indent)).flex_shrink_0()).child(
-                        div()
-                            .id("disclosure")
-                            .w(px(DISCLOSURE_W))
-                            .flex_shrink_0()
-                            .cursor_pointer()
-                            .child(arrow)
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _: &MouseDownEvent, _, cx| {
-                                    cx.stop_propagation();
-                                    this.set_selected(r, cx);
-                                    this.toggle(r, cx);
-                                }),
-                            ),
-                    );
+                    let icon = match (t.expandable, t.expanded, t.loading) {
+                        (_, _, true) => Some(IconName::Loader),
+                        (true, true, _) => Some(IconName::ChevronDown),
+                        (true, false, _) => Some(IconName::ChevronRight),
+                        (false, _, _) => None,
+                    };
+                    cell = cell
+                        .pl(px(sp::S))
+                        .child(div().w(px(indent)).flex_shrink_0())
+                        .child(
+                            div()
+                                .id("disclosure")
+                                .w(px(DISCLOSURE_W))
+                                .h_full()
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .cursor_pointer()
+                                .text_color(p.text_faint)
+                                .when_some(icon, |d, i| d.child(Icon::new(i).size(px(14.))))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                                        cx.stop_propagation();
+                                        this.set_selected(r, cx);
+                                        this.toggle(r, cx);
+                                    }),
+                                ),
+                        )
+                        .child(div().w(px(sp::XS)).flex_shrink_0());
                 }
                 cell = match text {
-                    Some(t) => cell.child(div().overflow_hidden().text_ellipsis().child(t)),
-                    None => cell.child(div().w(px(60.)).h(px(8.)).rounded_sm().bg(theme.muted)),
+                    Some(t) => cell.child(Self::cell_content(col, t, kind, p, &mono)),
+                    None => cell.child(
+                        div()
+                            .w(px(MARKER * 4.))
+                            .h(px(6.))
+                            .rounded(px(3.))
+                            .bg(p.track),
+                    ),
                 };
                 row = row.child(cell);
             }
-            if let Some(p) = &probe {
-                let p = p.clone();
-                row = row.on_prepaint(move |b, _, _| p.borrow_mut().rows.push((r, b)));
+            if let Some(pr) = &probe {
+                let pr = pr.clone();
+                row = row.on_prepaint(move |b, _, _| pr.borrow_mut().rows.push((r, b)));
             }
             out.push(row.into_any_element());
         }
@@ -626,18 +985,18 @@ impl<M: TableModel> VTable<M> {
     }
 
     fn render_scrollbar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<M> {
-        let theme = cx.theme();
+        let p = pal(cx);
         let count = self.count();
         let (top, thumb_h) = self.scroll.thumb(self.scroll.viewport_h, count);
         let track_bounds = self.track_bounds.clone();
         let probe = self.probe.clone();
+        let scrolls = count > self.scroll.full_rows();
         div()
             .id("vtable-track")
             .w(px(SCROLLBAR_W))
             .h_full()
             .flex_shrink_0()
             .relative()
-            .bg(theme.table_head)
             .on_prepaint(move |b, _, _| track_bounds.set(b))
             .on_mouse_down(
                 MouseButton::Left,
@@ -660,11 +1019,12 @@ impl<M: TableModel> VTable<M> {
                     .w(px(SCROLLBAR_W - 4.))
                     .top(px64(top))
                     .h(px64(thumb_h))
-                    .rounded_md()
-                    .bg(theme.muted_foreground.opacity(0.5))
-                    .hover(|s| s.bg(theme.muted_foreground.opacity(0.8)))
-                    .when_some(probe, |d, p| {
-                        d.on_prepaint(move |b, _, _| p.borrow_mut().thumb = Some(b))
+                    .rounded(px(3.))
+                    .when(scrolls, |d| {
+                        d.bg(p.border_strong).hover(|s| s.bg(p.text_faint))
+                    })
+                    .when_some(probe, |d, pr| {
+                        d.on_prepaint(move |b, _, _| pr.borrow_mut().thumb = Some(b))
                     })
                     .on_mouse_down(
                         MouseButton::Left,
@@ -677,37 +1037,34 @@ impl<M: TableModel> VTable<M> {
                     .on_drag(ThumbDrag, |_, _, _, cx| cx.new(|_| Empty)),
             )
     }
-
-    fn context_menu_target(&self) -> Rc<Cell<Option<(u64, usize)>>> {
-        self.ctx_cell.clone()
-    }
 }
 
 impl<M: TableModel> Render for VTable<M> {
     #[allow(clippy::too_many_lines)] // the table's event wiring, kept together
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let count = self.count();
         self.scroll.clamp(count);
-        let theme = cx.theme().clone();
-        let header = self.render_header(cx);
-        let rows = self.render_rows(cx);
+        let p = pal(cx);
+        let widths = self.drawn_widths();
+        let header = self.render_header(&widths, cx);
+        let rows = self.render_rows(&widths, window, cx);
         let scrollbar = self.render_scrollbar(cx);
         let probe = self.probe.clone();
         let entity = cx.entity();
-        let ctx_cell = self.context_menu_target();
-        let total_w: f32 = self.widths.iter().sum();
-        let status = format!(
-            "{} rows{}{}",
-            group_digits(count),
+        let body_bounds = self.body_bounds.clone();
+        let total_w: f32 = widths.iter().sum();
+        let left = if self.status.is_empty() {
+            SharedString::default()
+        } else {
+            self.status.clone()
+        };
+        let right = format!(
+            "{}{} rows",
             self.selected.map_or_else(String::new, |s| format!(
-                "   row {} selected",
+                "row {} of ",
                 group_digits(s + 1)
             )),
-            if self.status.is_empty() {
-                String::new()
-            } else {
-                format!("   {}", self.status)
-            }
+            group_digits(count),
         );
 
         let body = div()
@@ -722,17 +1079,23 @@ impl<M: TableModel> Render for VTable<M> {
                 cx.stop_propagation();
                 cx.notify();
             }))
-            .on_prepaint(move |b, window, cx| {
-                if let Some(p) = &probe {
-                    p.borrow_mut().body = Some(b);
+            .on_prepaint(move |bounds, window, cx| {
+                if let Some(pr) = &probe {
+                    pr.borrow_mut().body = Some(bounds);
                 }
-                // The viewport height is known only after layout; render again if it changed.
-                let h = f64::from(b.size.height);
-                if (entity.read(cx).scroll.viewport_h - h).abs() > f64::EPSILON {
+                body_bounds.set(bounds);
+                // The viewport is known only after layout; render again if it changed.
+                let h = f64::from(bounds.size.height);
+                let w = f32::from(bounds.size.width);
+                let table = entity.read(cx);
+                if (table.scroll.viewport_h - h).abs() > f64::EPSILON
+                    || (table.avail_w - w).abs() > 0.5
+                {
                     let entity = entity.clone();
                     window.on_next_frame(move |_, cx| {
                         entity.update(cx, |this, cx| {
                             this.scroll.viewport_h = h;
+                            this.avail_w = w;
                             let n = this.count();
                             this.scroll.clamp(n);
                             cx.notify();
@@ -748,65 +1111,25 @@ impl<M: TableModel> Render for VTable<M> {
                     .min_w(px(total_w))
                     .w_full()
                     .children(rows),
+            );
+
+        let menu = self.menu.as_ref().map(|m| {
+            deferred(
+                anchored()
+                    .position(m.at)
+                    .snap_to_window_with_margin(px(sp::M))
+                    .child(m.view.clone()),
             )
-            .context_menu({
-                let entity = cx.entity();
-                move |menu, _, cx| {
-                    let Some((row, col)) = ctx_cell.get() else {
-                        return menu;
-                    };
-                    let (has_object, tree) = {
-                        let t = entity.read(cx);
-                        (t.model.target(row).is_some(), t.model.is_tree())
-                    };
-                    let e = entity.clone();
-                    let on = move |f: fn(&mut Self, u64, usize, &mut Context<Self>)| {
-                        let e = e.clone();
-                        move |_: &gpui_kit::ClickEvent, _: &mut Window, cx: &mut App| {
-                            e.update(cx, |t, cx| f(t, row, col, cx));
-                        }
-                    };
-                    let mut menu = menu
-                        .item(PopupMenuItem::label(format!(
-                            "Row {}",
-                            group_digits(row + 1)
-                        )))
-                        .item(PopupMenuItem::new("Copy cell").on_click(on(Self::copy_cell)))
-                        .item(
-                            PopupMenuItem::new("Copy row (tab separated)")
-                                .on_click(on(|t, r, _, cx| t.copy_row(r, cx))),
-                        );
-                    if has_object {
-                        menu = menu
-                            .item(PopupMenuItem::separator())
-                            .item(PopupMenuItem::new("Inspect object").on_click(on(
-                                |t, r, _, cx| t.act(ObjectAction::Inspect, Some(r), cx),
-                            )))
-                            .item(PopupMenuItem::new("Show in dominator tree").on_click(on(
-                                |t, r, _, cx| t.act(ObjectAction::ShowInDominatorTree, Some(r), cx),
-                            )))
-                            .item(
-                                PopupMenuItem::new("List instances of the class").on_click(on(
-                                    |t, r, _, cx| t.act(ObjectAction::ListInstances, Some(r), cx),
-                                )),
-                            );
-                    }
-                    if tree {
-                        menu = menu.item(PopupMenuItem::separator()).item(
-                            PopupMenuItem::new("Expand / collapse")
-                                .on_click(on(|t, r, _, cx| t.toggle(r, cx))),
-                        );
-                    }
-                    menu
-                }
-            });
+            .with_priority(2)
+        });
 
         v_flex()
             .id("vtable")
             .size_full()
             .track_focus(&self.focus)
             .key_context("VTable")
-            .bg(theme.table)
+            .bg(p.canvas)
+            .text_color(p.text)
             .on_action(cx.listener(|this, _: &Up, _, cx| this.move_sel(-1, cx)))
             .on_action(cx.listener(|this, _: &Down, _, cx| this.move_sel(1, cx)))
             .on_action(cx.listener(|this, _: &PageUp, _, cx| {
@@ -827,6 +1150,15 @@ impl<M: TableModel> Render for VTable<M> {
                     .and_then(|r| this.model.tree_info(r).map(|t| (r, t)))
                 {
                     Some((r, t)) if t.expanded => this.toggle(r, cx),
+                    Some((r, t)) if t.depth > 0 => {
+                        // To the parent row.
+                        let parent = (0..r).rev().find(|&k| {
+                            this.model.tree_info(k).is_some_and(|i| i.depth < t.depth)
+                        });
+                        if let Some(k) = parent {
+                            this.select(k, cx);
+                        }
+                    }
                     Some(_) => {}
                     None => {
                         this.sel_col = this.sel_col.saturating_sub(1);
@@ -852,6 +1184,7 @@ impl<M: TableModel> Render for VTable<M> {
                     this.toggle(r, cx);
                 }
             }))
+            .on_action(cx.listener(|this, _: &Open, _, cx| this.open_row(cx)))
             .on_action(cx.listener(|this, _: &Copy, _, cx| {
                 if let Some(r) = this.selected {
                     let c = this.sel_col;
@@ -872,6 +1205,9 @@ impl<M: TableModel> Render for VTable<M> {
             .on_action(cx.listener(|this, _: &ListInstances, _, cx| {
                 this.act(ObjectAction::ListInstances, None, cx);
             }))
+            .on_action(cx.listener(|this, _: &RowMenu, window, cx| {
+                this.menu_from_keyboard(window, cx);
+            }))
             .on_drag_move(cx.listener(|this, e: &DragMoveEvent<ThumbDrag>, _, cx| {
                 let t = this.track_bounds.get();
                 let track = f64::from(t.size.height);
@@ -884,7 +1220,9 @@ impl<M: TableModel> Render for VTable<M> {
             .on_drag_move(cx.listener(|this, e: &DragMoveEvent<ColResize>, _, cx| {
                 let col = e.drag(cx).0;
                 let (x0, w0) = this.resize_start;
-                this.widths[col] = (w0 + f32::from(e.event.position.x - x0)).max(MIN_COL_W);
+                if let Some(w) = this.widths.get_mut(col) {
+                    *w = (w0 + f32::from(e.event.position.x - x0)).max(MIN_COL_W);
+                }
                 cx.notify();
             }))
             .child(
@@ -893,7 +1231,14 @@ impl<M: TableModel> Render for VTable<M> {
                     .flex_shrink_0()
                     .overflow_hidden()
                     .child(header)
-                    .child(div().flex_1().h(px64(ROW_H)).bg(theme.table_head)),
+                    .child(
+                        div()
+                            .flex_1()
+                            .h(px64(ROW_H))
+                            .bg(p.raised)
+                            .border_b_1()
+                            .border_color(p.border),
+                    ),
             )
             .child(
                 h_flex()
@@ -904,15 +1249,20 @@ impl<M: TableModel> Render for VTable<M> {
                     .child(scrollbar),
             )
             .child(
-                div()
+                h_flex()
                     .h(px(STATUS_H))
                     .flex_shrink_0()
-                    .px_2()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
+                    .px(px(sp::M))
+                    .gap(px(sp::L))
+                    .justify_between()
+                    .text_size(px(TEXT_SM))
+                    .text_color(p.text_muted)
+                    .bg(p.surface)
                     .border_t_1()
-                    .border_color(theme.border)
-                    .child(status),
+                    .border_color(p.border)
+                    .child(div().overflow_hidden().text_ellipsis().whitespace_nowrap().child(left))
+                    .child(div().flex_shrink_0().whitespace_nowrap().child(right)),
             )
+            .children(menu)
     }
 }

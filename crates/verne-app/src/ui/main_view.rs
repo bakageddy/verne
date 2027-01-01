@@ -389,6 +389,7 @@ impl MainView {
                 Some(c) => self.list_instances(c, window, cx),
                 None => self.note = "That object has no class".into(),
             },
+            _ => self.note = "Not available yet".into(),
         }
         cx.notify();
     }
