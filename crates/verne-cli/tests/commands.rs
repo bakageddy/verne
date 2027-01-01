@@ -631,11 +631,14 @@ fn json_matches_cli_json_md() {
         &["collections-by-size", d][..],
         &["collection-fill", d],
         &["map-collisions", d],
+        &["arrays-by-size", d],
+        &["array-fill", d],
+        &["constant-arrays", d],
     ] {
         formats.insert(cli_schema::validate(&c.json(args)));
     }
     // Every format of docs/cli-json.md and the report.
-    assert_eq!(formats.len(), 31, "{formats:?}");
+    assert_eq!(formats.len(), 34, "{formats:?}");
 }
 
 #[test]
@@ -1212,9 +1215,12 @@ const NODE_1: u64 = 0x4_2000;
 const NODE_2: u64 = 0x4_2100;
 const ITEM_A: u64 = 0x4_3000;
 const ITEM_B: u64 = 0x4_3100;
+const SEVENS: u64 = 0x4_4000;
+const MIXED: u64 = 0x4_4100;
 
 /// JDK collections: an `ArrayList` of 2 in 5 slots, an empty one, a `HashMap` of 2 entries
-/// chained in one slot of 4, and a list subclass MAT has no layout for.
+/// chained in one slot of 4, and a list subclass MAT has no layout for; an `int[3]` of 7s and
+/// an `int[2]` of two values.
 fn collections_dump() -> Vec<u8> {
     let mut b = HprofBuilder::new(IdSize::U8);
     let names = [
@@ -1317,6 +1323,8 @@ fn collections_dump() -> Vec<u8> {
         );
     }
     b.instance(MY_LIST, 0, C_MY_LIST, &[]);
+    b.primitive_array(SEVENS, 0, BasicType::Int, &[Value::Int(7); 3]);
+    b.primitive_array(MIXED, 0, BasicType::Int, &[Value::Int(1), Value::Int(2)]);
     b.instance(ITEM_A, 0, C_OBJECT, &[]);
     b.instance(ITEM_B, 0, C_OBJECT, &[]);
     for r in [LIST, EMPTY_LIST, MAP, MY_LIST] {
@@ -1383,6 +1391,25 @@ fn collection_commands_read_the_jdk_layouts() {
     let m = e.checked(&["map-collisions", d, "--class", "java.util.HashMap"]);
     assert_eq!(m["collections"], 1);
     assert_eq!(m["set"]["objects"], 1);
+    // Arrays: three object arrays (lengths 5, 0 and 4) and two int arrays.
+    let a = e.checked(&["arrays-by-size", d]);
+    assert_eq!(a["arrays"], 5);
+    assert_eq!(a["rows"].as_array().unwrap().len(), 5, "{a}");
+    let f = e.checked(&["array-fill", d]);
+    assert_eq!(f["collections"], 3);
+    assert_eq!(
+        rows(&f, "upper"),
+        [(0.399_999_999_999_999_9, 1), (0.6, 1), (1.0, 1)]
+    );
+    let k = e.checked(&["constant-arrays", d]);
+    assert_eq!(k["candidates"], 2);
+    assert_eq!(k["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(k["rows"][0]["element"], "int");
+    assert_eq!(k["rows"][0]["value"], 7);
+    assert_eq!(k["rows"][0]["length"], 3);
+    let t = e.table(&["constant-arrays", d]);
+    assert!(t.contains("int"), "{t}");
+
     let t = e.table(&["collection-fill", d]);
     assert!(t.contains("Fill ratio"), "{t}");
     assert!(t.contains("0.6"), "{t}");

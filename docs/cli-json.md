@@ -642,6 +642,85 @@ the table prints them with at most five decimals, as MAT does.
 | `shallow_bytes` | integer | Their shallow sizes. |
 | `wasted_bytes` | integer or null | Fill ratios: the empty part of the capacity in reference-sized slots, MAT's "Wasted Heap" (`capacity × reference size × (1 − fill)`, cut to an integer per collection); `null` for collisions. |
 
+### `ArraysBySize`
+
+`verne arrays-by-size <dump> [<selectors>]`: arrays, object and primitive, grouped by length
+and the shallow size of one (MAT's "Arrays Grouped By Size"; arrays of one length differ in
+size by element type).
+
+| Field | Type | Meaning |
+|---|---|---|
+| `format` | string ("verne-arrays-by-size/1") | Version of this structure. |
+| `dump` | string | The dump's path. |
+| `stage` | string ("graph", "full") | The index stage used. |
+| `set` | SetSummary or null | The set, when selectors were given (its arrays). |
+| `reachable_only` | boolean | Whether only reachable arrays were read (the full stage). |
+| `arrays` | integer | Arrays read. |
+| `without_data` | integer | Always 0 here (see `ConstantArrays`). |
+| `rows` | array of ArraySizeRow | Most shallow bytes first, then shorter first. |
+
+### `ArraySizeRow`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `length` | integer | Elements. |
+| `instance_bytes` | integer | The shallow size of one such array. |
+| `objects` | integer | Arrays in the group. |
+| `shallow_bytes` | integer | Their shallow sizes. |
+
+### `ArrayFill`
+
+`verne array-fill <dump> [--segments N] [<selectors>]`: how full object arrays are (MAT's
+"Array Fill Ratio"): non-null slots against length, 1 for an empty array, in buckets of
+`1 / --segments` (default 5) from 0 to 1. Only object arrays are read, over the heap and
+over a set (MAT's query reads any collection it is given, as `collection-fill` does with a
+bound of 1; given the arrays, the two agree).
+
+| Field | Type | Meaning |
+|---|---|---|
+| `format` | string ("verne-array-fill/1") | Version of this structure. |
+| `dump` | string | The dump's path. |
+| `stage` | string ("graph", "full") | The index stage used. |
+| `set` | SetSummary or null | The set, when selectors were given (its object arrays). |
+| `reachable_only` | boolean | Whether only reachable arrays were read (the full stage). |
+| `collections` | integer | Object arrays read. |
+| `unknown_layout` | integer | Always 0 here. |
+| `skipped` | integer | Always 0 here. |
+| `bucketed` | integer | Object arrays bucketed (all of them). |
+| `segments` | integer | Buckets per unit. |
+| `upper_bound` | number | 1. |
+| `rows` | array of RatioRow | Buckets with arrays, ascending. |
+
+### `ConstantArrays`
+
+`verne constant-arrays <dump> [<selectors>]`: primitive arrays of more than one element whose
+elements all hold one value (MAT's "Primitive Arrays With a Constant Value"), grouped by
+element type, length and value. Floating-point values compare by their bits. MAT 1.17's query
+compares the elements with an object id instead of the first element and so finds none in
+practice; this one does what its description says.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `format` | string ("verne-constant-arrays/1") | Version of this structure. |
+| `dump` | string | The dump's path. |
+| `stage` | string ("graph", "full") | The index stage used. |
+| `set` | SetSummary or null | The set, when selectors were given (its primitive arrays). |
+| `reachable_only` | boolean | Whether only reachable arrays were read (the full stage). |
+| `arrays` | integer | Primitive arrays read. |
+| `without_data` | integer | Arrays of more than one element the dump wrote without their elements (not judged). |
+| `candidates` | integer | Primitive arrays of more than one element. |
+| `rows` | array of ConstantRow | Most shallow bytes first. |
+
+### `ConstantRow`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `element` | string | The element type (`int`, `byte`, `char`, ...). |
+| `length` | integer | Elements. |
+| `value` | scalar | The one value: a number, a boolean, a one-character string for `char`, a string for floats that are not finite. |
+| `objects` | integer | Arrays in the group. |
+| `shallow_bytes` | integer | Their shallow sizes. |
+
 ## Index and settings
 
 ### `Index`

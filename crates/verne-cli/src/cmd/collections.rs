@@ -1,7 +1,8 @@
-//! The whole-heap collection commands (Eclipse MAT's "Java Collections" queries):
-//! `collections-by-size`, `collection-fill` and `map-collisions`, over the heap or a set.
+//! The whole-heap collection and array commands (Eclipse MAT's "Java Collections" queries):
+//! `collections-by-size`, `collection-fill`, `map-collisions`, `arrays-by-size`, `array-fill`
+//! and `constant-arrays`, over the heap or a set.
 //!
-//! With the graph stage only, every collection in the dump is read, unreachable ones included
+//! With the graph stage only, every object in the dump is read, unreachable ones included
 //! (the output says so); with the full stage, the reachable ones, as MAT does.
 
 use std::fmt::Write as _;
@@ -9,8 +10,9 @@ use std::path::Path;
 
 use serde_json::{Value as Json, json};
 use verne_engine::{
-    CollectionCounts, CollectionScope, DumpReader, Objects, Ratios, collection_fill_ratio,
-    collections_by_size, map_collision_ratio,
+    ArraysBySize, CollectionCounts, CollectionScope, ConstantArrays, DumpReader, Objects, Ratios,
+    ValueView, array_fill_ratio, arrays_by_size, collection_fill_ratio, collections_by_size,
+    constant_arrays, map_collision_ratio,
 };
 
 use super::select::{SetArgs, SetSummary, summary_line};
@@ -23,6 +25,9 @@ pub(crate) enum Query {
     BySize,
     Fill,
     Collisions,
+    ArraysBySize,
+    ArrayFill,
+    Constant,
 }
 
 pub(crate) struct Args<'a> {
@@ -81,6 +86,21 @@ pub(crate) fn run(ctx: &Context, a: &Args<'_>) -> anyhow::Result<()> {
             let text = ratio_table(&r, "Collision ratio", false);
             ("verne-map-collisions/1", serde_json::to_value(&r)?, text)
         }
+        Query::ArraysBySize => {
+            let r = arrays_by_size(&objects, scope, threads)?;
+            let text = arrays_table(&r, a.limit);
+            ("verne-arrays-by-size/1", serde_json::to_value(&r)?, text)
+        }
+        Query::ArrayFill => {
+            let r = array_fill_ratio(&objects, scope, a.segments, threads)?;
+            let text = ratio_table(&r, "Fill ratio", true);
+            ("verne-array-fill/1", serde_json::to_value(&r)?, text)
+        }
+        Query::Constant => {
+            let r = constant_arrays(&objects, scope, threads)?;
+            let text = constant_table(&r, a.limit);
+            ("verne-constant-arrays/1", serde_json::to_value(&r)?, text)
+        }
     };
     match ctx.format {
         Format::Json => {
@@ -108,7 +128,7 @@ fn header(summary: Option<&SetSummary>, reachable_only: bool) -> String {
     if let Some(sum) = summary {
         let _ = writeln!(s, "{}", summary_line(sum));
     } else if !reachable_only {
-        s.push_str("Every collection in the dump, unreachable ones included (graph stage).\n");
+        s.push_str("Every object in the dump, unreachable ones included (graph stage).\n");
     }
     s
 }
@@ -150,11 +170,71 @@ fn by_size_table(r: &verne_engine::CollectionsBySize, limit: Option<usize>) -> S
         ]);
     }
     s.push_str(&t.render());
+    more(&mut s, r.rows.len(), limit, "sizes");
+    s
+}
+
+fn more(s: &mut String, rows: usize, limit: Option<usize>, what: &str) {
     if let Some(l) = limit
-        && r.rows.len() > l
+        && rows > l
     {
-        let _ = writeln!(s, "({} more sizes)", r.rows.len() - l);
+        let _ = writeln!(s, "({} more {what})", rows - l);
     }
+}
+
+fn arrays_table(r: &ArraysBySize, limit: Option<usize>) -> String {
+    let mut s = format!("{} arrays read\n\n", output::count(r.counts.arrays));
+    let mut t = Table::new(&[
+        ("Length", Align::Right),
+        ("Size of one", Align::Right),
+        ("Objects", Align::Right),
+        ("Shallow", Align::Right),
+    ]);
+    for row in r.rows.iter().take(limit.unwrap_or(usize::MAX)) {
+        t.row(vec![
+            row.length.to_string(),
+            output::bytes(row.instance_bytes),
+            output::count(row.objects),
+            output::bytes(row.shallow_bytes),
+        ]);
+    }
+    s.push_str(&t.render());
+    more(&mut s, r.rows.len(), limit, "groups");
+    s
+}
+
+fn constant_table(r: &ConstantArrays, limit: Option<usize>) -> String {
+    let mut s = format!(
+        "{} primitive arrays read, {} of more than one element",
+        output::count(r.counts.arrays),
+        output::count(r.candidates)
+    );
+    if r.counts.without_data > 0 {
+        let _ = write!(
+            s,
+            "; {} written without their elements",
+            output::count(r.counts.without_data)
+        );
+    }
+    s.push_str("\n\n");
+    let mut t = Table::new(&[
+        ("Type", Align::Left),
+        ("Length", Align::Right),
+        ("Value", Align::Left),
+        ("Objects", Align::Right),
+        ("Shallow", Align::Right),
+    ]);
+    for row in r.rows.iter().take(limit.unwrap_or(usize::MAX)) {
+        t.row(vec![
+            row.element.to_owned(),
+            row.length.to_string(),
+            super::value(&ValueView::Primitive(row.value)),
+            output::count(row.objects),
+            output::bytes(row.shallow_bytes),
+        ]);
+    }
+    s.push_str(&t.render());
+    more(&mut s, r.rows.len(), limit, "groups");
     s
 }
 

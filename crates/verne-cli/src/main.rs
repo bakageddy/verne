@@ -478,6 +478,48 @@ enum Command {
         #[command(flatten)]
         query: QueryArgs,
     },
+    /// Arrays grouped by length and size (Eclipse MAT's Arrays Grouped By Size), for the heap
+    /// or a set of objects.
+    #[command(name = "arrays-by-size", after_help = SET_HELP)]
+    ArraysBySize {
+        /// Path to the `.hprof` file (read only).
+        dump: PathBuf,
+        /// Show at most this many groups in the table (JSON has them all).
+        #[arg(long)]
+        limit: Option<usize>,
+        #[command(flatten)]
+        set: cmd::select::SetArgs,
+        #[command(flatten)]
+        query: QueryArgs,
+    },
+    /// How full object arrays are: non-null slots against length (Eclipse MAT's Array Fill
+    /// Ratio), with the bytes the empty slots take.
+    #[command(name = "array-fill", after_help = SET_HELP)]
+    ArrayFill {
+        /// Path to the `.hprof` file (read only).
+        dump: PathBuf,
+        /// Buckets between 0 and 1.
+        #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u32).range(1..=1000))]
+        segments: u32,
+        #[command(flatten)]
+        set: cmd::select::SetArgs,
+        #[command(flatten)]
+        query: QueryArgs,
+    },
+    /// Primitive arrays of more than one element that hold one value throughout (Eclipse
+    /// MAT's Primitive Arrays With a Constant Value), grouped by type, length and value.
+    #[command(name = "constant-arrays", after_help = SET_HELP)]
+    ConstantArrays {
+        /// Path to the `.hprof` file (read only).
+        dump: PathBuf,
+        /// Show at most this many groups in the table (JSON has them all).
+        #[arg(long)]
+        limit: Option<usize>,
+        #[command(flatten)]
+        set: cmd::select::SetArgs,
+        #[command(flatten)]
+        query: QueryArgs,
+    },
     /// The indexes in the index root.
     #[command(subcommand)]
     Cache(CacheCommand),
@@ -1200,6 +1242,63 @@ fn main() -> ExitCode {
                     query: cmd::collections::Query::Collisions,
                     segments,
                     limit: None,
+                    set: &set,
+                    full: query.full,
+                    threads: query.threads,
+                },
+            )
+        }),
+        Command::ArraysBySize {
+            dump,
+            limit,
+            set,
+            query,
+        } => query.context().and_then(|ctx| {
+            cmd::collections::run(
+                &ctx,
+                &cmd::collections::Args {
+                    dump: &dump,
+                    query: cmd::collections::Query::ArraysBySize,
+                    segments: 5,
+                    limit,
+                    set: &set,
+                    full: query.full,
+                    threads: query.threads,
+                },
+            )
+        }),
+        Command::ArrayFill {
+            dump,
+            segments,
+            set,
+            query,
+        } => query.context().and_then(|ctx| {
+            cmd::collections::run(
+                &ctx,
+                &cmd::collections::Args {
+                    dump: &dump,
+                    query: cmd::collections::Query::ArrayFill,
+                    segments,
+                    limit: None,
+                    set: &set,
+                    full: query.full,
+                    threads: query.threads,
+                },
+            )
+        }),
+        Command::ConstantArrays {
+            dump,
+            limit,
+            set,
+            query,
+        } => query.context().and_then(|ctx| {
+            cmd::collections::run(
+                &ctx,
+                &cmd::collections::Args {
+                    dump: &dump,
+                    query: cmd::collections::Query::Constant,
+                    segments: 5,
+                    limit,
                     set: &set,
                     full: query.full,
                     threads: query.threads,
