@@ -458,7 +458,10 @@ impl SelfCheck {
         cx: &mut Context<Shell>,
     ) {
         let Some(m) = main else { return };
-        let arg = if spec(kind).takes == Takes::Nothing {
+        let arg = if matches!(
+            spec(kind).takes,
+            Takes::Nothing | Takes::OptionalClass | Takes::OptionalObject
+        ) {
             Arg::None
         } else {
             m.read(cx)
