@@ -23,6 +23,8 @@
 //! - [`immediate_dominators`]: who dominates the objects of a set, by class, skipping JDK
 //!   classes.
 //! - [`retained_set_of`]: what a set of objects keeps alive together, exactly.
+//! - [`top_consumers`]: the biggest objects, classes, loaders and packages at the top of the
+//!   dominator tree.
 //! - [`ObjectSet`]: a set of objects (explicit ids, the instances of classes or of a class
 //!   loader's classes, a dominator subtree), the input and output of the set queries.
 //!
@@ -86,6 +88,7 @@ mod report;
 mod retained_set;
 mod sets;
 mod text;
+mod top;
 mod totals;
 mod view;
 
@@ -133,6 +136,7 @@ pub use report::{
 pub use retained_set::{RetainedSet, retained_set_of};
 pub use sets::{Iter as SetIter, ObjectSet, SetBuilder};
 pub use text::{At, Bytes, Count, TextReport, Verdict};
+pub use top::{TopConsumers, TopGroup, TopObject, TopPackage, top_consumers};
 pub use view::{Children, ClassLookup, HeapView, Stacks, Strings};
 
 /// Errors building a [`HeapView`].
