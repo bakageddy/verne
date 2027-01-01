@@ -865,6 +865,35 @@ in no string's slice, and (with the full stage) only strings refer to it, as MAT
 | `wasted_bytes` | integer | The same in bytes. |
 | `strings` | integer | Strings that use it. |
 
+### `SystemProperties`
+
+`verne system-properties <dump>`: the JVM's system properties by key (MAT's "System
+Properties"): the entries of the `Properties` in `java.lang.System`'s static `props` (or
+`systemProperties` in old JDKs), read through the collection layouts (a `ConcurrentHashMap`
+inside it from JDK 9, the `Hashtable` it extends before). Exit code 1 when there is none to
+read.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `format` | string ("verne-system-properties/1") | Version of this structure. |
+| `dump` | string | The dump's path. |
+| `stage` | string ("graph", "full") | The index stage used. |
+| `properties` | Brief | The `Properties` object. |
+| `field` | string ("props", "systemProperties") | The static field of `java.lang.System` that holds it. |
+| `layout` | string | The collection layout that read it. |
+| `size` | integer or null | Its size as the collection records it. |
+| `entries` | array of Property | Its entries by key; entries whose key is no string last. |
+
+### `Property`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `key` | string or null | The key's text; null when the key is no string. |
+| `value` | string or null | The value's text; null when it is null or no string. |
+| `complete` | boolean | Whether both texts are whole (1,024 characters of each are read). |
+| `key_address` | integer | The key's address (0: null). |
+| `value_address` | integer | The value's address (0: null). |
+
 ## Index and settings
 
 ### `Index`
@@ -910,6 +939,7 @@ in no string's slice, and (with the full stage) only strings refer to it, as MAT
 | `size_bytes` | integer | The dump's size. |
 | `header` | InfoHeader | The dump's header. |
 | `index` | InfoIndex | The index's state. |
+| `jvm` | InfoJvm or null | What the heap says of the JVM, when there is a usable index (added after `verne-info/1` was first written; readers that do not know it can ignore it). |
 | `counts` | InfoCounts or null | Counts, when there is a usable index. |
 
 ### `InfoHeader`
@@ -929,6 +959,19 @@ in no string's slice, and (with the full stage) only strings refer to it, as MAT
 | `unusable_because` | string or null | For `unusable`, why. |
 | `dir` | string | The index folder. |
 | `bytes` | integer or null | Its size. |
+
+### `InfoJvm`
+
+From the system properties (see `SystemProperties`) and the management classes.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `java_version` | string or null | `java.version`. |
+| `vm_name` | string or null | `java.vm.name`. |
+| `vm_version` | string or null | `java.vm.version`. |
+| `vendor` | string or null | `java.vendor`. |
+| `command` | string or null | `sun.java.command`: the main class or jar and the program's arguments. |
+| `arguments` | array of string or null | The JVM's own arguments (`-Xmx...`), as `RuntimeMXBean.getInputArguments` returns them; null when the heap does not hold them: JDKs that keep them (`sun.management.VMManagementImpl.vmArgs`) do so only once something asked, and JDK 21 does not keep them at all. |
 
 ### `InfoCounts`
 

@@ -496,6 +496,15 @@ enum Command {
         #[command(flatten)]
         query: QueryArgs,
     },
+    /// The JVM's system properties by key (Eclipse MAT's System Properties): the entries of
+    /// java.lang.System's props. Builds the graph stage if there is no index.
+    #[command(name = "system-properties")]
+    SystemProperties {
+        /// Path to the `.hprof` file (read only).
+        dump: PathBuf,
+        #[command(flatten)]
+        query: QueryArgs,
+    },
     /// One collection's contents, paged (Eclipse MAT's Hash Entries, Extract List Values and
     /// Hash Set Values): a map's entries, a list's or set's elements, in storage order, with
     /// its size, capacity, fill and collision ratios. An object array reads as a list.
@@ -1332,6 +1341,9 @@ fn main() -> ExitCode {
                 },
             )
         }),
+        Command::SystemProperties { dump, query } => query
+            .context()
+            .and_then(|ctx| cmd::sysprops::run(&ctx, &dump, query.threads)),
         Command::Collection {
             dump,
             object,

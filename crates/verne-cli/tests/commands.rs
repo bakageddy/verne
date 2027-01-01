@@ -633,6 +633,7 @@ fn json_matches_cli_json_md() {
         &["duplicate-strings", d],
         &["find-strings", d, "i"],
         &["char-array-waste", d],
+        &["system-properties", d],
         &["collections-by-size", d],
         &["collection-fill", d],
         &["map-collisions", d],
@@ -643,7 +644,7 @@ fn json_matches_cli_json_md() {
         formats.insert(cli_schema::validate(&c.json(args)));
     }
     // Every format of docs/cli-json.md and the report.
-    assert_eq!(formats.len(), 38, "{formats:?}");
+    assert_eq!(formats.len(), 39, "{formats:?}");
 }
 
 #[test]
@@ -1221,6 +1222,7 @@ const NODE_2: u64 = 0x4_2100;
 const ITEM_A: u64 = 0x4_3000;
 const ITEM_B: u64 = 0x4_3100;
 const C_STR: u64 = 0x2000;
+const C_SYSTEM: u64 = 0x2100;
 const STR_1: u64 = 0x4_5000;
 const STR_2: u64 = 0x4_5100;
 const STR_3: u64 = 0x4_5200;
@@ -1243,6 +1245,7 @@ fn collections_dump() -> Vec<u8> {
         (C_NODES, "[Ljava/util/HashMap$Node;"),
         (C_MY_LIST, "com/example/MyList"),
         (C_STR, "java/lang/String"),
+        (C_SYSTEM, "java/lang/System"),
     ];
     for (serial, (c, n)) in (1u32..).zip(names) {
         b.utf8(u64::from(serial), n);
@@ -1263,10 +1266,18 @@ fn collections_dump() -> Vec<u8> {
         (0x66, "next"),
         (0x67, "value"),
         (0x68, "coder"),
+        (0x69, "props"),
     ] {
         b.utf8(id, s);
     }
     b.begin_segment();
+    // System.props: the map below (its keys are no strings).
+    b.class_dump(&ClassDumpSpec {
+        class_id: C_SYSTEM,
+        super_class_id: C_OBJECT,
+        static_fields: &[(0x69, Value::Object(MAP))],
+        ..ClassDumpSpec::default()
+    });
     for (c, sup, fields) in [
         (
             C_STR,
@@ -1470,6 +1481,20 @@ fn collection_commands_read_the_jdk_layouts() {
     assert_eq!(w["layout"], "compact");
     let t = e.table(&["char-array-waste", d]);
     assert!(t.contains("none can be partly unused"), "{t}");
+
+    // System properties: the map's two entries.
+    let p = e.checked(&["system-properties", d]);
+    assert_eq!(
+        (p["field"].as_str(), p["size"].as_i64()),
+        (Some("props"), Some(2))
+    );
+    assert_eq!(p["entries"].as_array().unwrap().len(), 2);
+    assert_eq!(p["entries"][0]["key"], Json::Null);
+    let t = e.table(&["system-properties", d]);
+    assert!(t.contains("2 properties in java.util.HashMap"), "{t}");
+    let info = e.checked(&["info", d]);
+    assert_eq!(info["jvm"]["java_version"], Json::Null);
+    assert_eq!(info["jvm"]["arguments"], Json::Null);
 
     // One collection, a page at a time.
     let list = format!("0x{LIST:x}");
