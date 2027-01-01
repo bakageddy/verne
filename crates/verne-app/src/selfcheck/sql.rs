@@ -27,14 +27,17 @@ const BY_CLASS: &str = "SELECT class_id AS id, class_name(class_id) AS class, co
 const BAD: &str = "SELEC count(*) FROM objects";
 /// Ten thousand rows (the default limit) of every column of `objects`.
 const ROWS: &str = "SELECT * FROM objects";
-/// Sixteen scans over every object, each object's id repeated into a few hundred characters
-/// and run through a regular expression: long on any dump, in flat memory. (A join would
-/// multiply the rows between the points where a query yields, so it would not stop at once.)
+/// Sixteen scans over every object, then a long series (so that it is long on the smallest
+/// dump too), each value repeated into a few hundred characters and run through a regular
+/// expression: flat memory. (A join would multiply the rows between the points where a query
+/// yields, so it would not stop at once.)
 fn long_query() -> String {
-    let scans = vec!["SELECT id FROM all_objects"; 16].join(" UNION ALL ");
+    let mut scans = vec!["SELECT CAST(id AS BIGINT) AS v FROM all_objects"; 16];
+    scans.push("SELECT value AS v FROM generate_series(1, 100000000000)");
     format!(
-        "SELECT sum(length(regexp_replace(repeat(CAST(id AS VARCHAR), 100), '1', '2', 'g'))) \
-         AS n FROM ({scans})"
+        "SELECT sum(length(regexp_replace(repeat(CAST(v AS VARCHAR), 100), '1', '2', 'g'))) \
+         AS n FROM ({})",
+        scans.join(" UNION ALL ")
     )
 }
 

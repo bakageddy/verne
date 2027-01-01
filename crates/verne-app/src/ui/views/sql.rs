@@ -316,7 +316,7 @@ impl SqlRows {
                 #[allow(clippy::cast_precision_loss)] // a few hundred characters at most
                 let w = longest as f32 * 7.5 + 2. * sp::M + sp::XL;
                 let max = if self.fmts.get(c) == Some(&Fmt::Text) {
-                    480.
+                    320.
                 } else {
                     220.
                 };
