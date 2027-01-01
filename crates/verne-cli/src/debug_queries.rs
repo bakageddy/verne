@@ -23,8 +23,8 @@ use verne_engine::{
     PathOptions, PathStatus, Pattern, Session, Stacks, ThreadNames, analyze_with, big_drops,
     class_loaders, compare_suspects, dominator_diff, dominators, duplicate_classes, gc_roots,
     histogram, histogram_diff, immediate_dominators, incoming, inspect, instances, instances_of,
-    merged_paths, outgoing, path_to_root, retained_set_of, sort_instances, thread_diff,
-    thread_frame, thread_name, thread_objects, threads, top_consumers,
+    merged_paths, outgoing, path_search_visits, path_to_root, retained_set_of, sort_instances,
+    thread_diff, thread_frame, thread_name, thread_objects, threads, top_consumers,
 };
 use verne_index::disk::{PlacementPolicy, StoredIndex};
 use verne_store::index::Stage;
@@ -493,6 +493,48 @@ pub(crate) fn run(ctx: &Context, a: &Args<'_>) -> anyhow::Result<()> {
                 }),
             );
         }
+        // The unbounded search: how far each goes (what the limit would cut).
+        let mut visits = Vec::new();
+        let mut lengths = Vec::new();
+        let mut unbounded_ms = Vec::new();
+        for &id in &targets {
+            let t = Instant::now();
+            let (_, len, visited) = path_search_visits(&objects, &excludes, id, usize::MAX)?;
+            unbounded_ms.push(ms(t));
+            visits.push(visited);
+            lengths.push(len);
+        }
+        let mut v = visits.clone();
+        v.sort_unstable();
+        let at = |q: f64| {
+            #[allow(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                clippy::cast_precision_loss
+            )]
+            let i = ((v.len().saturating_sub(1)) as f64 * q).round() as usize;
+            v.get(i).copied().unwrap_or(0)
+        };
+        let over = |k: usize| v.iter().filter(|&&x| x >= k).count();
+        let s = sorted(unbounded_ms.clone());
+        paths.insert(
+            "unbounded".into(),
+            json!({
+                "visited_median": at(0.5),
+                "visited_p95": at(0.95),
+                "visited_p99": at(0.99),
+                "visited_max": v.last().copied().unwrap_or(0),
+                "at_least_2_18": over(1 << 18),
+                "at_least_2_20": over(1 << 20),
+                "at_least_2_22": over(1 << 22),
+                "longest_path": lengths.iter().max(),
+                "median_ms": quantile(&s, 0.5),
+                "p95_ms": quantile(&s, 0.95),
+                "max_ms": s.last().copied().unwrap_or(0.0),
+                "visited": visits,
+                "per_object_ms": unbounded_ms,
+            }),
+        );
         paths.insert("sample".into(), json!(targets));
     }
 

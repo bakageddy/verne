@@ -18,7 +18,7 @@
 //! referrer when its class has excluded fields.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 
 use serde::Serialize;
 use verne_graph::{Csr, NONE};
@@ -306,25 +306,97 @@ impl PathFilter for Excludes<'_, '_> {
     }
 }
 
-/// GC root objects, sorted for membership tests.
-pub(crate) struct RootSet(Vec<u32>);
+/// GC root objects, for membership tests: a sorted list, and in front of it a bitmap of their
+/// hashes (16 bits per root, so a few kilobytes), which answers most tests without the
+/// binary search.
+pub(crate) struct RootSet {
+    ids: Vec<u32>,
+    hashes: Vec<u64>,
+    shift: u32,
+}
 
 impl RootSet {
     pub(crate) fn new(roots: &[verne_index::GcRootEntry]) -> Self {
         // Copy: one id per root record (thousands), sorted.
-        let mut v: Vec<u32> = roots.iter().map(|r| r.object).collect();
-        v.sort_unstable();
-        v.dedup();
-        Self(v)
+        let mut ids: Vec<u32> = roots.iter().map(|r| r.object).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        let bits = (ids.len() * 16).next_power_of_two().clamp(64, 1 << 31);
+        let mut set = Self {
+            ids,
+            hashes: vec![0u64; bits / 64],
+            shift: 32 - bits.trailing_zeros(),
+        };
+        for i in 0..set.ids.len() {
+            let h = set.slot(set.ids[i]);
+            set.hashes[h / 64] |= 1 << (h % 64);
+        }
+        set
+    }
+
+    fn slot(&self, id: u32) -> usize {
+        (id.wrapping_mul(0x9E37_79B1) >> self.shift) as usize
     }
 
     pub(crate) fn contains(&self, id: u32) -> bool {
-        self.0.binary_search(&id).is_ok()
+        let h = self.slot(id);
+        self.hashes
+            .get(h / 64)
+            .is_some_and(|w| w >> (h % 64) & 1 == 1)
+            && self.ids.binary_search(&id).is_ok()
     }
+}
+
+/// An object the breadth-first search reached, and the entry of the object it was reached
+/// from (one step closer to the target; [`NONE`] for the target). The queue of entries is also
+/// the record of the way back.
+#[derive(Debug, Clone, Copy)]
+struct Entry {
+    node: u32,
+    from: u32,
+}
+
+/// The objects a search reached: one bit per object.
+struct Seen(Vec<u64>);
+
+impl Seen {
+    fn new(objects: usize) -> Self {
+        // Zeroed pages come from the allocator untouched: only the words the search sets are
+        // ever written.
+        Self(vec![0u64; objects.div_ceil(64)])
+    }
+
+    /// Marks `id`; whether it was new.
+    #[inline]
+    fn insert(&mut self, id: u32) -> bool {
+        let (w, b) = (id as usize / 64, id % 64);
+        match self.0.get_mut(w) {
+            Some(x) if *x >> b & 1 == 0 => {
+                *x |= 1 << b;
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+/// The path from the entry `from` back to the target, after `first`.
+fn way_back(queue: &[Entry], first: u32, from: u32) -> Vec<u32> {
+    let mut path = vec![first];
+    let mut e = from;
+    while let Some(x) = queue.get(e as usize) {
+        path.push(x.node);
+        e = x.from;
+    }
+    path
 }
 
 /// A shortest path from a GC root to `target` through `inbound`, root first, visiting at most
 /// `limit` objects; steps `filter` rejects are not taken.
+///
+/// Breadth first, referrers in the order the inbound list gives them; the first root reached
+/// ends the search. Memory: a bit per object of the heap and 8 bytes per object visited (at
+/// most `limit`).
 pub(crate) fn shortest(
     inbound: Csr<'_>,
     roots: &RootSet,
@@ -332,38 +404,157 @@ pub(crate) fn shortest(
     target: u32,
     limit: usize,
 ) -> (PathStatus, Vec<u32>) {
+    let (status, path, _) = shortest_counted(inbound, roots, filter, target, limit);
+    (status, path)
+}
+
+/// How many objects the search for `target`'s shortest path visits, with its outcome and the
+/// path's length (for measurements: `verne debug queries`).
+#[doc(hidden)]
+pub fn path_search_visits(
+    objects: &Objects<'_, '_>,
+    filter: &dyn PathFilter,
+    target: u32,
+    limit: usize,
+) -> Result<(PathStatus, usize, usize), QueryError> {
+    let view = objects.view;
+    let full = view.full.as_ref().ok_or(QueryError::NoFullStage)?;
+    let roots = RootSet::new(&view.roots.entries);
+    let (status, path, visited) = shortest_counted(full.inbound, &roots, filter, target, limit);
+    Ok((status, path.len(), visited))
+}
+
+/// [`shortest`], and how many objects it visited.
+fn shortest_counted(
+    inbound: Csr<'_>,
+    roots: &RootSet,
+    filter: &dyn PathFilter,
+    target: u32,
+    limit: usize,
+) -> (PathStatus, Vec<u32>, usize) {
     if target as usize >= inbound.num_nodes() {
-        return (PathStatus::NotFound, Vec::new());
+        return (PathStatus::NotFound, Vec::new(), 0);
     }
     if roots.contains(target) {
-        return (PathStatus::Found, vec![target]);
+        return (PathStatus::Found, vec![target], 1);
     }
-    // Node -> the next node towards `target`.
-    let mut next: HashMap<u32, u32> = HashMap::new();
-    next.insert(target, NONE);
-    let mut queue = VecDeque::from([target]);
-    while let Some(v) = queue.pop_front() {
+    let mut seen = Seen::new(inbound.num_nodes());
+    seen.insert(target);
+    let mut visited = 1usize;
+    let mut queue = vec![Entry {
+        node: target,
+        from: NONE,
+    }];
+    let mut head = 0usize;
+    while let Some(&Entry { node: v, .. }) = queue.get(head) {
+        let at = u32::try_from(head).unwrap_or(NONE);
         for &u in inbound.targets_of(v) {
-            if next.contains_key(&u) || !filter.allows(u, v) {
+            if seen
+                .0
+                .get(u as usize / 64)
+                .is_none_or(|w| w >> (u % 64) & 1 == 1)
+                || !filter.allows(u, v)
+            {
                 continue;
             }
-            next.insert(u, v);
+            seen.insert(u);
+            visited += 1;
             if roots.contains(u) {
-                let mut path = vec![u];
-                let mut x = v;
-                while x != NONE {
-                    path.push(x);
-                    x = next.get(&x).copied().unwrap_or(NONE);
-                }
-                return (PathStatus::Found, path);
+                return (PathStatus::Found, way_back(&queue, u, at), visited);
             }
-            if next.len() >= limit {
-                return (PathStatus::SearchLimit, Vec::new());
+            if visited >= limit {
+                return (PathStatus::SearchLimit, Vec::new(), visited);
             }
-            queue.push_back(u);
+            queue.push(Entry { node: u, from: at });
         }
+        head += 1;
     }
-    (PathStatus::NotFound, Vec::new())
+    (PathStatus::NotFound, Vec::new(), visited)
+}
+
+/// The search of [`merged_paths`]: breadth first from `target`, not past a root, until
+/// `max_paths` roots or `limit` visited objects.
+struct MergedSearch {
+    status: PathStatus,
+    truncated: bool,
+    /// The roots reached, in order, each with the entry it was reached from.
+    found: Vec<(u32, u32)>,
+    queue: Vec<Entry>,
+}
+
+impl MergedSearch {
+    fn run(
+        inbound: Csr<'_>,
+        roots: &RootSet,
+        filter: &dyn PathFilter,
+        target: u32,
+        max_paths: usize,
+        limit: usize,
+    ) -> Self {
+        let mut s = Self {
+            status: PathStatus::NotFound,
+            truncated: false,
+            found: Vec::new(),
+            queue: vec![Entry {
+                node: target,
+                from: NONE,
+            }],
+        };
+        if roots.contains(target) {
+            s.found.push((target, NONE));
+        } else {
+            let mut seen = Seen::new(inbound.num_nodes());
+            seen.insert(target);
+            let mut visited = 1usize;
+            let mut head = 0usize;
+            'search: while let Some(&Entry { node: v, .. }) = s.queue.get(head) {
+                let at = u32::try_from(head).unwrap_or(NONE);
+                for &u in inbound.targets_of(v) {
+                    if seen
+                        .0
+                        .get(u as usize / 64)
+                        .is_none_or(|w| w >> (u % 64) & 1 == 1)
+                        || !filter.allows(u, v)
+                    {
+                        continue;
+                    }
+                    seen.insert(u);
+                    visited += 1;
+                    if roots.contains(u) {
+                        s.found.push((u, at));
+                        if s.found.len() >= max_paths {
+                            s.truncated = true;
+                            break 'search;
+                        }
+                        continue;
+                    }
+                    if visited >= limit {
+                        s.status = PathStatus::SearchLimit;
+                        s.truncated = true;
+                        break 'search;
+                    }
+                    s.queue.push(Entry { node: u, from: at });
+                }
+                head += 1;
+            }
+        }
+        if !s.found.is_empty() {
+            s.status = PathStatus::Found;
+        }
+        s
+    }
+
+    /// The path of each root found, root first.
+    #[cfg(test)]
+    fn paths(&self) -> Vec<Vec<u32>> {
+        self.found
+            .iter()
+            .map(|&(r, from)| match self.queue.first() {
+                Some(t) if t.node == r => vec![r],
+                _ => way_back(&self.queue, r, from),
+            })
+            .collect()
+    }
 }
 
 /// Path search settings.
@@ -582,55 +773,33 @@ pub fn merged_paths<'v, 's>(
         return Err(QueryError::NoObject(target));
     }
     let roots = RootSet::new(&view.roots.entries);
-    let mut next: HashMap<u32, u32> = HashMap::new();
-    next.insert(target, NONE);
-    let mut found: Vec<u32> = Vec::new();
-    let mut status = PathStatus::NotFound;
-    let mut truncated = false;
-    if roots.contains(target) {
-        found.push(target);
-    } else {
-        let mut queue = VecDeque::from([target]);
-        'search: while let Some(v) = queue.pop_front() {
-            for &u in full.inbound.targets_of(v) {
-                if next.contains_key(&u) || !filter.allows(u, v) {
-                    continue;
-                }
-                next.insert(u, v);
-                if roots.contains(u) {
-                    found.push(u);
-                    if found.len() >= opts.max_paths {
-                        truncated = true;
-                        break 'search;
-                    }
-                    continue;
-                }
-                if next.len() >= opts.search_limit {
-                    status = PathStatus::SearchLimit;
-                    truncated = true;
-                    break 'search;
-                }
-                queue.push_back(u);
-            }
-        }
-    }
-    if !found.is_empty() {
-        status = PathStatus::Found;
-    }
+    let search = MergedSearch::run(
+        full.inbound,
+        &roots,
+        filter,
+        target,
+        opts.max_paths,
+        opts.search_limit,
+    );
     // The union of the paths: referrers (towards the roots) per node, in the order found.
+    // Bounded by the paths found times their length.
     let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
     let mut on_tree: HashSet<u32> = HashSet::new();
-    for &r in &found {
-        let mut x = r;
-        while x != target && x != NONE {
-            let parent = next.get(&x).copied().unwrap_or(NONE);
+    for &(r, from) in &search.found {
+        let (mut x, mut e) = (r, from);
+        while x != target {
+            let Some(parent) = search.queue.get(e as usize) else {
+                break;
+            };
             if !on_tree.insert(x) {
                 break;
             }
-            children.entry(parent).or_default().push(x);
-            x = parent;
+            children.entry(parent.node).or_default().push(x);
+            (x, e) = (parent.node, parent.from);
         }
     }
+    let (status, truncated, found) = (search.status, search.truncated, search.found.len());
+    drop(search);
     // Preorder without recursion (paths can be thousands of steps long).
     let mut nodes = Vec::new();
     let mut stack: Vec<Pending> = vec![(target, None, 0)];
@@ -670,10 +839,123 @@ pub fn merged_paths<'v, 's>(
     Ok(MergedPaths {
         status,
         excludes_weak_references,
-        paths: found.len() as u64,
+        paths: found as u64,
         truncated,
         nodes,
     })
+}
+
+/// The searches as they were first written (hash maps for the visited objects and the way
+/// back, a binary search in the root list), kept to check the lean ones against.
+#[cfg(test)]
+mod reference {
+    use std::collections::{HashMap, VecDeque};
+
+    use verne_graph::{Csr, NONE};
+
+    use super::PathFilter;
+    use crate::report::PathStatus;
+
+    pub(super) fn shortest(
+        inbound: Csr<'_>,
+        roots: &[u32],
+        filter: &dyn PathFilter,
+        target: u32,
+        limit: usize,
+    ) -> (PathStatus, Vec<u32>) {
+        let is_root = |x: u32| roots.binary_search(&x).is_ok();
+        if target as usize >= inbound.num_nodes() {
+            return (PathStatus::NotFound, Vec::new());
+        }
+        if is_root(target) {
+            return (PathStatus::Found, vec![target]);
+        }
+        let mut next: HashMap<u32, u32> = HashMap::new();
+        next.insert(target, NONE);
+        let mut queue = VecDeque::from([target]);
+        while let Some(v) = queue.pop_front() {
+            for &u in inbound.targets_of(v) {
+                if next.contains_key(&u) || !filter.allows(u, v) {
+                    continue;
+                }
+                next.insert(u, v);
+                if is_root(u) {
+                    let mut path = vec![u];
+                    let mut x = v;
+                    while x != NONE {
+                        path.push(x);
+                        x = next.get(&x).copied().unwrap_or(NONE);
+                    }
+                    return (PathStatus::Found, path);
+                }
+                if next.len() >= limit {
+                    return (PathStatus::SearchLimit, Vec::new());
+                }
+                queue.push_back(u);
+            }
+        }
+        (PathStatus::NotFound, Vec::new())
+    }
+
+    /// Status, truncated, and each root's path (root first).
+    pub(super) fn merged(
+        inbound: Csr<'_>,
+        roots: &[u32],
+        filter: &dyn PathFilter,
+        target: u32,
+        max_paths: usize,
+        limit: usize,
+    ) -> (PathStatus, bool, Vec<Vec<u32>>) {
+        let is_root = |x: u32| roots.binary_search(&x).is_ok();
+        let mut next: HashMap<u32, u32> = HashMap::new();
+        next.insert(target, NONE);
+        let mut found: Vec<u32> = Vec::new();
+        let mut status = PathStatus::NotFound;
+        let mut truncated = false;
+        if is_root(target) {
+            found.push(target);
+        } else {
+            let mut queue = VecDeque::from([target]);
+            'search: while let Some(v) = queue.pop_front() {
+                for &u in inbound.targets_of(v) {
+                    if next.contains_key(&u) || !filter.allows(u, v) {
+                        continue;
+                    }
+                    next.insert(u, v);
+                    if is_root(u) {
+                        found.push(u);
+                        if found.len() >= max_paths {
+                            truncated = true;
+                            break 'search;
+                        }
+                        continue;
+                    }
+                    if next.len() >= limit {
+                        status = PathStatus::SearchLimit;
+                        truncated = true;
+                        break 'search;
+                    }
+                    queue.push_back(u);
+                }
+            }
+        }
+        if !found.is_empty() {
+            status = PathStatus::Found;
+        }
+        let paths = found
+            .iter()
+            .map(|&r| {
+                let mut path = vec![r];
+                let mut x = next.get(&r).copied().unwrap_or(NONE);
+                while x != NONE {
+                    path.push(x);
+                    x = next.get(&x).copied().unwrap_or(NONE);
+                }
+                path
+            })
+            .collect();
+        (status, truncated, paths)
+    }
 }
 
 #[cfg(test)]
@@ -790,5 +1072,121 @@ mod tests {
         assert!(!a.allows(o, t));
         assert!(path.take_error().is_none());
         assert!(Excludes::from_entries(objects, &["(:x"]).is_err());
+    }
+
+    /// Refuses the edges `(from, to)` whose hash falls below `1 / every`, and every edge from
+    /// the objects in `weak`.
+    struct Refuse {
+        every: u64,
+        weak: Vec<u32>,
+    }
+
+    impl PathFilter for Refuse {
+        fn allows_via(&self, _: u32, _: &crate::refs::Via<'_>) -> bool {
+            true
+        }
+        fn allows(&self, from: u32, to: u32) -> bool {
+            let h = (u64::from(from) << 32 | u64::from(to)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            !self.weak.contains(&from) && (self.every == 0 || (h >> 40) % self.every != 0)
+        }
+    }
+
+    /// A random inbound graph over `n` objects (lists ascending by source, as the index
+    /// stores them): random edges, a few hubs with a fan-in of a large share of the graph,
+    /// and sometimes a long chain.
+    fn random_inbound(rng: &mut crate::testheap::Rng, n: u32) -> (Vec<u32>, Vec<u32>) {
+        let mut lists: Vec<Vec<u32>> = vec![Vec::new(); n as usize];
+        let edges = rng.below(n * 3 + 1);
+        for _ in 0..edges {
+            let (u, v) = (rng.below(n), rng.below(n));
+            lists[v as usize].push(u);
+        }
+        for _ in 0..rng.below(3) {
+            let hub = rng.below(n);
+            for u in 0..n {
+                if rng.below(3) == 0 {
+                    lists[hub as usize].push(u);
+                }
+            }
+        }
+        if rng.below(3) == 0 {
+            // A chain n-1 -> ... -> 0, so paths are long.
+            for v in 0..n - 1 {
+                lists[v as usize].push(v + 1);
+            }
+        }
+        let mut degree = Vec::with_capacity(n as usize);
+        let mut targets = Vec::new();
+        for l in &mut lists {
+            l.sort_unstable();
+            l.dedup();
+            degree.push(u32::try_from(l.len()).unwrap());
+            targets.extend_from_slice(l);
+        }
+        (degree, targets)
+    }
+
+    #[test]
+    fn lean_searches_match_the_reference_on_random_graphs() {
+        use super::{MergedSearch, RootSet, reference, shortest};
+        use crate::testheap::Rng;
+        use verne_graph::{Csr, Offsets};
+        use verne_hprof::GcRootKind;
+        let mut rng = Rng(0x9A7B_5EED);
+        for case in 0..600 {
+            let n = 1 + rng.below(if case % 10 == 0 { 3000 } else { 60 });
+            let (degree, targets) = random_inbound(&mut rng, n);
+            let offsets = Offsets::from_degrees(&degree).unwrap();
+            let g = Csr::new(offsets.view(), &targets).unwrap();
+            let roots: Vec<u32> = (0..rng.below(6)).map(|_| rng.below(n)).collect();
+            let entries: Vec<verne_index::GcRootEntry> = roots
+                .iter()
+                .map(|&object| verne_index::GcRootEntry {
+                    object,
+                    kind: GcRootKind::JniGlobal,
+                    thread_serial: None,
+                    frame: None,
+                })
+                .collect();
+            let set = RootSet::new(&entries);
+            let mut sorted = roots.clone();
+            sorted.sort_unstable();
+            sorted.dedup();
+            for x in 0..n + 2 {
+                assert_eq!(set.contains(x), sorted.contains(&x), "case {case}, {x}");
+            }
+            let filter = Refuse {
+                every: u64::from(rng.below(4)),
+                weak: (0..rng.below(3)).map(|_| rng.below(n)).collect(),
+            };
+            let limits: Vec<usize> = if n <= 60 {
+                (1..=n as usize + 2).chain([usize::MAX]).collect()
+            } else {
+                vec![1, 2, 50, n as usize / 2, n as usize, usize::MAX]
+            };
+            for _ in 0..3 {
+                // Past the last object too: no path.
+                let target = rng.below(n + 1);
+                for &limit in &limits {
+                    assert_eq!(
+                        shortest(g, &set, &filter, target, limit),
+                        reference::shortest(g, &sorted, &filter, target, limit),
+                        "case {case}, target {target}, limit {limit}"
+                    );
+                    if target >= n {
+                        continue;
+                    }
+                    let max_paths = 1 + rng.below(4) as usize;
+                    let lean = MergedSearch::run(g, &set, &filter, target, max_paths, limit);
+                    let (status, truncated, paths) =
+                        reference::merged(g, &sorted, &filter, target, max_paths, limit);
+                    assert_eq!(
+                        (lean.status, lean.truncated, lean.paths()),
+                        (status, truncated, paths),
+                        "case {case}, target {target}, limit {limit}, paths {max_paths}"
+                    );
+                }
+            }
+        }
     }
 }
