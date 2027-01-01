@@ -13,10 +13,11 @@ mod debug_scan;
 mod output;
 mod rss;
 
+use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, CommandFactory as _, FromArgMatches as _, Parser, Subcommand};
 
 use crate::cmd::{Common, Context, Shape};
 use crate::output::OutputFormat;
@@ -31,6 +32,82 @@ use crate::output::OutputFormat;
 struct Cli {
     #[command(subcommand)]
     command: Command,
+}
+
+/// The commands of `verne --help`, by topic. Every command is in exactly one group.
+const GROUPS: &[(&str, &[&str])] = &[
+    (
+        "Overview",
+        &[
+            "index",
+            "info",
+            "report",
+            "top",
+            "histogram",
+            "system-properties",
+        ],
+    ),
+    (
+        "Objects",
+        &["inspect", "refs", "path", "instances", "roots"],
+    ),
+    (
+        "Dominators",
+        &[
+            "dominators",
+            "retained",
+            "immediate-dominators",
+            "big-drops",
+        ],
+    ),
+    ("Threads", &["threads"]),
+    ("Classes and loaders", &["loaders", "duplicate-classes"]),
+    (
+        "Collections and arrays",
+        &[
+            "collection",
+            "collections-by-size",
+            "collection-fill",
+            "map-collisions",
+            "arrays-by-size",
+            "array-fill",
+            "constant-arrays",
+        ],
+    ),
+    (
+        "Strings",
+        &["duplicate-strings", "find-strings", "char-array-waste"],
+    ),
+    ("Two dumps", &["diff"]),
+    ("SQL", &["sql", "schema"]),
+    ("Housekeeping", &["cache", "config", "debug", "help"]),
+];
+
+/// The command line, with the top-level help listing the commands by topic.
+fn command_line() -> clap::Command {
+    let mut c = Cli::command();
+    c.build();
+    let width = c
+        .get_subcommands()
+        .map(|s| s.get_name().len())
+        .max()
+        .unwrap_or(0);
+    let mut list = String::new();
+    for (topic, names) in GROUPS {
+        let mut lines = String::new();
+        for name in *names {
+            if let Some(s) = c.find_subcommand(name) {
+                let about = s.get_about().map_or_else(String::new, ToString::to_string);
+                let _ = writeln!(lines, "  {name:<width$}  {about}");
+            }
+        }
+        if !lines.is_empty() {
+            let _ = writeln!(list, "{topic}:\n{lines}");
+        }
+    }
+    c.help_template(format!(
+        "{{about-with-newline}}\n{{usage-heading}} {{usage}}\n\n{list}Options:\n{{options}}{{after-help}}"
+    ))
 }
 
 /// Options of every stable command.
@@ -71,6 +148,8 @@ struct ReadArgs {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Build a dump's index (the graph stage; --full for dominators too).
+    ///
     /// Build a dump's index: the graph stage, or with --full also dominators and retained
     /// sizes. What exists is reused; a second run does nothing.
     #[command(after_help = cmd::EXIT_CODES_HELP)]
@@ -94,6 +173,8 @@ enum Command {
         #[command(flatten)]
         common: CommonArgs,
     },
+    /// Show a dump's header, counts and index state.
+    ///
     /// Show a dump's header and counts and the state of its index (none, graph, full).
     /// Builds nothing.
     #[command(after_help = cmd::EXIT_CODES_HELP)]
@@ -105,6 +186,8 @@ enum Command {
         #[command(flatten)]
         common: CommonArgs,
     },
+    /// Objects and bytes per class, loader or package.
+    ///
     /// Objects and bytes per class, superclass, class loader or package, over the heap, a set
     /// of objects (the selectors) or the unreachable objects. Builds the graph stage if there
     /// is no index. With the graph stage only, every object is counted, unreachable ones
@@ -125,6 +208,8 @@ enum Command {
         #[command(flatten)]
         query: QueryArgs,
     },
+    /// The leak report: suspects, accumulation points, threads.
+    ///
     /// The leak report: suspects, where their memory accumulates, what keeps them alive,
     /// threads and the top consumers. Builds the full stage if it is missing. JSON:
     /// docs/report-json.md.
@@ -153,6 +238,8 @@ enum Command {
         #[command(flatten)]
         common: CommonArgs,
     },
+    /// One object: fields, sizes, dominator, a class's statics.
+    ///
     /// One object: class and superclasses, address, sizes, dominator, every field with its
     /// value, array elements, a class's statics and loader, a thread's name.
     #[command(after_help = OBJECT_HELP)]
@@ -170,6 +257,8 @@ enum Command {
         #[command(flatten)]
         query: QueryArgs,
     },
+    /// An object's outgoing or incoming references.
+    ///
     /// An object's references: outgoing (default) with the field or array index holding each,
     /// or incoming (--in) with the referrer's field. Incoming needs the full stage.
     #[command(after_help = OBJECT_HELP)]
@@ -192,6 +281,8 @@ enum Command {
         #[command(flatten)]
         query: QueryArgs,
     },
+    /// What keeps an object, or a set of objects, alive.
+    ///
     /// What keeps an object alive: the shortest path from a GC root (root kind, thread and
     /// stack frame), or with --all the merged shortest paths from every root. With a set
     /// (--object, --class, --loader, --ids-from) and --all, the shortest path to each member,
@@ -231,6 +322,8 @@ enum Command {
         #[command(flatten)]
         query: QueryArgs,
     },
+    /// The dominator tree, optionally grouped.
+    ///
     /// The dominator tree: its top, or the objects one object dominates, largest retained size
     /// first; optionally grouped by class, class loader or package. Needs the full stage.
     #[command(after_help = OBJECT_HELP)]
@@ -253,6 +346,8 @@ enum Command {
         #[command(flatten)]
         query: QueryArgs,
     },
+    /// The objects of a class, largest retained first.
+    ///
     /// The objects of a class, by name: with the full stage the reachable ones, largest
     /// retained size first; with the graph stage all of them, in file order.
     #[command(after_help = cmd::EXIT_CODES_HELP)]
@@ -274,6 +369,8 @@ enum Command {
         #[command(flatten)]
         query: QueryArgs,
     },
+    /// Threads, or one thread's stack and the objects its frames hold.
+    ///
     /// Threads with name, class and retained size; or one thread (id, 0x address or name)
     /// with its stack and the objects each frame holds. Needs the full stage.
     #[command(after_help = cmd::EXIT_CODES_HELP)]
@@ -285,11 +382,15 @@ enum Command {
         #[command(flatten)]
         query: QueryArgs,
     },
+    /// Run a SQL query over a dump's index.
+    ///
     /// Run a SQL query over a dump's index (builds the graph stage if there is no index).
     /// `verne schema` lists the tables, columns and functions, with example queries.
     #[cfg(feature = "sql")]
     #[command(after_help = cmd::EXIT_CODES_HELP)]
     Sql(cmd::sql::Args),
+    /// Print the SQL schema and example queries.
+    ///
     /// Print the SQL schema: every table, column, type and function of `verne sql`, and
     /// example queries (Markdown on a terminal, JSON otherwise).
     #[cfg(feature = "sql")]
@@ -298,6 +399,8 @@ enum Command {
         #[arg(long, value_enum)]
         format: Option<output::Format>,
     },
+    /// The retained set of a set of objects, exactly.
+    ///
     /// The retained set of a set of objects: what would be freed if they all went, exactly
     /// (Eclipse MAT's precise retained size), the lower bound for comparison (what the members
     /// no other member dominates retain), and the histogram of the retained objects. Needs the
@@ -313,6 +416,8 @@ enum Command {
         #[command(flatten)]
         query: QueryArgs,
     },
+    /// Who keeps a set of objects alive, by dominator class.
+    ///
     /// Who keeps a set of objects alive: each member's immediate dominator, skipping up the
     /// dominator tree while the dominator's class matches --skip (by default JDK classes, as
     /// Eclipse MAT's Immediate Dominators), grouped by the dominator's class. Needs the full
@@ -336,6 +441,8 @@ enum Command {
         #[command(flatten)]
         query: QueryArgs,
     },
+    /// The GC roots by kind and class, or the objects of one kind.
+    ///
     /// The GC roots by kind, then class: root records, distinct objects, shallow and (full
     /// stage) retained sizes; with --kind, the objects of one kind, largest retained first.
     #[command(after_help = cmd::EXIT_CODES_HELP)]
@@ -360,6 +467,8 @@ enum Command {
         #[command(flatten)]
         common: CommonArgs,
     },
+    /// The class loaders and what they defined.
+    ///
     /// The class loaders: each loader object, its parent and name, the classes it defined and
     /// the objects of those classes (Eclipse MAT's Class Loader Explorer).
     #[command(after_help = cmd::EXIT_CODES_HELP)]
@@ -377,6 +486,8 @@ enum Command {
         #[command(flatten)]
         common: CommonArgs,
     },
+    /// Class names defined by more than one loader.
+    ///
     /// Class names defined by more than one class loader, with each definition's loader and
     /// object count (Eclipse MAT's Duplicate Classes).
     #[command(name = "duplicate-classes", after_help = cmd::EXIT_CODES_HELP)]
@@ -394,6 +505,8 @@ enum Command {
         #[command(flatten)]
         common: CommonArgs,
     },
+    /// Accumulation points in the dominator tree.
+    ///
     /// Accumulation points in the dominator tree: objects that retain much more than any one
     /// of their children, where many small objects add up (Eclipse MAT's Big Drops in
     /// Dominator Tree, with its defaults). Needs the full stage.
@@ -414,6 +527,8 @@ enum Command {
         #[command(flatten)]
         query: QueryArgs,
     },
+    /// The top consumers: objects, classes, loaders, packages.
+    ///
     /// The top consumers: the biggest objects, classes, class loaders and packages by retained
     /// size, from the top of the dominator tree (Eclipse MAT's Top Consumers), for the heap or
     /// a set of objects. Needs the full stage.
@@ -429,6 +544,8 @@ enum Command {
         #[command(flatten)]
         query: QueryArgs,
     },
+    /// Compare two dumps: histograms, dominator trees, threads.
+    ///
     /// Two dumps of one program compared, the older one first (the baseline): the difference
     /// of their histograms by class (or superclass, class loader, package), as Eclipse MAT's
     /// "Compare Snapshots"; with --dominators the top of the dominator tree grouped by class,
@@ -454,6 +571,8 @@ enum Command {
         #[command(flatten)]
         common: CommonArgs,
     },
+    /// Texts held by several strings, most wasteful first.
+    ///
     /// Texts held by several strings, the most wasteful first (Eclipse MAT's Group By Value
     /// on strings): strings, distinct character arrays and the bytes one copy would save.
     #[command(name = "duplicate-strings", after_help = SET_HELP)]
@@ -474,6 +593,8 @@ enum Command {
         #[command(flatten)]
         query: QueryArgs,
     },
+    /// Strings whose text matches a regular expression.
+    ///
     /// Strings whose text matches a regular expression (Eclipse MAT's Find Strings), by object
     /// id, paged. Matches anywhere in the first 1,024 characters (--whole: all of them).
     #[command(name = "find-strings", after_help = SET_HELP)]
@@ -495,6 +616,8 @@ enum Command {
         #[command(flatten)]
         query: QueryArgs,
     },
+    /// Character arrays that strings use only part of.
+    ///
     /// Character arrays that strings use only part of (Eclipse MAT's Waste in Char Arrays):
     /// only strings of the oldest layout (char[] with offset and count, JDK 6 to 7u5) share
     /// arrays this way; for others it says so.
@@ -513,6 +636,8 @@ enum Command {
         #[command(flatten)]
         query: QueryArgs,
     },
+    /// The JVM's system properties.
+    ///
     /// The JVM's system properties by key (Eclipse MAT's System Properties): the entries of
     /// java.lang.System's props. Builds the graph stage if there is no index.
     #[command(name = "system-properties")]
@@ -522,6 +647,8 @@ enum Command {
         #[command(flatten)]
         query: QueryArgs,
     },
+    /// One collection's contents, paged.
+    ///
     /// One collection's contents, paged (Eclipse MAT's Hash Entries, Extract List Values and
     /// Hash Set Values): a map's entries, a list's or set's elements, in storage order, with
     /// its size, capacity, fill and collision ratios. An object array reads as a list.
@@ -539,6 +666,8 @@ enum Command {
         #[command(flatten)]
         query: QueryArgs,
     },
+    /// Collections grouped by their number of elements.
+    ///
     /// Collections grouped by their number of elements or entries (Eclipse MAT's
     /// Collections Grouped By Size), for the heap or a set of objects.
     #[command(name = "collections-by-size", after_help = SET_HELP)]
@@ -553,6 +682,8 @@ enum Command {
         #[command(flatten)]
         query: QueryArgs,
     },
+    /// How full collections are.
+    ///
     /// How full collections are: size against the capacity of their backing array (Eclipse
     /// MAT's Collection Fill Ratio), with the bytes the empty slots take.
     #[command(name = "collection-fill", after_help = SET_HELP)]
@@ -567,6 +698,8 @@ enum Command {
         #[command(flatten)]
         query: QueryArgs,
     },
+    /// How many entries of hash maps share a bucket.
+    ///
     /// How many entries of hash maps share a bucket (Eclipse MAT's Map Collision Ratio).
     #[command(name = "map-collisions", after_help = SET_HELP)]
     MapCollisions {
@@ -580,6 +713,8 @@ enum Command {
         #[command(flatten)]
         query: QueryArgs,
     },
+    /// Arrays grouped by length and size.
+    ///
     /// Arrays grouped by length and size (Eclipse MAT's Arrays Grouped By Size), for the heap
     /// or a set of objects.
     #[command(name = "arrays-by-size", after_help = SET_HELP)]
@@ -594,6 +729,8 @@ enum Command {
         #[command(flatten)]
         query: QueryArgs,
     },
+    /// How full object arrays are.
+    ///
     /// How full object arrays are: non-null slots against length (Eclipse MAT's Array Fill
     /// Ratio), with the bytes the empty slots take.
     #[command(name = "array-fill", after_help = SET_HELP)]
@@ -608,6 +745,8 @@ enum Command {
         #[command(flatten)]
         query: QueryArgs,
     },
+    /// Primitive arrays that hold one value throughout.
+    ///
     /// Primitive arrays of more than one element that hold one value throughout (Eclipse
     /// MAT's Primitive Arrays With a Constant Value), grouped by type, length and value.
     #[command(name = "constant-arrays", after_help = SET_HELP)]
@@ -955,7 +1094,7 @@ fn run_debug(command: DebugCommand) -> anyhow::Result<()> {
 
 #[allow(clippy::too_many_lines)] // one arm per command
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let cli = Cli::from_arg_matches(&command_line().get_matches()).unwrap_or_else(|e| e.exit());
     let result = match cli.command {
         Command::Index {
             dump,
@@ -1532,5 +1671,40 @@ fn main() -> ExitCode {
             output::error(&e);
             ExitCode::from(cmd::exit_code(&e))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{GROUPS, command_line};
+
+    #[test]
+    fn every_command_is_in_one_group_with_a_short_summary() {
+        let c = command_line();
+        let mut seen = std::collections::BTreeMap::new();
+        for (topic, names) in GROUPS {
+            for name in *names {
+                assert!(seen.insert(*name, *topic).is_none(), "{name} in two groups");
+            }
+        }
+        for s in c.get_subcommands() {
+            let name = s.get_name();
+            assert!(seen.contains_key(name), "{name} is in no group");
+            let about = s.get_about().map_or_else(String::new, ToString::to_string);
+            assert!(!about.is_empty() && about.len() < 80, "{name}: {about:?}");
+            assert!(!about.contains('\n'), "{name}: {about:?}");
+        }
+        // Without the sql feature its commands are missing; every other name is a command.
+        for name in seen.keys() {
+            assert!(
+                c.find_subcommand(name).is_some() || ["sql", "schema"].contains(name),
+                "{name} is no command"
+            );
+        }
+        let help = c.clone().render_help().to_string();
+        assert!(
+            help.contains("Collections and arrays:\n  collection "),
+            "{help}"
+        );
     }
 }
