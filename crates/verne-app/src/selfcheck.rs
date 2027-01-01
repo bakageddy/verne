@@ -72,6 +72,7 @@ struct Sample {
     group: &'static str,
     interval: f64,
     cpu: f64,
+    timing: crate::metrics::FrameTiming,
     /// Whether the window had focus when the frame was drawn (GPUI limits unfocused windows).
     active: bool,
 }
@@ -329,7 +330,12 @@ fn round3(x: f64) -> f64 {
 }
 
 impl SelfCheck {
-    pub(crate) fn new(started: Instant) -> Self {
+    pub(crate) fn new(started: Instant, before_main: Option<f64>) -> Self {
+        let mut fields = Map::new();
+        fields.insert(
+            "ms_from_process_start_to_main".into(),
+            json!(before_main.map(round3)),
+        );
         Self {
             started,
             phase: Phase::Indexing,
@@ -346,7 +352,7 @@ impl SelfCheck {
             probe_dom: Rc::default(),
             drawn: None,
             prev_vis: None,
-            fields: Map::new(),
+            fields,
             rss_before: None,
             rss_index: None,
             rss_idle: None,
@@ -396,12 +402,14 @@ impl SelfCheck {
             return;
         }
         // 1. The previous frame: its timing and, if it drew a table, its layout.
-        if let (Some((interval, cpu)), Some(group)) = (shell.clock.borrow().last, self.last_group) {
+        shell.clock.borrow_mut().detailed = true;
+        if let (Some(ft), Some(group)) = (shell.clock.borrow().last, self.last_group) {
             self.samples.push(Sample {
                 phase: self.last_phase,
                 group,
-                interval,
-                cpu,
+                interval: ft.interval,
+                cpu: ft.cpu,
+                timing: ft,
                 active: window.is_window_active(),
             });
         }
@@ -1163,6 +1171,7 @@ impl SelfCheck {
             "load_average_start": self.load_start,
             "load_average_end": metrics::load_average(),
             "time_to_first_frame_ms": clock.first_paint.map(|d| round3(d.as_secs_f64() * 1e3)),
+            "startup_ms_since_main": metrics::marks().into_iter().map(|(k, v)| json!([k, round3(v)])).collect::<Vec<_>>(),
             "run_ms": round3(self.started.elapsed().as_secs_f64() * 1e3),
             "frame_cpu_ms": {
                 "all": stats(&self.samples, None, |s| s.cpu),
@@ -1172,6 +1181,7 @@ impl SelfCheck {
                 "other": stats(&self.samples, Some("other"), |s| s.cpu),
             },
             "frame_cpu_ms_p99_by_phase": self.by_phase(),
+            "slow_frames": self.samples.iter().enumerate().filter(|(_, s)| s.cpu > 50.0).take(20).map(|(i, s)| json!({"frame": i, "phase": format!("{:?}", s.phase), "cpu_ms": round3(s.cpu), "layout_prepaint_ms": round3(s.timing.layout), "ui_thread_on_cpu_ms": s.timing.on_cpu.map(round3), "ui_thread_waiting_for_cpu_ms": s.timing.runqueue.map(round3), "interval_ms": round3(s.interval)})).collect::<Vec<_>>(),
             "frame_interval_ms": {
                 "all": stats(&self.samples, None, |s| s.interval),
                 "indexing": stats(&self.samples, Some("indexing"), |s| s.interval),

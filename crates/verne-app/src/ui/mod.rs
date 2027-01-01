@@ -3,5 +3,6 @@
 pub(crate) mod main_view;
 pub(crate) mod paged;
 pub(crate) mod shell;
+pub(crate) mod style;
 pub(crate) mod tree_table;
 pub(crate) mod vtable;

@@ -70,6 +70,9 @@ fn parse_args() -> Result<Args, String> {
 
 fn main() {
     let started = Instant::now();
+    metrics::set_start(started);
+    // Before `main`: loading and linking the binary (10 ms resolution).
+    let before_main = metrics::ms_since_process_start();
     let args = match parse_args() {
         Ok(a) => a,
         Err(e) => {
@@ -81,59 +84,66 @@ fn main() {
     let selfcheck = args.selfcheck;
     let dump = args.dump;
 
-    gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
-        .run(move |cx| {
-            gpui_kit::init(cx);
-            ui::vtable::bind_keys(cx);
-            let bounds = Bounds::centered(None, size(px(1280.), px(820.)), cx);
-            let opts = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                titlebar: Some(TitlebarOptions {
-                    title: Some("verne".into()),
-                    ..Default::default()
-                }),
-                app_id: Some(verne_store::config::APP_ID.into()),
-                // GPUI halves the frame rate (to 30 Hz) while the system's power profile is
-                // "power-saver". The app only draws on demand (input, data arriving), so the
-                // saving is small and scrolling at half the display rate is not: draw at the
-                // display's rate. Unfocused windows keep GPUI's 30 Hz limit.
-                low_power_frame_interval: None,
+    let app = gpui_kit::application();
+    metrics::mark("platform_created");
+    app.with_assets(gpui_kit::assets::Assets).run(move |cx| {
+        metrics::mark("event_loop_started");
+        gpui_kit::init(cx);
+        metrics::mark("kit_initialized");
+        ui::style::pick_ui_font(cx);
+        metrics::mark("ui_font_picked");
+        ui::style::warm_first_font(cx);
+        ui::vtable::bind_keys(cx);
+        let bounds = Bounds::centered(None, size(px(1280.), px(820.)), cx);
+        let opts = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: Some(TitlebarOptions {
+                title: Some("verne".into()),
                 ..Default::default()
-            };
-            let check = selfcheck.then(|| SelfCheck::new(started));
-            let task = gpui_kit::open_window(opts, cx, move |window, cx| {
-                cx.new(|cx| {
-                    let mut shell = Shell::new(started, check);
-                    if let Some(path) = dump {
-                        shell.open(path, window, cx);
-                    }
-                    shell
-                })
-            });
-            cx.spawn(async move |cx| {
-                let (window, shell) = task.await?;
-                if selfcheck {
-                    // No automated run outlives the hard limit on someone's desktop.
-                    cx.background_executor()
-                        .timer(
-                            selfcheck::HARD_LIMIT
-                                .saturating_sub(gpu::time_before_retry())
-                                .saturating_sub(started.elapsed()),
-                        )
-                        .await;
-                    let _ = cx.update_window(window, |_, _, cx| {
-                        shell.update(cx, |s, cx| {
-                            if let Some(mut sc) = s.selfcheck.take() {
-                                sc.finish(s, "timeout", cx);
-                            }
-                        });
-                    });
-                    selfcheck::exit_soon();
+            }),
+            app_id: Some(verne_store::config::APP_ID.into()),
+            // GPUI halves the frame rate (to 30 Hz) while the system's power profile is
+            // "power-saver". The app only draws on demand (input, data arriving), so the
+            // saving is small and scrolling at half the display rate is not: draw at the
+            // display's rate. Unfocused windows keep GPUI's 30 Hz limit.
+            low_power_frame_interval: None,
+            ..Default::default()
+        };
+        let check = selfcheck.then(|| SelfCheck::new(started, before_main));
+        metrics::mark("window_requested");
+        let task = gpui_kit::open_window(opts, cx, move |window, cx| {
+            metrics::mark("window_created");
+            cx.new(|cx| {
+                let mut shell = Shell::new(started, check);
+                if let Some(path) = dump {
+                    shell.open(path, window, cx);
                 }
-                anyhow::Ok(())
+                shell
             })
-            .detach();
         });
+        cx.spawn(async move |cx| {
+            let (window, shell) = task.await?;
+            if selfcheck {
+                // No automated run outlives the hard limit on someone's desktop.
+                cx.background_executor()
+                    .timer(
+                        selfcheck::HARD_LIMIT
+                            .saturating_sub(gpu::time_before_retry())
+                            .saturating_sub(started.elapsed()),
+                    )
+                    .await;
+                let _ = cx.update_window(window, |_, _, cx| {
+                    shell.update(cx, |s, cx| {
+                        if let Some(mut sc) = s.selfcheck.take() {
+                            sc.finish(s, "timeout", cx);
+                        }
+                    });
+                });
+                selfcheck::exit_soon();
+            }
+            anyhow::Ok(())
+        })
+        .detach();
+    });
     std::process::exit(selfcheck::EXIT_CODE.load(Ordering::Acquire));
 }

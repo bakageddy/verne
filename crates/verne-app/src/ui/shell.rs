@@ -215,6 +215,11 @@ impl Shell {
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.clock.borrow_mut().render_start();
+        if self.clock.borrow().frames == 1 {
+            // After the first frame, so the warm-up does not hold the text system's lock
+            // while that frame lays out.
+            crate::ui::style::warm_fonts(cx);
+        }
         if let Some(mut sc) = self.selfcheck.take() {
             sc.on_frame(self, window, cx);
             self.selfcheck = Some(sc);
@@ -240,6 +245,15 @@ impl Render for Shell {
             .text_color(theme.foreground)
             .child(div().flex_1().min_h_0().child(content))
             // Last child: its paint runs after everything above has painted.
-            .child(canvas(|_, _, _| {}, move |_, (), _, _| clock.borrow_mut().paint_end()).size_0())
+            .child(
+                canvas(
+                    {
+                        let clock = clock.clone();
+                        move |_, _, _| clock.borrow_mut().layout_end()
+                    },
+                    move |_, (), _, _| clock.borrow_mut().paint_end(),
+                )
+                .size_0(),
+            )
     }
 }
