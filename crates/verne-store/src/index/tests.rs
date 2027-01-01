@@ -440,3 +440,33 @@ fn outputs_place_columns_by_name() {
     assert_eq!(idx.array::<u32>("f.one").unwrap()[9], 9);
     assert_eq!(idx.array::<u64>("r.two").unwrap(), &[0, 0, 7]);
 }
+
+/// A shared array is the same mapping as the borrowed one and outlives the `Index`.
+#[test]
+fn shared_arrays_outlive_the_index() {
+    fn owner<T: AsRef<[u8]> + Send + Sync + 'static>(t: T) -> T {
+        t
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = folder(&tmp);
+    let w = new_writer(&dir);
+    w.write_array("a", &[1u32, 2, 3]).unwrap();
+    w.write_array::<u64>("empty", &[]).unwrap();
+    w.finish(Stage::Graph, &()).unwrap();
+    let idx = Index::open(&dir).unwrap();
+    let borrowed = idx.array::<u32>("a").unwrap().as_ptr();
+    let a = owner(idx.shared_array("a").unwrap());
+    let empty = idx.shared_array("empty").unwrap();
+    drop(idx);
+    assert_eq!(a.elements::<u32>().unwrap(), [1, 2, 3]);
+    assert_eq!(a.elements::<u32>().unwrap().as_ptr(), borrowed);
+    assert!(a.elements::<u64>().is_none());
+    assert_eq!((a.len(), a.element_type()), (3, crate::ElementType::U32));
+    assert_eq!(a.as_ref().len(), 12);
+    assert!(empty.is_empty() && empty.bytes().is_empty());
+    let idx = Index::open(&dir).unwrap();
+    assert!(matches!(
+        idx.shared_array("missing"),
+        Err(IndexError::NoSuchArray { .. })
+    ));
+}

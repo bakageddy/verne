@@ -126,6 +126,7 @@ fn check(v: &serde_json::Value, ty: &str, path: &str, types: &Types) {
         "string" => v.is_string(),
         "boolean" => v.is_boolean(),
         "scalar" => v.is_number() || v.is_string() || v.is_boolean(),
+        "any" => true,
         name => {
             let fields = types
                 .get(name)

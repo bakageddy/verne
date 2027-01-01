@@ -53,7 +53,7 @@ Added by `verne index --full`, from the graph stage's arrays (the dump is not re
 | `dom.order` | u32 | reachable objects | Reachable objects in dominator-tree preorder, children by retained size descending, then id: the subtree of `o` is `dom.order[dom.pos[o]..dom.pos[o] + subtree[o]]`. |
 | `in.low` | u32 | objects + 1 | Inbound offsets, low 32 bits (as `out.low`). |
 | `in.base` | u64 | objects / 65536 + 1 | Inbound offsets, block bases. |
-| `in.sources` | u32 | inbound edges | Source object of each reference into each object (edges from unreachable objects included). |
+| `in.sources` | u32 | inbound edges | Source object of each reference into each object, from reachable objects only (references from unreachable objects are left out). |
 | `hist.reachable` | u64 | 2 x classes | Per class: objects and shallow bytes over reachable objects only (as Eclipse MAT). |
 | `class.retained` | u64 | classes | Per class: retained bytes of its instances that no other instance of the class dominates (MAT's class retained size). |
 | `full.tables` | u8 | blob | The full stage's small tables (below). |

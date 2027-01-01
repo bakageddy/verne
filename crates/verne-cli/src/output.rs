@@ -37,6 +37,30 @@ pub(crate) fn text(value: &dyn std::fmt::Display) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "sql")]
+/// Buffered stdout, for results written as they are produced (`verne sql`).
+pub(crate) fn stdout() -> std::io::BufWriter<std::io::StdoutLock<'static>> {
+    std::io::BufWriter::new(std::io::stdout().lock())
+}
+
+#[cfg(feature = "sql")]
+/// Prints an error as one JSON object on stderr: `{"error": {...}}`.
+pub(crate) fn error_json(value: &serde_json::Value) {
+    eprintln!("{}", serde_json::json!({ "error": value }));
+}
+
+#[cfg(feature = "sql")]
+/// Whether stdin is a terminal (nothing is piped in).
+pub(crate) fn stdin_is_terminal() -> bool {
+    std::io::stdin().is_terminal()
+}
+
+#[cfg(feature = "sql")]
+/// Whether stdout is a terminal.
+pub(crate) fn stdout_is_terminal() -> bool {
+    std::io::stdout().is_terminal()
+}
+
 /// Prints a diagnostic line on stderr.
 pub(crate) fn note(line: &dyn std::fmt::Display) {
     eprintln!("{line}");

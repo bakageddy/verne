@@ -238,6 +238,19 @@ enum Command {
         #[command(flatten)]
         query: QueryArgs,
     },
+    /// Run a SQL query over a dump's index (builds the graph stage if there is no index).
+    /// `verne schema` lists the tables, columns and functions, with example queries.
+    #[cfg(feature = "sql")]
+    #[command(after_help = cmd::EXIT_CODES_HELP)]
+    Sql(cmd::sql::Args),
+    /// Print the SQL schema: every table, column, type and function of `verne sql`, and
+    /// example queries (Markdown on a terminal, JSON otherwise).
+    #[cfg(feature = "sql")]
+    Schema {
+        /// Output format (default: table on a terminal, json otherwise).
+        #[arg(long, value_enum)]
+        format: Option<Format>,
+    },
     /// The indexes in the index root.
     #[command(subcommand)]
     Cache(CacheCommand),
@@ -567,6 +580,10 @@ fn main() -> ExitCode {
                 },
             )
         }),
+        #[cfg(feature = "sql")]
+        Command::Sql(args) => return cmd::sql::main(&args),
+        #[cfg(feature = "sql")]
+        Command::Schema { format } => cmd::schema::run(format),
         Command::Cache(CacheCommand::Ls { common }) => {
             common.context().and_then(|ctx| cmd::cache::ls(&ctx))
         }
