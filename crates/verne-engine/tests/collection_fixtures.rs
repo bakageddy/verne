@@ -25,7 +25,8 @@ use std::path::PathBuf;
 use serde_json::Value as Json;
 use verne_engine::{
     Body, CollectionScope, ContentItem, DumpReader, Objects, Pattern, StringsIn,
-    collection_contents, collections_by_size, duplicate_strings, find_strings,
+    collection_contents, collections_by_size, duplicate_strings, find_strings, jvm_info,
+    system_properties,
 };
 use verne_hprof::{BasicType, Value};
 use verne_index::{IndexOptions, build_index, scan};
@@ -166,6 +167,44 @@ fn check_variant(variant: &str) -> Option<usize> {
             checks += 1;
         }
     }
+    // System properties and the JVM's arguments, as the program saw them.
+    let props = system_properties(&objects).unwrap().unwrap();
+    let all = expected["system_properties"]["all"].as_object().unwrap();
+    let got: std::collections::BTreeMap<&str, &str> = props
+        .entries
+        .iter()
+        .filter_map(|e| Some((e.key.as_deref()?, e.value.as_deref()?)))
+        .collect();
+    for (k, v) in all {
+        assert_eq!(
+            got.get(k.as_str()).copied(),
+            v.as_str(),
+            "{variant}: property {k}"
+        );
+    }
+    assert_eq!(props.entries.len(), all.len(), "{variant}: properties");
+    let jvm = jvm_info(&objects).unwrap();
+    assert_eq!(
+        jvm.java_version.as_deref(),
+        expected["jvm"]["java_version"].as_str()
+    );
+    let args: Vec<&str> = expected["jvm"]["input_arguments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a.as_str().unwrap())
+        .collect();
+    // JDK 21 does not keep them (`VMManagementImpl.vmArgs` stays null); older JDKs do.
+    if let Some(a) = &jvm.arguments {
+        assert_eq!(a, &args, "{variant}: arguments");
+    }
+    assert!(
+        jvm.command
+            .as_deref()
+            .is_some_and(|c| c.starts_with("collfixture.Main"))
+    );
+    checks += 2;
+
     // Duplicate strings: each group of equal texts is found, with its arrays (the program's
     // string literal may add one string and one array).
     let dups = duplicate_strings(&objects, StringsIn::Heap, 2, 1_000_000, 1000, 4).unwrap();

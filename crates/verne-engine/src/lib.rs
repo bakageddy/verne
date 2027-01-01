@@ -101,6 +101,7 @@ mod session;
 mod sets;
 mod strings;
 mod strquery;
+mod sysprops;
 mod text;
 mod top;
 mod totals;
@@ -180,6 +181,9 @@ pub use strings::StringKind;
 pub use strquery::{
     CharArrayWaste, DuplicateRow, DuplicateStrings, FIND_CHARS, FoundStrings, StringsIn,
     WastingArray, char_array_waste, duplicate_strings, find_strings,
+};
+pub use sysprops::{
+    JvmInfo, PROPERTY_CHARS, Property, SystemProperties, jvm_info, system_properties,
 };
 pub use text::{At, Bytes, Count, TextReport, Verdict};
 pub use top::{TopConsumers, TopGroup, TopObject, TopPackage, top_consumers};
