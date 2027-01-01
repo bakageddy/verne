@@ -65,6 +65,24 @@ pub fn sort_instances(
         InstanceOrder::Shallow => view.shallow_of(id).unwrap_or(0),
         InstanceOrder::Retained => retained.get(id as usize).copied().unwrap_or(0),
     };
+    // Parallel for many ids (a comparison reads two keys at random, so a long list is bound
+    // by memory latency, which more threads hide); the same order either way, as keys are
+    // unique with the id.
+    #[cfg(feature = "parallel")]
+    if ids.len() >= PARALLEL_SORT_MIN {
+        use rayon::slice::ParallelSliceMut;
+        if order == InstanceOrder::Id {
+            ids.par_sort_unstable();
+            if descending {
+                ids.reverse();
+            }
+        } else if descending {
+            ids.par_sort_unstable_by_key(|&id| (Reverse(key(id)), id));
+        } else {
+            ids.par_sort_unstable_by_key(|&id| (key(id), id));
+        }
+        return;
+    }
     if order == InstanceOrder::Id {
         ids.sort_unstable();
         if descending {
@@ -76,6 +94,10 @@ pub fn sort_instances(
         ids.sort_unstable_by_key(|&id| (key(id), id));
     }
 }
+
+/// Ids from which [`sort_instances`] sorts in parallel.
+#[cfg(feature = "parallel")]
+const PARALLEL_SORT_MIN: usize = if cfg!(test) { 4 } else { 1 << 16 };
 
 /// What to list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -282,4 +304,53 @@ pub fn instances<'v>(
         offset: opts.offset,
         instances,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use std::cmp::Reverse;
+
+    use super::{InstanceOrder, sort_instances};
+    use crate::testheap::{Rng, random_heap};
+
+    #[test]
+    fn sorts_match_sequential_sorts() {
+        let mut rng = Rng(0x0502_71D5);
+        for case in 0..200 {
+            let n = 1 + rng.below(if case % 10 == 0 { 600 } else { 60 });
+            let (h, _) = random_heap(&mut rng, n);
+            let built = h.build();
+            let v = built.view();
+            let f = v.full.as_ref().unwrap();
+            let mut ids: Vec<u32> = (0..v.objects).filter(|_| rng.below(3) > 0).collect();
+            for i in (1..ids.len()).rev() {
+                let j = rng.below(u32::try_from(i + 1).unwrap()) as usize;
+                ids.swap(i, j);
+            }
+            for order in [
+                InstanceOrder::Id,
+                InstanceOrder::Shallow,
+                InstanceOrder::Retained,
+            ] {
+                for descending in [false, true] {
+                    let key = |id: u32| match order {
+                        InstanceOrder::Id => u64::from(id),
+                        InstanceOrder::Retained => f.retained[id as usize],
+                        InstanceOrder::Shallow => v.shallow_of(id).unwrap(),
+                    };
+                    let mut want = ids.clone();
+                    if descending {
+                        want.sort_by_key(|&id| (Reverse(key(id)), id));
+                    } else {
+                        want.sort_by_key(|&id| (key(id), id));
+                    }
+                    let mut got = ids.clone();
+                    sort_instances(&v, &mut got, order, descending);
+                    assert_eq!(got, want, "case {case}");
+                }
+            }
+        }
+    }
 }
