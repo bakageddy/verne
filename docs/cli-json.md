@@ -723,6 +723,47 @@ Needs the full stage.
 | `depth` | integer | Nesting, 0 for the outermost drops. |
 | `parent` | integer or null | Index in `drops` of the drop this one is nested under. |
 
+### `Top`
+
+`verne top <dump> [<selectors>]`: the top consumers (Eclipse MAT's "Top Consumers"). The objects
+considered are the top-level dominators, or for a set its members that no other member
+dominates; they retain disjoint sets, so the sums below are exact. Needs the full stage.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `format` | string ("verne-top/1") | Version of this structure. |
+| `dump` | string | The dump's path. |
+| `stage` | string ("full") | The index stage used. |
+| `set` | SetSummary or null | The set, when selectors were given. |
+| `threshold_percent` | integer | `--threshold` (default 1, MAT's). |
+| `threshold_bytes` | integer | That share of `total_retained_bytes`. |
+| `objects` | integer | Objects considered. |
+| `total_retained_bytes` | integer | What they retain: the used heap for the whole heap. |
+| `biggest_objects` | array of Brief | Objects retaining more than the threshold, largest first. |
+| `classes` | array of TopGroup | By class (class objects under `java.lang.Class`), groups retaining more than the threshold. |
+| `class_loaders` | array of TopGroup | By loader: a class object under its loader, a class loader under itself, anything else under its class's loader; more than the threshold. |
+| `packages` | array of TopPackage | The class names split at `.` as a tree (class objects by the class they are; the class itself the last level), nodes retaining at least the threshold, in preorder, largest first. |
+
+### `TopGroup`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `key_id` | integer or null | The class, or the loader object. |
+| `label` | string | The class name, or the loader's class name. |
+| `objects` | integer | Objects in the group. |
+| `shallow_bytes` | integer | Their shallow sizes. |
+| `retained_bytes` | integer | Their retained sizes added up. |
+
+### `TopPackage`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `name` | string | The name part: a package, or the class's own name at the last level. |
+| `parent` | integer or null | Index in `packages` of the node above. |
+| `depth` | integer | 0 at the top. |
+| `objects` | integer | Objects below this node. |
+| `retained_bytes` | integer | Their retained sizes added up. |
+
 ### `SetSummary`
 
 The set of objects a command worked on: the union of its selectors, `--object <id|0xADDR>`,

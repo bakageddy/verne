@@ -28,6 +28,7 @@ pub(crate) mod select;
 #[cfg(feature = "sql")]
 pub(crate) mod sql;
 pub(crate) mod threads;
+pub(crate) mod top;
 
 use std::path::{Path, PathBuf};
 

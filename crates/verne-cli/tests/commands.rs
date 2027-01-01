@@ -575,6 +575,7 @@ fn json_matches_cli_json_md() {
         &["loaders", d],
         &["duplicate-classes", d],
         &["big-drops", d],
+        &["top", d, "--threshold", "0"],
         &["inspect", d, &holder],
         &["inspect", d, &holder_class],
         &["inspect", d, &thread],
@@ -598,7 +599,7 @@ fn json_matches_cli_json_md() {
     let rm = e.json(&["cache", "rm", "00000000000000000000000000000000"]);
     formats.insert(cli_schema::validate(&rm));
     // Every format of docs/cli-json.md and the report.
-    assert_eq!(formats.len(), 24, "{formats:?}");
+    assert_eq!(formats.len(), 25, "{formats:?}");
 }
 
 #[test]
@@ -970,4 +971,27 @@ fn big_drops_need_the_full_stage() {
     let out = e.run(&["big-drops", d, "--format", "table"]);
     let text = String::from_utf8(out.stdout).unwrap();
     assert!(text.contains("accumulation points"), "{text}");
+}
+
+#[test]
+fn top_consumers_of_the_heap_and_a_set() {
+    let e = Env::with(&query_dump());
+    let d = e.dump_arg();
+    assert_eq!(e.code(&["top", d]), Some(5));
+    let t = e.checked(&["top", d, "--full", "--threshold", "0"]);
+    let total = t["total_retained_bytes"].as_u64().unwrap();
+    let classes: u64 = t["classes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["retained_bytes"].as_u64().unwrap())
+        .sum();
+    assert_eq!(classes, total);
+    let holder = format!("0x{HOLDER:x}");
+    let s = e.checked(&["top", d, "--object", &holder, "--threshold", "0"]);
+    assert_eq!(s["objects"], 1);
+    assert_eq!(s["biggest_objects"][0]["address"], HOLDER);
+    let out = e.run(&["top", d, "--format", "table"]);
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("biggest objects"), "{text}");
 }

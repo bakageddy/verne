@@ -389,6 +389,21 @@ enum Command {
         #[command(flatten)]
         query: QueryArgs,
     },
+    /// The top consumers: the biggest objects, classes, class loaders and packages by retained
+    /// size, from the top of the dominator tree (Eclipse MAT's Top Consumers), for the heap or
+    /// a set of objects. Needs the full stage.
+    #[command(after_help = SET_HELP)]
+    Top {
+        /// Path to the `.hprof` file (read only).
+        dump: PathBuf,
+        /// List what retains more than this percent of the total.
+        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(0..=100))]
+        threshold: u32,
+        #[command(flatten)]
+        set: cmd::select::SetArgs,
+        #[command(flatten)]
+        query: QueryArgs,
+    },
     /// The indexes in the index root.
     #[command(subcommand)]
     Cache(CacheCommand),
@@ -906,6 +921,23 @@ fn main() -> ExitCode {
                     threshold,
                     skip: skip.as_deref(),
                     no_skip,
+                    full: query.full,
+                    threads: query.threads,
+                },
+            )
+        }),
+        Command::Top {
+            dump,
+            threshold,
+            set,
+            query,
+        } => query.context().and_then(|ctx| {
+            cmd::top::run(
+                &ctx,
+                &cmd::top::Args {
+                    dump: &dump,
+                    threshold,
+                    set: &set,
                     full: query.full,
                     threads: query.threads,
                 },
