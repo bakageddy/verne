@@ -37,7 +37,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 pub use meta::{ArrayEntry, DumpInfo, IndexMeta, Stage};
-pub use read::Index;
+pub use read::{Index, SharedArray};
 pub use root::{Eviction, INDEX_DIR_ENV, IndexInfo, IndexRoot, IndexState, RootSource};
 pub use write::{FileArray, IndexWriter, WriterOptions};
 

@@ -1,13 +1,13 @@
 //! Reading a complete index.
 
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use memmap2::Mmap;
 
 use super::meta::{ArrayEntry, IndexMeta, Stage};
 use super::{IndexError, USED_FILE, array_file, byte_len, io_err, map, private_file};
-use crate::{Element, from_bytes};
+use crate::{Element, ElementType, from_bytes};
 
 /// A complete index folder, opened for reading.
 ///
@@ -20,7 +20,8 @@ pub struct Index {
     dir: PathBuf,
     meta: IndexMeta,
     /// One slot per entry of `meta.arrays`; `Some(None)` is an empty array (nothing to map).
-    maps: Box<[OnceLock<Option<Mmap>>]>,
+    /// Reference-counted so that [`SharedArray`]s can outlive the borrow of the `Index`.
+    maps: Box<[OnceLock<Option<Arc<Mmap>>>]>,
 }
 
 impl Index {
@@ -67,39 +68,52 @@ impl Index {
 
     /// The array `name`, mapped on first use and borrowed from the mapping.
     pub fn array<T: Element>(&self, name: &str) -> Result<&[T], IndexError> {
-        let (i, entry) = self
-            .meta
+        let map = self.mapping(name, T::TYPE)?;
+        cast(&self.dir, name, map.as_deref().map_or(&[][..], |m| &m[..]))
+    }
+
+    /// The array `name` as a reference-counted owner of its mapping: `'static`, `Send` and
+    /// `Sync`, so it can back buffers that outlive this borrow (Arrow's, say). Mapped on first
+    /// use like [`array`](Self::array), and the same mapping: nothing is copied or mapped twice.
+    pub fn shared_array(&self, name: &str) -> Result<SharedArray, IndexError> {
+        let entry = self.entry(name)?.1;
+        let (ty, len) = (entry.ty, entry.len);
+        let map = self.mapping(name, ty)?.clone();
+        Ok(SharedArray { map, ty, len })
+    }
+
+    fn entry(&self, name: &str) -> Result<(usize, &ArrayEntry), IndexError> {
+        self.meta
             .arrays
             .iter()
             .enumerate()
             .find(|(_, a)| a.name == name)
             .ok_or_else(|| IndexError::NoSuchArray {
                 name: name.to_owned(),
-            })?;
-        if entry.ty != T::TYPE {
+            })
+    }
+
+    /// The mapping of `name` (mapped on first use), after checking its element type.
+    fn mapping(&self, name: &str, ty: ElementType) -> Result<&Option<Arc<Mmap>>, IndexError> {
+        let (i, entry) = self.entry(name)?;
+        if entry.ty != ty {
             return Err(IndexError::TypeMismatch {
                 name: name.to_owned(),
                 stored: entry.ty,
-                requested: T::TYPE,
+                requested: ty,
             });
         }
         let slot = self.maps.get(i).ok_or_else(|| IndexError::NoSuchArray {
             name: name.to_owned(),
         })?;
-        let map = if let Some(m) = slot.get() {
-            m
-        } else {
-            // Two threads may both map the array the first time; one mapping is kept and the
-            // other unmapped. That is cheaper than a lock on every access.
-            let _ = slot.set(self.map_array(entry)?);
-            slot.get().ok_or_else(|| IndexError::NoSuchArray {
-                name: name.to_owned(),
-            })?
-        };
-        let path = || self.dir.join(array_file(name));
-        from_bytes(map.as_deref().unwrap_or_default()).ok_or_else(|| IndexError::Io {
-            path: path(),
-            source: std::io::Error::other("mapping is not aligned for the element type"),
+        if let Some(m) = slot.get() {
+            return Ok(m);
+        }
+        // Two threads may both map the array the first time; one mapping is kept and the
+        // other unmapped. That is cheaper than a lock on every access.
+        let _ = slot.set(self.map_array(entry)?.map(Arc::new));
+        slot.get().ok_or_else(|| IndexError::NoSuchArray {
+            name: name.to_owned(),
         })
     }
 
@@ -121,6 +135,60 @@ impl Index {
             return Ok(None);
         }
         map::map_read(&file).map(Some).map_err(io_err(&path))
+    }
+}
+
+/// The elements of a mapping, or an error naming the file if it is not aligned for `T`.
+fn cast<'a, T: Element>(dir: &Path, name: &str, bytes: &'a [u8]) -> Result<&'a [T], IndexError> {
+    from_bytes(bytes).ok_or_else(|| IndexError::Io {
+        path: dir.join(array_file(name)),
+        source: std::io::Error::other("mapping is not aligned for the element type"),
+    })
+}
+
+/// One array of an [`Index`], owning a reference to its mapping (see
+/// [`Index::shared_array`]). Cloning is a reference count; the mapping lives until the `Index`
+/// and every clone are dropped. Read-only, like every published array.
+#[derive(Debug, Clone)]
+pub struct SharedArray {
+    /// `None` for an empty array.
+    map: Option<Arc<Mmap>>,
+    ty: ElementType,
+    len: u64,
+}
+
+impl SharedArray {
+    /// The raw little-endian bytes.
+    pub fn bytes(&self) -> &[u8] {
+        self.map.as_deref().map_or(&[][..], |m| &m[..])
+    }
+
+    /// The elements, if `T` is the stored element type.
+    pub fn elements<T: Element>(&self) -> Option<&[T]> {
+        if T::TYPE == self.ty {
+            from_bytes(self.bytes())
+        } else {
+            None
+        }
+    }
+
+    pub fn element_type(&self) -> ElementType {
+        self.ty
+    }
+
+    /// Number of elements.
+    pub fn len(&self) -> u64 {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+impl AsRef<[u8]> for SharedArray {
+    fn as_ref(&self) -> &[u8] {
+        self.bytes()
     }
 }
 
