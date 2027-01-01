@@ -32,6 +32,9 @@ pub(super) struct State {
     clicked: Option<u32>,
     /// Where the link clicked was.
     link: Option<Bounds<Pixels>>,
+    /// The page was scrolled to bring the link on screen; the link was on screen when pressed.
+    scrolled: bool,
+    link_seen: bool,
 }
 
 fn overlaps(a: Bounds<Pixels>, b: Bounds<Pixels>) -> bool {
@@ -350,39 +353,56 @@ impl SelfCheck {
             }
             // A folded section, opened with Enter on its header and folded again.
             4..=6 => {
-                let i = Section::Dump.index();
-                let (open, body) = {
-                    let r = o.read(cx);
-                    let pr = r.probe.borrow();
-                    (r.is_open(Section::Dump), pr.sections[i][1].is_some())
-                };
-                let (name, want) = match self.os.step {
-                    4 => ("overview_dump_section_folded_at_first", false),
-                    5 => ("overview_folded_section_opens", true),
-                    _ => ("overview_section_folds_again", false),
-                };
-                self.check(
-                    name,
-                    open == want && body == want,
-                    format!("open {open}, body drawn {body}"),
-                );
+                // Back after the page scrolled: the section was checked already.
+                if !self.os.scrolled {
+                    let i = Section::Dump.index();
+                    let (open, body) = {
+                        let r = o.read(cx);
+                        let pr = r.probe.borrow();
+                        (r.is_open(Section::Dump), pr.sections[i][1].is_some())
+                    };
+                    let (name, want) = match self.os.step {
+                        4 => ("overview_dump_section_folded_at_first", false),
+                        5 => ("overview_folded_section_opens", true),
+                        _ => ("overview_section_folds_again", false),
+                    };
+                    self.check(
+                        name,
+                        open == want && body == want,
+                        format!("open {open}, body drawn {body}"),
+                    );
+                }
                 if self.os.step < 6 {
                     o.update(cx, |o, cx| o.focus_header(Section::Dump, window, cx));
                     key(window, cx, "enter");
                 } else {
-                    // A click on a link (the page's top part, on screen before the panel shows).
-                    let link = o
-                        .read(cx)
-                        .probe
-                        .borrow()
-                        .links
-                        .iter()
-                        .find(|(to, _)| *to == LinkTo::View(ViewKind::Histogram))
-                        .map(|l| l.1);
+                    // A click on a link. The object panel can cover it, so the page
+                    // scrolls it on screen first and the press waits for the new layout.
+                    let (link, view) = {
+                        let r = o.read(cx);
+                        let pr = r.probe.borrow();
+                        let link = pr
+                            .links
+                            .iter()
+                            .find(|(to, _)| *to == LinkTo::View(ViewKind::Histogram))
+                            .map(|l| l.1);
+                        (link, pr.view)
+                    };
+                    let seen = |b| view.is_some_and(|v| inside(b, v));
+                    if let Some(b) = link
+                        && !seen(b)
+                        && !self.os.scrolled
+                    {
+                        o.update(cx, |o, cx| o.scroll_into_view(b, cx));
+                        self.os.scrolled = true;
+                        self.os_step(6);
+                        return;
+                    }
                     if let Some(b) = link {
                         window.defer(cx, move |window, cx| press(window, cx, b, true));
                     }
                     self.os.link = link;
+                    self.os.link_seen = link.is_some_and(seen);
                 }
                 let next = self.os.step + 1;
                 self.os_step(next);
@@ -398,13 +418,21 @@ impl SelfCheck {
                 let kind = m.read(cx).active_kind();
                 self.check(
                     "overview_link_opens_its_view",
-                    kind == Some(ViewKind::Histogram),
+                    kind == Some(ViewKind::Histogram) && self.os.link_seen,
                     format!(
-                        "{kind:?}, link at {:?}, window {:?}",
+                        "{kind:?}, link at {:?} (on screen when pressed: {}), page on screen {:?}, \
+                         window {:?}",
                         self.os.link,
+                        self.os.link_seen,
+                        o.read(cx).probe.borrow().view,
                         window.viewport_size()
                     ),
                 );
+                // Back to the page's top, where the next steps find the chart.
+                let content = o.read(cx).probe.borrow().content;
+                if let Some(b) = content {
+                    o.update(cx, |o, cx| o.scroll_into_view(b, cx));
+                }
                 m.update(cx, |v, cx| v.set_tab(TAB_OVERVIEW, window, cx));
                 self.os_step(9);
             }

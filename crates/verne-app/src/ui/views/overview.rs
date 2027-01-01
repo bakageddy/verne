@@ -15,7 +15,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext as _, Bounds, Context, Div, Entity, EventEmitter, FocusHandle,
     FontWeight, Global, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, ParentElement as _, Pixels, Render, SharedString,
+    MouseDownEvent, MouseMoveEvent, ParentElement as _, Pixels, Render, ScrollHandle, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Window, WindowId, canvas, div, px,
 };
 use verne_engine::{DomChildren, JvmInfo};
@@ -323,6 +323,8 @@ pub(crate) struct Probe {
     pub on: bool,
     /// The page's content.
     pub content: Option<Bounds<Pixels>>,
+    /// The part of the page on screen.
+    pub view: Option<Bounds<Pixels>>,
     /// Each section's header and (when open) body, by [`Section::ALL`]'s order.
     pub sections: [[Option<Bounds<Pixels>>; 2]; 9],
     /// The links, in the order of their sections.
@@ -369,6 +371,8 @@ pub(crate) struct OverviewView {
     header_focus: Vec<FocusHandle>,
     link_focus: Vec<FocusHandle>,
     geom: Rc<RefCell<Geom>>,
+    /// The page's scrolling.
+    scroll: ScrollHandle,
     pub probe: Rc<RefCell<Probe>>,
     _subs: Vec<Subscription>,
 }
@@ -408,6 +412,7 @@ pub(crate) fn open(
                 .map(|_| cx.focus_handle().tab_stop(true))
                 .collect(),
             geom: Rc::default(),
+            scroll: ScrollHandle::new(),
             probe: Rc::default(),
         };
         OverviewView::load_jvm(heap.clone(), cx);
@@ -1520,10 +1525,30 @@ impl OverviewView {
     }
 }
 
+impl OverviewView {
+    /// Scrolls the page so that `b` (in the window) is on screen; nothing when it already is.
+    pub(crate) fn scroll_into_view(&self, b: Bounds<Pixels>, cx: &mut Context<Self>) {
+        let view = self.scroll.bounds();
+        let dy = if b.top() < view.top() || b.size.height > view.size.height {
+            b.top() - view.top()
+        } else if b.bottom() > view.bottom() {
+            b.bottom() - view.bottom()
+        } else {
+            return;
+        };
+        let mut off = self.scroll.offset();
+        let max = f32::from(self.scroll.max_offset().y);
+        off.y = px((f32::from(off.y) - f32::from(dy)).clamp(-max, 0.));
+        self.scroll.set_offset(off);
+        cx.notify();
+    }
+}
+
 impl Render for OverviewView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let probe = self.probe.clone();
         let probing = probe.borrow().on;
+        let scroll = self.scroll.clone();
         let details = self.section(Section::Details, |cx| self.details(cx), cx);
         let biggest = self.section(Section::Biggest, |cx| self.biggest(window, cx), cx);
         let column = |this: &Self, s: Section, cx: &mut Context<Self>| {
@@ -1547,6 +1572,7 @@ impl Render for OverviewView {
             .id("overview")
             .size_full()
             .overflow_y_scroll()
+            .track_scroll(&self.scroll)
             .on_key_down(cx.listener(|_, e: &KeyDownEvent, window, cx| {
                 // Tab and Shift+Tab go through the headers, the chart and the links.
                 if e.keystroke.key == "tab" {
@@ -1568,6 +1594,7 @@ impl Render for OverviewView {
                         d.on_children_prepainted(move |b, _, _| {
                             let mut pr = probe.borrow_mut();
                             pr.content = b.iter().copied().reduce(|a, b| a.union(&b));
+                            pr.view = Some(scroll.bounds());
                         })
                     })
                     .child(details)
