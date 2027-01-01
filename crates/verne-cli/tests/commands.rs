@@ -569,6 +569,7 @@ fn json_matches_cli_json_md() {
         ],
         &["histogram", d, "--unreachable"],
         &["retained", d, "--class", "com.example.Holder"],
+        &["immediate-dominators", d, "--class", "java.lang.String"],
         &["inspect", d, &holder],
         &["inspect", d, &holder_class],
         &["inspect", d, &thread],
@@ -592,7 +593,7 @@ fn json_matches_cli_json_md() {
     let rm = e.json(&["cache", "rm", "00000000000000000000000000000000"]);
     formats.insert(cli_schema::validate(&rm));
     // Every format of docs/cli-json.md and the report.
-    assert_eq!(formats.len(), 18, "{formats:?}");
+    assert_eq!(formats.len(), 19, "{formats:?}");
 }
 
 #[test]
@@ -848,4 +849,47 @@ fn retained_sets_of_sets() {
     let out = e.run(&["retained", d, "--object", &a, "--format", "table"]);
     let text = String::from_utf8(out.stdout).unwrap();
     assert!(text.contains("retains: "), "{text}");
+}
+
+#[test]
+fn immediate_dominators_of_sets() {
+    let e = Env::new();
+    let d = e.dump_arg();
+    e.json(&["index", d, "--full"]);
+    let r = e.checked(&["immediate-dominators", d, "--class", "com.example.Node"]);
+    let dominated: u64 = r["classes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["dominated"].as_u64().unwrap())
+        .sum();
+    let reachable = r["set"]["reachable_objects"].as_u64().unwrap();
+    assert_eq!(dominated, reachable);
+    assert_eq!(
+        r["unreachable_members"].as_u64().unwrap() + reachable,
+        r["set"]["objects"].as_u64().unwrap()
+    );
+    let n = e.checked(&[
+        "immediate-dominators",
+        d,
+        "--class",
+        "com.example.Node",
+        "--no-skip",
+    ]);
+    assert!(n["skip"].is_null());
+    assert_eq!(
+        e.code(&["immediate-dominators", d, "--class", "x", "--skip", "("]),
+        Some(2)
+    );
+    assert_eq!(e.code(&["immediate-dominators", d]), Some(2));
+    let out = e.run(&[
+        "immediate-dominators",
+        d,
+        "--class",
+        "com.example.Node",
+        "--format",
+        "table",
+    ]);
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("dominator class"), "{text}");
 }

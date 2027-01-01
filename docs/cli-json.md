@@ -558,6 +558,34 @@ Needs the full stage.
 | `matching_groups` | integer | Groups of the retained set that pass the filters. |
 | `classes` | array of HistogramClass | The retained set's groups, at most `--limit`. |
 
+### `ImmediateDominators`
+
+`verne immediate-dominators <dump> <selectors>`: each member's immediate dominator, skipping up
+the dominator tree while the dominator's class matches the skip pattern (Eclipse MAT's
+"Immediate Dominators"), grouped by the dominator's class. Needs the full stage.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `format` | string ("verne-immediate-dominators/1") | Version of this structure. |
+| `dump` | string | The dump's path. |
+| `stage` | string ("full") | The index stage used. |
+| `set` | SetSummary | The set. |
+| `skip` | string or null | The skip pattern, matched against the whole class name (default `java\..*\|javax\..*\|com\.sun\..*\|sun\..*\|jdk\..*`, MAT's; class objects have class `java.lang.Class`); `null` with `--no-skip`. |
+| `unreachable_members` | integer | Members not reachable from the GC roots: they have no dominator and are in no row. |
+| `matching_classes` | integer | Rows before `--limit`. |
+| `classes` | array of DominatorClass | By `dominated_shallow_bytes`, largest first. |
+
+### `DominatorClass`
+
+| Field | Type | Meaning |
+|---|---|---|
+| `class_id` | integer or null | The dominators' class; `null` for `<ROOT>`. |
+| `class` | string | Its name, or `<ROOT>` for members whose dominator chain reaches the GC roots without a dominator that is not skipped. |
+| `dominators` | integer | Distinct dominators of this class (0 for `<ROOT>`). |
+| `dominators_shallow_bytes` | integer | Their shallow sizes. |
+| `dominated` | integer | Members they dominate. |
+| `dominated_shallow_bytes` | integer | The members' shallow sizes. |
+
 ### `SetSummary`
 
 The set of objects a command worked on: the union of its selectors, `--object <id|0xADDR>`,

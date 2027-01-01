@@ -282,6 +282,29 @@ enum Command {
         #[command(flatten)]
         query: QueryArgs,
     },
+    /// Who keeps a set of objects alive: each member's immediate dominator, skipping up the
+    /// dominator tree while the dominator's class matches --skip (by default JDK classes, as
+    /// Eclipse MAT's Immediate Dominators), grouped by the dominator's class. Needs the full
+    /// stage.
+    #[command(name = "immediate-dominators", after_help = SET_HELP)]
+    ImmediateDominators {
+        /// Path to the `.hprof` file (read only).
+        dump: PathBuf,
+        #[command(flatten)]
+        set: cmd::select::SetArgs,
+        /// Skip dominators whose class name matches this regular expression (the whole name).
+        /// Default: java\..*|javax\..*|com\.sun\..*|sun\..*|jdk\..*
+        #[arg(long, value_name = "REGEX", conflicts_with = "no_skip")]
+        skip: Option<String>,
+        /// Skip no dominators.
+        #[arg(long)]
+        no_skip: bool,
+        /// Show at most this many classes.
+        #[arg(long)]
+        limit: Option<usize>,
+        #[command(flatten)]
+        query: QueryArgs,
+    },
     /// The indexes in the index root.
     #[command(subcommand)]
     Cache(CacheCommand),
@@ -705,6 +728,27 @@ fn main() -> ExitCode {
                     dump: &dump,
                     hist: &hist,
                     set: &set,
+                    full: query.full,
+                    threads: query.threads,
+                },
+            )
+        }),
+        Command::ImmediateDominators {
+            dump,
+            set,
+            skip,
+            no_skip,
+            limit,
+            query,
+        } => query.common.context().and_then(|ctx| {
+            cmd::immediate::run(
+                &ctx,
+                &cmd::immediate::Args {
+                    dump: &dump,
+                    set: &set,
+                    skip: skip.as_deref(),
+                    no_skip,
+                    limit,
                     full: query.full,
                     threads: query.threads,
                 },

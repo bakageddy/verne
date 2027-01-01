@@ -16,6 +16,8 @@
 //! - [`threads`] and [`thread`]: the report's thread section on its own.
 //! - [`histogram`]: objects, shallow and (lower-bound) retained bytes per class, superclass,
 //!   class loader or package, over the heap, a set or the unreachable objects.
+//! - [`immediate_dominators`]: who dominates the objects of a set, by class, skipping JDK
+//!   classes.
 //! - [`retained_set_of`]: what a set of objects keeps alive together, exactly.
 //! - [`ObjectSet`]: a set of objects (explicit ids, the instances of classes or of a class
 //!   loader's classes, a dominator subtree), the input and output of the set queries.
@@ -64,6 +66,7 @@
 mod analyze;
 mod domtree;
 mod histogram;
+mod immediate;
 mod inspect;
 mod instances;
 mod navigate;
@@ -93,6 +96,7 @@ pub use histogram::{
     Histogram, HistogramGrouping, HistogramOptions, HistogramRow, HistogramScope, HistogramSort,
     histogram,
 };
+pub use immediate::{DominatorClassRow, ImmediateDominators, immediate_dominators};
 pub use inspect::{
     ArrayContents, CharText, ClassDetails, Dominator, Element, FieldDecl, FieldValue,
     InspectOptions, Inspection, ObjectBrief, ValueView, brief, inspect, kind_of, static_value,

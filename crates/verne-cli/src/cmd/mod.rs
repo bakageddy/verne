@@ -10,6 +10,7 @@ pub(crate) mod cache;
 pub(crate) mod config;
 pub(crate) mod dominators;
 pub(crate) mod histogram;
+pub(crate) mod immediate;
 pub(crate) mod index;
 pub(crate) mod info;
 pub(crate) mod inspect;
