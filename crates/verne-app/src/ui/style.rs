@@ -8,6 +8,7 @@
 //! The palette also drives gpui-kit's theme ([`install_themes`], [`apply_theme`]), so the kit's
 //! inputs, buttons, menus and tooltips match the app's own parts.
 
+use std::borrow::Cow;
 use std::rc::Rc;
 use std::sync::OnceLock;
 
@@ -828,6 +829,7 @@ const UI_FONTS: &[&str] = &[
 /// Monospace families tried, in order, for numbers, ids and addresses (all have tabular
 /// figures: every glyph is one width).
 const MONO_FONTS: &[&str] = &[
+    "Geist Mono",
     "JetBrains Mono",
     "Cascadia Mono",
     "Fira Mono",
@@ -850,6 +852,23 @@ fn pick_fonts(cx: &App) -> (Option<&'static str>, Option<&'static str>) {
             .copied()
     };
     (find(UI_FONTS), find(MONO_FONTS))
+}
+
+/// The fonts built into the binary: Geist Mono (SIL Open Font License 1.1, `assets/fonts/
+/// geist-mono/OFL.txt`) in the weights the app draws in monospace.
+const BUNDLED_FONTS: &[&[u8]] = &[
+    include_bytes!("../../assets/fonts/geist-mono/GeistMono-Regular.ttf"),
+    include_bytes!("../../assets/fonts/geist-mono/GeistMono-Medium.ttf"),
+    include_bytes!("../../assets/fonts/geist-mono/GeistMono-SemiBold.ttf"),
+];
+
+/// Hands [`BUNDLED_FONTS`] to the text system, once at startup and before [`pick_fonts`],
+/// so they are found like installed ones (and on a platform with no system fonts at all).
+pub(crate) fn register_fonts(cx: &App) {
+    let fonts = BUNDLED_FONTS.iter().map(|f| Cow::Borrowed(*f)).collect();
+    if let Err(e) = cx.text_system().add_fonts(fonts) {
+        crate::out::err(&format!("verne-app: cannot load the bundled fonts: {e}"));
+    }
 }
 
 // ---- the kit's theme ----

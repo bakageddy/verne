@@ -141,6 +141,7 @@ fn main() {
         metrics::mark("event_loop_started");
         gpui_kit::init(cx);
         metrics::mark("kit_initialized");
+        ui::style::register_fonts(cx);
         ui::style::install_themes(theme, theme_note, cx);
         metrics::mark("ui_font_picked");
         ui::style::warm_first_font(cx);

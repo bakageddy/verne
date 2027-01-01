@@ -300,3 +300,6 @@ at your option.
 Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in
 this project by you, as defined in the Apache-2.0 license, shall be dual licensed as above,
 without any additional terms or conditions.
+
+The desktop app bundles the Geist Mono font under the SIL Open Font License 1.1
+([crates/verne-app/assets/fonts/geist-mono/OFL.txt](crates/verne-app/assets/fonts/geist-mono/OFL.txt)).
