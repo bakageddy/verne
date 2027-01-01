@@ -5,7 +5,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui_kit::{App, Entity, Window};
-use verne_engine::{gc_roots, root_objects};
+use verne_engine::{class_loaders, gc_roots, root_objects};
 use verne_index::HeapView as IndexView;
 
 use crate::adapter::Heap;
@@ -24,6 +24,13 @@ fn class_target(c: u32) -> Target {
     Target {
         object: c,
         class: Some(c),
+    }
+}
+
+fn object_target(v: &IndexView<'_>, id: u32) -> Target {
+    Target {
+        object: id,
+        class: v.class_of(id),
     }
 }
 
@@ -146,5 +153,54 @@ fn build_gc_roots(heap: &Arc<Heap>, _: Arg) -> Result<Built, String> {
             status,
             default_action: None,
         })
+    })
+}
+
+// ---- class loaders ----
+
+pub(crate) fn open_class_loaders(
+    s: &Entity<DumpState>,
+    arg: Arg,
+    _: &mut Window,
+    cx: &mut App,
+) -> Rc<dyn AnyBody> {
+    open_with(s, arg, "Reading the class loaders", build_class_loaders, cx)
+}
+
+fn build_class_loaders(heap: &Arc<Heap>, _: Arg) -> Result<Built, String> {
+    let rows = heap
+        .with(|q| {
+            class_loaders(&q.objects).map(|rows| {
+                rows.into_iter()
+                    .map(|l| {
+                        Rec::new(
+                            Name::Object(l.loader.id),
+                            Some(Kind::ClassLoader),
+                            vec![
+                                Val::Text(l.name.unwrap_or_default().into()),
+                                Val::Num(l.classes),
+                                Val::Num(l.instances),
+                                Val::Num(l.instances_shallow_bytes),
+                            ],
+                        )
+                        .target(Some(object_target(q.index, l.loader.id)))
+                    })
+                    .collect::<Vec<_>>()
+            })
+        })
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+    let status = format!("{} class loaders", rows.len());
+    let cols = vec![
+        ColumnSpec::name("Class loader", 380.),
+        ColumnSpec::text("Name", 180.),
+        ColumnSpec::number("Classes", 100.),
+        ColumnSpec::number("Instances", 120.),
+        ColumnSpec::number("Shallow bytes of instances", 200.),
+    ];
+    Ok(Built {
+        records: Records::list(heap.clone(), cols, rows, 0),
+        status,
+        default_action: None,
     })
 }

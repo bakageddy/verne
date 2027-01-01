@@ -24,6 +24,7 @@ pub(crate) enum ViewKind {
     Threads,
     Instances,
     GcRoots,
+    ClassLoaders,
 }
 
 /// The sidebar's groups, in order.
@@ -91,7 +92,7 @@ pub(crate) struct ViewSpec {
     pub open: Open,
 }
 
-pub(crate) static VIEWS: [ViewSpec; 7] = [
+pub(crate) static VIEWS: [ViewSpec; 8] = [
     ViewSpec {
         kind: ViewKind::Overview,
         title: "Overview",
@@ -161,6 +162,16 @@ pub(crate) static VIEWS: [ViewSpec; 7] = [
         takes: Takes::Nothing,
         panel: true,
         open: summaries::open_gc_roots,
+    },
+    ViewSpec {
+        kind: ViewKind::ClassLoaders,
+        title: "Class loaders",
+        group: Some(Group::Classes),
+        icon: IconName::Boxes,
+        needs: Stage::Graph,
+        takes: Takes::Nothing,
+        panel: true,
+        open: summaries::open_class_loaders,
     },
 ];
 
