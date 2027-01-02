@@ -392,10 +392,6 @@ fn same_tree_page<S: TreeSource>(twin: &S, page: &[TreeRow]) -> Option<bool> {
 }
 
 impl<S: TreeSource> TreeModel<S> {
-    pub(crate) fn new(src: Arc<S>) -> Self {
-        Self::over(TreeSrc::Direct(src))
-    }
-
     /// A model over `src`; a direct tree lists its first level when the table starts.
     pub(crate) fn over(src: TreeSrc<S>) -> Self {
         Self {

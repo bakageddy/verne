@@ -92,7 +92,7 @@ pub(crate) enum Stage {
 }
 
 /// What a view is opened for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub(crate) enum Arg {
     None,
     /// A class (its index, which is the id of its class object).

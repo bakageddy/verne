@@ -17,6 +17,7 @@ use crate::objects::{labelled, target_in};
 use crate::sources::SORT_COST;
 use crate::ui::style::Kind;
 use crate::ui::tree_table::TreeSource;
+use crate::ui::views::summary::SummaryInfo;
 use crate::ui::vtable::{ColumnSpec, Row, SortKey, Target};
 use verne_index::HeapView as IndexView;
 
@@ -198,6 +199,8 @@ pub(crate) struct Records {
     sort: Option<(usize, bool)>,
     /// Keeps the first level in the summary's order (its groups), sorting the levels under it.
     fixed_top: bool,
+    /// What the summary's build said besides the rows (built from a spec; default otherwise).
+    facts: Arc<SummaryInfo>,
 }
 
 /// Rows formatted for objects: labels of strings cut to this many characters.
@@ -221,6 +224,7 @@ impl Records {
             total,
             sort: None,
             fixed_top: false,
+            facts: Arc::default(),
         }
     }
 
@@ -257,6 +261,17 @@ impl Records {
             (0..n).collect(),
             total,
         )
+    }
+
+    /// These rows with what their build said besides them.
+    pub(crate) fn with_facts(mut self, facts: SummaryInfo) -> Self {
+        self.facts = Arc::new(facts);
+        self
+    }
+
+    /// What the build said besides the rows.
+    pub(crate) fn facts(&self) -> &SummaryInfo {
+        &self.facts
     }
 
     pub(crate) fn fixed_top(mut self) -> Self {
@@ -540,6 +555,7 @@ impl TreeSource for Records {
             total: self.total,
             sort: Some((col, descending)),
             fixed_top: self.fixed_top,
+            facts: self.facts.clone(),
         })
     }
 }

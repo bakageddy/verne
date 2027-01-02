@@ -31,7 +31,7 @@ use crate::ui::style::{
 };
 
 /// A headline figure over a view's table: what it is, its value, a line under it.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Figure {
     pub label: SharedString,
     pub value: SharedString,

@@ -198,7 +198,7 @@ pub(crate) struct Target {
 }
 
 /// What to do with a row's object.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum ObjectAction {
     /// The row became the selected one.
     Select,

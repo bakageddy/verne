@@ -36,6 +36,8 @@ pub(crate) enum TreeKind {
     Paths,
     /// The threads with their frames and what each holds (spec: nothing).
     Threads,
+    /// A summary view's rows (spec: a `SummarySpec`).
+    Summary,
 }
 
 /// The questions a client can ask.

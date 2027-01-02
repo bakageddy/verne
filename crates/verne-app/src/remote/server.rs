@@ -23,6 +23,7 @@ use crate::contents::Contents;
 use crate::inspector::Fields;
 use crate::objects::{Instances, PathTree, RefTree, ThreadTree};
 use crate::open::index_in_memory;
+use crate::records::Records;
 use crate::sources::{Dominators, Histogram};
 
 /// Opens the dump a [`DumpRef`] names, for [`Request::OpenDump`].
@@ -187,6 +188,7 @@ impl Server {
                 TreeKind::References => self.open_tree::<RefTree>(&heap, &spec),
                 TreeKind::Paths => self.open_tree::<PathTree>(&heap, &spec),
                 TreeKind::Threads => self.open_tree::<ThreadTree>(&heap, &spec),
+                TreeKind::Summary => self.open_tree::<Records>(&heap, &spec),
             },
             Request::TreeRows { tree, start, end } => match self.trees.get(&tree) {
                 Some(t) => Reply::TreePage(t.page(start, end)),
