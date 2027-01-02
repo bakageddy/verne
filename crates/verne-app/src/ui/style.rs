@@ -1127,7 +1127,7 @@ fn warm(cx: &App, first: bool) {
 // ---- drawing helpers ----
 
 /// What a row stands for, shown as a small marker before its name.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub(crate) enum Kind {
     Class,
     Instance,
