@@ -27,6 +27,7 @@ use crate::objects::{Instances, PathTree, RefTree, ThreadTree};
 use crate::open::index_in_memory;
 use crate::records::Records;
 use crate::sources::{Dominators, Histogram};
+use crate::ui::paged::RowSource;
 use crate::ui::views::strings::{IdList, Props};
 use crate::ui::views::summary::{DiffSpec, NO_BASELINE};
 
@@ -38,8 +39,8 @@ pub(crate) type Opener = Box<dyn Fn(&DumpRef) -> Result<Arc<dyn DumpSource>, Str
 /// so 48 million is what still fits.
 const WASM_MAX_OBJECTS: u64 = 48_000_000;
 
-/// An open source of any [`FromSpec`] type, as the server holds it.
-trait Open: Send + Sync {
+/// An open source, as the server holds it.
+pub(super) trait Open: Send + Sync {
     /// Its head, under `handle`.
     fn head(&self, handle: Handle) -> Result<RowsHead, String>;
     /// Rows `start..end`, clamped to the row count.
@@ -50,37 +51,47 @@ trait Open: Send + Sync {
     fn sorted(&self, col: usize, descending: bool) -> Option<Box<dyn Open>>;
 }
 
+/// The head of `src` under `handle`, with `info` (the postcard of its facts).
+pub(super) fn head_of<S: RowSource>(src: &S, handle: Handle, info: Vec<u8>) -> RowsHead {
+    let columns = src.columns();
+    let sortable = (0..columns.len()).map(|c| src.sortable(c)).collect();
+    let sort_order = src
+        .sort_order()
+        .map(|(c, d)| (u32::try_from(c).unwrap_or(u32::MAX), d));
+    RowsHead {
+        handle,
+        columns,
+        row_count: src.row_count(),
+        sortable,
+        sort_order,
+        owner_sorts: src.owner_sorts(),
+        info,
+    }
+}
+
+/// Rows `start..end` of `src`, clamped to its row count.
+pub(super) fn page_of<S: RowSource>(src: &S, start: u64, end: u64) -> Vec<PageRow> {
+    let end = end.min(src.row_count());
+    let start = start.min(end);
+    src.fetch(start..end)
+        .into_iter()
+        .zip(start..)
+        .map(|(row, i)| PageRow {
+            row,
+            key: src.row_key(i),
+            target: src.target(i),
+        })
+        .collect()
+}
+
 impl<S: FromSpec> Open for S {
     fn head(&self, handle: Handle) -> Result<RowsHead, String> {
-        let columns = self.columns();
-        let sortable = (0..columns.len()).map(|c| self.sortable(c)).collect();
-        let sort_order = self
-            .sort_order()
-            .map(|(c, d)| (u32::try_from(c).unwrap_or(u32::MAX), d));
         let info = encode(&self.info()).map_err(|e| format!("cannot encode the info: {e}"))?;
-        Ok(RowsHead {
-            handle,
-            columns,
-            row_count: self.row_count(),
-            sortable,
-            sort_order,
-            owner_sorts: self.owner_sorts(),
-            info,
-        })
+        Ok(head_of(self, handle, info))
     }
 
     fn page(&self, start: u64, end: u64) -> Vec<PageRow> {
-        let end = end.min(self.row_count());
-        let start = start.min(end);
-        self.fetch(start..end)
-            .into_iter()
-            .zip(start..)
-            .map(|(row, i)| PageRow {
-                row,
-                key: self.row_key(i),
-                target: self.target(i),
-            })
-            .collect()
+        page_of(self, start, end)
     }
 
     fn find(&self, key: u32) -> Option<u64> {
@@ -111,7 +122,14 @@ pub(crate) struct Server {
     opener: Opener,
     /// [`Request::OpenDump`] fails for a dump with more objects than this.
     pub(crate) max_objects: Option<u64>,
+    /// The SQL session over `heap` and its running queries.
+    #[cfg(feature = "sql")]
+    queries: super::query::Queries,
 }
+
+/// Why a SQL request fails in a build without SQL.
+#[cfg(not(feature = "sql"))]
+const NO_SQL: &str = "this build runs no SQL";
 
 fn unknown(rows: Handle) -> Reply {
     Reply::Failed(format!("no open rows with handle {rows}"))
@@ -138,11 +156,18 @@ impl Server {
             next: 0,
             opener,
             max_objects: cfg!(target_arch = "wasm32").then_some(WASM_MAX_OBJECTS),
+            #[cfg(feature = "sql")]
+            queries: super::query::Queries::default(),
         }
     }
 
-    /// Serves this heap from now on; every open source and tree is dropped.
+    /// Serves this heap from now on; every open source and tree, every query and the SQL
+    /// session are dropped.
     pub(crate) fn set_heap(&mut self, heap: Arc<Heap>) {
+        #[cfg(feature = "sql")]
+        {
+            self.queries = super::query::Queries::default();
+        }
         self.heap = Some(heap);
         self.open.clear();
         self.trees.clear();
@@ -201,10 +226,7 @@ impl Server {
                 Some(s) => Reply::RowOfKey(s.find(key)),
                 None => unknown(rows),
             },
-            Request::CloseRows { rows } => match self.open.remove(&rows) {
-                Some(_) => Reply::Closed,
-                None => unknown(rows),
-            },
+            Request::CloseRows { rows } => self.close_rows(rows),
             Request::OpenTree { kind, spec } => match kind {
                 TreeKind::Dominators => self.open_tree::<Dominators>(&heap, &spec),
                 TreeKind::References => self.open_tree::<RefTree>(&heap, &spec),
@@ -260,7 +282,90 @@ impl Server {
                 AskKind::SearchText => answer::<SearchText>(&heap, &body),
             },
             Request::OpenDump { source } => self.open_dump(&source, progress),
+            Request::StartQuery { text, max_rows } => self.start_query(&heap, &text, max_rows),
+            Request::StepQuery { query } => self.step_query(&heap, query),
         }
+    }
+
+    /// Drops a source, or stops a running query.
+    fn close_rows(&mut self, rows: Handle) -> Reply {
+        if self.open.remove(&rows).is_some() || self.stop_query(rows) {
+            Reply::Closed
+        } else {
+            unknown(rows)
+        }
+    }
+
+    /// Starts a query under a fresh handle.
+    #[cfg(feature = "sql")]
+    fn start_query(&mut self, heap: &Arc<Heap>, text: &str, max_rows: u64) -> Reply {
+        let Some(handle) = self.fresh() else {
+            return Reply::Failed("out of handles".to_owned());
+        };
+        match self.queries.start(heap, handle, text, max_rows) {
+            Ok(()) => Reply::QueryStarted(handle),
+            Err(e) => Reply::Failed(e),
+        }
+    }
+
+    /// Steps a running query; a query that ended is an open source from then on.
+    #[cfg(feature = "sql")]
+    fn step_query(&mut self, heap: &Arc<Heap>, query: Handle) -> Reply {
+        use super::proto::{QueryDone, QueryState, QueryStep};
+        use super::query::Stepped;
+        let Some(stepped) = self.queries.step(heap, query) else {
+            return Reply::Failed(format!("no running query with handle {query}"));
+        };
+        let (rows, state) = match stepped {
+            Stepped::Running(rows) => (rows, QueryState::Running),
+            Stepped::Failed(e) => (0, QueryState::Failed(e)),
+            Stepped::Done {
+                result,
+                seconds,
+                cut_at,
+            } => {
+                let done = QueryDone {
+                    seconds,
+                    cut_at,
+                    held_bytes: result.held_bytes() as u64,
+                    head: head_of(&result, query, Vec::new()),
+                };
+                let rows = result.total;
+                self.open.insert(query, Box::new(result));
+                (rows, QueryState::Done(Box::new(done)))
+            }
+        };
+        Reply::QueryStep(QueryStep { rows, state })
+    }
+
+    /// Stops a running query; `false` when `query` is not one.
+    #[cfg(feature = "sql")]
+    fn stop_query(&mut self, query: Handle) -> bool {
+        self.queries.stop(query)
+    }
+
+    /// The SQL session, once a query opened it.
+    #[cfg(all(test, feature = "sql"))]
+    pub(super) fn sql_session(&self) -> Option<&Arc<verne_sql::Sql>> {
+        self.queries.session()
+    }
+
+    #[cfg(not(feature = "sql"))]
+    #[expect(clippy::unused_self, reason = "the same call as with SQL")]
+    fn start_query(&mut self, _heap: &Arc<Heap>, _text: &str, _max_rows: u64) -> Reply {
+        Reply::Failed(NO_SQL.to_owned())
+    }
+
+    #[cfg(not(feature = "sql"))]
+    #[expect(clippy::unused_self, reason = "the same call as with SQL")]
+    fn step_query(&mut self, _heap: &Arc<Heap>, _query: Handle) -> Reply {
+        Reply::Failed(NO_SQL.to_owned())
+    }
+
+    #[cfg(not(feature = "sql"))]
+    #[expect(clippy::unused_self, reason = "the same call as with SQL")]
+    fn stop_query(&mut self, _query: Handle) -> bool {
+        false
     }
 
     /// One encoded `Envelope<Request>` in; each encoded `Envelope<Reply>` (same id) goes to

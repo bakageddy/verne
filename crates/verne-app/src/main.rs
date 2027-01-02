@@ -48,6 +48,8 @@ mod remote;
 mod scroll;
 mod selfcheck;
 mod sources;
+#[cfg(feature = "sql")]
+mod sql_result;
 mod ui;
 
 use std::path::PathBuf;

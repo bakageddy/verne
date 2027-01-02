@@ -92,6 +92,8 @@ fn describe(reply: &Reply) -> String {
         Reply::TreePage(page) => format!("tree page: {} rows", page.len()),
         Reply::TreeChanged { row_count } => format!("tree changed: {row_count} rows"),
         Reply::Revealed { row, row_count } => format!("revealed: {row:?} of {row_count}"),
+        Reply::QueryStarted(handle) => format!("query started: handle {handle}"),
+        Reply::QueryStep(step) => format!("query step: {} rows", step.rows),
     }
 }
 
