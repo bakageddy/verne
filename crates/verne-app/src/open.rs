@@ -6,6 +6,7 @@
 //! flag: `VERNE_INDEX_DIR`, then the config file, then the OS cache folder); new folders are
 //! created with mode 0700 by the index writer.
 
+use std::borrow::Cow;
 #[cfg(not(target_family = "wasm"))]
 use std::path::Path;
 use std::path::PathBuf;
@@ -34,24 +35,24 @@ use crate::platform;
 /// Set by the hidden `--in-memory` flag: dumps are indexed in memory.
 pub(crate) static IN_MEMORY: AtomicBool = AtomicBool::new(false);
 
-/// Stage starts reported by the indexing thread, with when each started.
+/// Stage starts reported by the indexing thread (or a server's), with when each started.
 #[derive(Debug, Default)]
 pub(crate) struct Progress {
-    pub stages: Vec<(&'static str, Instant)>,
+    pub stages: Vec<(Cow<'static, str>, Instant)>,
 }
 
 pub(crate) type SharedProgress = Arc<Mutex<Progress>>;
 
 impl Progress {
-    pub(crate) fn push(p: &SharedProgress, stage: &'static str) {
+    pub(crate) fn push(p: &SharedProgress, stage: impl Into<Cow<'static, str>>) {
         if let Ok(mut g) = p.lock() {
-            g.stages.push((stage, Instant::now()));
+            g.stages.push((stage.into(), Instant::now()));
         }
     }
 
     /// The stage running now and since when.
-    pub(crate) fn current(p: &SharedProgress) -> Option<(&'static str, Instant)> {
-        p.lock().ok().and_then(|g| g.stages.last().copied())
+    pub(crate) fn current(p: &SharedProgress) -> Option<(Cow<'static, str>, Instant)> {
+        p.lock().ok().and_then(|g| g.stages.last().cloned())
     }
 }
 
