@@ -29,6 +29,7 @@ compile_error!("the index format is little-endian and verne-store does not byte-
 mod map;
 mod meta;
 mod read;
+mod reserve;
 mod root;
 mod write;
 
@@ -64,6 +65,8 @@ pub enum IndexError {
         #[source]
         source: io::Error,
     },
+    #[error("not enough disk space for {} ({bytes} bytes)", path.display())]
+    NoSpace { path: PathBuf, bytes: u64 },
     #[error("no complete index in {} (no {META_FILE})", dir.display())]
     Missing { dir: PathBuf },
     #[error(
@@ -133,6 +136,19 @@ pub(crate) fn io_err(path: &Path) -> impl FnOnce(io::Error) -> IndexError + '_ {
     move |source| IndexError::Io {
         path: path.to_path_buf(),
         source,
+    }
+}
+
+/// The error for `source`, raised while creating the `bytes` long file `path`: a full disk is
+/// [`IndexError::NoSpace`], so the user is told what to free rather than shown an I/O error.
+pub(crate) fn create_err(path: &Path, bytes: u64, source: io::Error) -> IndexError {
+    if source.kind() == io::ErrorKind::StorageFull {
+        IndexError::NoSpace {
+            path: path.to_path_buf(),
+            bytes,
+        }
+    } else {
+        io_err(path)(source)
     }
 }
 

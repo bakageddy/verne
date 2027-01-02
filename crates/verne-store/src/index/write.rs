@@ -13,7 +13,7 @@ use serde::Serialize;
 use super::meta::{ArrayEntry, DumpInfo, IndexMeta, Stage};
 use super::{
     IndexError, LOCK_FILE, META_FILE, TryLock, USED_FILE, array_file, byte_len, check_name,
-    create_private_dir, io_err, map, now_unix_ms, private_file, try_lock,
+    create_err, create_private_dir, io_err, map, now_unix_ms, private_file, reserve, try_lock,
 };
 use crate::{Element, INDEX_FORMAT_VERSION, as_bytes, from_bytes, from_bytes_mut};
 
@@ -172,14 +172,16 @@ impl IndexWriter {
                 // Best effort: an unlisted file is ignored by readers and removed by the next
                 // writer anyway.
                 let _ = std::fs::remove_file(&path);
-                Err(io_err(&path)(e))
+                Err(create_err(&path, bytes, e))
             }
         }
     }
 
     /// Creates a zero-filled array of `len` elements in its file and maps it for writing, so
-    /// a stage can write its output straight into the index. The file is sparse where the
-    /// file system allows, so untouched parts cost no disk space.
+    /// a stage can write its output straight into the index. On Linux the file's disk space
+    /// is reserved when it is created, so a full disk is [`IndexError::NoSpace`] here rather
+    /// than `SIGBUS` on a later write through the mapping; where the file system cannot
+    /// reserve space, and on other platforms, the file is sparse.
     pub fn array<T: Element>(&self, name: &str, len: u64) -> Result<FileArray<'_, T>, IndexError> {
         let entry = ArrayEntry {
             name: name.to_owned(),
@@ -191,15 +193,7 @@ impl IndexWriter {
             name: name.to_owned(),
             len,
         })?;
-        let (map, file) = self.add_keep(entry, |file| {
-            file.set_len(bytes)?;
-            // A zero-length file cannot be mapped; an empty array needs no mapping.
-            if bytes == 0 {
-                Ok(None)
-            } else {
-                map::map_write(file).map(Some)
-            }
-        })?;
+        let (map, file) = self.add_keep(entry, |file| map_new(file, bytes))?;
         Ok(FileArray {
             map,
             len: len_usize,
@@ -324,6 +318,17 @@ impl IndexWriter {
             return Err(IndexError::Missing { dir });
         };
         super::root::delete(root, name, lock)
+    }
+}
+
+/// Gives the new, empty `file` its `bytes` with the space reserved, and maps it for writing.
+fn map_new(file: &File, bytes: u64) -> std::io::Result<Option<MmapMut>> {
+    reserve::reserve(file, bytes)?;
+    // A zero-length file cannot be mapped; an empty array needs no mapping.
+    if bytes == 0 {
+        Ok(None)
+    } else {
+        map::map_write(file).map(Some)
     }
 }
 

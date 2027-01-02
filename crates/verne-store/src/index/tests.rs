@@ -505,3 +505,46 @@ fn arrays_by_position_are_arrays_by_name() {
     ));
     assert_eq!(idx.position("missing"), None);
 }
+
+#[test]
+fn a_full_disk_is_its_own_error() {
+    let path = Path::new("/index/a.bin");
+    let full = std::io::Error::from(std::io::ErrorKind::StorageFull);
+    assert!(matches!(
+        create_err(path, 42, full),
+        IndexError::NoSpace { path: p, bytes: 42 } if p == path
+    ));
+    #[cfg(target_os = "linux")]
+    assert!(matches!(
+        create_err(path, 42, std::io::Error::from_raw_os_error(libc::ENOSPC)),
+        IndexError::NoSpace { .. }
+    ));
+    let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+    assert!(matches!(
+        create_err(path, 42, denied),
+        IndexError::Io { path: p, .. } if p == path
+    ));
+}
+
+/// The space is reserved with the asked length. Allocated blocks are not checked: the test
+/// folder's file system may not reserve space, and then the file is sparse.
+#[cfg(target_os = "linux")]
+#[test]
+fn reserved_file_arrays_have_their_length() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = folder(&tmp);
+    let w = new_writer(&dir);
+    let mut a = w.array::<u64>("reserved", 1 << 19).unwrap();
+    assert_eq!(
+        std::fs::metadata(dir.join("reserved.bin")).unwrap().len(),
+        4 << 20
+    );
+    assert!(a.iter().all(|&x| x == 0));
+    a[(1 << 19) - 1] = 7;
+    drop(a);
+    w.finish(Stage::Graph, &()).unwrap();
+    assert_eq!(
+        Index::open(&dir).unwrap().array::<u64>("reserved").unwrap()[(1 << 19) - 1],
+        7
+    );
+}
