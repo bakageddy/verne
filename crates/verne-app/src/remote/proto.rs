@@ -67,6 +67,9 @@ pub(crate) enum AskKind {
     LeakReport,
     /// The text find strings looks for to list the strings with a string's text.
     SearchText,
+    /// The rows a SQL query gives (the self-test's).
+    #[cfg(feature = "sql")]
+    SqlRowCount,
 }
 
 /// Where the dump to open is.
