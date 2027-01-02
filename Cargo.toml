@@ -56,6 +56,8 @@ futures = "0.3.34"
 getrandom = "0.4.4"
 # The desktop app only (`crates/verne-app`); it pins and re-exports GPUI.
 gpui-kit = "1.2.0"
+# The browser build of the app only: JS's built-in objects (typed arrays, the global scope).
+js-sys = "0.3.109"
 libc = "0.2.192"
 memmap2 = "0.9.12"
 # The app's message protocol (`crates/verne-app/src/remote`): serde in, bytes out, no std needed.
@@ -73,6 +75,13 @@ tokio = { version = "1.55.1", default-features = false, features = ["rt-multi-th
 toml = { version = "1.2.3", default-features = false, features = ["std", "parse", "serde"] }
 # The CLI's `web` feature only: static files and the dump with HTTP Range.
 tower-http = { version = "0.6.11", default-features = false, features = ["fs"] }
+# The browser build of the app only: the bridge to JS. Pinned to the `wasm-bindgen` CLI that
+# makes the site's glue (they must match exactly), and to GPUI's.
+wasm-bindgen = "=0.2.132"
+# The browser build of the app only: JS promises as futures, and futures on the page's loop.
+wasm-bindgen-futures = "0.4.82"
+# The browser build of the app only: the Web APIs it calls (features in verne-app).
+web-sys = "0.3.109"
 # The clock (Instant, SystemTime): std's natively, the browser's on wasm32, where std's panics.
 web-time = "1.1.0"
 xxhash-rust = { version = "0.8.21", features = ["xxh3"] }

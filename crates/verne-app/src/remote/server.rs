@@ -20,17 +20,9 @@ use crate::open::index_in_memory;
 use crate::sources::Histogram;
 
 /// Opens the dump a [`DumpRef`] names, for [`Request::OpenDump`].
-#[cfg_attr(
-    all(not(test), target_family = "wasm"),
-    expect(dead_code, reason = "the Web Worker host serves this")
-)]
 pub(crate) type Opener = Box<dyn Fn(&DumpRef) -> Result<Arc<dyn DumpSource>, String> + Send>;
 
 /// The most objects a wasm32 server indexes: the index must fit in 4 GiB.
-#[cfg_attr(
-    all(not(test), target_family = "wasm"),
-    expect(dead_code, reason = "the Web Worker host serves this")
-)]
 const WASM_MAX_OBJECTS: u64 = 55_000_000;
 
 /// An open source of any [`FromSpec`] type, as the server holds it.
@@ -114,10 +106,6 @@ impl Server {
     }
 
     /// A server that opens dumps with `opener`.
-    #[cfg_attr(
-        all(not(test), target_family = "wasm"),
-        expect(dead_code, reason = "the Web Worker host serves this")
-    )]
     pub(crate) fn with_opener(opener: Opener) -> Self {
         Self {
             heap: None,
@@ -203,10 +191,6 @@ impl Server {
     }
 
     /// Opens and indexes the dump at `source`; on success serves it instead of the heap it had.
-    #[cfg_attr(
-        all(not(test), target_family = "wasm"),
-        expect(dead_code, reason = "the Web Worker host serves this")
-    )]
     fn open_dump(
         &mut self,
         source: &DumpRef,
@@ -264,10 +248,6 @@ impl Server {
 }
 
 /// `body` as an encoded `Envelope<Reply>` under `id` (a `Failed` one if it does not encode).
-#[cfg_attr(
-    all(not(test), target_family = "wasm"),
-    expect(dead_code, reason = "the Web Worker host serves this")
-)]
 fn reply_bytes(id: u64, body: Reply) -> Vec<u8> {
     encode(&Envelope { id, body })
         .or_else(|e| {
