@@ -1,12 +1,13 @@
-//! A view over one engine summary ([`Records`]): computed on the background executor when the
-//! tab opens (and again when the full stage arrives, for views that show its sizes), then a
-//! table, with the summary's headline figures above it. A view may offer several modes (the
-//! collections view: by size, fill ratio, map collisions), one build each. Every summary view
-//! is a build function and a registry entry.
+//! A view over one engine summary ([`Records`]): built through the dump's data (off the UI
+//! thread, or on a server) when the tab opens (and again when the full stage arrives, for views
+//! that show its sizes), then a table, with the summary's headline figures above it. A view may
+//! offer several modes (the collections view: by size, fill ratio, map collisions), one build
+//! each. Every summary view is a [`SummaryKind`] (its build function) and a registry entry.
 //!
 //! The view shows its frame (the mode switch and the table's place) at once and a progress
 //! state where the table goes while it computes. When the full stage arrives the summary is
-//! computed again and its table keeps its scroll, selection, sort and expanded rows.
+//! computed again; a table built here keeps its scroll, selection, sort and expanded rows, one
+//! on a server is replaced by the new tree, in the table's sort.
 
 use std::rc::Rc;
 use std::sync::Arc;
@@ -22,6 +23,7 @@ use gpui_kit::{
 use serde::{Deserialize, Serialize};
 
 use crate::adapter::Heap;
+use crate::data::TreeSrc;
 use crate::format::seconds;
 use crate::platform;
 use crate::records::Records;
@@ -32,7 +34,7 @@ use crate::ui::registry::Arg;
 use crate::ui::style::{StateTone, TEXT_SM, centred_state, pal, sp};
 use crate::ui::tree_table::{TreeModel, TreeSource as _};
 use crate::ui::views::{Figure, Work, chip, collections, figures, strings, summaries, toolbar};
-use crate::ui::vtable::{Anchor, ObjectAction, VTable};
+use crate::ui::vtable::{Anchor, ObjectAction, TableModel as _, VTable};
 
 pub(crate) type RecTable = VTable<TreeModel<Records>>;
 
@@ -237,7 +239,6 @@ pub(crate) fn open_modes(
     modes: &'static [&'static str],
     cx: &mut App,
 ) -> Rc<dyn AnyBody> {
-    let heap = state.read(cx).heap.clone();
     let state = state.clone();
     Rc::new(cx.new(|cx| {
         let mut v = SummaryView {
@@ -254,7 +255,7 @@ pub(crate) fn open_modes(
             generation: 0,
             refreshing: false,
         };
-        v.start(heap, false, cx);
+        v.start(false, cx);
         v
     }))
 }
@@ -269,7 +270,6 @@ pub(crate) fn open_diff(
     window: &mut Window,
     cx: &mut App,
 ) -> Rc<dyn AnyBody> {
-    let heap = state.read(cx).heap.clone();
     let state = state.clone();
     Rc::new(cx.new(|cx| {
         let (filter, sub) = if options {
@@ -300,7 +300,7 @@ pub(crate) fn open_diff(
             generation: 0,
             refreshing: false,
         };
-        v.start(heap, false, cx);
+        v.start(false, cx);
         v
     }))
 }
@@ -309,8 +309,7 @@ impl SummaryView {
     /// Computes the summary again from the start (an option changed).
     pub(crate) fn rebuild(&mut self, cx: &mut Context<Self>) {
         self.table = Work::running(self.what);
-        let heap = self.state.read(cx).heap.clone();
-        self.start(heap, false, cx);
+        self.start(false, cx);
     }
 
     pub(crate) fn set_changed_only(&mut self, on: bool, cx: &mut Context<Self>) {
@@ -322,39 +321,54 @@ impl SummaryView {
 
     /// Builds the summary in the background; `refresh` keeps the table shown and updates it in
     /// place (same rows with more figures).
-    fn start(&mut self, heap: Arc<Heap>, refresh: bool, cx: &mut Context<Self>) {
+    fn start(&mut self, refresh: bool, cx: &mut Context<Self>) {
         self.generation += 1;
         self.refreshing = refresh;
         let generation = self.generation;
-        let (arg, build, mode) = (self.arg, self.build, self.mode);
-        let ask = DiffAsk {
-            mode,
-            filter: self
-                .filter
-                .as_ref()
-                .map_or_else(String::new, |f| f.read(cx).value().trim().to_owned()),
-            changed_only: self.changed_only,
+        let work = match self.build {
+            Builder::One(kind) => {
+                let spec = SummarySpec {
+                    kind,
+                    arg: self.arg,
+                    mode: self.mode,
+                };
+                self.state.read(cx).data.tree::<Records>(spec, cx)
+            }
+            Builder::Two(build, _) => {
+                let ask = DiffAsk {
+                    mode: self.mode,
+                    filter: self
+                        .filter
+                        .as_ref()
+                        .map_or_else(String::new, |f| f.read(cx).value().trim().to_owned()),
+                    changed_only: self.changed_only,
+                };
+                let s = self.state.read(cx);
+                let (heap, baseline) = (s.heap.clone(), s.baseline.clone());
+                platform::background(cx, move || {
+                    let t = Instant::now();
+                    let base =
+                        baseline.ok_or("No baseline is open: compare with another dump first")?;
+                    let records =
+                        build(&base, &heap, &ask)?.into_records(t.elapsed().as_secs_f64());
+                    Ok(TreeSrc::Direct(Arc::new(records)))
+                })
+            }
         };
-        let baseline = self.state.read(cx).baseline.clone();
-        let work = platform::background(cx, move || {
-            let t = Instant::now();
-            let r = match build {
-                Builder::One(kind) => kind.build()(&heap, arg, mode),
-                Builder::Two(b, _) => match &baseline {
-                    Some(base) => b(base, &heap, &ask),
-                    None => Err("No baseline is open: compare with another dump first".into()),
-                },
-            };
-            (r, t.elapsed().as_secs_f64())
-        });
         cx.spawn(async move |this, cx| {
-            let (r, s) = work.await;
+            let r = work.await.and_then(|src| {
+                let info = src.info()?;
+                match info.error {
+                    Some(e) => Err(e),
+                    None => Ok((info, src)),
+                }
+            });
             let _ = this.update(cx, |this: &mut Self, cx| {
                 if this.generation != generation {
                     return;
                 }
                 this.refreshing = false;
-                this.arrived(r, s, refresh, cx);
+                this.arrived(r, refresh, cx);
                 cx.emit(BodyEvent::Changed);
                 cx.notify();
             });
@@ -364,34 +378,52 @@ impl SummaryView {
         cx.notify();
     }
 
-    fn arrived(&mut self, r: Result<Built, String>, s: f64, refresh: bool, cx: &mut Context<Self>) {
-        let b = match r {
-            Ok(b) => b,
+    fn arrived(
+        &mut self,
+        r: Result<(SummaryInfo, TreeSrc<Records>), String>,
+        refresh: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let (info, src) = match r {
+            Ok(r) => r,
             Err(e) => {
                 self.table = Work::Failed(e.into());
                 return;
             }
         };
-        let status: SharedString = format!("{}, in {}", b.status, seconds(s)).into();
+        let status: SharedString = format!("{}, in {}", info.status, seconds(info.seconds)).into();
         if refresh && let Work::Done(shown) = &mut self.table {
-            shown.figures = b.figures;
-            shown.instead = b.instead;
+            shown.figures = info.figures;
+            shown.instead = info.instead;
             shown.table.update(cx, |t, cx| {
                 t.status = status;
-                let records = match t.sort() {
-                    Some((col, desc)) => b.records.sorted_by(col, desc).unwrap_or(b.records),
-                    None => b.records,
-                };
-                t.mutate(Anchor::Keep, cx, |m, cx| {
-                    m.refresh_source(Arc::new(records), cx);
+                let sort = t.sort();
+                t.mutate(Anchor::Keep, cx, |m, cx| match src {
+                    TreeSrc::Direct(records) => {
+                        let records = match sort {
+                            Some((col, desc)) => {
+                                records.sorted_by(col, desc).map_or(records, Arc::new)
+                            }
+                            None => records,
+                        };
+                        m.refresh_source(records, cx);
+                    }
+                    src => {
+                        m.set_tree(src, cx);
+                        if let Some((col, desc)) = sort
+                            && m.sort_order() != sort
+                        {
+                            m.sort_by(col, desc, cx);
+                        }
+                    }
                 });
             });
             return;
         }
         let table = cx.new(|cx| {
-            let mut t = VTable::new(TreeModel::new(Arc::new(b.records)), cx);
+            let mut t = VTable::new(TreeModel::over(src), cx);
             t.status = status;
-            if let Some(a) = b.default_action {
+            if let Some(a) = info.default_action {
                 t.default_action = a;
             }
             t
@@ -399,8 +431,8 @@ impl SummaryView {
         forward_objects(&table, cx).detach();
         self.table = Work::Done(Shown {
             table,
-            figures: b.figures,
-            instead: b.instead,
+            figures: info.figures,
+            instead: info.instead,
         });
     }
 
@@ -411,8 +443,7 @@ impl SummaryView {
         }
         self.mode = m;
         self.table = Work::running(self.what);
-        let heap = self.state.read(cx).heap.clone();
-        self.start(heap, false, cx);
+        self.start(false, cx);
     }
 
     pub(crate) fn table_entity(&self) -> Option<&Entity<RecTable>> {
@@ -447,13 +478,13 @@ impl Body for SummaryView {
         self.table.busy()
     }
 
-    fn set_heap(&mut self, heap: Arc<Heap>, _window: &mut Window, cx: &mut Context<Self>) {
+    fn set_heap(&mut self, _heap: Arc<Heap>, _window: &mut Window, cx: &mut Context<Self>) {
         // The sizes of the full stage: the summary again, into the table shown.
         let refresh = self.table.done().is_some();
         if !refresh {
             self.table = Work::running(self.what);
         }
-        self.start(heap, refresh, cx);
+        self.start(refresh, cx);
     }
 }
 
