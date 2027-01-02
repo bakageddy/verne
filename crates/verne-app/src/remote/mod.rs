@@ -43,12 +43,17 @@
 //! [`encode`]: proto::encode
 //! [`decode`]: proto::decode
 
-#![expect(
-    dead_code,
-    reason = "the client that calls this lands in the next change"
+#![cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the client that calls this lands in the next change"
+    )
 )]
 
+pub(crate) mod dump;
 pub(crate) mod proto;
+mod server;
 
 use std::sync::Arc;
 

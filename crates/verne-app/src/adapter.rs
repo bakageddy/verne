@@ -10,6 +10,7 @@
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
+use serde::{Deserialize, Serialize};
 use verne_engine::{Query, QueryError, Session};
 use verne_hprof::GcRootKind;
 use verne_index::verne_graph::VIRTUAL_ROOT;
@@ -24,10 +25,13 @@ pub(crate) const DOM_ROOT: DomNode = VIRTUAL_ROOT;
 pub(crate) type StageTimes = Vec<(String, f64)>;
 
 /// How the dump and its index were opened, for the overview.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct RunInfo {
     pub path: PathBuf,
     pub file_bytes: u64,
+    /// Not sent to a remote client (it cannot be rebuilt from its text): the client gets
+    /// `None` and [`crate::remote::dump::DumpInfo::fingerprint`] has its text.
+    #[serde(skip)]
     pub fingerprint: Option<Fingerprint>,
     /// The index folder; `None` for an index built in memory.
     pub index_dir: Option<PathBuf>,
@@ -62,7 +66,7 @@ impl std::fmt::Debug for Heap {
 }
 
 /// Counts for the overview. The full stage's are `None` without it.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Counts {
     pub objects: u64,
     pub classes: u64,
