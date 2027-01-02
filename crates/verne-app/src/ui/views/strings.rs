@@ -888,6 +888,30 @@ impl Props {
         me
     }
 
+    /// The same properties with another filter.
+    pub(crate) fn refiltered(&self, filter: &str) -> Self {
+        Self::filtered(
+            Arc::clone(&self.heap),
+            Arc::clone(&self.rows),
+            filter,
+            self.sort,
+            Arc::clone(&self.note),
+        )
+    }
+
+    /// The same properties ordered by column `col`.
+    pub(crate) fn sorted(&self, col: usize, descending: bool) -> Self {
+        let mut me = Self {
+            heap: self.heap.clone(),
+            rows: self.rows.clone(),
+            shown: self.shown.clone(),
+            sort: (col, descending),
+            note: self.note.clone(),
+        };
+        me.order();
+        me
+    }
+
     fn text(&self, i: u32, col: usize) -> &str {
         self.rows
             .get(i as usize)
@@ -907,10 +931,6 @@ impl Props {
 
     pub(crate) fn len(&self) -> usize {
         self.shown.len()
-    }
-
-    pub(crate) fn all(&self) -> usize {
-        self.rows.len()
     }
 
     fn row(&self, row: u64) -> Option<&PropRow> {
@@ -963,16 +983,9 @@ impl RowSource for Props {
         Some(SortKey::Text(self.text(i, col).to_owned()))
     }
 
-    fn sorted_by(&self, col: usize, descending: bool) -> Option<Self> {
-        let mut me = Self {
-            heap: self.heap.clone(),
-            rows: self.rows.clone(),
-            shown: self.shown.clone(),
-            sort: (col, descending),
-            note: self.note.clone(),
-        };
-        me.order();
-        Some(me)
+    /// The view sorts: it sorts the copy it has, or lists the properties again.
+    fn owner_sorts(&self) -> bool {
+        true
     }
 }
 
@@ -1010,10 +1023,14 @@ pub(crate) struct PropsView {
     state: Entity<DumpState>,
     pub filter: Entity<InputState>,
     pub table: Work<Entity<PropTable>>,
-    rows: Option<Arc<Vec<PropRow>>>,
-    /// Where the properties were found, for the footer.
-    source: SharedString,
+    /// A listing with a new filter or sort in flight (the table stays until it lands).
+    pub pending: Option<SharedString>,
+    /// `(column, descending)` asked for last.
+    sort: (usize, bool),
+    generation: u64,
     _subs: Vec<Subscription>,
+    /// The table's: its object actions and its sorts.
+    table_subs: Vec<Subscription>,
 }
 
 pub(crate) fn open_props(
@@ -1037,11 +1054,13 @@ pub(crate) fn open_props(
             state,
             filter,
             table: Work::running("Reading the system properties"),
-            rows: None,
-            source: SharedString::default(),
+            pending: None,
+            sort: (0, false),
+            generation: 0,
             _subs: subs,
+            table_subs: Vec::new(),
         };
-        v.load(cx);
+        v.list(String::new(), cx);
         v
     }))
 }
@@ -1090,40 +1109,44 @@ fn read_props(heap: &Heap) -> Result<(Vec<PropRow>, String), String> {
     .map_err(|e| e.to_string())?
 }
 
+/// The footer of the properties that pass `filter`.
+fn props_status(filter: &str, shown: u64, info: &PropsInfo) -> SharedString {
+    if filter.is_empty() {
+        info.note.clone().unwrap_or_else(|e| e).into()
+    } else {
+        format!(
+            "{} of {} properties contain the text",
+            group_digits(shown),
+            group_digits(info.all)
+        )
+        .into()
+    }
+}
+
 impl PropsView {
-    fn load(&mut self, cx: &mut Context<Self>) {
-        let heap = self.state.read(cx).heap.clone();
-        let work = platform::background(cx, move || {
-            let r = read_props(&heap);
-            (heap, r)
-        });
+    /// Lists the properties that pass `filter`, in the order asked for last, in the
+    /// background.
+    fn list(&mut self, filter: String, cx: &mut Context<Self>) {
+        self.generation += 1;
+        let generation = self.generation;
+        let (col, desc) = self.sort;
+        let spec = PropsSpec {
+            filter,
+            sort: (u32::try_from(col).unwrap_or(u32::MAX), desc),
+        };
+        let work = self.state.read(cx).data.rows::<Props>(spec, cx);
+        if self.table.done().is_some() {
+            self.pending = Some("Listing the system properties".into());
+            cx.emit(BodyEvent::Changed);
+        }
         cx.spawn(async move |this, cx| {
-            let (heap, r) = work.await;
+            let list = work.await.and_then(|src| Ok((src.info()?, src)));
             let _ = this.update(cx, |this: &mut Self, cx| {
-                match r {
-                    Err(e) => this.table = Work::Failed(e.into()),
-                    Ok((rows, words)) => {
-                        let rows = Arc::new(rows);
-                        this.source = words.into();
-                        let filter = this.filter.read(cx).value().to_string();
-                        let src = Arc::new(Props::filtered(
-                            heap,
-                            rows.clone(),
-                            &filter,
-                            (0, false),
-                            Arc::new(Ok(String::new())),
-                        ));
-                        let status = this.source.clone();
-                        let table = cx.new(|cx| {
-                            let mut t = VTable::new(PagedModel::new(src), cx);
-                            t.status = status;
-                            t
-                        });
-                        forward_objects(&table, cx).detach();
-                        this.rows = Some(rows);
-                        this.table = Work::Done(table);
-                    }
+                if this.generation != generation {
+                    return;
                 }
+                this.pending = None;
+                this.arrived(list, cx);
                 cx.emit(BodyEvent::Changed);
                 cx.notify();
             });
@@ -1131,33 +1154,86 @@ impl PropsView {
         .detach();
     }
 
+    fn arrived(&mut self, list: Result<(PropsInfo, Src<Props>), String>, cx: &mut Context<Self>) {
+        let list = list.and_then(|(info, src)| match &info.note {
+            Ok(_) => Ok((info, src)),
+            Err(e) => Err(e.clone()),
+        });
+        let (info, src) = match list {
+            Ok(list) => list,
+            Err(e) => {
+                if let Work::Done(t) = &self.table {
+                    t.update(cx, |t, cx| {
+                        t.status = format!("The system properties cannot be listed: {e}").into();
+                        cx.notify();
+                    });
+                } else {
+                    self.table = Work::Failed(e.into());
+                }
+                return;
+            }
+        };
+        let filter = self.filter.read(cx).value().to_string();
+        let status = props_status(&filter, src.row_count(), &info);
+        if let Work::Done(t) = &self.table {
+            t.update(cx, |t, cx| {
+                t.status = status;
+                t.replace(Anchor::Top, src, cx);
+            });
+            return;
+        }
+        let table = cx.new(|cx| {
+            let mut t = VTable::new(PagedModel::over(src), cx);
+            t.status = status;
+            t
+        });
+        self.table_subs = vec![
+            forward_objects(&table, cx),
+            cx.subscribe(&table, |this, t, e: &TableEvent, cx| {
+                if let TableEvent::Sort { col, descending } = *e {
+                    let src = t.read(cx).model.src().clone();
+                    this.resort(&src, col, descending, cx);
+                }
+            }),
+        ];
+        self.table = Work::Done(table);
+        // A filter typed while the properties were read.
+        if !filter.is_empty() {
+            self.refilter(&filter, cx);
+        }
+    }
+
+    /// Filters the properties again: the ones here as they were read, remote ones listed
+    /// again.
     pub(crate) fn refilter(&mut self, text: &str, cx: &mut Context<Self>) {
-        let (Some(rows), Work::Done(t)) = (&self.rows, &self.table) else {
+        let Work::Done(t) = &self.table else {
             return;
         };
-        let heap = self.state.read(cx).heap.clone();
-        let sort = t.read(cx).model.source().sort;
-        let src = Arc::new(Props::filtered(
-            heap,
-            rows.clone(),
-            text,
-            sort,
-            Arc::new(Ok(String::new())),
-        ));
-        let status: SharedString = if text.is_empty() {
-            self.source.clone()
-        } else {
-            format!(
-                "{} of {} properties contain the text",
-                group_digits(src.len() as u64),
-                group_digits(src.all() as u64)
-            )
-            .into()
+        let Src::Direct(props) = t.read(cx).model.src().clone() else {
+            self.list(text.to_owned(), cx);
+            return;
         };
+        let src = props.refiltered(text);
+        let status = props_status(text, src.row_count(), &src.info());
         t.update(cx, |t, cx| {
             t.status = status;
-            t.mutate(Anchor::Top, cx, |m, _| m.set_source(src));
+            t.replace(Anchor::Top, Src::Direct(Arc::new(src)), cx);
         });
+        cx.notify();
+    }
+
+    /// Orders the properties by a column: the ones here as a copy, remote ones listed again.
+    fn resort(&mut self, from: &Src<Props>, col: usize, descending: bool, cx: &mut Context<Self>) {
+        self.sort = (col, descending);
+        let Src::Direct(props) = from else {
+            let filter = self.filter.read(cx).value().to_string();
+            self.list(filter, cx);
+            return;
+        };
+        let sorted = Src::Direct(Arc::new(props.sorted(col, descending)));
+        if let Work::Done(t) = &self.table {
+            t.update(cx, |t, cx| t.replace(Anchor::Top, sorted, cx));
+        }
         cx.notify();
     }
 
@@ -1176,7 +1252,7 @@ impl Body for PropsView {
     }
 
     fn busy(&self, _cx: &App) -> Option<SharedString> {
-        self.table.busy()
+        self.pending.clone().or_else(|| self.table.busy())
     }
 
     fn focus_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {

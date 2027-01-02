@@ -89,10 +89,6 @@ pub(crate) struct PagedModel<S: RowSource> {
 }
 
 impl<S: RowSource> PagedModel<S> {
-    pub(crate) fn new(src: Arc<S>) -> Self {
-        Self::over(Src::Direct(src))
-    }
-
     pub(crate) fn over(src: Src<S>) -> Self {
         Self {
             src,
@@ -127,11 +123,6 @@ impl<S: RowSource> PagedModel<S> {
 
     pub(crate) fn src(&self) -> &Src<S> {
         &self.src
-    }
-
-    /// Replaces the rows (use inside [`VTable::mutate`]); a sort in flight is dropped.
-    pub(crate) fn set_source(&mut self, src: Arc<S>) {
-        self.set_src(Src::Direct(src));
     }
 
     /// Replaces the rows (use inside [`VTable::mutate`]); a sort in flight and pages waiting
