@@ -185,7 +185,15 @@ pub(crate) fn render_start(
                 .text_size(px(TEXT_SM))
                 .text_color(p.text_faint)
                 .child(key_cap("Ctrl O", p))
-                .child(OPEN_HINT),
+                .map(|row| {
+                    if WEB {
+                        // Longer than the column: wrapped beside the key.
+                        row.items_start()
+                            .child(div().flex_1().min_w_0().child(OPEN_HINT))
+                    } else {
+                        row.child(OPEN_HINT)
+                    }
+                }),
         )
         .children(error.map(|e| {
             div()
