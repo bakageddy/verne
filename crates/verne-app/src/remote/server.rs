@@ -27,7 +27,7 @@ use crate::objects::{Instances, PathTree, RefTree, ThreadTree};
 use crate::open::index_in_memory;
 use crate::records::Records;
 use crate::sources::{Dominators, Histogram};
-use crate::ui::views::strings::IdList;
+use crate::ui::views::strings::{IdList, Props};
 
 /// Opens the dump a [`DumpRef`] names, for [`Request::OpenDump`].
 pub(crate) type Opener = Box<dyn Fn(&DumpRef) -> Result<Arc<dyn DumpSource>, String> + Send>;
@@ -161,6 +161,7 @@ impl Server {
                 RowsKind::Contents => self.open_rows::<Contents>(&heap, &spec),
                 RowsKind::Instances => self.open_rows::<Instances>(&heap, &spec),
                 RowsKind::FoundStrings => self.open_rows::<IdList>(&heap, &spec),
+                RowsKind::Properties => self.open_rows::<Props>(&heap, &spec),
             },
             Request::Fetch { rows, start, end } => match self.open.get(&rows) {
                 Some(s) => Reply::Page(s.page(start, end)),

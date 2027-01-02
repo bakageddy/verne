@@ -25,6 +25,8 @@ pub(crate) enum RowsKind {
     Instances,
     /// The strings a search finds (spec: a `FindSpec`).
     FoundStrings,
+    /// The system properties (spec: a `PropsSpec`).
+    Properties,
 }
 
 /// The trees a client can open.

@@ -829,6 +829,24 @@ pub(crate) struct PropRow {
     pub object: Option<u32>,
 }
 
+/// Which system properties to list.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct PropsSpec {
+    /// Text the key or the value contains (any case); empty for all.
+    pub filter: String,
+    /// `(column, descending)`: key or value.
+    pub sort: (u32, bool),
+}
+
+/// What the properties' view shows besides the rows.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct PropsInfo {
+    /// Properties in all, filtered or not.
+    pub all: u64,
+    /// Where the properties were found, or why they could not be read.
+    pub note: Result<String, String>,
+}
+
 /// The properties that pass the filter.
 pub(crate) struct Props {
     heap: Arc<Heap>,
@@ -837,6 +855,8 @@ pub(crate) struct Props {
     shown: Vec<u32>,
     /// `(column, descending)`: key or value, ties by index.
     sort: (usize, bool),
+    /// Where the properties were found, or why they could not be read.
+    note: Arc<Result<String, String>>,
 }
 
 impl Props {
@@ -845,6 +865,7 @@ impl Props {
         rows: Arc<Vec<PropRow>>,
         filter: &str,
         sort: (usize, bool),
+        note: Arc<Result<String, String>>,
     ) -> Self {
         let needle = filter.to_lowercase();
         let shown = (0..u32::try_from(rows.len()).unwrap_or(u32::MAX))
@@ -861,6 +882,7 @@ impl Props {
             rows,
             shown,
             sort,
+            note,
         };
         me.order();
         me
@@ -947,9 +969,38 @@ impl RowSource for Props {
             rows: self.rows.clone(),
             shown: self.shown.clone(),
             sort: (col, descending),
+            note: self.note.clone(),
         };
         me.order();
         Some(me)
+    }
+}
+
+impl FromSpec for Props {
+    const KIND: RowsKind = RowsKind::Properties;
+    type Spec = PropsSpec;
+    type Info = PropsInfo;
+
+    fn build(heap: &Arc<Heap>, spec: &PropsSpec) -> Self {
+        let (rows, note) = match read_props(heap) {
+            Ok((rows, words)) => (rows, Ok(words)),
+            Err(e) => (Vec::new(), Err(e)),
+        };
+        let (col, desc) = spec.sort;
+        Self::filtered(
+            Arc::clone(heap),
+            Arc::new(rows),
+            &spec.filter,
+            (usize::try_from(col).unwrap_or(usize::MAX), desc),
+            Arc::new(note),
+        )
+    }
+
+    fn info(&self) -> PropsInfo {
+        PropsInfo {
+            all: self.rows.len() as u64,
+            note: (*self.note).clone(),
+        }
     }
 }
 
@@ -1055,8 +1106,13 @@ impl PropsView {
                         let rows = Arc::new(rows);
                         this.source = words.into();
                         let filter = this.filter.read(cx).value().to_string();
-                        let src =
-                            Arc::new(Props::filtered(heap, rows.clone(), &filter, (0, false)));
+                        let src = Arc::new(Props::filtered(
+                            heap,
+                            rows.clone(),
+                            &filter,
+                            (0, false),
+                            Arc::new(Ok(String::new())),
+                        ));
                         let status = this.source.clone();
                         let table = cx.new(|cx| {
                             let mut t = VTable::new(PagedModel::new(src), cx);
@@ -1081,7 +1137,13 @@ impl PropsView {
         };
         let heap = self.state.read(cx).heap.clone();
         let sort = t.read(cx).model.source().sort;
-        let src = Arc::new(Props::filtered(heap, rows.clone(), text, sort));
+        let src = Arc::new(Props::filtered(
+            heap,
+            rows.clone(),
+            text,
+            sort,
+            Arc::new(Ok(String::new())),
+        ));
         let status: SharedString = if text.is_empty() {
             self.source.clone()
         } else {
