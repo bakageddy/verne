@@ -61,11 +61,8 @@
 //! [`decode`]: proto::decode
 
 #![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the client that calls this lands in the next change"
-    )
+    target_family = "wasm",
+    allow(dead_code, reason = "the browser's transport lands in a later change")
 )]
 
 pub(crate) mod client;

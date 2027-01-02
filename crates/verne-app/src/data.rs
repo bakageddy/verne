@@ -1,33 +1,84 @@
 //! Where a view gets the open dump's data: built in this process, or asked of a server
 //! through the [protocol](crate::remote).
 
-#![expect(
-    dead_code,
-    reason = "the views that read through this land in the next change"
+#![cfg_attr(
+    target_family = "wasm",
+    allow(dead_code, reason = "the browser's transport lands in a later change")
 )]
 
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+#[cfg(not(target_family = "wasm"))]
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use gpui_kit::{App, Context, Task};
 
 use crate::adapter::Heap;
 use crate::platform;
 use crate::remote::client::{Client, RemoteRows};
+#[cfg(not(target_family = "wasm"))]
+use crate::remote::loopback;
 use crate::remote::{Ask, FromSpec};
 use crate::ui::paged::RowSource;
 use crate::ui::vtable::ColumnSpec;
 
+/// Set by the hidden `--remote` flag: views that read through [`Data`] go through an
+/// in-process server ([`loopback`]), as they would in the browser.
+pub(crate) static REMOTE: AtomicBool = AtomicBool::new(false);
+
+/// Remote pages compared with their direct twin's (the self-check's figure).
+#[cfg(not(target_family = "wasm"))]
+static PAGES_COMPARED: AtomicU64 = AtomicU64::new(0);
+/// Remote pages that differed from their direct twin's.
+#[cfg(not(target_family = "wasm"))]
+static PAGES_DIFFERED: AtomicU64 = AtomicU64::new(0);
+
+/// Counts a remote page compared with its direct twin's.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn count_page(same: bool) {
+    PAGES_COMPARED.fetch_add(1, Ordering::Relaxed);
+    if !same {
+        PAGES_DIFFERED.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// `(compared, differed)`: remote pages compared with their direct twin's so far.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn pages_compared() -> (u64, u64) {
+    (
+        PAGES_COMPARED.load(Ordering::Relaxed),
+        PAGES_DIFFERED.load(Ordering::Relaxed),
+    )
+}
+
 /// Rows a table pages through: built here, or open on a server.
 pub(crate) enum Src<S> {
     Direct(Arc<S>),
-    Remote(Arc<RemoteRows>),
+    Remote {
+        rows: Arc<RemoteRows>,
+        /// The same rows built here, which the self-check reads and compares pages with;
+        /// never what the table shows.
+        #[cfg(not(target_family = "wasm"))]
+        twin: Arc<S>,
+    },
+    /// No rows yet (a remote view before its first rows arrive): only the columns.
+    Pending(Vec<ColumnSpec>),
 }
 
 impl<S> Clone for Src<S> {
     fn clone(&self) -> Self {
         match self {
             Self::Direct(s) => Self::Direct(Arc::clone(s)),
-            Self::Remote(r) => Self::Remote(Arc::clone(r)),
+            Self::Remote {
+                rows,
+                #[cfg(not(target_family = "wasm"))]
+                twin,
+            } => Self::Remote {
+                rows: Arc::clone(rows),
+                #[cfg(not(target_family = "wasm"))]
+                twin: Arc::clone(twin),
+            },
+            Self::Pending(c) => Self::Pending(c.clone()),
         }
     }
 }
@@ -36,38 +87,43 @@ impl<S: RowSource> Src<S> {
     pub(crate) fn columns(&self) -> Vec<ColumnSpec> {
         match self {
             Self::Direct(s) => s.columns(),
-            Self::Remote(r) => r.head().columns.clone(),
+            Self::Remote { rows, .. } => rows.head().columns.clone(),
+            Self::Pending(c) => c.clone(),
         }
     }
 
     pub(crate) fn row_count(&self) -> u64 {
         match self {
             Self::Direct(s) => s.row_count(),
-            Self::Remote(r) => r.head().row_count,
+            Self::Remote { rows, .. } => rows.head().row_count,
+            Self::Pending(_) => 0,
         }
     }
 
     pub(crate) fn sortable(&self, col: usize) -> bool {
         match self {
             Self::Direct(s) => s.sortable(col),
-            Self::Remote(r) => r.head().sortable.get(col).copied().unwrap_or(false),
+            Self::Remote { rows, .. } => rows.head().sortable.get(col).copied().unwrap_or(false),
+            Self::Pending(_) => false,
         }
     }
 
     pub(crate) fn sort_order(&self) -> Option<(usize, bool)> {
         match self {
             Self::Direct(s) => s.sort_order(),
-            Self::Remote(r) => r
+            Self::Remote { rows, .. } => rows
                 .head()
                 .sort_order
                 .and_then(|(c, d)| Some((usize::try_from(c).ok()?, d))),
+            Self::Pending(_) => None,
         }
     }
 
     pub(crate) fn owner_sorts(&self) -> bool {
         match self {
             Self::Direct(s) => s.owner_sorts(),
-            Self::Remote(r) => r.head().owner_sorts,
+            Self::Remote { rows, .. } => rows.head().owner_sorts,
+            Self::Pending(_) => false,
         }
     }
 }
@@ -76,7 +132,8 @@ impl<S: FromSpec> Src<S> {
     pub(crate) fn info(&self) -> Result<S::Info, String> {
         match self {
             Self::Direct(s) => Ok(s.info()),
-            Self::Remote(r) => r.info::<S>(),
+            Self::Remote { rows, .. } => rows.info::<S>(),
+            Self::Pending(_) => Err("no rows yet".into()),
         }
     }
 }
@@ -87,10 +144,29 @@ pub(crate) enum Data {
     /// The index is in this process: sources are built and questions answered here.
     Direct(Arc<Heap>),
     /// The index is behind a server.
-    Remote(Arc<Client>),
+    Remote {
+        client: Arc<Client>,
+        /// The index the server reads (natively the server runs in this process), for the
+        /// direct twins the self-check compares with.
+        #[cfg(not(target_family = "wasm"))]
+        heap: Arc<Heap>,
+    },
 }
 
 impl Data {
+    /// The open dump's data: `heap` read here, or through an in-process server with the
+    /// `--remote` flag.
+    pub(crate) fn of(heap: Arc<Heap>) -> Self {
+        #[cfg(not(target_family = "wasm"))]
+        if REMOTE.load(Ordering::Relaxed) {
+            return Self::Remote {
+                client: loopback::connect(Arc::clone(&heap)),
+                heap,
+            };
+        }
+        Self::Direct(heap)
+    }
+
     /// Builds the rows `spec` describes, off the UI thread.
     pub(crate) fn rows<S: FromSpec>(
         &self,
@@ -104,27 +180,47 @@ impl Data {
                     Ok(Src::Direct(Arc::new(S::build(&heap, &spec))))
                 })
             }
-            Self::Remote(client) => {
+            Self::Remote {
+                client,
+                #[cfg(not(target_family = "wasm"))]
+                heap,
+            } => {
                 let open = RemoteRows::open::<S>(client, &spec);
-                cx.background_executor()
-                    .spawn(async move { Ok(Src::Remote(Arc::new(open.await?))) })
+                #[cfg(not(target_family = "wasm"))]
+                let heap = Arc::clone(heap);
+                cx.background_executor().spawn(async move {
+                    let rows = Arc::new(open.await?);
+                    Ok(Src::Remote {
+                        rows,
+                        #[cfg(not(target_family = "wasm"))]
+                        twin: Arc::new(S::build(&heap, &spec)),
+                    })
+                })
             }
         }
     }
 
     /// Asks `q` off the UI thread.
+    #[cfg_attr(
+        not(target_family = "wasm"),
+        expect(dead_code, reason = "no view asks through this yet")
+    )]
     pub(crate) fn ask<Q: Ask>(&self, q: Q, cx: &App) -> Task<Result<Q::Answer, String>> {
         match self {
             Self::Direct(heap) => {
                 let heap = Arc::clone(heap);
                 platform::background(cx, move || Ok(q.answer(&heap)))
             }
-            Self::Remote(client) => cx.background_executor().spawn(client.ask(&q)),
+            Self::Remote { client, .. } => cx.background_executor().spawn(client.ask(&q)),
         }
     }
 
     /// For a question that is quick to answer: `then` runs at once, on this call, when the
     /// index is in this process, and when the answer arrives otherwise.
+    #[cfg_attr(
+        not(target_family = "wasm"),
+        expect(dead_code, reason = "no view asks through this yet")
+    )]
     pub(crate) fn ask_then<Q: Ask, V: 'static>(
         &self,
         q: Q,
@@ -134,7 +230,7 @@ impl Data {
     ) {
         match self {
             Self::Direct(heap) => then(view, Ok(q.answer(heap)), cx),
-            Self::Remote(client) => {
+            Self::Remote { client, .. } => {
                 let answer = client.ask(&q);
                 cx.spawn(async move |this, cx| {
                     let answer = answer.await;

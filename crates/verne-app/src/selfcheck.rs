@@ -925,6 +925,20 @@ impl SelfCheck {
             }
             return;
         }
+        // The place is kept once its rows are in (remote rows know their keys then): opens the
+        // dominator tab and lets the full stage in.
+        if let Some((sel_class, first_class, _)) = self.staged {
+            let t = h.read(cx);
+            let known = t.selected.is_none_or(|r| t.model.row_key(r).is_some());
+            if !known && !self.timed_out("graph_stage_histogram_place_loads") {
+                return;
+            }
+            m.update(cx, |v, cx| v.set_tab(TAB_DOMINATORS, window, cx));
+            self.staged = Some((sel_class, first_class, Instant::now()));
+            Self::release_gate(cx);
+            self.next(Phase::StagedFill);
+            return;
+        }
         let mv = m.read(cx);
         let count = h.read(cx).count();
         let no_retained = h.read(cx).cell_text(0, 3).is_some_and(|c| c == "\u{2026}");
@@ -952,10 +966,7 @@ impl SelfCheck {
             let src = t.model.source();
             (src.class_at(sel), src.class_at(t.scroll.first))
         };
-        m.update(cx, |v, cx| v.set_tab(TAB_DOMINATORS, window, cx));
         self.staged = Some((sel_class, first_class, Instant::now()));
-        Self::release_gate(cx);
-        self.next(Phase::StagedFill);
     }
 
     /// Waits for the full stage, then checks the histogram and the dominator tab kept their
@@ -1205,7 +1216,7 @@ impl SelfCheck {
         if filled {
             self.note_histogram_drawn();
         }
-        let retained = mv.histogram().is_some_and(|h| h.read(cx).has_retained(cx))
+        let retained = mv.histogram().is_some_and(|h| h.read(cx).has_retained())
             && mv.queries_pending(cx) == 0;
         if !(filled && retained && n >= 10) {
             if self.timed_out("histogram_filled_with_retained_sizes") {
@@ -1879,6 +1890,21 @@ impl SelfCheck {
     }
 
     /// Prints the result and quits.
+    /// With `--remote`: the remote pages the tables received match the direct rows'.
+    #[cfg(not(target_family = "wasm"))]
+    fn check_remote_pages(&mut self) {
+        if crate::data::REMOTE.load(Ordering::Relaxed) {
+            let (compared, differed) = crate::data::pages_compared();
+            self.check(
+                "remote_pages_match_direct",
+                compared > 0 && differed == 0,
+                format!(
+                    "{compared} remote pages compared with the direct rows, {differed} differed"
+                ),
+            );
+        }
+    }
+
     pub(crate) fn finish(&mut self, shell: &Shell, status: &str, cx: &mut App) {
         if self.done {
             return;
@@ -1925,6 +1951,8 @@ impl SelfCheck {
         }
         tree.insert("expand_ms".into(), json!(self.expand_ms));
         tree.insert("levels_expanded".into(), json!(self.expansions.len()));
+        #[cfg(not(target_family = "wasm"))]
+        self.check_remote_pages();
         let all_ok = status == "completed"
             && self.errors.is_empty()
             && self.error_frames == 0

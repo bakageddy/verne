@@ -14,7 +14,9 @@
 //! ```
 //!
 //! The hidden flag `--in-memory` indexes in memory with no index folder (the browser build's
-//! way), for checking that path.
+//! way), for checking that path. The hidden flag `--remote` has the views that read through
+//! [`data::Data`] go through an in-process server, as in the browser build, and the
+//! self-check compare their pages with the same rows read directly.
 //!
 //! Layout: [`scroll`], [`paging`] and [`lazy_tree`] are the widgets' logic without GPUI (tested
 //! without a window); [`ui::vtable`] is the row-index table widget, [`ui::paged`] and
@@ -82,6 +84,8 @@ fn parse_args() -> Result<Args, String> {
     while let Some(a) = it.next() {
         match a.to_str() {
             Some("--in-memory") => args.in_memory = true,
+            // Hidden: views read through an in-process server.
+            Some("--remote") => data::REMOTE.store(true, Ordering::Relaxed),
             Some("--theme") => {
                 let id = it
                     .next()
