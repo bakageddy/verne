@@ -7,6 +7,10 @@
 //! most one batch before it waits for room. Dropping the query's stream (a timeout, a dropped
 //! query, a `LIMIT` met) sets the producer's stop flag, which the engine's passes check at every
 //! record, and closes the channel, which ends the next send.
+//!
+//! On wasm32 (no threads) the producer runs inside the stream when it is first polled and its
+//! batches are kept until the stream hands them out: memory grows with the rows (at most the
+//! pushed-down limit), and the stop flag still ends the passes once the limit is met.
 
 use std::fmt;
 use std::sync::Arc;
@@ -28,6 +32,7 @@ use datafusion::physical_plan::{
     ReplaceChildrenOptions, SendableRecordBatchStream,
 };
 
+#[cfg(not(target_family = "wasm"))]
 /// Batches waiting in a producer's channel, at most.
 const CHANNEL: usize = 2;
 
@@ -169,7 +174,11 @@ impl ExecutionPlan for ProducerExec {
 /// Where a producer sends its batches.
 #[derive(Clone)]
 pub(crate) struct Sender {
+    #[cfg(not(target_family = "wasm"))]
     tx: tokio::sync::mpsc::Sender<Result<RecordBatch>>,
+    /// The batches made so far, handed out when the producer returns.
+    #[cfg(target_family = "wasm")]
+    out: Arc<std::sync::Mutex<Vec<RecordBatch>>>,
     stop: Arc<AtomicBool>,
     /// Rows still wanted (the pushed-down limit), shared by the engine's workers.
     left: Arc<std::sync::atomic::AtomicUsize>,
@@ -214,7 +223,7 @@ impl Sender {
             batch
         };
         self.heap.batches.fetch_add(1, Ordering::Relaxed);
-        if self.tx.blocking_send(Ok(batch)).is_err() || last {
+        if !self.deliver(batch) || last {
             self.stop.store(true, Ordering::Relaxed);
             return false;
         }
@@ -222,12 +231,28 @@ impl Sender {
     }
 }
 
+impl Sender {
+    /// Hands `batch` to the query, waiting for room; `false` when the query is gone.
+    #[cfg(not(target_family = "wasm"))]
+    fn deliver(&self, batch: RecordBatch) -> bool {
+        self.tx.blocking_send(Ok(batch)).is_ok()
+    }
+
+    /// Keeps `batch` for the stream.
+    #[cfg(target_family = "wasm")]
+    fn deliver(&self, batch: RecordBatch) -> bool {
+        self.out.lock().map(|mut v| v.push(batch)).is_ok()
+    }
+}
+
 /// The receiving end: a stream that sets the stop flag when dropped.
+#[cfg(not(target_family = "wasm"))]
 struct Receiver {
     rx: tokio::sync::mpsc::Receiver<Result<RecordBatch>>,
     stop: Arc<AtomicBool>,
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl futures::Stream for Receiver {
     type Item = Result<RecordBatch>;
 
@@ -239,6 +264,7 @@ impl futures::Stream for Receiver {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl Drop for Receiver {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
@@ -248,6 +274,7 @@ impl Drop for Receiver {
 /// Runs `run` on a thread of its own and streams what it sends. An error it returns ends the
 /// stream with that error (unless the query stopped first, when nobody reads it). At most
 /// `limit` rows are sent.
+#[cfg(not(target_family = "wasm"))]
 pub(crate) fn spawn_producer(
     name: &'static str,
     heap: &Arc<Heap>,
@@ -284,4 +311,44 @@ pub(crate) fn spawn_producer(
         schema,
         Receiver { rx, stop },
     )))
+}
+
+/// Runs `run` inside the stream, when it is first polled, and streams what it sent, then the
+/// error it returned (unless the query stopped first). At most `limit` rows are sent.
+#[cfg(target_family = "wasm")]
+#[expect(clippy::unnecessary_wraps, reason = "the native one's signature")]
+pub(crate) fn spawn_producer(
+    _name: &'static str,
+    heap: &Arc<Heap>,
+    schema: SchemaRef,
+    limit: Option<usize>,
+    run: impl FnOnce(&Sender) -> Result<()> + Send + 'static,
+) -> Result<SendableRecordBatchStream> {
+    use futures::StreamExt as _;
+    let sender = Sender {
+        out: Arc::default(),
+        stop: Arc::new(AtomicBool::new(false)),
+        left: Arc::new(std::sync::atomic::AtomicUsize::new(
+            limit.unwrap_or(usize::MAX),
+        )),
+        heap: Arc::clone(heap),
+    };
+    let batches = futures::stream::once(async move {
+        sender.heap.producers.fetch_add(1, Ordering::Relaxed);
+        let result = run(&sender);
+        sender.heap.producers.fetch_sub(1, Ordering::Relaxed);
+        let made = sender
+            .out
+            .lock()
+            .map_or_else(|_| Vec::new(), |mut v| std::mem::take(&mut *v));
+        let mut items: Vec<Result<RecordBatch>> = made.into_iter().map(Ok).collect();
+        if let Err(e) = result
+            && !sender.stopped()
+        {
+            items.push(Err(e));
+        }
+        futures::stream::iter(items)
+    })
+    .flatten();
+    Ok(Box::pin(RecordBatchStreamAdapter::new(schema, batches)))
 }

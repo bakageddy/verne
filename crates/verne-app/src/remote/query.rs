@@ -1,18 +1,25 @@
 //! SQL queries on the server: the session over the served heap, opened on the first query,
 //! and the queries running in it, each stepped by [`Request::StepQuery`] until it ends.
 //!
-//! A step polls the query's [`Rows`] on the server's thread for at most [`STEP_WAIT`]: the
-//! thread parks until the query's runtime wakes it or the wait ends, so the requests after the
-//! step are served while the query goes on.
+//! Natively a step polls the query's [`Rows`] on the server's thread for at most `STEP_WAIT`:
+//! the thread parks until the query's runtime wakes it or the wait ends, so the requests after
+//! the step are served while the query goes on. In the browser's worker the query runs only
+//! while a step drives it ([`Sql::step`]): a step takes its next part, however long that takes,
+//! and the requests after it (a stop among them) are served between parts.
 //!
 //! [`Request::StepQuery`]: super::proto::Request::StepQuery
 
 use std::collections::HashMap;
+#[cfg(not(target_family = "wasm"))]
 use std::future::Future as _;
+#[cfg(not(target_family = "wasm"))]
 use std::pin::pin;
 use std::sync::Arc;
+#[cfg(not(target_family = "wasm"))]
 use std::task::{Context, Poll, Wake, Waker};
+#[cfg(not(target_family = "wasm"))]
 use std::thread::{self, Thread};
+#[cfg(not(target_family = "wasm"))]
 use std::time::Duration;
 
 use verne_sql::{Error as SqlError, Part, Rows, Sql};
@@ -25,6 +32,7 @@ use crate::sql_result::{MAX_LIMIT, SqlResult, error_text, open_session};
 use crate::ui::paged::RowSource;
 
 /// The longest a step waits for a part of the result.
+#[cfg(not(target_family = "wasm"))]
 pub(super) const STEP_WAIT: Duration = Duration::from_millis(30);
 
 /// A finished query's result, served like any source (its info is empty).
@@ -112,11 +120,21 @@ impl Queries {
         self.running.remove(&handle).is_some()
     }
 
-    /// Takes the parts of query `handle` that come within [`STEP_WAIT`]; a query that ended
-    /// or failed is no longer running. `None` when it is not running.
+    /// Takes the parts of query `handle` that come within `STEP_WAIT` (in the browser: its
+    /// next part); a query that ended or failed is no longer running. `None` when it is not
+    /// running.
     pub(super) fn step(&mut self, heap: &Arc<Heap>, handle: Handle) -> Option<Stepped> {
         let q = self.running.get_mut(&handle)?;
+        #[cfg(not(target_family = "wasm"))]
         let stepped = q.step(heap, Instant::now() + STEP_WAIT);
+        #[cfg(target_family = "wasm")]
+        let stepped = {
+            // A query runs only in the session it was started in.
+            let session = self.session.as_deref()?;
+            let part = session.step(&mut q.rows);
+            q.take(heap, part)
+                .unwrap_or_else(|| Stepped::Running(q.rows.rows()))
+        };
         if !matches!(stepped, Stepped::Running(_)) {
             self.running.remove(&handle);
         }
@@ -131,24 +149,33 @@ impl Queries {
 }
 
 impl Running {
+    #[cfg(not(target_family = "wasm"))]
     fn step(&mut self, heap: &Arc<Heap>, deadline: Instant) -> Stepped {
         loop {
             let Poll::Ready(part) = next_by(&mut self.rows, deadline) else {
                 return Stepped::Running(self.rows.rows());
             };
-            match part {
-                None => return self.done(),
-                Some(Err(e)) => return Stepped::Failed(error_text(&e)),
-                Some(Ok(Part::Schema(schema))) => {
-                    self.result = Some(SqlResult::new(Arc::clone(heap), schema));
-                }
-                Some(Ok(Part::Batch(batch))) => {
-                    if let Some(r) = &mut self.result {
-                        r.push(batch);
-                    }
+            if let Some(ended) = self.take(heap, part) {
+                return ended;
+            }
+        }
+    }
+
+    /// Keeps `part` of the result; how the query ended when it did.
+    fn take(&mut self, heap: &Arc<Heap>, part: Option<Result<Part, SqlError>>) -> Option<Stepped> {
+        match part {
+            None => return Some(self.done()),
+            Some(Err(e)) => return Some(Stepped::Failed(error_text(&e))),
+            Some(Ok(Part::Schema(schema))) => {
+                self.result = Some(SqlResult::new(Arc::clone(heap), schema));
+            }
+            Some(Ok(Part::Batch(batch))) => {
+                if let Some(r) = &mut self.result {
+                    r.push(batch);
                 }
             }
         }
+        None
     }
 
     fn done(&mut self) -> Stepped {
@@ -164,8 +191,10 @@ impl Running {
 }
 
 /// Wakes the thread that polls a query.
+#[cfg(not(target_family = "wasm"))]
 struct Unpark(Thread);
 
+#[cfg(not(target_family = "wasm"))]
 impl Wake for Unpark {
     fn wake(self: Arc<Self>) {
         self.0.unpark();
@@ -178,6 +207,7 @@ impl Wake for Unpark {
 
 /// The next part of `rows` if it comes by `deadline` (`Pending` when it does not). Dropping
 /// the unfinished [`Rows::next`] loses nothing: it only awaits the query's channel.
+#[cfg(not(target_family = "wasm"))]
 fn next_by(rows: &mut Rows, deadline: Instant) -> Poll<Option<Result<Part, SqlError>>> {
     let waker = Waker::from(Arc::new(Unpark(thread::current())));
     let mut cx = Context::from_waker(&waker);
@@ -454,6 +484,25 @@ mod tests {
             "the heap outlived the server's letting go"
         );
         assert!(server.sql_session().is_none());
+    }
+
+    #[test]
+    fn a_session_in_memory_writes_no_spill_files() {
+        let heap = heap_of(tiny_dump());
+        assert!(heap.run.index_dir.is_none());
+        let pid = format!("{}-", std::process::id());
+        let ours = || {
+            std::fs::read_dir(std::env::temp_dir().join("verne-sql-scratch"))
+                .into_iter()
+                .flatten()
+                .flatten()
+                .any(|e| e.file_name().to_string_lossy().starts_with(&pid))
+        };
+        let sql = open_session(&heap).unwrap();
+        assert!(sql.scratch_dir().is_none());
+        let (sorted, _) = direct(&heap, "SELECT * FROM objects ORDER BY id DESC", 1000).unwrap();
+        assert!(sorted.row_count() > 0);
+        assert!(!ours(), "a spill folder of this process in the temp folder");
     }
 
     /// The same comparison over `${VERNE_FIXTURES}/graph-g1.hprof`.

@@ -23,6 +23,7 @@ pub mod mem;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod sigbus;
 mod source;
+mod stage;
 mod storage;
 
 pub use column::{Column, Outputs, Placement};
@@ -33,4 +34,5 @@ pub use source::{
     AccessPattern, DumpSource, FileSource, MemorySource, PositionalOnly, ReadMode, SourceStat,
     StoreError,
 };
+pub use stage::Stage;
 pub use storage::{Borrowed, Item, Owned, Storage};

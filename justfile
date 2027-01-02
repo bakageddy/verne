@@ -49,13 +49,17 @@ sql-fixtures:
 wasm-check:
     cargo build --target wasm32-unknown-unknown --no-default-features {{ wasm_crates }}
 
-# Lint the desktop app for wasm32 (the browser build, without the SQL view).
+# The browser build's flags: getrandom (under DataFusion) takes its random numbers from the
+# Web Crypto API.
+web_rustflags := '--cfg getrandom_backend="wasm_js"'
+
+# Lint the desktop app for wasm32 (the browser build, with SQL in the worker).
 web-check:
-    cargo clippy -p verne-app --no-default-features --target wasm32-unknown-unknown -- -D warnings
+    RUSTFLAGS='{{ web_rustflags }}' cargo clippy -p verne-app --no-default-features --features sql --target wasm32-unknown-unknown -- -D warnings
 
 # Build the browser site into target/web/site (app, glue, page, worker, the kit's icons).
 web-build:
-    cargo build --release -p verne-app --no-default-features --target wasm32-unknown-unknown
+    RUSTFLAGS='{{ web_rustflags }}' cargo build --release -p verne-app --no-default-features --features sql --target wasm32-unknown-unknown
     wasm-bindgen --target web --no-typescript --out-dir target/web/site/app target/wasm32-unknown-unknown/release/verne-app.wasm
     cp crates/verne-app/web/index.html crates/verne-app/web/worker.js target/web/site/
     rm -rf target/web/site/assets

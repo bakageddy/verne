@@ -37,7 +37,9 @@ use crate::adapter::Heap;
 use crate::format::{group_digits, seconds};
 use crate::platform;
 pub(crate) use crate::sql_result::MAX_LIMIT;
-use crate::sql_result::{Fmt, Formatted, SqlResult, error_text, open_stored};
+#[cfg(not(target_family = "wasm"))]
+use crate::sql_result::open_stored;
+use crate::sql_result::{Fmt, Formatted, SqlResult, error_text};
 use crate::ui::body::{AnyBody, AnyTable, Body, BodyEvent, DumpState, forward_objects};
 use crate::ui::paged::RowSource;
 use crate::ui::registry::Arg;
@@ -321,6 +323,7 @@ pub(crate) fn open(
 
 /// A session over `heap`'s index folder, as `verne sql` opens one: the configured threads and
 /// memory budget, spill files under the index root.
+#[cfg(not(target_family = "wasm"))]
 fn open_sql(heap: &Heap) -> Result<Sql, String> {
     let Some(dir) = heap.run.index_dir.as_deref() else {
         return Err(
@@ -328,6 +331,12 @@ fn open_sql(heap: &Heap) -> Result<Sql, String> {
         );
     };
     open_stored(heap, dir)
+}
+
+/// The browser has no index folder; its worker runs SQL over the in-memory index.
+#[cfg(target_family = "wasm")]
+fn open_sql(_heap: &Heap) -> Result<Sql, String> {
+    Err("the SQL view is not in the browser yet".to_owned())
 }
 
 impl SqlView {

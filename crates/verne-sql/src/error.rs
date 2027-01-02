@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use datafusion::common::SchemaError;
 use datafusion::error::DataFusionError;
-use verne_store::index::Stage;
+use verne_store::Stage;
 
 use crate::schema::TABLES;
 
@@ -39,6 +39,7 @@ pub enum Error {
 }
 
 impl Error {
+    #[cfg(not(target_family = "wasm"))]
     pub(crate) fn store(e: verne_store::index::IndexError) -> Self {
         Self::Index(verne_index::IndexError::Stored(e))
     }

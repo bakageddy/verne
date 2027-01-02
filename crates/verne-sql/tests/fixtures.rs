@@ -23,7 +23,7 @@ use serde_json::Value as Json;
 use verne_index::disk::{BuildOptions, StoredIndex, ensure_index};
 use verne_sql::arrow::util::display::{ArrayFormatter, FormatOptions};
 use verne_sql::{Options, Sql};
-use verne_store::index::Stage;
+use verne_store::Stage;
 use verne_store::{FileSource, Fingerprint};
 
 const VARIANTS: [&str; 9] = [

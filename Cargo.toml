@@ -70,8 +70,9 @@ serde_json = "1.0.158"
 tempfile = "3.27.0"
 thiserror = "2.0.29"
 # verne-sql, and the CLI's `web` feature (`verne serve`), only: DataFusion and the local
-# server run on it. No other crate may depend on it.
-tokio = { version = "1.55.1", default-features = false, features = ["rt-multi-thread", "time"] }
+# server run on it. No other crate may depend on it. Its runtimes are the users' features
+# (`rt`; `rt-multi-thread` natively only, wasm32 has no threads).
+tokio = { version = "1.55.1", default-features = false, features = ["time"] }
 toml = { version = "1.2.3", default-features = false, features = ["std", "parse", "serde"] }
 # The CLI's `web` feature only: static files and the dump with HTTP Range.
 tower-http = { version = "0.6.11", default-features = false, features = ["fs"] }

@@ -156,25 +156,28 @@ fn referrers_by_scan(h: &Heap, id: u32) -> Vec<u32> {
     let targets = h.graph.out_targets.as_slice();
     let parts = verne_store::cpu::physical_cores().max(1);
     let per = targets.len().div_ceil(parts).max(1);
+    let scan = move |(p, c): (usize, &[u32])| {
+        c.iter()
+            .enumerate()
+            .filter(|(_, t)| **t == id)
+            .map(|(i, _)| p * per + i)
+            .collect::<Vec<usize>>()
+    };
+    #[cfg(not(target_family = "wasm"))]
     let edges: Vec<usize> = std::thread::scope(|s| {
         let handles: Vec<_> = targets
             .chunks(per)
             .enumerate()
-            .map(|(p, c)| {
-                s.spawn(move || {
-                    c.iter()
-                        .enumerate()
-                        .filter(|(_, t)| **t == id)
-                        .map(|(i, _)| p * per + i)
-                        .collect::<Vec<usize>>()
-                })
-            })
+            .map(|part| s.spawn(move || scan(part)))
             .collect();
         handles
             .into_iter()
             .flat_map(|j| j.join().unwrap_or_default())
             .collect()
     });
+    // No threads: one part (`physical_cores` is 1).
+    #[cfg(target_family = "wasm")]
+    let edges: Vec<usize> = targets.chunks(per).enumerate().flat_map(scan).collect();
     let out = h.outbound_offsets();
     edges
         .into_iter()

@@ -6,25 +6,38 @@
 //! limit) for a caller that must not block, such as a UI thread. Either way, dropping the call
 //! (a timeout, a dropped future, stream or [`Rows`]) stops the query: `DataFusion`'s tasks are
 //! aborted and the scans yield at every batch.
+//!
+//! Natively the runtime has a worker thread per core and sorts spill into a scratch folder
+//! when the options name one ([`Options::scratch_dir`]); without one nothing spills and a
+//! query over the memory limit fails. On wasm32 it is a current-thread runtime that runs only
+//! while the caller drives it ([`Sql::run`], [`Sql::step`]), nothing spills, and a timeout is
+//! checked whenever the query hands over a part.
 
 use std::num::NonZeroUsize;
-use std::path::{Path, PathBuf};
+#[cfg(not(target_family = "wasm"))]
+use std::path::Path;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context as TaskCx, Poll};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
+#[cfg(not(target_family = "wasm"))]
+use std::time::SystemTime;
 
 use datafusion::arrow::array::RecordBatch;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
-use datafusion::execution::memory_pool::{FairSpillPool, TrackConsumersPool};
+use datafusion::execution::memory_pool::{
+    FairSpillPool, GreedyMemoryPool, MemoryPool, TrackConsumersPool,
+};
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::prelude::{SQLOptions, SessionConfig, SessionContext};
 use futures::{Stream, StreamExt};
 use tokio::runtime::Runtime;
+#[cfg(not(target_family = "wasm"))]
 use verne_index::disk::StoredIndex;
-use verne_store::index::Stage;
+use verne_store::Stage;
 
 use crate::error::Error;
 use crate::heap::Heap;
@@ -33,14 +46,15 @@ use crate::memory::{Memory, SessionOwner};
 /// Settings of a [`Sql`] session.
 #[derive(Clone)]
 pub struct Options {
-    /// Worker threads and scan partitions; 0 = one per physical core.
+    /// Worker threads and scan partitions; 0 = one per physical core (always one on wasm32).
     pub threads: usize,
     /// Memory `DataFusion` may hold for sorts, joins and aggregations before it spills
     /// (`None`: no limit). Batches that point into the index's mappings count too.
     pub memory_limit: Option<u64>,
-    /// Folder for spill files: a folder of this process is made inside it and removed when
-    /// the session is dropped.
-    pub scratch_dir: PathBuf,
+    /// Folder for spill files: a folder of this process, readable only by its user, is made
+    /// inside it and removed when the session is dropped. `None`: nothing spills, and a query
+    /// over [`Options::memory_limit`] fails (always so on wasm32).
+    pub scratch_dir: Option<PathBuf>,
     /// Rows per batch.
     pub batch_size: usize,
     /// The dump the index was built from, for what needs object contents: `path_to_root`
@@ -61,12 +75,21 @@ impl std::fmt::Debug for Options {
 }
 
 impl Options {
-    /// Defaults: one thread per physical core, no memory limit, 8192-row batches.
+    /// Defaults: one thread per physical core, no memory limit, 8192-row batches, spill files
+    /// under `scratch_dir`.
     pub fn new(scratch_dir: PathBuf) -> Self {
+        Self {
+            scratch_dir: Some(scratch_dir),
+            ..Self::without_spilling()
+        }
+    }
+
+    /// The defaults of [`Options::new`] without a scratch folder: nothing is written to disk.
+    pub fn without_spilling() -> Self {
         Self {
             threads: 0,
             memory_limit: None,
-            scratch_dir,
+            scratch_dir: None,
             batch_size: 8192,
             dump: None,
         }
@@ -98,15 +121,24 @@ pub trait Sink {
     fn batch(&mut self, batch: &RecordBatch) -> Result<(), Error>;
 }
 
-/// A per-process folder under the scratch root, removed on drop. Folders of earlier
-/// processes that were killed are removed when they are a day old.
+/// A session's own folder under the scratch root, readable only by its user (mode 0700 on
+/// Unix), removed on drop. Folders of earlier processes that were killed are removed when they
+/// are a day old.
+#[cfg(not(target_family = "wasm"))]
 #[derive(Debug)]
 struct Scratch {
     dir: PathBuf,
 }
 
+/// Numbers the scratch folders of this process: two sessions opened at the same instant get
+/// folders of their own.
+#[cfg(not(target_family = "wasm"))]
+static SCRATCH_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(not(target_family = "wasm"))]
 const STALE: Duration = Duration::from_hours(24);
 
+#[cfg(not(target_family = "wasm"))]
 impl Scratch {
     fn new(root: &Path) -> Result<Self, Error> {
         std::fs::create_dir_all(root).map_err(Error::Runtime)?;
@@ -126,12 +158,17 @@ impl Scratch {
         let stamp = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
-        let dir = root.join(format!("{}-{stamp}", std::process::id()));
-        std::fs::create_dir_all(&dir).map_err(Error::Runtime)?;
+        let seq = SCRATCH_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = root.join(format!("{}-{stamp}-{seq}", std::process::id()));
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.create(&dir).map_err(Error::Runtime)?;
         Ok(Self { dir })
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.dir);
@@ -163,23 +200,26 @@ pub struct Sql {
     attached: Vec<(String, Arc<Heap>)>,
     partitions: usize,
     /// Dropped after the session (field order), so no spill file of a finished query outlives
-    /// it.
-    scratch: Scratch,
+    /// it. `None` when nothing spills.
+    #[cfg(not(target_family = "wasm"))]
+    scratch: Option<Scratch>,
 }
 
 impl std::fmt::Debug for Sql {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Sql")
-            .field("stage", &self.heap.stage())
-            .field("partitions", &self.partitions)
-            .field("scratch", &self.scratch.dir)
-            .finish_non_exhaustive()
+        let mut d = f.debug_struct("Sql");
+        d.field("stage", &self.heap.stage())
+            .field("partitions", &self.partitions);
+        #[cfg(not(target_family = "wasm"))]
+        d.field("scratch", &self.scratch.as_ref().map(|s| &s.dir));
+        d.finish_non_exhaustive()
     }
 }
 
 impl Sql {
     /// A session over `index`: maps its arrays (nothing is read), registers the tables and
     /// functions, starts the runtime.
+    #[cfg(not(target_family = "wasm"))]
     pub fn open(index: Arc<StoredIndex>, opts: &Options) -> Result<Self, Error> {
         let mut heap = Heap::open(index)?;
         heap.dump.clone_from(&opts.dump);
@@ -203,23 +243,39 @@ impl Sql {
 
     fn over(heap: Heap, opts: &Options) -> Result<Self, Error> {
         let heap = Arc::new(heap);
-        let threads = if opts.threads == 0 {
+        let threads = if cfg!(target_family = "wasm") {
+            1
+        } else if opts.threads == 0 {
             verne_store::cpu::physical_cores().max(1)
         } else {
             opts.threads
         };
         let partitions = partitions_for(threads, opts.memory_limit);
-        let scratch = Scratch::new(&opts.scratch_dir)?;
+        #[cfg(not(target_family = "wasm"))]
+        let scratch = opts.scratch_dir.as_deref().map(Scratch::new).transpose()?;
+        #[cfg(not(target_family = "wasm"))]
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(threads)
             .thread_name("verne-sql")
             .enable_time()
             .build()
             .map_err(Error::Runtime)?;
-        let mut env = RuntimeEnvBuilder::new().with_disk_manager_builder(
-            DiskManagerBuilder::default()
-                .with_mode(DiskManagerMode::Directories(vec![scratch.dir.clone()])),
-        );
+        // No time driver: its clock is std's, which wasm32 does not have.
+        #[cfg(target_family = "wasm")]
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .map_err(Error::Runtime)?;
+        #[cfg(not(target_family = "wasm"))]
+        let spill_dir = scratch.as_ref().map(|s| s.dir.clone());
+        #[cfg(target_family = "wasm")]
+        let spill_dir: Option<PathBuf> = None;
+        let spills = spill_dir.is_some();
+        // Without a folder nothing spills: a query over the memory limit fails.
+        let mode = spill_dir.map_or(DiskManagerMode::Disabled, |d| {
+            DiskManagerMode::Directories(vec![d])
+        });
+        let mut env = RuntimeEnvBuilder::new()
+            .with_disk_manager_builder(DiskManagerBuilder::default().with_mode(mode));
         let mut config = SessionConfig::new()
             .with_target_partitions(partitions)
             .with_batch_size(opts.batch_size.max(1))
@@ -227,10 +283,13 @@ impl Sql {
         if let Some(limit) = opts.memory_limit {
             let limit = usize::try_from(limit).unwrap_or(usize::MAX);
             let top = NonZeroUsize::new(3).unwrap_or(NonZeroUsize::MIN);
-            env = env.with_memory_pool(Arc::new(TrackConsumersPool::new(
-                FairSpillPool::new(limit),
-                top,
-            )));
+            // Nothing can spill: the whole budget for whoever asks.
+            let pool: Arc<dyn MemoryPool> = if spills {
+                Arc::new(TrackConsumersPool::new(FairSpillPool::new(limit), top))
+            } else {
+                Arc::new(TrackConsumersPool::new(GreedyMemoryPool::new(limit), top))
+            };
+            env = env.with_memory_pool(pool);
             // What a sort holds back for merging its spill files: a share of its part of the
             // pool (DataFusion's default of 10 MiB per partition fails small pools).
             let per = limit / partitions.max(1);
@@ -251,6 +310,7 @@ impl Sql {
             heap,
             attached: Vec::new(),
             partitions,
+            #[cfg(not(target_family = "wasm"))]
             scratch,
         })
     }
@@ -261,6 +321,7 @@ impl Sql {
     /// identifier (letters, digits, `_`, not starting with a digit) other than `public` and
     /// `information_schema`, used once. `dump` is what that index was built from, for the
     /// functions that read object contents.
+    #[cfg(not(target_family = "wasm"))]
     pub fn attach(
         &mut self,
         name: &str,
@@ -305,9 +366,10 @@ impl Sql {
         self.partitions
     }
 
-    /// The folder this session spills into (removed on drop).
-    pub fn scratch_dir(&self) -> &Path {
-        &self.scratch.dir
+    /// The folder this session spills into (removed on drop), if it spills.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn scratch_dir(&self) -> Option<&Path> {
+        self.scratch.as_ref().map(|s| s.dir.as_path())
     }
 
     /// The `DataFusion` session, for callers that want its full API.
@@ -350,8 +412,8 @@ impl Sql {
     /// back to the pool when that batch ends).
     pub fn run(&self, sql: &str, q: &Query, sink: &mut dyn Sink) -> Result<Outcome, Error> {
         let mut rows = self.start(sql, q.max_rows);
-        // The deadline is kept by a thread of its own: Tokio's timers run on the worker
-        // threads, which may all be busy in the query's long batches.
+        // Natively the deadline is kept by a thread of its own: Tokio's timers run on the
+        // worker threads, which may all be busy in the query's long batches.
         let timer = q.timeout.map(Deadline::start);
         let _enter = self.rt().enter();
         self.rt().block_on(async {
@@ -383,7 +445,8 @@ impl Sql {
     /// batches, at most `max_rows` rows (the last batch cut, [`Rows::truncated`] set when there
     /// were more). Nothing blocks: the query is planned and run on this session's runtime, and
     /// any executor (or none: a thread can poll it with a simple `block_on`) awaits
-    /// [`Rows::next`]. Dropping the [`Rows`] stops the query, as a timeout does.
+    /// [`Rows::next`]. Dropping the [`Rows`] stops the query, as a timeout does. On wasm32 the
+    /// query runs only while [`Sql::step`] (or [`Sql::run`]) drives the runtime.
     pub fn start(&self, sql: &str, max_rows: Option<u64>) -> Rows {
         Rows {
             query: self.spawn(sql, max_rows),
@@ -392,6 +455,13 @@ impl Sql {
             truncated: false,
             done: false,
         }
+    }
+
+    /// The next part of `rows` (started with [`Sql::start`] on this session), waiting for it
+    /// on this thread: the runtime runs the query until the part is there, which is how a host
+    /// without threads (wasm32) runs a query at all. Blocks, so not from async code.
+    pub fn step(&self, rows: &mut Rows) -> Option<Result<Part, Error>> {
+        self.rt().block_on(rows.next())
     }
 
     /// Runs `sql` and returns every batch (tests and small results).
@@ -499,12 +569,14 @@ impl Drop for Sql {
 }
 
 /// A timeout kept by a thread that sleeps until it, or until the query ends (drop).
+#[cfg(not(target_family = "wasm"))]
 struct Deadline {
     after: Duration,
     fired: Arc<tokio::sync::Notify>,
     _done: std::sync::mpsc::Sender<()>,
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl Deadline {
     fn start(after: Duration) -> Self {
         let fired = Arc::new(tokio::sync::Notify::new());
@@ -525,6 +597,7 @@ impl Deadline {
 }
 
 /// `f`'s output, or a timeout when `timer` fires first.
+#[cfg(not(target_family = "wasm"))]
 async fn timed<F: std::future::Future>(f: F, timer: Option<&Deadline>) -> Result<F::Output, Error> {
     let Some(t) = timer else {
         return Ok(f.await);
@@ -535,6 +608,40 @@ async fn timed<F: std::future::Future>(f: F, timer: Option<&Deadline>) -> Result
         futures::future::Either::Left((m, _)) => Ok(m),
         futures::future::Either::Right(_) => Err(Error::Timeout(t.after)),
     }
+}
+
+/// A timeout checked whenever the query is polled (wasm32: no thread can keep it).
+#[cfg(target_family = "wasm")]
+struct Deadline {
+    after: Duration,
+    at: web_time::Instant,
+}
+
+#[cfg(target_family = "wasm")]
+impl Deadline {
+    fn start(after: Duration) -> Self {
+        Self {
+            after,
+            at: web_time::Instant::now() + after,
+        }
+    }
+}
+
+/// `f`'s output, or a timeout when `f` is still pending past `timer`'s deadline.
+#[cfg(target_family = "wasm")]
+async fn timed<F: std::future::Future>(f: F, timer: Option<&Deadline>) -> Result<F::Output, Error> {
+    let Some(t) = timer else {
+        return Ok(f.await);
+    };
+    let mut f = std::pin::pin!(f);
+    std::future::poll_fn(|cx| match f.as_mut().poll(cx) {
+        Poll::Ready(m) => Poll::Ready(Ok(m)),
+        Poll::Pending if web_time::Instant::now() >= t.at => {
+            Poll::Ready(Err(Error::Timeout(t.after)))
+        }
+        Poll::Pending => Poll::Pending,
+    })
+    .await
 }
 
 /// What a running query sends to its caller.

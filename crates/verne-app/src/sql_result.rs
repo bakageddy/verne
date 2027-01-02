@@ -6,7 +6,9 @@
 //! says it ([`error_text`]).
 
 use std::ops::Range;
+#[cfg(not(target_family = "wasm"))]
 use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use gpui_kit::SharedString;
@@ -19,6 +21,7 @@ use verne_sql::{Error as SqlError, Options, SessionOwner, Sql};
 use crate::adapter::Heap;
 use crate::format::group_digits;
 use crate::objects::target_in;
+#[cfg(not(target_family = "wasm"))]
 use crate::open::query_threads;
 use crate::ui::paged::RowSource;
 use crate::ui::vtable::{ColKind, ColumnSpec, Row, SortKey, Target};
@@ -466,35 +469,54 @@ impl RowSource for SqlResult {
     }
 }
 
-/// The session a heap's queries run in: as `verne sql` opens one over its index folder (the
-/// configured threads and memory budget, spill files under the index root), or over the
-/// index in memory when the heap has no folder.
+/// Memory the browser's sessions may hold for sorts, joins and aggregations (`DataFusion`'s
+/// pool): past it the query fails. The worker has 4 GiB of address space, most of it the
+/// index.
+#[cfg(target_family = "wasm")]
+const WEB_SQL_MEMORY: u64 = 256 << 20;
+
+/// The session a heap's queries run in: as `verne sql` opens one over its index folder, or
+/// over the index in memory when the heap has no folder (always in the browser).
 pub(crate) fn open_session(heap: &Arc<Heap>) -> Result<Sql, String> {
+    #[cfg(not(target_family = "wasm"))]
     if let Some(dir) = heap.run.index_dir.as_deref() {
         return open_stored(heap, dir);
     }
-    let opts = options(heap, std::env::temp_dir().join("verne-sql-scratch"));
+    let opts = options(heap, None);
     Sql::open_memory(Arc::clone(heap) as Arc<dyn SessionOwner>, &opts).map_err(|e| e.to_string())
 }
 
 /// A session over the index folder `dir` of `heap`.
+#[cfg(not(target_family = "wasm"))]
 pub(crate) fn open_stored(heap: &Heap, dir: &Path) -> Result<Sql, String> {
     let index = verne_index::disk::StoredIndex::open(dir).map_err(|e| e.to_string())?;
     let root = dir.parent().unwrap_or(dir);
-    let opts = options(heap, root.join("sql-scratch"));
+    let opts = options(heap, Some(root.join("sql-scratch")));
     Sql::open(Arc::new(index), &opts).map_err(|e| e.to_string())
 }
 
-/// The session's settings: the dump, the configured threads and memory budget.
-fn options(heap: &Heap, scratch: std::path::PathBuf) -> Options {
-    let mut opts = Options::new(scratch);
+/// A session's settings, the one place that decides them: the dump, and natively the
+/// configured threads and memory budget; spill files only under `scratch` (a stored index's
+/// root), so a session over the index in memory writes nothing (a query past the budget fails).
+/// In the browser: one thread, [`WEB_SQL_MEMORY`], no spilling.
+fn options(heap: &Heap, scratch: Option<PathBuf>) -> Options {
+    let mut opts = Options::without_spilling();
+    opts.scratch_dir = scratch;
     opts.dump = Some(heap.session.source_arc());
-    opts.threads = query_threads();
-    let budget = verne_store::config::Config::load()
-        .unwrap_or_default()
-        .memory_budget
-        .resolve();
-    opts.memory_limit = (budget != u64::MAX).then_some(budget);
+    #[cfg(not(target_family = "wasm"))]
+    {
+        opts.threads = query_threads();
+        let budget = verne_store::config::Config::load()
+            .unwrap_or_default()
+            .memory_budget
+            .resolve();
+        opts.memory_limit = (budget != u64::MAX).then_some(budget);
+    }
+    #[cfg(target_family = "wasm")]
+    {
+        opts.threads = 1;
+        opts.memory_limit = Some(WEB_SQL_MEMORY);
+    }
     opts
 }
 

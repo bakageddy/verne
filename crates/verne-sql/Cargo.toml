@@ -11,8 +11,8 @@ license.workspace = true
 verne-hprof.workspace = true
 verne-store.workspace = true
 verne-graph.workspace = true
-verne-index = { workspace = true, features = ["parallel"] }
-verne-engine = { workspace = true, features = ["parallel"] }
+verne-index.workspace = true
+verne-engine.workspace = true
 async-trait.workspace = true
 bytes.workspace = true
 datafusion.workspace = true
@@ -20,7 +20,21 @@ futures.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["rt"] }
+web-time.workspace = true
+
+# Threads: the engine's parallel passes and a runtime with worker threads.
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+verne-index = { workspace = true, features = ["parallel"] }
+verne-engine = { workspace = true, features = ["parallel"] }
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+
+# The browser: DataFusion's random numbers (getrandom 0.3) from the Web Crypto API (the build
+# also sets `--cfg getrandom_backend="wasm_js"` in the `web-*` recipes).
+[target.'cfg(target_family = "wasm")'.dependencies]
+getrandom = { version = "0.3.4", features = ["wasm_js"] }
+# DataFusion's clock (a query's start time, `now()`): chrono's from JS's `Date`, as std has none.
+chrono = { version = "0.4.46", default-features = false, features = ["wasmbind"] }
 
 [dev-dependencies]
 verne-hprof = { workspace = true, features = ["testkit"] }

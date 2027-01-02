@@ -19,7 +19,7 @@ use verne_index::disk::{BuildOptions, StoredIndex, ensure_index};
 use verne_sql::arrow::array::{Array, RecordBatch};
 use verne_sql::arrow::util::display::{ArrayFormatter, FormatOptions};
 use verne_sql::{Options, Sql};
-use verne_store::index::Stage;
+use verne_store::Stage;
 use verne_store::{Fingerprint, MemorySource};
 
 pub const C_OBJECT: u64 = 0x1000;
