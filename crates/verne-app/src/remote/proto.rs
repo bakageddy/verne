@@ -21,6 +21,8 @@ pub(crate) enum RowsKind {
     Fields,
     /// A collection's members (spec: the object id).
     Contents,
+    /// A class's instances (spec: an `InstSpec`).
+    Instances,
 }
 
 /// The trees a client can open.

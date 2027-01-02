@@ -1064,6 +1064,50 @@ impl RowSource for Instances {
     }
 }
 
+/// What a client lists a class's instances with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct InstSpec {
+    pub class: u32,
+    /// The order: `(column, descending)`; `None` for the largest first.
+    pub sort: Option<(u32, bool)>,
+}
+
+/// What the instances view reads of the built list besides the rows.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct InstInfo {
+    /// Whether the list has the full stage's view (reachable objects, retained sizes).
+    pub full: bool,
+    pub class_name: String,
+    /// Seconds the scan and the sort took.
+    pub seconds: f64,
+}
+
+impl crate::remote::FromSpec for Instances {
+    const KIND: crate::remote::proto::RowsKind = crate::remote::proto::RowsKind::Instances;
+    type Spec = InstSpec;
+    type Info = InstInfo;
+
+    fn build(heap: &Arc<Heap>, spec: &InstSpec) -> Self {
+        let heap = Arc::clone(heap);
+        match spec.sort {
+            Some((col, desc)) => Self::build_sorted(
+                heap,
+                spec.class,
+                (usize::try_from(col).unwrap_or(usize::MAX), desc),
+            ),
+            None => Self::build(heap, spec.class),
+        }
+    }
+
+    fn info(&self) -> InstInfo {
+        InstInfo {
+            full: self.full,
+            class_name: self.class_name(),
+            seconds: self.seconds,
+        }
+    }
+}
+
 // ---- threads ----
 
 /// An object a frame holds.
