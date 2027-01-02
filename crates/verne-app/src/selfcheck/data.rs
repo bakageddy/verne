@@ -7,7 +7,7 @@
 //! Only counts reach the report: the texts these views show can be a customer's.
 
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use web_time::Instant;
 
 use gpui_kit::{Context, Entity, Window};
 use serde_json::json;

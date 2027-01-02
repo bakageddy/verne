@@ -18,6 +18,7 @@ verne-store.workspace = true
 verne-graph.workspace = true
 thiserror.workspace = true
 rayon = { workspace = true, optional = true }
+web-time.workspace = true
 
 # The on-disk index (metadata section of meta.json); there is no index folder in the browser.
 [target.'cfg(not(target_family = "wasm"))'.dependencies]

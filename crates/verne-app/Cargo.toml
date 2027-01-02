@@ -19,17 +19,26 @@ sql = ["dep:verne-sql"]
 
 [dependencies]
 verne-store.workspace = true
-# The parallel pipeline: without it the indexer runs on one thread.
-verne-index = { workspace = true, features = ["parallel"] }
+verne-index.workspace = true
 verne-engine.workspace = true
 verne-hprof.workspace = true
 verne-sql = { workspace = true, optional = true }
 anyhow.workspace = true
-gpui-kit.workspace = true
 postcard.workspace = true
-rayon.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+web-time.workspace = true
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+# The parallel pipeline: without it the indexer runs on one thread.
+verne-index = { workspace = true, features = ["parallel"] }
+gpui-kit.workspace = true
+rayon.workspace = true
+
+# The browser: the web platform without shared-memory threads, which builds on stable
+# (gpui-kit's default `web-threads` needs nightly). Same version as the workspace entry.
+[target.'cfg(target_family = "wasm")'.dependencies]
+gpui-kit = { version = "1.2.0", default-features = false, features = ["gpui-pre", "component", "assets"] }
 
 [dev-dependencies]
 verne-hprof = { workspace = true, features = ["testkit"] }

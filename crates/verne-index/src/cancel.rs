@@ -57,6 +57,7 @@ impl Cancel {
     /// [`IndexError::Cancelled`]. Uses [`std::panic::resume_unwind`], which does not run the
     /// panic hook, so nothing is printed. A no-op where panics abort (wasm32): the kernel then
     /// runs to its end and the check after it reports the cancel.
+    #[cfg_attr(not(panic = "unwind"), expect(clippy::unused_self))] // same shape everywhere
     pub(crate) fn unwind_if_cancelled(&self) {
         #[cfg(panic = "unwind")]
         if self.is_cancelled() {
@@ -71,6 +72,7 @@ struct Unwound;
 
 /// Runs `f`, turning an unwind from [`Cancel::unwind_if_cancelled`] into
 /// [`IndexError::Cancelled`]. Any other panic continues unwinding.
+#[cfg_attr(not(panic = "unwind"), expect(clippy::unnecessary_wraps))] // same shape everywhere
 pub(crate) fn catch_cancelled<R>(f: impl FnOnce() -> R) -> Result<R, IndexError> {
     #[cfg(panic = "unwind")]
     {

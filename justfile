@@ -49,6 +49,10 @@ sql-fixtures:
 wasm-check:
     cargo build --target wasm32-unknown-unknown --no-default-features {{ wasm_crates }}
 
+# Lint the desktop app for wasm32 (the browser build, without the SQL view).
+web-check:
+    cargo clippy -p verne-app --no-default-features --target wasm32-unknown-unknown -- -D warnings
+
 # Everything CI runs on every platform (`sql-check` runs on Ubuntu as its own job).
 ci: fmt-check clippy test wasm-check
 

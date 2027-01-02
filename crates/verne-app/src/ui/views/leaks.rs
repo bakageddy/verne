@@ -4,7 +4,7 @@
 //! same report as text is one click away, and is what "Copy report as text" copies.
 
 use std::rc::Rc;
-use std::time::Instant;
+use web_time::Instant;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, h_flex, v_flex};

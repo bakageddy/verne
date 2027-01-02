@@ -16,6 +16,8 @@
 
 mod compare;
 mod data;
+// The error screens need index folders, which the browser does not have.
+#[cfg(not(target_family = "wasm"))]
 mod errors;
 mod overview;
 mod registry;
@@ -29,7 +31,8 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 use gpui_kit::{
     App, Context, Entity, Keystroke, MouseMoveEvent, PlatformInput, Point, ScrollDelta,
@@ -112,6 +115,7 @@ fn software_rendering() -> bool {
 static SCRATCH: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
 
 /// Creates a new folder under `VERNE_INDEX_DIR` for this run (deleted by [`remove_scratch`]).
+#[cfg(not(target_family = "wasm"))]
 pub(crate) fn scratch_dir(tag: &str) -> Option<PathBuf> {
     let base = std::env::var_os(verne_store::index::INDEX_DIR_ENV).filter(|v| !v.is_empty())?;
     let dir = PathBuf::from(base).join(format!("selfcheck-{tag}-{}", std::process::id()));
@@ -120,6 +124,12 @@ pub(crate) fn scratch_dir(tag: &str) -> Option<PathBuf> {
         g.push(dir.clone());
     }
     Some(dir)
+}
+
+/// The browser has no folders to make.
+#[cfg(target_family = "wasm")]
+pub(crate) fn scratch_dir(_: &str) -> Option<PathBuf> {
+    None
 }
 
 fn remove_scratch() {
@@ -197,7 +207,10 @@ enum Phase {
     /// Opens the dump again: its index is there now.
     Reopen,
     ErrLocked,
+    // The error screens need index folders.
+    #[cfg_attr(target_family = "wasm", expect(dead_code))]
     ErrTruncated,
+    #[cfg_attr(target_family = "wasm", expect(dead_code))]
     ErrChanged,
     Tour,
     Done,
@@ -369,6 +382,7 @@ pub(crate) struct SelfCheck {
     /// row's class, gate released at).
     staged: Option<(Option<u32>, Option<u32>, Instant)>,
     reopen_asked: Option<Instant>,
+    #[cfg(not(target_family = "wasm"))]
     es: errors::State,
     tour: shots::Tour,
     unfiltered: u64,
@@ -579,6 +593,7 @@ impl SelfCheck {
             saved: (0, 0.0, None),
             staged: None,
             reopen_asked: None,
+            #[cfg(not(target_family = "wasm"))]
             es: errors::State::default(),
             tour: shots::Tour::default(),
             unfiltered: 0,
@@ -669,9 +684,21 @@ impl SelfCheck {
             (Phase::Indexing, main) => self.indexing(shell, main.as_ref(), window, cx),
             (Phase::Recents, _) => self.recents(shell, n, window, cx),
             (Phase::Reopen, main) => self.reopen(shell, main.as_ref(), n, window, cx),
+            #[cfg(not(target_family = "wasm"))]
             (Phase::ErrLocked, _) => self.err_locked(shell, window, cx),
+            #[cfg(not(target_family = "wasm"))]
             (Phase::ErrTruncated, _) => self.err_truncated(shell, window, cx),
+            #[cfg(not(target_family = "wasm"))]
             (Phase::ErrChanged, _) => self.err_changed(shell, window, cx),
+            #[cfg(target_family = "wasm")]
+            (Phase::ErrLocked | Phase::ErrTruncated | Phase::ErrChanged, _) => {
+                self.check(
+                    "error_screens",
+                    false,
+                    "the browser has no index folders".into(),
+                );
+                self.next(Phase::Done);
+            }
             (Phase::Tour, _) => self.tour(shell, window, cx),
             (_, None) => {
                 self.check(
@@ -1857,7 +1884,10 @@ impl SelfCheck {
             return;
         }
         self.done = true;
-        self.es.writer = None;
+        #[cfg(not(target_family = "wasm"))]
+        {
+            self.es.writer = None;
+        }
         remove_scratch();
         let clock = shell.clock.borrow();
         let rss_end = metrics::rss_bytes();

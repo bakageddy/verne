@@ -266,7 +266,7 @@ impl SelfCheck {
         self.phase_start = if self.tour.sub == 0 {
             self.phase_start
         } else {
-            std::time::Instant::now()
+            web_time::Instant::now()
         };
     }
 
@@ -308,7 +308,7 @@ impl SelfCheck {
             printed: self.tour.printed,
             ..Tour::default()
         };
-        self.phase_start = std::time::Instant::now();
+        self.phase_start = web_time::Instant::now();
     }
 
     #[allow(clippy::too_many_lines)] // one arm per stop

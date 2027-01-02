@@ -66,7 +66,7 @@ impl SelfCheck {
     fn err_step(&mut self, step: u32) {
         self.es.step = step;
         self.n = 0;
-        self.phase_start = std::time::Instant::now();
+        self.phase_start = web_time::Instant::now();
     }
 
     fn click_failure_button(shell: &Shell, window: &mut Window, cx: &mut Context<Shell>) -> bool {

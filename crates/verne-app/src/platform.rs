@@ -67,10 +67,21 @@ pub(crate) fn save_theme(cx: &App, id: &str) -> anyhow::Result<()> {
         s.themes_saved.borrow_mut().push(id.to_owned());
         return Ok(());
     }
+    write_theme(id)
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn write_theme(id: &str) -> anyhow::Result<()> {
     let path = verne_store::config::config_path()
         .ok_or_else(|| anyhow::anyhow!("there is no config directory"))?;
     verne_store::config::save_key(&path, "theme", &format!("\"{id}\""))
         .map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))
+}
+
+/// The browser has no config file: the theme lasts until the page is closed.
+#[cfg(target_family = "wasm")]
+fn write_theme(_: &str) -> anyhow::Result<()> {
+    anyhow::bail!("the browser has no config file to remember the theme in")
 }
 
 /// Runs `f` off the UI thread on GPUI's background executor.

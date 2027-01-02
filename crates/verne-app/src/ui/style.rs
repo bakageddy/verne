@@ -816,6 +816,7 @@ pub(crate) fn theme_choice(cx: &App) -> Choice {
 // ---- fonts ----
 
 /// Sans families tried, in order, for the interface text.
+#[cfg(not(target_family = "wasm"))]
 const UI_FONTS: &[&str] = &[
     "Inter",
     "Noto Sans",
@@ -828,6 +829,7 @@ const UI_FONTS: &[&str] = &[
 
 /// Monospace families tried, in order, for numbers, ids and addresses (all have tabular
 /// figures: every glyph is one width).
+#[cfg(not(target_family = "wasm"))]
 const MONO_FONTS: &[&str] = &[
     "Geist Mono",
     "JetBrains Mono",
@@ -844,6 +846,7 @@ const MONO_FONTS: &[&str] = &[
 /// kit's choice. Without an installed sans family every line would go through font fallback,
 /// which on a machine with thousands of fonts opens and maps font files during the first
 /// frames (100 to 200 ms each).
+#[cfg(not(target_family = "wasm"))]
 fn pick_fonts(cx: &App) -> (Option<&'static str>, Option<&'static str>) {
     let names = cx.text_system().all_font_names();
     let find = |list: &[&'static str]| {
@@ -853,6 +856,17 @@ fn pick_fonts(cx: &App) -> (Option<&'static str>, Option<&'static str>) {
     };
     (find(UI_FONTS), find(MONO_FONTS))
 }
+
+/// The browser has no system fonts: both families are the bundled one (a family the text
+/// system does not have would panic when resolved).
+#[cfg(target_family = "wasm")]
+fn pick_fonts(_: &App) -> (Option<&'static str>, Option<&'static str>) {
+    (Some(BUNDLED_FAMILY), Some(BUNDLED_FAMILY))
+}
+
+/// The family name of [`BUNDLED_FONTS`].
+#[cfg(target_family = "wasm")]
+const BUNDLED_FAMILY: &str = "Geist Mono";
 
 /// The fonts built into the binary: Geist Mono (SIL Open Font License 1.1, `assets/fonts/
 /// geist-mono/OFL.txt`) in the weights the app draws in monospace.
@@ -1523,20 +1537,35 @@ gpui_kit::assets::icon_assets!(
     ]
 );
 
-/// The kit's icons and the few more the sidebar uses, all compiled in (nothing is fetched).
+/// The kit's icons and the few more the sidebar uses. Natively all are compiled in (nothing
+/// is fetched); in the browser the kit's come from the site's `assets/` folder.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct AppAssets;
 
+/// The kit's own asset source.
+#[cfg(not(target_family = "wasm"))]
+fn kit_assets() -> gpui_kit::assets::Assets {
+    gpui_kit::assets::Assets
+}
+
+/// The kit's own asset source, one for the whole run (it caches what it fetched).
+#[cfg(target_family = "wasm")]
+fn kit_assets() -> &'static gpui_kit::assets::Assets {
+    static KIT: std::sync::LazyLock<gpui_kit::assets::Assets> =
+        std::sync::LazyLock::new(gpui_kit::assets::Assets::default);
+    &KIT
+}
+
 impl gpui_kit::AssetSource for AppAssets {
     fn load(&self, path: &str) -> gpui_kit::Result<Option<std::borrow::Cow<'static, [u8]>>> {
-        match gpui_kit::assets::Assets.load(path) {
+        match kit_assets().load(path) {
             Ok(Some(b)) => Ok(Some(b)),
             _ => ExtraIcons.load(path),
         }
     }
 
     fn list(&self, path: &str) -> gpui_kit::Result<Vec<SharedString>> {
-        let mut l = gpui_kit::assets::Assets.list(path).unwrap_or_default();
+        let mut l = kit_assets().list(path).unwrap_or_default();
         l.extend(ExtraIcons.list(path)?);
         Ok(l)
     }

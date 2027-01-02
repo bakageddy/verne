@@ -5,8 +5,11 @@
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::time::{Instant, SystemTime};
+use std::time::SystemTime;
+use web_time::Instant;
 
+#[cfg(not(target_family = "wasm"))]
+use gpui_kit::App;
 use gpui_kit::component::{
     ActiveTheme as _, ElementExt as _, Icon, IconName,
     button::{Button, ButtonVariants as _},
@@ -14,14 +17,17 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, Bounds, Context, FontWeight, InteractiveElement as _, IntoElement,
+    AnyElement, Bounds, Context, FontWeight, InteractiveElement as _, IntoElement,
     ParentElement as _, Pixels, SharedString, StatefulInteractiveElement as _, Styled as _, div,
     px,
 };
+#[cfg(not(target_family = "wasm"))]
 use verne_store::config::Config;
+#[cfg(not(target_family = "wasm"))]
 use verne_store::index::{IndexRoot, IndexState, RootSource};
 
 use crate::format::{bytes, seconds};
+#[cfg(not(target_family = "wasm"))]
 use crate::platform::Scripted;
 use crate::ui::shell::{Indexing, Shell};
 use crate::ui::style::{
@@ -44,6 +50,7 @@ pub(crate) struct Recent {
 /// The index root the recent list reads. A scripted run (self-checks, shots) reads only the
 /// root it was given or `VERNE_INDEX_DIR`: never the user's own, whose dumps must not show
 /// in a screenshot.
+#[cfg(not(target_family = "wasm"))]
 pub(crate) fn recents_root(cx: &App) -> Option<IndexRoot> {
     if let Some(s) = cx.try_global::<Scripted>() {
         return s.index_root.clone().map(IndexRoot::new).or_else(|| {
@@ -57,6 +64,7 @@ pub(crate) fn recents_root(cx: &App) -> Option<IndexRoot> {
 
 /// The dumps of `root`'s complete indexes that still exist, most recently used first, one
 /// per path (a few `stat`s per index folder; run it off the UI thread).
+#[cfg(not(target_family = "wasm"))]
 pub(crate) fn recents(root: &IndexRoot) -> Vec<Recent> {
     let Ok(list) = root.list() else {
         return Vec::new();
@@ -95,9 +103,13 @@ pub(crate) fn recents(root: &IndexRoot) -> Vec<Recent> {
 
 /// "just now", "5 minutes ago", "3 days ago".
 fn ago(t: SystemTime) -> String {
-    let s = SystemTime::now()
-        .duration_since(t)
-        .map_or(0, |d| d.as_secs());
+    // The current time from web-time (std's panics in the browser); `t` is std's, so both
+    // are compared as time since the epoch.
+    let now = web_time::SystemTime::now()
+        .duration_since(web_time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let then = t.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    let s = now.saturating_sub(then).as_secs();
     let (n, unit) = match s {
         0..60 => return "just now".to_owned(),
         60..3600 => (s / 60, "minute"),

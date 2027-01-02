@@ -6,7 +6,7 @@
 //!
 //! Only counts reach the report: result rows can be a customer's.
 
-use std::time::Instant;
+use web_time::Instant;
 
 use gpui_kit::{Context, Entity, Window};
 use serde_json::json;

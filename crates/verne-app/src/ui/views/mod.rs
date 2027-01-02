@@ -16,7 +16,7 @@ pub(crate) mod summaries;
 pub(crate) mod summary;
 pub(crate) mod threads;
 
-use std::time::Instant;
+use web_time::Instant;
 
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
