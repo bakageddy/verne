@@ -10,6 +10,8 @@
 //!     last-used                empty; its modification time is the last open (for eviction)
 //!     <array>.bin              raw little-endian elements, no header; type and length are in
 //!                              meta.json
+//!     <name>.scratch           a stage's temporary array, only while it is built; never listed
+//!                              in meta.json, removed when dropped or by the next writer
 //!   .trash-<fingerprint>-<pid> a folder being deleted
 //! ```
 //!
@@ -52,6 +54,8 @@ pub const LOCK_FILE: &str = "lock";
 pub const USED_FILE: &str = "last-used";
 /// Extension of array files.
 pub const ARRAY_EXT: &str = "bin";
+/// Extension of scratch files (see [`IndexWriter::scratch_array`]).
+pub const SCRATCH_EXT: &str = "scratch";
 /// Longest array name.
 pub const MAX_NAME_LEN: usize = 64;
 
@@ -175,6 +179,11 @@ pub(crate) fn check_name(name: &str) -> Result<(), IndexError> {
 /// File name of an array.
 pub(crate) fn array_file(name: &str) -> String {
     format!("{name}.{ARRAY_EXT}")
+}
+
+/// File name of a scratch array.
+pub(crate) fn scratch_file(name: &str) -> String {
+    format!("{name}.{SCRATCH_EXT}")
 }
 
 /// Size in bytes of `len` elements of `ty`, if it fits in a `u64`.

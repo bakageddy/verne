@@ -13,7 +13,8 @@ use serde::Serialize;
 use super::meta::{ArrayEntry, DumpInfo, IndexMeta, Stage};
 use super::{
     IndexError, LOCK_FILE, META_FILE, TryLock, USED_FILE, array_file, byte_len, check_name,
-    create_err, create_private_dir, io_err, map, now_unix_ms, private_file, reserve, try_lock,
+    create_err, create_private_dir, io_err, map, now_unix_ms, private_file, reserve, scratch_file,
+    try_lock,
 };
 use crate::{Element, INDEX_FORMAT_VERSION, as_bytes, from_bytes, from_bytes_mut};
 
@@ -29,11 +30,12 @@ pub struct WriterOptions {
 
 /// Writes one stage of an index folder; holds the folder's lock until [`finish`] or drop.
 ///
-/// Arrays handed out by [`array`] borrow the writer, so [`finish`] (which takes the writer by
-/// value) cannot run while any of them is still being written.
+/// Arrays handed out by [`array`] and [`scratch_array`] borrow the writer, so [`finish`] (which
+/// takes the writer by value) cannot run while any of them is still being written.
 ///
 /// [`finish`]: IndexWriter::finish
 /// [`array`]: IndexWriter::array
+/// [`scratch_array`]: IndexWriter::scratch_array
 #[derive(Debug)]
 pub struct IndexWriter {
     dir: PathBuf,
@@ -201,8 +203,55 @@ impl IndexWriter {
             file,
             writer: self,
             name: name.to_owned(),
+            scratch: false,
             _marker: PhantomData,
         })
+    }
+
+    /// Creates a zero-filled scratch array of `len` elements in the file `<name>.scratch` of
+    /// the index folder and maps it, so a stage's temporary arrays can live on disk instead of
+    /// in RAM. It is not part of the index: it is never listed in the metadata, its name may
+    /// repeat an array's, and its file is removed when it is dropped. A file left by a crash
+    /// is removed by the next [`create`](Self::create) or [`extend`](Self::extend), which keep
+    /// only listed files. Space is reserved as for [`array`](Self::array).
+    pub fn scratch_array<T: Element>(
+        &self,
+        name: &str,
+        len: u64,
+    ) -> Result<FileArray<'_, T>, IndexError> {
+        check_name(name)?;
+        let too_large = || IndexError::TooLarge {
+            name: name.to_owned(),
+            len,
+        };
+        let bytes = byte_len(T::TYPE, len).ok_or_else(too_large)?;
+        usize::try_from(bytes).map_err(|_| too_large())?;
+        let len_usize = usize::try_from(len).map_err(|_| too_large())?;
+        let path = self.dir.join(scratch_file(name));
+        let file = private_file()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .map_err(io_err(&path))?;
+        match map_new(&file, bytes) {
+            Ok(map) => Ok(FileArray {
+                map,
+                len: len_usize,
+                capacity: len_usize,
+                file,
+                writer: self,
+                name: name.to_owned(),
+                scratch: true,
+                _marker: PhantomData,
+            }),
+            Err(e) => {
+                drop(file);
+                // Best effort, as in `add_keep`: the next writer removes it anyway.
+                let _ = std::fs::remove_file(&path);
+                Err(create_err(&path, bytes, e))
+            }
+        }
     }
 
     /// Writes an array computed elsewhere to its file. The bytes go from `data` to the page
@@ -383,6 +432,9 @@ fn sync_dir(_dir: &Path) -> Result<(), IndexError> {
 ///
 /// An array allocated for an upper bound of its length can be [`truncate`](Self::truncate)d;
 /// the file is cut to the new length when the array is dropped.
+///
+/// A scratch array ([`IndexWriter::scratch_array`]) is the same type, so stages can use it
+/// wherever they use an index array; its file is removed when it is dropped.
 pub struct FileArray<'w, T: Element> {
     map: Option<MmapMut>,
     /// Visible elements.
@@ -392,24 +444,31 @@ pub struct FileArray<'w, T: Element> {
     file: File,
     writer: &'w IndexWriter,
     name: String,
+    /// A scratch array: not in the metadata, its file removed on drop.
+    scratch: bool,
     _marker: PhantomData<T>,
 }
 
 impl<T: Element> FileArray<'_, T> {
     /// Shortens the array to `len` elements (no effect if it is not longer). The metadata
-    /// records the new length at once; the file is cut when the array is dropped.
+    /// records the new length at once; the file is cut when the array is dropped. A scratch
+    /// array only shortens what it shows: its file is removed anyway.
     pub fn truncate(&mut self, len: usize) {
         if len >= self.len {
             return;
         }
         self.len = len;
+        if self.scratch {
+            // Not in the list; an index array of the same name must keep its length.
+            return;
+        }
         let mut added = self.writer.added();
         if let Some(e) = added.iter_mut().find(|e| e.name == self.name) {
             e.len = len as u64;
         }
     }
 
-    /// The array's name in the index.
+    /// The array's name in the index (for a scratch array, the name of its file).
     pub fn name(&self) -> &str {
         &self.name
     }
@@ -417,7 +476,12 @@ impl<T: Element> FileArray<'_, T> {
 
 impl<T: Element> Drop for FileArray<'_, T> {
     fn drop(&mut self) {
-        if self.len < self.capacity {
+        if self.scratch {
+            // Unmap first: Windows refuses to delete a mapped file. A file that cannot be
+            // removed is left for the next writer, which removes every unlisted file.
+            drop(self.map.take());
+            let _ = std::fs::remove_file(self.writer.dir.join(scratch_file(&self.name)));
+        } else if self.len < self.capacity {
             // Unmap first: Windows refuses to shorten a mapped file. A failure leaves the file
             // longer than its entry, which `finish` reports.
             drop(self.map.take());
@@ -457,6 +521,7 @@ impl<T: Element> std::fmt::Debug for FileArray<'_, T> {
             .field("name", &self.name)
             .field("type", &T::TYPE)
             .field("len", &self.len)
+            .field("scratch", &self.scratch)
             .finish_non_exhaustive()
     }
 }

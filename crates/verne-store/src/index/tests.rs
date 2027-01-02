@@ -548,3 +548,52 @@ fn reserved_file_arrays_have_their_length() {
         7
     );
 }
+
+#[test]
+fn scratch_arrays_live_in_files_outside_the_index() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = folder(&tmp);
+    let w = new_writer(&dir);
+    w.write_array("kept", &[1u32, 2]).unwrap();
+    // A scratch name may repeat an array's; truncating it leaves the array's length alone.
+    let mut s = w.scratch_array::<u32>("kept", 1000).unwrap();
+    let file = dir.join("kept.scratch");
+    assert!(file.exists());
+    assert!(s.iter().all(|&x| x == 0));
+    for (i, x) in s.iter_mut().enumerate() {
+        *x = u32::try_from(i).unwrap();
+    }
+    assert_eq!(&s[..], values_u32(1000).as_slice());
+    s.truncate(10);
+    assert_eq!(&s[..], values_u32(10).as_slice());
+    assert!(!w.has_array("nope") && w.has_array("kept"));
+    drop(s);
+    assert!(!file.exists());
+    assert!(matches!(
+        w.scratch_array::<u8>("Bad", 1),
+        Err(IndexError::InvalidName { .. })
+    ));
+    let empty = w.scratch_array::<u64>("empty", 0).unwrap();
+    assert!(empty.is_empty());
+    drop(empty);
+    let meta = w.finish(Stage::Graph, &()).unwrap();
+    assert_eq!(meta.arrays.len(), 1);
+    assert_eq!(meta.array("kept").unwrap().len, 2);
+    let json = std::fs::read_to_string(dir.join(META_FILE)).unwrap();
+    assert!(!json.contains("scratch") && !json.contains("empty"));
+    assert!(!dir.join("empty.scratch").exists());
+}
+
+#[test]
+fn extending_removes_stray_scratch_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = folder(&tmp);
+    let w = new_writer(&dir);
+    w.write_array("a", &[1u32]).unwrap();
+    w.finish(Stage::Graph, &()).unwrap();
+    std::fs::write(dir.join("x.scratch"), b"left by a crash").unwrap();
+    let w = IndexWriter::extend(&dir, WriterOptions::default()).unwrap();
+    assert!(!dir.join("x.scratch").exists());
+    assert!(dir.join("a.bin").exists());
+    drop(w);
+}
