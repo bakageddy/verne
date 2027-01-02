@@ -36,6 +36,11 @@ sql-check:
     cargo clippy -p verne-sql -p verne-cli --all-targets -- -D warnings
     cargo test -p verne-sql -p verne-cli
 
+# Lints and tests of `verne serve`: the CLI with its `web` feature (not part of `ci`).
+serve-check:
+    cargo clippy -p verne-cli --no-default-features --features web --all-targets -- -D warnings
+    cargo test -p verne-cli --no-default-features --features web --test serve
+
 # SQL questions on the fixture dumps (run `just fixtures` first).
 sql-fixtures:
     cargo test -p verne-sql --release --test fixtures -- --ignored
