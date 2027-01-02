@@ -256,6 +256,7 @@ differences. The menu also switches sizes between exact bytes and binary units. 
 | Ctrl+I, Ctrl+D | tables | List the instances of the row's class; show the row's object in the dominator tree |
 | Ctrl+C, Ctrl+Shift+C | tables | Copy the cell; copy the row as text |
 | Menu, Shift+F10, right click | tables | The row's actions |
+| Touchpad, Shift+wheel, the bar at the bottom | tables | Scroll sideways a table wider than its view |
 
 Heap dumps contain whatever was in the process's memory, including secrets. verne only reads
 them, and `.gitignore` excludes dump and index files.

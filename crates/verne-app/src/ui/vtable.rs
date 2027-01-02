@@ -415,7 +415,43 @@ pub(crate) struct LayoutProbe {
 #[derive(Clone)]
 struct ThumbDrag;
 #[derive(Clone)]
+struct HThumbDrag;
+#[derive(Clone)]
 struct ColResize(usize);
+
+/// The horizontal offset `x` kept where the columns can go: from 0 to the width of the columns
+/// that does not fit in the view (0 when they all fit). A NaN becomes 0.
+pub(crate) fn clamp_h_offset(x: f32, content_w: f32, view_w: f32) -> f32 {
+    x.max(0.0).min((content_w - view_w).max(0.0))
+}
+
+/// The horizontal scrollbar's thumb `(left, width)` in a track of `track_w` pixels, as the
+/// vertical one: proportional size with a 24 px minimum, position linear in the offset.
+fn h_thumb(offset: f32, content_w: f32, view_w: f32, track_w: f32) -> (f32, f32) {
+    let w = (track_w * view_w / content_w.max(1.0)).clamp(24.0_f32.min(track_w), track_w);
+    let max = (content_w - view_w).max(0.0);
+    let f = if max > 0.0 { offset / max } else { 0.0 };
+    ((track_w - w) * f, w)
+}
+
+/// The offset a horizontal thumb whose left edge is at `left` stands for.
+fn h_offset_at(left: f32, content_w: f32, view_w: f32, track_w: f32) -> f32 {
+    let w = h_thumb(0.0, content_w, view_w, track_w).1;
+    let max = (content_w - view_w).max(0.0);
+    clamp_h_offset(left / (track_w - w).max(1.0) * max, content_w, view_w)
+}
+
+/// The offset that shows the column spanning `left..right` (content x), moving as little as
+/// possible from `offset`; a column wider than the view shows its left edge.
+fn offset_showing(offset: f32, left: f32, right: f32, view_w: f32) -> f32 {
+    if left < offset || right - left >= view_w {
+        left
+    } else if right > offset + view_w {
+        right - view_w
+    } else {
+        offset
+    }
+}
 
 /// Where the view should go after a structural change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -455,6 +491,12 @@ pub(crate) struct VTable<M: TableModel> {
     pub header_bounds: Rc<Cell<Bounds<Pixels>>>,
     body_bounds: Rc<Cell<Bounds<Pixels>>>,
     thumb_grab: f64,
+    /// How far the columns are scrolled left, in pixels ([`clamp_h_offset`] keeps it in range).
+    h_offset: f32,
+    h_track_bounds: Rc<Cell<Bounds<Pixels>>>,
+    h_thumb_grab: f32,
+    /// The column titles last drawn: a different set starts again at the left edge.
+    drawn_cols: Vec<SharedString>,
     resize_start: (Pixels, f32),
     pub probe: Option<Rc<RefCell<LayoutProbe>>>,
     /// The target last reported as selected (so a re-selection is not reported again).
@@ -485,6 +527,10 @@ impl<M: TableModel> VTable<M> {
             header_bounds: Rc::default(),
             body_bounds: Rc::default(),
             thumb_grab: 0.0,
+            h_offset: 0.0,
+            h_track_bounds: Rc::default(),
+            h_thumb_grab: 0.0,
+            drawn_cols: Vec::new(),
             resize_start: (px(0.), 0.0),
             probe: None,
             reported: None,
@@ -536,6 +582,31 @@ impl<M: TableModel> VTable<M> {
             }
         }
         w
+    }
+
+    /// The largest horizontal offset: how much of the drawn columns does not fit in the view.
+    pub(crate) fn max_h_offset(&self) -> f32 {
+        let content: f32 = self.drawn_widths().iter().sum();
+        clamp_h_offset(f32::MAX, content, self.avail_w)
+    }
+
+    /// How far the columns are scrolled left.
+    pub(crate) fn h_offset(&self) -> f32 {
+        self.h_offset
+    }
+
+    /// Scrolls the columns to `x`, kept between 0 and [`Self::max_h_offset`].
+    pub(crate) fn set_h_offset(&mut self, x: f32) {
+        let content: f32 = self.drawn_widths().iter().sum();
+        self.h_offset = clamp_h_offset(x, content, self.avail_w);
+    }
+
+    /// Scrolls sideways so that column `col` is in view (the keys moved the selected cell).
+    fn show_col(&mut self, col: usize) {
+        let widths = self.drawn_widths();
+        let left: f32 = widths.iter().take(col).sum();
+        let right = left + widths.get(col).copied().unwrap_or(0.0);
+        self.set_h_offset(offset_showing(self.h_offset, left, right, self.avail_w));
     }
 
     /// Changes the model's rows and keeps the selection and the view on the same rows (by key).
@@ -787,6 +858,8 @@ impl<M: TableModel> VTable<M> {
         self.open_menu(row, col, at, window, cx);
     }
 
+    /// The header row, moved left by the horizontal offset as the rows are, so a click lands on
+    /// the column drawn under the pointer.
     fn render_header(&self, widths: &[f32], cx: &mut Context<Self>) -> impl IntoElement + use<M> {
         let p = pal(cx);
         let header_bounds = self.header_bounds.clone();
@@ -798,6 +871,8 @@ impl<M: TableModel> VTable<M> {
             .id("vtable-header")
             .h(px64(ROW_H))
             .flex_shrink_0()
+            .relative()
+            .left(px(-self.h_offset))
             .bg(p.raised)
             .text_color(p.text_muted)
             .border_b_1()
@@ -1142,6 +1217,60 @@ impl<M: TableModel> VTable<M> {
                     .on_drag(ThumbDrag, |_, _, _, cx| cx.new(|_| Empty)),
             )
     }
+
+    /// The horizontal scrollbar under the rows, built as the vertical one; `None` when the
+    /// columns fit (half a pixel of rounding in the flex column's width does not count).
+    fn render_hscrollbar(&self, content_w: f32, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let view_w = self.avail_w;
+        if self.max_h_offset() <= 0.5 {
+            return None;
+        }
+        let p = pal(cx);
+        let track_w = f32::from(self.h_track_bounds.get().size.width).max(view_w);
+        let (left, thumb_w) = h_thumb(self.h_offset, content_w, view_w, track_w);
+        let h_track_bounds = self.h_track_bounds.clone();
+        let bar = div()
+            .id("vtable-htrack")
+            .h(px(SCROLLBAR_W))
+            .w_full()
+            .flex_shrink_0()
+            .relative()
+            .on_prepaint(move |b, _, _| h_track_bounds.set(b))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                    let t = this.h_track_bounds.get();
+                    let x = f32::from(e.position.x - t.origin.x) - thumb_w / 2.0;
+                    let content: f32 = this.drawn_widths().iter().sum();
+                    let track = f32::from(t.size.width);
+                    this.set_h_offset(h_offset_at(x, content, this.avail_w, track));
+                    this.h_thumb_grab = thumb_w / 2.0;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .id("vtable-hthumb")
+                    .absolute()
+                    .top(px(2.))
+                    .h(px(SCROLLBAR_W - 4.))
+                    .left(px(left))
+                    .w(px(thumb_w))
+                    .rounded(px(3.))
+                    .bg(p.border_strong)
+                    .hover(|s| s.bg(p.text_faint))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                            let t = this.h_track_bounds.get();
+                            this.h_thumb_grab = f32::from(e.position.x - t.origin.x) - left;
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .on_drag(HThumbDrag, |_, _, _, cx| cx.new(|_| Empty)),
+            );
+        Some(bar.into_any_element())
+    }
 }
 
 impl<M: TableModel> Render for VTable<M> {
@@ -1150,14 +1279,28 @@ impl<M: TableModel> Render for VTable<M> {
         let count = self.count();
         self.scroll.clamp(count);
         let p = pal(cx);
+        // Another set of columns (a new result, a regrouping) starts at the left edge.
+        if self.drawn_cols.len() != self.columns.len()
+            || self
+                .drawn_cols
+                .iter()
+                .zip(&self.columns)
+                .any(|(a, c)| *a != c.name)
+        {
+            self.drawn_cols = self.columns.iter().map(|c| c.name.clone()).collect();
+            self.h_offset = 0.0;
+        }
         let widths = self.drawn_widths();
+        let total_w: f32 = widths.iter().sum();
+        // A resized column or view can leave the offset past the end.
+        self.h_offset = clamp_h_offset(self.h_offset, total_w, self.avail_w);
         let header = self.render_header(&widths, cx);
         let rows = self.render_rows(&widths, window, cx);
         let scrollbar = self.render_scrollbar(cx);
+        let hscrollbar = self.render_hscrollbar(total_w, cx);
         let probe = self.probe.clone();
         let entity = cx.entity();
         let body_bounds = self.body_bounds.clone();
-        let total_w: f32 = widths.iter().sum();
         let left = if self.status.is_empty() {
             SharedString::default()
         } else {
@@ -1173,12 +1316,22 @@ impl<M: TableModel> Render for VTable<M> {
         let body = div()
             .id("vtable-body")
             .flex_1()
-            .h_full()
+            .min_h_0()
+            .w_full()
             .relative()
             .overflow_hidden()
             .on_scroll(cx.listener(|this, e: &ScrollEvent, window, cx| {
                 let d = e.delta.pixel_delta(window.line_height());
-                this.scroll_by_px(-f64::from(d.y));
+                let (mut dx, mut dy) = (f32::from(d.x), f32::from(d.y));
+                // Shift turns a plain wheel sideways (some platforms do that themselves and
+                // send an x delta already).
+                if e.modifiers.shift && dx.abs() < f32::EPSILON {
+                    (dx, dy) = (dy, 0.0);
+                }
+                this.scroll_by_px(-f64::from(dy));
+                if dx.abs() >= f32::EPSILON {
+                    this.set_h_offset(this.h_offset() - dx);
+                }
                 cx.stop_propagation();
                 cx.notify();
             }))
@@ -1207,9 +1360,10 @@ impl<M: TableModel> Render for VTable<M> {
                 }
             })
             .child(
+                // As wide as the columns, so row backgrounds also cover what is scrolled in.
                 v_flex()
                     .absolute()
-                    .left_0()
+                    .left(px(-self.h_offset))
                     .top(-px64(self.scroll.offset))
                     .min_w(px(total_w))
                     .w_full()
@@ -1265,6 +1419,7 @@ impl<M: TableModel> Render for VTable<M> {
                     Some(_) => {}
                     None => {
                         this.sel_col = this.sel_col.saturating_sub(1);
+                        this.show_col(this.sel_col);
                         cx.notify();
                     }
                 }
@@ -1278,6 +1433,7 @@ impl<M: TableModel> Render for VTable<M> {
                     Some(_) => {}
                     None => {
                         this.sel_col = (this.sel_col + 1).min(this.columns.len().saturating_sub(1));
+                        this.show_col(this.sel_col);
                         cx.notify();
                     }
                 }
@@ -1320,6 +1476,14 @@ impl<M: TableModel> Render for VTable<M> {
                 this.scroll.set_fraction(f, count);
                 cx.notify();
             }))
+            .on_drag_move(cx.listener(|this, e: &DragMoveEvent<HThumbDrag>, _, cx| {
+                let t = this.h_track_bounds.get();
+                let left = f32::from(e.event.position.x - t.origin.x) - this.h_thumb_grab;
+                let content: f32 = this.drawn_widths().iter().sum();
+                let track = f32::from(t.size.width);
+                this.set_h_offset(h_offset_at(left, content, this.avail_w, track));
+                cx.notify();
+            }))
             .on_drag_move(cx.listener(|this, e: &DragMoveEvent<ColResize>, _, cx| {
                 let col = e.drag(cx).0;
                 let (x0, w0) = this.resize_start;
@@ -1329,14 +1493,30 @@ impl<M: TableModel> Render for VTable<M> {
                 cx.notify();
             }))
             .child(
+                // The header is clipped to the body's width, so the scrolled columns never
+                // pass over the vertical scrollbar's corner.
                 h_flex()
                     .w_full()
                     .flex_shrink_0()
-                    .overflow_hidden()
-                    .child(header)
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .child(header)
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .h(px64(ROW_H))
+                                    .bg(p.raised)
+                                    .border_b_1()
+                                    .border_color(p.border),
+                            ),
+                    )
                     .child(
                         div()
-                            .flex_1()
+                            .w(px(SCROLLBAR_W))
+                            .flex_shrink_0()
                             .h(px64(ROW_H))
                             .bg(p.raised)
                             .border_b_1()
@@ -1348,7 +1528,16 @@ impl<M: TableModel> Render for VTable<M> {
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .child(body)
+                    .child(
+                        // The horizontal bar sits under the rows, so the rows' viewport (the
+                        // body) ends above it and the last row is never under it.
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .child(body)
+                            .children(hscrollbar),
+                    )
                     .child(scrollbar),
             )
             .child(
@@ -1373,5 +1562,49 @@ impl<M: TableModel> Render for VTable<M> {
                     .child(div().flex_shrink_0().whitespace_nowrap().child(right)),
             )
             .children(menu)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn h_offset_stays_between_zero_and_what_does_not_fit() {
+        // 1000 px of columns in a 400 px view: 600 px can be scrolled.
+        assert!(clamp_h_offset(-5.0, 1000.0, 400.0).abs() < f32::EPSILON);
+        assert!((clamp_h_offset(250.0, 1000.0, 400.0) - 250.0).abs() < f32::EPSILON);
+        assert!((clamp_h_offset(900.0, 1000.0, 400.0) - 600.0).abs() < f32::EPSILON);
+        assert!((clamp_h_offset(f32::MAX, 1000.0, 400.0) - 600.0).abs() < f32::EPSILON);
+        // Columns that fit never scroll.
+        assert!(clamp_h_offset(50.0, 300.0, 400.0).abs() < f32::EPSILON);
+        assert!(clamp_h_offset(f32::NAN, 1000.0, 400.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn h_thumb_round_trips_and_spans_the_track() {
+        let (content, view, track) = (1000.0, 400.0, 400.0);
+        let (left0, w) = h_thumb(0.0, content, view, track);
+        assert!(left0.abs() < f32::EPSILON);
+        assert!((w - 160.0).abs() < 1e-3);
+        let (left_end, _) = h_thumb(600.0, content, view, track);
+        assert!((left_end + w - track).abs() < 1e-3);
+        let (left, _) = h_thumb(300.0, content, view, track);
+        assert!((h_offset_at(left, content, view, track) - 300.0).abs() < 1e-3);
+        // A thumb dragged past either end stops there.
+        assert!(h_offset_at(-50.0, content, view, track).abs() < f32::EPSILON);
+        assert!((h_offset_at(999.0, content, view, track) - 600.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn showing_a_column_moves_as_little_as_needed() {
+        // In view already: no move.
+        assert!((offset_showing(100.0, 150.0, 250.0, 400.0) - 100.0).abs() < f32::EPSILON);
+        // Left of the view: its left edge at the view's.
+        assert!((offset_showing(100.0, 50.0, 150.0, 400.0) - 50.0).abs() < f32::EPSILON);
+        // Right of the view: its right edge at the view's.
+        assert!((offset_showing(100.0, 450.0, 600.0, 400.0) - 200.0).abs() < f32::EPSILON);
+        // Wider than the view: its left edge.
+        assert!((offset_showing(0.0, 300.0, 900.0, 400.0) - 300.0).abs() < f32::EPSILON);
     }
 }

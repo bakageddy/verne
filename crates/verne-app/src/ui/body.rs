@@ -168,6 +168,11 @@ pub(crate) trait AnyTable {
     fn viewport_h(&self, cx: &App) -> f64;
     fn set_viewport_h(&self, h: f64, cx: &mut App);
     fn set_fraction(&self, f: f64, cx: &mut App);
+    /// How far the columns can scroll sideways, how far they are, and scrolling them (kept in
+    /// range).
+    fn max_h_offset(&self, cx: &App) -> f32;
+    fn h_offset(&self, cx: &App) -> f32;
+    fn set_h_offset(&self, x: f32, cx: &mut App);
     fn target(&self, row: u64, cx: &App) -> Option<Target>;
     fn act(&self, action: ObjectAction, row: u64, cx: &mut App);
     /// The labels of `row`'s menu, in order (separators left out).
@@ -238,6 +243,21 @@ impl<M: TableModel> AnyTable for Entity<VTable<M>> {
     fn set_fraction(&self, f: f64, cx: &mut App) {
         self.update(cx, |t, cx| {
             t.set_fraction(f);
+            cx.notify();
+        });
+    }
+
+    fn max_h_offset(&self, cx: &App) -> f32 {
+        self.read(cx).max_h_offset()
+    }
+
+    fn h_offset(&self, cx: &App) -> f32 {
+        self.read(cx).h_offset()
+    }
+
+    fn set_h_offset(&self, x: f32, cx: &mut App) {
+        self.update(cx, |t, cx| {
+            t.set_h_offset(x);
             cx.notify();
         });
     }
