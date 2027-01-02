@@ -112,9 +112,8 @@ fn parse_args() -> Result<Args, String> {
 }
 
 fn main() {
-    // The browser: panics and logs go to its console.
     #[cfg(target_family = "wasm")]
-    gpui_kit::platform::web_init();
+    let true = web_page() else { return };
     let started = Instant::now();
     metrics::set_start(started);
     // Before `main`: loading and linking the binary (10 ms resolution).
@@ -226,6 +225,24 @@ fn main() {
         .detach();
     });
     exit(selfcheck::EXIT_CODE.load(Ordering::Acquire));
+}
+
+/// Prepares the browser's page; false when this run is not the interface: in a Web Worker the
+/// same module only serves the protocol (GPUI never starts there), and `?selftest` checks the
+/// plumbing instead.
+#[cfg(target_family = "wasm")]
+fn web_page() -> bool {
+    if remote::web::in_worker() {
+        remote::web::serve();
+        return false;
+    }
+    // Panics and logs go to the browser's console.
+    gpui_kit::platform::web_init();
+    if remote::selftest::requested() {
+        remote::selftest::start();
+        return false;
+    }
+    true
 }
 
 /// Ends the process with status `code`. In the browser there is no process to end: `run`

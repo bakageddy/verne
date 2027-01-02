@@ -1548,11 +1548,12 @@ fn kit_assets() -> gpui_kit::assets::Assets {
     gpui_kit::assets::Assets
 }
 
-/// The kit's own asset source, one for the whole run (it caches what it fetched).
+/// The kit's own asset source, one for the whole run (it caches what it fetched). It fetches
+/// from the page's directory, so the site works under any path.
 #[cfg(target_family = "wasm")]
 fn kit_assets() -> &'static gpui_kit::assets::Assets {
     static KIT: std::sync::LazyLock<gpui_kit::assets::Assets> =
-        std::sync::LazyLock::new(gpui_kit::assets::Assets::default);
+        std::sync::LazyLock::new(|| gpui_kit::assets::Assets::new(crate::remote::web::site_dir()));
     &KIT
 }
 
