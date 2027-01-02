@@ -213,6 +213,12 @@ const EXPLORE: [Link; 4] = [
     view(ViewKind::GcRoots, "The objects the collector starts from"),
 ];
 
+/// Whether the overview lists `link`: the browser build leaves comparing out (the baseline is
+/// a local file, which the browser does not have).
+fn listed(link: &Link) -> bool {
+    !(cfg!(target_family = "wasm") && link.to == LinkTo::Compare)
+}
+
 fn links_of(s: Section) -> &'static [Link] {
     match s {
         Section::Actions => &ACTIONS,
@@ -437,9 +443,7 @@ impl OverviewView {
     /// Why a link cannot be followed now.
     fn unavailable(&self, to: LinkTo, cx: &App) -> Option<SharedString> {
         let LinkTo::View(kind) = to else {
-            // The baseline is a local file, which the browser does not have.
-            return cfg!(target_family = "wasm")
-                .then(|| crate::ui::registry::not_offered("Comparing with another dump"));
+            return None;
         };
         if !crate::ui::registry::offered(spec(kind)) {
             return Some(crate::ui::registry::not_offered(spec(kind).title));
@@ -993,75 +997,87 @@ impl OverviewView {
                 d.on_children_prepainted(move |b, _, _| {
                     let mut pr = probe.borrow_mut();
                     pr.links.retain(|(to, _)| !list.iter().any(|l| l.to == *to));
-                    pr.links.extend(list.iter().zip(b).map(|(l, b)| (l.to, b)));
+                    pr.links.extend(
+                        list.iter()
+                            .filter(|l| listed(l))
+                            .zip(b)
+                            .map(|(l, b)| (l.to, b)),
+                    );
                 })
             })
-            .children(list.iter().enumerate().map(|(k, l)| {
-                let to = l.to;
-                let (title, icon) = match to {
-                    LinkTo::View(kind) => (spec(kind).title.to_owned(), spec(kind).icon),
-                    LinkTo::Compare => (
-                        "Compare with another dump\u{2026}".to_owned(),
-                        gpui_kit::assets::IconName::GitCompare,
-                    ),
-                };
-                let why = self.unavailable(to, cx);
-                let off = why.is_some();
-                let focus = self.link_focus[base + k].clone();
-                h_flex()
-                    .id(("link", base + k))
-                    .track_focus(&focus)
-                    .items_start()
-                    .gap(px(sp::M))
-                    .px(px(sp::S))
-                    .py(px(sp::S))
-                    .rounded(px(RADIUS))
-                    .border_1()
-                    .border_color(gpui_kit::transparent_black())
-                    .focus(|d| d.border_color(p.accent))
-                    .map(|d| match why.clone() {
-                        Some(why) => d.tooltip(move |w, cx| Tooltip::new(why.clone()).build(w, cx)),
-                        None => d
-                            .cursor_pointer()
-                            .hover(|d| d.bg(p.hover))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |_, _: &MouseDownEvent, _, cx| {
-                                    Self::follow(to, cx);
-                                }),
-                            )
-                            .on_key_down(cx.listener(move |_, e: &KeyDownEvent, _, cx| {
-                                if matches!(e.keystroke.key.as_str(), "enter" | "space") {
-                                    Self::follow(to, cx);
-                                    cx.stop_propagation();
-                                }
-                            })),
-                    })
-                    .child(div().pt(px(1.)).child(
-                        Icon::from(icon).size(px(16.)).text_color(if off {
-                            p.text_faint
-                        } else {
-                            p.accent
-                        }),
-                    ))
-                    .child(
-                        v_flex()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .text_size(px(TEXT_MD))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(if off { p.text_faint } else { p.text })
-                                    .child(title),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(TEXT_SM))
-                                    .text_color(p.text_muted)
-                                    .child(why.unwrap_or_else(|| l.blurb.into())),
+            .children(
+                list.iter()
+                    .enumerate()
+                    .filter(|(_, l)| listed(l))
+                    .map(|(k, l)| {
+                        let to = l.to;
+                        let (title, icon) = match to {
+                            LinkTo::View(kind) => (spec(kind).title.to_owned(), spec(kind).icon),
+                            LinkTo::Compare => (
+                                "Compare with another dump\u{2026}".to_owned(),
+                                gpui_kit::assets::IconName::GitCompare,
                             ),
-                    )
-            }))
+                        };
+                        let why = self.unavailable(to, cx);
+                        let off = why.is_some();
+                        let focus = self.link_focus[base + k].clone();
+                        h_flex()
+                            .id(("link", base + k))
+                            .track_focus(&focus)
+                            .items_start()
+                            .gap(px(sp::M))
+                            .px(px(sp::S))
+                            .py(px(sp::S))
+                            .rounded(px(RADIUS))
+                            .border_1()
+                            .border_color(gpui_kit::transparent_black())
+                            .focus(|d| d.border_color(p.accent))
+                            .map(|d| match why.clone() {
+                                Some(why) => {
+                                    d.tooltip(move |w, cx| Tooltip::new(why.clone()).build(w, cx))
+                                }
+                                None => d
+                                    .cursor_pointer()
+                                    .hover(|d| d.bg(p.hover))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |_, _: &MouseDownEvent, _, cx| {
+                                            Self::follow(to, cx);
+                                        }),
+                                    )
+                                    .on_key_down(cx.listener(move |_, e: &KeyDownEvent, _, cx| {
+                                        if matches!(e.keystroke.key.as_str(), "enter" | "space") {
+                                            Self::follow(to, cx);
+                                            cx.stop_propagation();
+                                        }
+                                    })),
+                            })
+                            .child(div().pt(px(1.)).child(
+                                Icon::from(icon).size(px(16.)).text_color(if off {
+                                    p.text_faint
+                                } else {
+                                    p.accent
+                                }),
+                            ))
+                            .child(
+                                v_flex()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_size(px(TEXT_MD))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(if off { p.text_faint } else { p.text })
+                                            .child(title),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(TEXT_SM))
+                                            .text_color(p.text_muted)
+                                            .child(why.unwrap_or_else(|| l.blurb.into())),
+                                    ),
+                            )
+                    }),
+            )
     }
 
     /// A list of classes, each with its share of the reachable heap; a click lists its
