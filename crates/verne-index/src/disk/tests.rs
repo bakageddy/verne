@@ -386,8 +386,15 @@ fn memory_and_file_scratch_give_identical_index_files() {
         let src = FakeFile::new(data);
         let (tmp_a, tmp_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let (dir_a, dir_b) = (folder(&tmp_a, &src), folder(&tmp_b, &src));
-        let (_, in_ram) = ensure_with_scratch(&src, &dir_a, Stage::Full, Placement::Ram);
-        let (_, in_files) = ensure_with_scratch(&src, &dir_b, Stage::Full, Placement::File);
+        let (ra, in_ram) = ensure_with_scratch(&src, &dir_a, Stage::Full, Placement::Ram);
+        let (rb, in_files) = ensure_with_scratch(&src, &dir_b, Stage::Full, Placement::File);
+        // `meta.json` is left out of the comparison below (timings); its `storage` differs.
+        let storage = |r: &BuildReport| {
+            let full = r.meta.full.as_ref().unwrap();
+            (r.meta.graph.storage.clone(), full.storage.clone())
+        };
+        assert_eq!(storage(&ra), ("memory".into(), "memory".into()), "{what}");
+        assert_eq!(storage(&rb), ("file".into(), "file".into()), "{what}");
         assert!(in_ram.is_empty(), "{what}: {in_ram:?}");
         assert!(
             in_files.iter().any(|n| n == "degree.scratch"),
@@ -408,6 +415,28 @@ fn memory_and_file_scratch_give_identical_index_files() {
 }
 
 #[test]
+fn a_summary_without_storage_reads_as_memory() {
+    // An index written before `storage` was recorded must open, not be rebuilt.
+    let src = FakeFile::new(dumps().into_iter().next().unwrap().1);
+    let tmp = tempfile::tempdir().unwrap();
+    let (r, _) = ensure_with_scratch(&src, &folder(&tmp, &src), Stage::Full, Placement::File);
+    let mut json = serde_json::to_value(&r.meta).unwrap();
+    json["graph"]
+        .as_object_mut()
+        .unwrap()
+        .remove("storage")
+        .unwrap();
+    json["full"]
+        .as_object_mut()
+        .unwrap()
+        .remove("storage")
+        .unwrap();
+    let old: IndexerMeta = serde_json::from_value(json).unwrap();
+    assert_eq!(old.graph.storage, "memory");
+    assert_eq!(old.full.unwrap().storage, "memory");
+}
+
+#[test]
 fn a_full_stage_added_file_backed_equals_a_direct_build() {
     for (what, data) in dumps() {
         let src = FakeFile::new(data);
@@ -417,6 +446,9 @@ fn a_full_stage_added_file_backed_equals_a_direct_build() {
         assert_eq!(r.built, [Stage::Graph]);
         let (r, seen) = ensure_with_scratch(&src, &dir_a, Stage::Full, Placement::File);
         assert_eq!(r.built, [Stage::Full]);
+        // Each stage records how it was built, not how the last call built.
+        assert_eq!(r.meta.graph.storage, "memory", "{what}");
+        assert_eq!(r.meta.full.as_ref().unwrap().storage, "file", "{what}");
         assert!(
             seen.iter().any(|n| n == "order.scratch"),
             "{what}: {seen:?}"

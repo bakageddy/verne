@@ -11,7 +11,7 @@ use verne_store::{DumpSource, Fingerprint, Outputs, Placement, SourceStat};
 
 use super::open::StoredIndex;
 use super::write::{save_full, save_graph};
-use super::{DumpHeader, FullSummary, GraphSummary, IndexerMeta, stage_seconds};
+use super::{DumpHeader, FullSummary, GraphSummary, IndexerMeta, stage_seconds, storage_name};
 use crate::cancel::Cancel;
 use crate::error::IndexError;
 use crate::index::{
@@ -228,7 +228,12 @@ fn finish<S: DumpSource + ?Sized>(
     Ok(())
 }
 
-fn graph_summary(g: &GraphStage<'_>, scan: &Scan, seconds: f64) -> GraphSummary {
+fn graph_summary(
+    g: &GraphStage<'_>,
+    scan: &Scan,
+    scratch: Placement,
+    seconds: f64,
+) -> GraphSummary {
     GraphSummary {
         objects: u64::from(g.objects),
         classes: g.classes.len() as u64,
@@ -239,18 +244,20 @@ fn graph_summary(g: &GraphStage<'_>, scan: &Scan, seconds: f64) -> GraphSummary 
         unresolved_refs: g.pass2.unresolved_refs,
         workers: g.threads as u64,
         max_pending_bytes: g.pass2.max_pending_bytes,
+        storage: storage_name(scratch).to_owned(),
         seconds,
         stages: stage_seconds(&g.times),
     }
 }
 
-fn full_summary(f: &FullStage<'_>, seconds: f64) -> FullSummary {
+fn full_summary(f: &FullStage<'_>, scratch: Placement, seconds: f64) -> FullSummary {
     FullSummary {
         reachable_objects: u64::from(f.reachable),
         reachable_bytes: f.reachable_bytes,
         unreachable_objects: f.unreachable_objects,
         unreachable_bytes: f.unreachable_bytes,
         inbound_edges: f.inbound.edge_count(),
+        storage: storage_name(scratch).to_owned(),
         seconds,
         stages: stage_seconds(&f.times),
     }
@@ -346,7 +353,7 @@ fn build_into<S: DumpSource + ?Sized>(
             id_size: u32::try_from(s.header.id_size.bytes()).unwrap_or(8),
             timestamp_ms: s.header.timestamp_ms,
         },
-        graph: graph_summary(&g, &s, graph_seconds),
+        graph: graph_summary(&g, &s, opts.scratch, graph_seconds),
         full: None,
     };
     if want == Stage::Full {
@@ -355,7 +362,7 @@ fn build_into<S: DumpSource + ?Sized>(
         let f = build_full_stage_in(&g.input(&root_ids)?, &opts.index, &out, observe, cancel)?;
         drop(root_ids);
         times.extend(f.times.iter().copied());
-        meta.full = Some(full_summary(&f, t.elapsed().as_secs_f64()));
+        meta.full = Some(full_summary(&f, opts.scratch, t.elapsed().as_secs_f64()));
         // Written after the kernels, so that no array is in RAM and in the page cache at once
         // for longer than its write; each stage's RAM is freed as soon as it is written.
         let t = Instant::now();
@@ -401,7 +408,7 @@ fn upgrade<S: DumpSource + ?Sized>(
         let f = build_full_stage_in(&input, &opts.index, &out, observe, cancel)?;
         times.extend(f.times.iter().copied());
         let mut meta = idx.meta().clone();
-        meta.full = Some(full_summary(&f, t.elapsed().as_secs_f64()));
+        meta.full = Some(full_summary(&f, opts.scratch, t.elapsed().as_secs_f64()));
         let t = Instant::now();
         cancel.check()?;
         observe("write");
