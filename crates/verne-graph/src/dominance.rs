@@ -6,9 +6,11 @@
 //! ids restricted to reached sources. Scratch arrays are freed as soon as they are consumed.
 //!
 //! The outputs are allocated through an [`Outputs`] under the names in [`OutputNames`], so the
-//! caller decides, per array, whether it is built in RAM or straight in an index file.
+//! caller decides, per array, whether it is built in RAM or straight in an index file. The
+//! scratch arrays are allocated through [`Outputs::scratch`], so the same caller also decides
+//! whether they are in RAM or in scratch files of the index folder.
 
-use verne_store::{Backing, Column, Element, HugePageArray, Outputs};
+use verne_store::{Backing, Column, Element, Outputs};
 
 use crate::offsets::{base_len, to_usize};
 use crate::renumber::NodeColumns;
@@ -128,24 +130,37 @@ pub fn dominance<'w>(
                 reason: error_chain(&e),
             })
     }
-    let arr32 = |len: usize| HugePageArray::<u32>::with_backing(len, Backing::Heap);
-    let rnd32 = |len: usize| HugePageArray::<u32>::with_backing(len, backing);
-    let rnd64 = |len: usize| HugePageArray::<u64>::with_backing(len, backing);
+    // A scratch array, in RAM or in a scratch file as `out` says. `backing` applies in RAM:
+    // `Backing::Heap` for the arrays walked in order, the caller's for those accessed at
+    // random.
+    fn scratch<'w, T: Element>(
+        out: &Outputs<'w>,
+        name: &'static str,
+        len: usize,
+        backing: Backing,
+    ) -> Result<Column<'w, T>, GraphError> {
+        out.scratch()
+            .array::<T>(name, len, backing)
+            .map_err(|e| GraphError::Output {
+                what: name,
+                reason: error_chain(&e),
+            })
+    }
     let n = graph.num_nodes();
     crate::offsets::check_len("shallow", n as u64, shallow.len())?;
 
     observe(DominanceStage::Dfs);
-    let mut pre = arr32(n);
-    let mut order = arr32(n + 1);
-    let mut parent = rnd32(n + 1);
+    let mut pre = scratch::<u32>(out, "pre", n, Backing::Heap)?;
+    let mut order = scratch::<u32>(out, "order", n + 1, Backing::Heap)?;
+    let mut parent = scratch::<u32>(out, "parent", n + 1, backing)?;
     let stats = dfs(graph, roots, &mut pre, &mut order, &mut parent, tuning)?;
     let r = stats.reached as usize;
     let m = to_usize(stats.reached_edges);
 
     observe(DominanceStage::Predecessors);
-    let mut plow = arr32(r + 2);
+    let mut plow = scratch::<u32>(out, "plow", r + 2, Backing::Heap)?;
     let mut pbase = vec![0u64; base_len(r + 1)];
-    let mut preds = rnd32(m);
+    let mut preds = scratch::<u32>(out, "preds", m, backing)?;
     let used = predecessors(
         graph,
         roots,
@@ -161,7 +176,7 @@ pub fn dominance<'w>(
     observe(DominanceStage::Dominators);
     let mut idom = parent;
     {
-        let mut slots = rnd64(r + 1);
+        let mut slots = scratch::<u64>(out, "slots", r + 1, backing)?;
         dominators(
             &mut idom[..=r],
             poff.view(),
@@ -174,12 +189,12 @@ pub fn dominance<'w>(
     drop(poff);
 
     observe(DominanceStage::Retained);
-    let mut ret = rnd64(r + 1);
-    let mut sub = rnd32(r + 1);
+    let mut ret = scratch::<u64>(out, "ret", r + 1, backing)?;
+    let mut sub = scratch::<u32>(out, "sub", r + 1, backing)?;
     retained_sizes_prepare(&order, shallow, &mut ret, &mut sub)?;
-    let mut child_low = arr32(r + 2);
+    let mut child_low = scratch::<u32>(out, "child-low", r + 2, Backing::Heap)?;
     let mut child_base = vec![0u64; base_len(r + 1)];
-    let mut children = arr32(r);
+    let mut children = scratch::<u32>(out, "children", r, Backing::Heap)?;
     let (swept, listed) = par::join(
         || retained_sizes_accumulate(&idom[..=r], &mut ret, &mut sub),
         || dominator_children(&idom[..=r], &mut child_low, &mut child_base, &mut children),
@@ -188,7 +203,7 @@ pub fn dominance<'w>(
     listed?;
 
     observe(DominanceStage::DomOrder);
-    let mut fin = rnd32(r + 1);
+    let mut fin = scratch::<u32>(out, "fin", r + 1, backing)?;
     final_ids_from_children(
         &idom[..=r],
         &ret,
