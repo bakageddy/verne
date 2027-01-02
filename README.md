@@ -56,8 +56,8 @@ Early, and moving. What exists today:
   dominator, retained size and class for every reachable object.
 
 Not built yet: a file-backed mode for dumps much larger than memory, "copy as SQL" and a
-settings screen in the app, and packaging (see "Roadmap"). `docs/mat-parity.md` compares the
-features with Eclipse MAT's, one by one.
+settings screen in the app, and signed installers (see "Roadmap"). `docs/mat-parity.md`
+compares the features with Eclipse MAT's, one by one.
 
 Known limits:
 
@@ -98,7 +98,13 @@ thread, in WebAssembly, inside the tab's 4 GiB (Firefox 162).
 
 ## Build and try
 
-You need [rustup](https://rustup.rs) and [just](https://github.com/casey/just). The Rust version
+Each release on GitHub carries packages built there: the CLI and the desktop app as `.deb`,
+`.rpm`, a macOS archive (Apple silicon) and a Windows `.zip`, and the web version for Linux
+(`verne` with `serve` and its site). None is signed, so macOS and Windows ask before the first
+start. With Nix, `nix run github:bakageddy/verne` runs the CLI, `.#verne-app` the desktop app
+on Linux, and `nix develop` gives the toolchain.
+
+To build it yourself you need [rustup](https://rustup.rs) and [just](https://github.com/casey/just). The Rust version
 is pinned in `rust-toolchain.toml`.
 
 ```
@@ -346,7 +352,7 @@ and the web version. Next:
 2. A file-backed mode with a memory budget, for dumps much larger than memory (the 20 GB
    class).
 3. macOS and Windows: run the builds, which so far are only compiled and linted.
-4. Packaging for Linux, macOS and Windows.
+4. Signed macOS and Windows builds, and installers; the release's packages are unsigned.
 
 Later: a compressed reference graph, for a smaller index. `docs/mat-parity.md` lists the
 Eclipse MAT features not covered yet.
