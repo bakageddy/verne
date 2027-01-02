@@ -176,7 +176,7 @@ pub use paths::{
 pub use pattern::{JDK_CLASSES, Pattern};
 pub use refs::{
     REF_CHECKPOINT, REFERRER_CHECKPOINT, RefCursor, RefPage, Reference, Referrers, Via,
-    for_each_outgoing, incoming, outgoing, outgoing_page, vias_to,
+    first_vias_to, for_each_outgoing, incoming, outgoing, outgoing_page, vias_to,
 };
 pub use report::{
     Accumulation, ChainLink, ClassRetained, ClassShare, FORMAT, Frame, FrameLocals, Group, JvmName,
