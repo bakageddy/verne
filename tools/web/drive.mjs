@@ -5,7 +5,8 @@
 // Firefox runs headless with a throwaway profile that stops it from contacting anything.
 //   --xvfb                  a normal Firefox on the private X display `xvfb-run` made (where
 //                           Mesa's software GL and Vulkan give WebGL2 and WebGPU), not headless
-//   --click x,y[,after_ms]  a left click there after `--until` held (and after_ms more, default 0)
+//   --click x,y[,after_ms]  a left click there after `--until` held (and after_ms more, default 0);
+//                           repeated, the clicks run in order, each after_ms after the one before
 //   --settle ms             wait that long after `--until` (and the click) before `--shot`
 //   --shot out.png          a screenshot of the page after `--until` held, or after the timeout
 //   --pref name=value       a Firefox preference (repeatable; true/false/numbers as such)
@@ -33,7 +34,7 @@ const evalJs = opt('--eval', null);
 // --set-file <path>: put that file into the page's first <input type=file> (as if picked).
 const setFile = opt('--set-file', null);
 const xvfb = argv.includes('--xvfb');
-const click = opt('--click', null);
+const clicks = argv.flatMap((a, i) => (a === '--click' && i + 1 < argv.length ? [argv[i + 1]] : []));
 const settle = Number(opt('--settle', '0'));
 const shot = opt('--shot', null) && resolve(opt('--shot', null));
 const ffLog = argv.includes('--ff-log');
@@ -156,7 +157,7 @@ try {
         await new Promise((r) => setTimeout(r, 100));
       }
     }
-    if (click) {
+    for (const click of clicks) {
       const [x, y, after = 0] = click.split(',').map(Number);
       await new Promise((r) => setTimeout(r, after));
       await send('input.performActions', { context, actions: [{ type: 'pointer', id: 'mouse',
