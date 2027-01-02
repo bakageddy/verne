@@ -125,7 +125,6 @@ impl<S: RowSource> PagedModel<S> {
         }
     }
 
-    #[expect(dead_code, reason = "the views read their rows through `source` still")]
     pub(crate) fn src(&self) -> &Src<S> {
         &self.src
     }
