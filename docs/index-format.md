@@ -89,7 +89,8 @@ the unreachable objects summed by class (class, objects, shallow bytes).
 
 Shown by `verne info` and `verne index` without mapping any array: the tables version, the
 `verne` version that built the index, the dump header, and per stage its counts (objects,
-classes, edges, roots, strings, reachable and unreachable objects and bytes) and timings.
+classes, edges, roots, strings, reachable and unreachable objects and bytes), where its scratch
+arrays were (`storage`, see "Writing") and timings.
 
 ## Writing
 
@@ -106,6 +107,16 @@ from other work, so times are noisy):
 
 The kernels writing into file mappings were not measurably slower. `--placement ram|file`
 (hidden) on `verne index` selects either for measurements.
+
+The stages' scratch arrays, those freed before a stage ends, are in memory or, file-backed
+(`--storage`, see the README), in files `<name>.scratch` of the index folder, so that the system
+can write their pages out instead of the build needing their memory. These files are not listed
+in `meta.json`; each is removed as its array is freed, and one left by a killed build is removed
+by the next writer of the folder, as any unlisted file is. Each stage's summary in `meta.json`
+records `storage`, `"memory"` or `"file"`, how that stage was built (`"memory"` when an index
+written before the field has none). On Linux the space of every array file, output or scratch,
+is reserved when it is created, so a full disk is reported as an error naming the file and the
+bytes rather than as a fault while a kernel writes into the mapping.
 
 If the dump's length or modification time at the end of a build differ from those when it was
 opened, the folder is deleted and `verne index` exits with code 3.

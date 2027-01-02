@@ -46,9 +46,9 @@ use anyhow::Context as _;
 use verne_engine::{Query, Session};
 use verne_index::disk::{BuildOptions, BuildReport, PlacementPolicy, StoredIndex, ensure_index};
 use verne_index::{FrontOptions, IndexOptions};
-use verne_store::config::Config;
+use verne_store::config::{Config, FILE_BACKED_ABOVE, StorageMode};
 use verne_store::index::{IndexRoot, Stage};
-use verne_store::{FileSource, Fingerprint, ReadMode};
+use verne_store::{DumpSource as _, FileSource, Fingerprint, Placement, ReadMode};
 
 use crate::output::{self, Format, OutputFormat, RowFormat};
 
@@ -90,7 +90,13 @@ Results go to stdout (--format table|json; table on a terminal, json otherwise),
 diagnostics to stderr. The index folder is --index-dir, else VERNE_INDEX_DIR, else
 index_dir in the config file (VERNE_CONFIG, else the OS config directory), else
 the OS cache directory. Dumps are memory-mapped unless --no-mmap or mmap = false
-in the config file.";
+in the config file. Dumps over 2 GiB are indexed file-backed (little memory, slower)
+unless --storage memory; storage in the config file sets the default.";
+
+/// The help of `--storage`, shared by the common options and `verne sql`'s own.
+pub(crate) const STORAGE_HELP: &str = "Where an index build keeps its scratch arrays: auto \
+    (the default) builds dumps over 2 GiB file-backed, which needs little memory but is slower \
+    (default: the config file's storage, else auto)";
 
 /// Failures with their own exit code.
 #[derive(Debug, thiserror::Error)]
@@ -149,6 +155,8 @@ pub(crate) fn exit_code(err: &anyhow::Error) -> u8 {
 pub(crate) struct Common<'a> {
     pub(crate) index_dir: Option<&'a Path>,
     pub(crate) format: Option<OutputFormat>,
+    /// `--storage`.
+    pub(crate) storage: Option<StorageMode>,
 }
 
 /// What a command prints: rows (a list, in any `--format`) or one document (`table` or
@@ -172,6 +180,8 @@ pub(crate) struct Context {
     pub(crate) rows: Option<RowFormat>,
     /// `--no-mmap` of the commands that open their dump through [`Opened::open`].
     pub(crate) no_mmap: bool,
+    /// Where index builds keep their scratch arrays: `--storage`, else the config file's.
+    pub(crate) storage: StorageMode,
 }
 
 impl Context {
@@ -187,6 +197,7 @@ impl Context {
             None => (Format::resolve(None), None),
         };
         Ok(Self {
+            storage: common.storage.unwrap_or_else(|| config.storage()),
             config,
             config_path,
             root,
@@ -243,6 +254,11 @@ pub(crate) struct Dump {
     pub(crate) src: FileSource,
     pub(crate) fingerprint: Fingerprint,
     pub(crate) dir: PathBuf,
+    /// Where a build of this dump keeps its scratch arrays.
+    pub(crate) scratch: Placement,
+    /// Whether it was the `auto` rule, not an explicit `file`, that chose file-backed: such a
+    /// build says why it is slower and how to build in memory.
+    auto_file: bool,
 }
 
 impl Dump {
@@ -252,11 +268,14 @@ impl Dump {
         let fingerprint =
             Fingerprint::of_file(&src).with_context(|| format!("reading {}", path.display()))?;
         let dir = ctx.root.folder(&fingerprint);
+        let scratch = ctx.storage.placement(src.len());
         Ok(Self {
             path: path.to_path_buf(),
             src,
             fingerprint,
             dir,
+            scratch,
+            auto_file: ctx.storage == StorageMode::Auto && scratch == Placement::File,
         })
     }
 
@@ -277,6 +296,7 @@ impl Dump {
                 ..IndexOptions::default()
             },
             placement,
+            scratch: self.scratch,
             ..BuildOptions::default()
         };
         let mut announced = false;
@@ -291,6 +311,9 @@ impl Dump {
             &mut |stage| {
                 if !announced {
                     output::progress(&format!("indexing {}", self.path.display()));
+                    if self.auto_file {
+                        output::progress(&file_backed_notice());
+                    }
                     announced = true;
                 }
                 output::progress(&format!("  {stage}"));
@@ -302,6 +325,15 @@ impl Dump {
         }
         Ok(report)
     }
+}
+
+/// The line after `indexing <path>` when the `auto` rule chose a file-backed build.
+fn file_backed_notice() -> String {
+    format!(
+        "  file-backed, the dump is over {}: needs little memory, slower \
+         (--storage memory to build in memory)",
+        output::bytes(FILE_BACKED_ABOVE)
+    )
 }
 
 /// A dump with its index opened for a query: the CLI's side (building or reusing the index,

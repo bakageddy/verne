@@ -18,6 +18,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Args, CommandFactory as _, FromArgMatches as _, Parser, Subcommand};
+use verne_store::config::StorageMode;
 
 use crate::cmd::{Common, Context, Shape};
 use crate::output::OutputFormat;
@@ -126,6 +127,8 @@ struct CommonArgs {
     /// rows of the commands that list rows.
     #[arg(long, global = true, value_enum)]
     format: Option<OutputFormat>,
+    #[arg(long, global = true, value_name = "auto|memory|file", help = cmd::STORAGE_HELP)]
+    storage: Option<StorageMode>,
 }
 
 impl CommonArgs {
@@ -133,6 +136,7 @@ impl CommonArgs {
         Context::new(Common {
             index_dir: self.index_dir.as_deref(),
             format: self.format,
+            storage: self.storage,
         })?
         .check(shape)
     }

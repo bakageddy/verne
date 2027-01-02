@@ -1058,6 +1058,7 @@ read.
 | `stage` | string ("graph", "full") | The stage the index has now. |
 | `built` | array of string | The stages this run built; empty when the index was there. |
 | `rebuilt_because` | string or null | Why an existing index was unusable and rebuilt. |
+| `storage` | string ("memory", "file") | Where a build of this dump keeps its scratch arrays, as `--storage` or the config file resolved it for the dump's size; given whether or not something was built. |
 | `counts` | IndexCounts | Counts from the index. |
 | `timings` | map of number | Seconds per build step (keys `<step>_s`); empty when nothing was built. |
 | `seconds` | number | Wall time of the command. |

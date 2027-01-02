@@ -19,6 +19,7 @@ pub use open::{ClassSummary, StoredIndex};
 pub use tables::{FullTables, Tables};
 
 use serde::{Deserialize, Serialize};
+use verne_store::Placement;
 
 use crate::index::StageTime;
 
@@ -55,6 +56,9 @@ pub struct GraphSummary {
     pub workers: u64,
     /// Most bytes of unit edges pass 2 held back at once (depends on scheduling).
     pub max_pending_bytes: u64,
+    /// Where the stage's scratch arrays were: `"memory"` or `"file"`.
+    #[serde(default = "memory_storage")]
+    pub storage: String,
     pub seconds: f64,
     pub stages: Vec<StageSeconds>,
 }
@@ -67,8 +71,25 @@ pub struct FullSummary {
     pub unreachable_objects: u64,
     pub unreachable_bytes: u64,
     pub inbound_edges: u64,
+    /// Where the stage's scratch arrays were: `"memory"` or `"file"`.
+    #[serde(default = "memory_storage")]
+    pub storage: String,
     pub seconds: f64,
     pub stages: Vec<StageSeconds>,
+}
+
+/// The `storage` of a stage in an index written before it was recorded: every build kept its
+/// scratch arrays in memory then, and the default lets such an index open without a rebuild.
+fn memory_storage() -> String {
+    storage_name(Placement::Ram).to_owned()
+}
+
+/// The `storage` recorded for a stage whose scratch arrays were placed by `scratch`.
+pub fn storage_name(scratch: Placement) -> &'static str {
+    match scratch {
+        Placement::Ram => "memory",
+        Placement::File => "file",
+    }
 }
 
 /// Wall time of one stage.

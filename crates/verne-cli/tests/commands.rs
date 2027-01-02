@@ -345,6 +345,70 @@ fn no_mmap_and_the_config_setting_read_positionally_with_the_same_result() {
     assert_eq!(g["dump"]["mapped"], false);
 }
 
+/// The scratch files left in an index folder.
+fn scratch_files(dir: &Path) -> Vec<PathBuf> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|x| x == "scratch"))
+        .collect()
+}
+
+#[test]
+fn storage_file_builds_the_same_index_and_leaves_no_scratch_file() {
+    let e = Env::new();
+    let d = e.dump_arg();
+    // A small dump is built in memory unless told otherwise.
+    let r = e.json(&["index", d]);
+    assert_eq!(r["storage"], "memory");
+    let memory = e.json(&["index", d, "--full", "--storage", "memory"]);
+    assert_eq!(memory["storage"], "memory");
+    let other = e.tmp.path().join("other");
+    let file = e.json(&[
+        "index",
+        d,
+        "--full",
+        "--storage",
+        "file",
+        "--index-dir",
+        other.to_str().unwrap(),
+    ]);
+    assert_eq!(file["storage"], "file");
+    assert_eq!(file["built"], serde_json::json!(["graph", "full"]));
+    assert_eq!(file["counts"], memory["counts"]);
+    let dir = PathBuf::from(file["index_dir"].as_str().unwrap());
+    assert!(dir.starts_with(&other));
+    assert_eq!(scratch_files(&dir), [] as [PathBuf; 0]);
+
+    let out = e.run(&["index", d, "--storage", "ram"]);
+    assert_eq!(out.status.code(), Some(2));
+}
+
+#[test]
+fn storage_in_the_config_file_is_used_and_the_flag_overrides_it() {
+    let e = Env::new();
+    let d = e.dump_arg();
+    let cfg = e.tmp.path().join("file.toml");
+    std::fs::write(&cfg, "storage = \"file\"\n").unwrap();
+    let index = |extra: &[&str]| -> Json {
+        let out = Command::new(env!("CARGO_BIN_EXE_verne"))
+            .args(["index", d, "--format", "json"])
+            .args(extra)
+            .env("VERNE_INDEX_DIR", e.root())
+            .env("VERNE_CONFIG", &cfg)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    assert_eq!(index(&[])["storage"], "file");
+    assert_eq!(index(&["--storage", "memory"])["storage"], "memory");
+}
+
 #[test]
 fn failures_have_their_exit_codes() {
     let e = Env::new();

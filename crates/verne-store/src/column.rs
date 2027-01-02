@@ -36,9 +36,10 @@ enum Inner<'w, T: Element> {
     File(crate::index::FileArray<'w, T>),
 }
 
+// The whole block is native only: in the browser it would be empty, and its `'w` unused.
+#[cfg(not(target_family = "wasm"))]
 impl<'w, T: Element> Column<'w, T> {
     /// A column mapped from a file (an index array or a scratch array).
-    #[cfg(not(target_family = "wasm"))]
     pub(crate) fn file(f: crate::index::FileArray<'w, T>) -> Self {
         Self {
             inner: Inner::File(f),

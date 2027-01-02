@@ -61,10 +61,12 @@ use gpui_kit::{AppContext as _, Bounds, TitlebarOptions, WindowBounds, WindowOpt
 use selfcheck::SelfCheck;
 use ui::shell::Shell;
 
-const USAGE: &str = "usage: verne-app [<dump.hprof>]
+const USAGE: &str = "usage: verne-app [--storage auto|memory|file] [<dump.hprof>]
        verne-app --selfcheck | --selfcheck-views | --selfcheck-errors <dump.hprof> [--in-memory]
        verne-app --shots <dump.hprof> [--theme <id>]   (prints SHOT lines, waits for a line on
-                                                    stdin at each; --theme: every stop in it)";
+                                                    stdin at each; --theme: every stop in it)
+  --storage: where an index build keeps its scratch arrays; auto (the default, else the config
+             file's storage) builds dumps over 2 GiB file-backed: little memory, slower";
 
 struct Args {
     dump: Option<PathBuf>,
@@ -96,6 +98,23 @@ fn parse_args() -> Result<Args, String> {
                 match ui::style::Choice::parse(Some(&id)) {
                     Ok(c) => args.theme = Some(c),
                     Err(_) => return Err(format!("no theme is called {id:?}\n{USAGE}")),
+                }
+            }
+            Some("--storage") => {
+                let v = it
+                    .next()
+                    .and_then(|v| v.into_string().ok())
+                    .unwrap_or_default();
+                match v.parse() {
+                    // A second `--storage` is ignored: the first is what the process was told.
+                    Ok(mode) => {
+                        let _ = open::STORAGE.set(mode);
+                    }
+                    Err(_) => {
+                        return Err(format!(
+                            "--storage takes auto, memory or file, not {v:?}\n{USAGE}"
+                        ));
+                    }
                 }
             }
             Some("--selfcheck") => args.selfcheck = Some(selfcheck::Mode::Tables),
