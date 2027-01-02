@@ -15,7 +15,8 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{Sizable as _, v_flex};
 use gpui_kit::{
     App, AppContext as _, Context, Entity, EventEmitter, IntoElement, ParentElement as _, Render,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div,
+    px,
 };
 use serde::{Deserialize, Serialize};
 use verne_engine::{
@@ -24,6 +25,7 @@ use verne_engine::{
 };
 
 use crate::adapter::Heap;
+use crate::data::Src;
 use crate::format::{bytes, group_digits, seconds};
 use crate::objects::{
     ROW_STRING_CHARS, labelled, object_key, size_cells, size_columns, sort_objects, target_in,
@@ -32,6 +34,7 @@ use crate::open::query_threads;
 use crate::platform;
 use crate::records::{Name, Rec, Records, Val};
 use crate::remote::FromSpec;
+use crate::remote::asks::SearchText;
 use crate::remote::proto::RowsKind;
 use crate::ui::body::{AnyBody, AnyTable, Body, BodyEvent, DumpState, forward_objects};
 use crate::ui::paged::{PagedModel, RowSource};
@@ -39,7 +42,9 @@ use crate::ui::registry::Arg;
 use crate::ui::style::{Kind, TEXT_SM, pal};
 use crate::ui::views::summary::{Built, SummaryKind, open_with};
 use crate::ui::views::{Figure, Work, chip, toolbar};
-use crate::ui::vtable::{Anchor, ColumnSpec, ObjectAction, Row, SortKey, Target, VTable};
+use crate::ui::vtable::{
+    Anchor, ColumnSpec, ObjectAction, Row, SortKey, TableEvent, Target, VTable,
+};
 
 /// Groups of duplicate strings listed, most waste first.
 pub(crate) const DUPLICATE_GROUPS: usize = 10_000;
@@ -52,8 +57,9 @@ const WASTE_ROWS: usize = 10_000;
 /// Arrays of fewer unused characters are not listed (MAT's default).
 const WASTE_MIN: u64 = 0;
 
-fn status_words(heap: &Heap) -> &'static str {
-    if heap.has_full() {
+/// Which strings a search reads, with the full stage or without.
+fn status_words(full: bool) -> &'static str {
+    if full {
         "reachable strings"
     } else {
         "strings (reachable or not, until the dominators are computed)"
@@ -156,7 +162,7 @@ pub(crate) fn build_duplicates(heap: &Arc<Heap>, _: Arg, _: usize) -> Result<Bui
     };
     let status = format!(
         "Texts held by two {} or more: {shown}. Enter lists a text's strings",
-        status_words(heap)
+        status_words(heap.has_full())
     );
     Ok(Built::new(
         // The engine's order: most waste first.
@@ -315,17 +321,6 @@ pub(crate) struct IdList {
 }
 
 impl IdList {
-    pub(crate) fn new(heap: Arc<Heap>, ids: Vec<u32>) -> Self {
-        let base = heap.reachable_bytes();
-        Self {
-            heap,
-            ids,
-            base,
-            sort: None,
-            info: FindInfo::default(),
-        }
-    }
-
     /// The strings `spec` finds (the first [`FIND_MAX`]), by object id.
     fn find(heap: &Arc<Heap>, spec: &FindSpec) -> Self {
         let t = web_time::Instant::now();
@@ -458,8 +453,9 @@ impl RowSource for IdList {
         object_key(&self.heap, *self.ids.get(usize::try_from(row).ok()?)?, col)
     }
 
-    fn sorted_by(&self, col: usize, descending: bool) -> Option<Self> {
-        Some(self.sorted(col, descending))
+    /// The view sorts: it lists the strings again, or sorts the copy it has.
+    fn owner_sorts(&self) -> bool {
+        true
     }
 }
 
@@ -485,8 +481,14 @@ pub(crate) struct FindView {
     /// Said above the results: a bad pattern, or how a cut text is matched.
     pub note: Option<SharedString>,
     pub found: Option<Work<Found>>,
+    /// A sort in flight (the table stays until it lands).
+    pub pending: Option<SharedString>,
     generation: u64,
+    /// Bumped by each sort: only the last one's rows replace the table's.
+    sort_generation: u64,
     _subs: Vec<Subscription>,
+    /// The table's: its object actions and its sorts.
+    table_subs: Vec<Subscription>,
 }
 
 /// A regular expression matching `text` literally.
@@ -530,8 +532,11 @@ pub(crate) fn open_find(
             pattern: String::new(),
             note: None,
             found: None,
+            pending: None,
             generation: 0,
+            sort_generation: 0,
             _subs: subs,
+            table_subs: Vec::new(),
         };
         // Opened for one string: the strings with its text.
         if let Arg::Object(id) = arg {
@@ -545,34 +550,29 @@ impl FindView {
     /// Searches for the strings with the text of string `id`: its first [`FIND_CHARS`]
     /// characters, matched whole (the engine matches that many characters of each string).
     fn same_text_as(&mut self, id: u32, window: &mut Window, cx: &mut Context<Self>) {
-        let heap = self.state.read(cx).heap.clone();
-        let text = heap
-            .with(|q| {
-                verne_engine::brief(&q.objects, id, FIND_CHARS)
-                    .ok()
-                    .and_then(|b| b.string)
-            })
-            .ok()
-            .flatten();
-        let Some(s) = text else {
-            self.note = Some("That object is not a string with a text to look for".into());
-            return;
-        };
-        let pattern = escape(&s.text);
-        self.whole = true;
-        self.input
-            .update(cx, |i, cx| i.set_value(pattern.clone(), window, cx));
-        self.search(pattern, cx);
-        if !s.complete {
-            self.note = Some(
-                format!(
-                    "The text is longer than {} characters: strings are matched on their first {}, so longer strings that start the same way are listed too.",
-                    group_digits(FIND_CHARS as u64),
-                    group_digits(FIND_CHARS as u64)
-                )
-                .into(),
-            );
-        }
+        let data = self.state.read(cx).data.clone();
+        data.ask_then_in(SearchText { id }, self, window, cx, |this, text, window, cx| {
+            let Some(s) = text.ok().flatten() else {
+                this.note = Some("That object is not a string with a text to look for".into());
+                cx.notify();
+                return;
+            };
+            let pattern = escape(&s.text);
+            this.whole = true;
+            this.input
+                .update(cx, |i, cx| i.set_value(pattern.clone(), window, cx));
+            this.search(pattern, cx);
+            if !s.complete {
+                this.note = Some(
+                    format!(
+                        "The text is longer than {} characters: strings are matched on their first {}, so longer strings that start the same way are listed too.",
+                        group_digits(FIND_CHARS as u64),
+                        group_digits(FIND_CHARS as u64)
+                    )
+                    .into(),
+                );
+            }
+        });
     }
 
     pub(crate) fn set_whole(&mut self, on: bool, cx: &mut Context<Self>) {
@@ -597,82 +597,116 @@ impl FindView {
             cx.notify();
             return;
         }
-        let pattern = if self.whole {
-            Pattern::whole(&text)
-        } else {
-            Pattern::find(&text)
+        let spec = FindSpec {
+            pattern: text,
+            whole: self.whole,
+            sort: None,
         };
-        let pattern = match pattern {
-            Ok(p) => p,
-            Err(e) => {
-                self.found = None;
-                self.note = Some(format!("Not a regular expression this search reads: {e}").into());
-                cx.notify();
-                return;
-            }
-        };
+        if let Err(e) = spec.compiled() {
+            self.found = None;
+            self.note = Some(format!("Not a regular expression this search reads: {e}").into());
+            cx.notify();
+            return;
+        }
         self.found = Some(Work::running("Searching every string"));
+        self.pending = None;
         cx.emit(BodyEvent::Changed);
-        let heap = self.state.read(cx).heap.clone();
-        let work = platform::background(cx, move || {
-            let t = web_time::Instant::now();
-            let r = heap
-                .with(|q| {
-                    find_strings(
-                        &q.objects,
-                        StringsIn::Heap,
-                        &pattern,
-                        0,
-                        FIND_MAX,
-                        0,
-                        query_threads(),
-                    )
-                    .map(|f| {
-                        (
-                            f.page.iter().map(|b| b.id).collect::<Vec<u32>>(),
-                            f.matches,
-                            f.strings,
-                        )
-                    })
-                })
-                .map_err(|e| e.to_string())
-                .and_then(|r| r.map_err(|e| e.to_string()));
-            (heap, r, t.elapsed().as_secs_f64())
-        });
+        let work = self.state.read(cx).data.rows::<IdList>(spec, cx);
         cx.spawn(async move |this, cx| {
-            let (heap, r, s) = work.await;
+            let found = work.await.and_then(|src| {
+                let info = src.info()?;
+                match info.error.clone() {
+                    Some(e) => Err(e),
+                    None => Ok((info, src)),
+                }
+            });
             let _ = this.update(cx, |this: &mut Self, cx| {
                 if this.generation != generation {
                     return;
                 }
-                this.found = Some(match r {
+                this.found = Some(match found {
                     Err(e) => Work::Failed(e.into()),
-                    Ok((ids, matches, strings)) => {
-                        let shown = ids.len() as u64;
-                        let list = Arc::new(IdList::new(heap, ids));
-                        let table = cx.new(|cx| {
-                            let mut t = VTable::new(PagedModel::new(list), cx);
-                            t.status = if matches > shown {
-                                format!(
-                                    "The first {} of {} matches, by object id",
-                                    group_digits(shown),
-                                    group_digits(matches)
-                                )
-                            } else {
-                                format!("{} matches, by object id", group_digits(matches))
-                            }
-                            .into();
-                            t
-                        });
-                        forward_objects(&table, cx).detach();
-                        Work::Done(Found {
-                            table,
-                            matches,
-                            strings,
-                            seconds: s,
-                        })
-                    }
+                    Ok((info, src)) => Work::Done(this.found_table(&info, src, cx)),
                 });
+                cx.emit(BodyEvent::Changed);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// The table of what a search found.
+    fn found_table(&mut self, info: &FindInfo, src: Src<IdList>, cx: &mut Context<Self>) -> Found {
+        let shown = src.row_count();
+        let matches = info.matches;
+        let table = cx.new(|cx| {
+            let mut t = VTable::new(PagedModel::over(src), cx);
+            t.status = if matches > shown {
+                format!(
+                    "The first {} of {} matches, by object id",
+                    group_digits(shown),
+                    group_digits(matches)
+                )
+            } else {
+                format!("{} matches, by object id", group_digits(matches))
+            }
+            .into();
+            t
+        });
+        self.table_subs = vec![
+            forward_objects(&table, cx),
+            cx.subscribe(&table, |this, t, e: &TableEvent, cx| {
+                if let TableEvent::Sort { col, descending } = *e {
+                    let src = t.read(cx).model.src().clone();
+                    this.sort(src, col, descending, cx);
+                }
+            }),
+        ];
+        Found {
+            table,
+            matches,
+            strings: info.strings,
+            seconds: info.seconds,
+        }
+    }
+
+    /// Orders the strings found by a column: remote ones are listed again with the sort, the
+    /// ones here are sorted as a copy.
+    fn sort(&mut self, from: Src<IdList>, col: usize, descending: bool, cx: &mut Context<Self>) {
+        self.sort_generation += 1;
+        let (generation, sort_generation) = (self.generation, self.sort_generation);
+        let work: Task<Result<Src<IdList>, String>> = match from {
+            Src::Direct(list) => platform::background(cx, move || {
+                Ok(Src::Direct(Arc::new(list.sorted(col, descending))))
+            }),
+            _ => self.state.read(cx).data.rows::<IdList>(
+                FindSpec {
+                    pattern: self.pattern.clone(),
+                    whole: self.whole,
+                    sort: Some((u32::try_from(col).unwrap_or(u32::MAX), descending)),
+                },
+                cx,
+            ),
+        };
+        self.pending = Some("Sorting the strings".into());
+        cx.emit(BodyEvent::Changed);
+        cx.spawn(async move |this, cx| {
+            let sorted = work.await;
+            let _ = this.update(cx, |this: &mut Self, cx| {
+                if (this.generation, this.sort_generation) != (generation, sort_generation) {
+                    return;
+                }
+                this.pending = None;
+                if let Some(Work::Done(f)) = &this.found {
+                    f.table.update(cx, |t, cx| match sorted {
+                        Ok(src) => t.replace(Anchor::Top, src, cx),
+                        Err(e) => {
+                            t.status = format!("The strings cannot be sorted: {e}").into();
+                            cx.notify();
+                        }
+                    });
+                }
                 cx.emit(BodyEvent::Changed);
                 cx.notify();
             });
@@ -695,7 +729,7 @@ impl Body for FindView {
     }
 
     fn busy(&self, _cx: &App) -> Option<SharedString> {
-        self.found.as_ref()?.busy()
+        self.pending.clone().or_else(|| self.found.as_ref()?.busy())
     }
 
     fn set_heap(&mut self, _heap: Arc<Heap>, _: &mut Window, cx: &mut Context<Self>) {
@@ -722,7 +756,7 @@ impl Render for FindView {
                     "{} of {} {} match, in {}",
                     group_digits(f.matches),
                     group_digits(f.strings),
-                    status_words(&self.state.read(cx).heap),
+                    status_words(self.state.read(cx).info.has_full),
                     seconds(f.seconds)
                 )
                 .into(),
