@@ -390,14 +390,21 @@ impl Fields {
     }
 }
 
-impl RowSource for Fields {
-    fn columns(&self) -> Vec<ColumnSpec> {
+impl Fields {
+    /// The table's columns (the same for every object).
+    pub(crate) fn column_specs() -> Vec<ColumnSpec> {
         vec![
             ColumnSpec::mono("Name", 200.),
             ColumnSpec::mono("Type", 140.),
             ColumnSpec::text("Value", 360.).flexible(),
             ColumnSpec::text("Declared in", 260.),
         ]
+    }
+}
+
+impl RowSource for Fields {
+    fn columns(&self) -> Vec<ColumnSpec> {
+        Self::column_specs()
     }
 
     fn row_count(&self) -> u64 {

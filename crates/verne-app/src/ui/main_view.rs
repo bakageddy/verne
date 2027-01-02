@@ -237,9 +237,11 @@ impl Drop for Baseline {
 impl MainView {
     pub(crate) fn new(heap: Arc<Heap>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let info = GetDumpInfo.answer(&heap);
+        let data = Data::of(heap.clone());
+        let panel = cx.new(|_| ObjectPanel::new(heap.clone(), data.clone(), info.has_full));
         let state = cx.new(|_| DumpState {
             heap: heap.clone(),
-            data: Data::of(heap.clone()),
+            data,
             counts: info.counts,
             info,
             full_step: None,
@@ -247,7 +249,6 @@ impl MainView {
             memory: None,
             baseline: None,
         });
-        let panel = cx.new(|_| ObjectPanel::new(heap.clone()));
         let goto = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Go to an object id, an 0x address or a class")
         });
@@ -502,7 +503,12 @@ impl MainView {
             s.full_step = None;
             cx.notify();
         });
-        self.panel.update(cx, |p, cx| p.set_heap(heap.clone(), cx));
+        let (data, full) = {
+            let s = self.state.read(cx);
+            (s.data.clone(), s.info.has_full)
+        };
+        self.panel
+            .update(cx, |p, cx| p.set_heap(heap.clone(), data, full, cx));
         for i in 0..self.tabs.len() {
             match self.tabs[i].body.clone() {
                 Some(b) => b.set_heap(heap.clone(), window, cx),
