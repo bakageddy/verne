@@ -50,7 +50,12 @@ impl PlacementPolicy {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct BuildOptions {
     pub index: IndexOptions,
+    /// Where the output arrays, those that become the index, are built.
     pub placement: PlacementPolicy,
+    /// Where the stages' scratch arrays live, those freed before the stage ends. `File` puts
+    /// them in scratch files of the index folder, so that the system can write their pages
+    /// back and drop them when RAM runs short; the files are removed as the arrays are freed.
+    pub scratch: Placement,
     pub writer: WriterOptions,
 }
 
@@ -324,7 +329,7 @@ fn build_into<S: DumpSource + ?Sized>(
 ) -> Result<IndexerMeta, IndexError> {
     let placement = opts.placement.place();
     let policy = move |_: &str| placement;
-    let out = Outputs::to_index(writer, &policy);
+    let out = Outputs::to_index(writer, &policy).with_scratch(opts.scratch);
     let t = Instant::now();
     observe("scan");
     let s = scan_cancellable(src, cancel)?;
@@ -387,7 +392,7 @@ fn upgrade<S: DumpSource + ?Sized>(
     let result = (|| -> Result<IndexerMeta, IndexError> {
         let placement = opts.placement.place();
         let policy = move |_: &str| placement;
-        let out = Outputs::to_index(&writer, &policy);
+        let out = Outputs::to_index(&writer, &policy).with_scratch(opts.scratch);
         let t = Instant::now();
         let root_ids = idx.tables()?.roots.object_ids();
         let input = idx.graph_input(&root_ids)?;
