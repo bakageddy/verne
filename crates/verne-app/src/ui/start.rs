@@ -270,11 +270,12 @@ pub(crate) fn render_start(
 pub(crate) fn render_indexing(ix: &Indexing, cx: &mut Context<Shell>) -> AnyElement {
     let p = pal(cx);
     let now = Instant::now();
-    let stages: Vec<(&'static str, Instant)> = ix
+    let stages: Vec<(std::borrow::Cow<'static, str>, Instant)> = ix
         .progress
         .lock()
         .map_or_else(|_| Vec::new(), |g| g.stages.clone());
-    let rows = stages.iter().enumerate().map(|(i, &(name, start))| {
+    let rows = stages.iter().enumerate().map(|(i, (name, start))| {
+        let start = *start;
         let (end, running) = match stages.get(i + 1) {
             Some(&(_, next)) => (next, false),
             None => (now, true),

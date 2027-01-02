@@ -436,7 +436,14 @@ impl OverviewView {
 
     /// Why a link cannot be followed now.
     fn unavailable(&self, to: LinkTo, cx: &App) -> Option<SharedString> {
-        let LinkTo::View(kind) = to else { return None };
+        let LinkTo::View(kind) = to else {
+            // The baseline is a local file, which the browser does not have.
+            return cfg!(target_family = "wasm")
+                .then(|| crate::ui::registry::not_offered("Comparing with another dump"));
+        };
+        if !crate::ui::registry::offered(spec(kind)) {
+            return Some(crate::ui::registry::not_offered(spec(kind).title));
+        }
         let st = self.state.read(cx);
         if spec(kind).needs == Stage::Graph || st.info.has_full {
             return None;

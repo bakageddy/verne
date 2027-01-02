@@ -6,6 +6,7 @@
 # tools/web/drive.mjs (e.g. --settle ms, --click x,y[,after_ms], --ff-log, --timeout ms).
 # When VERNE_WEB_GL_ENV names a file, it is sourced for the driver and Firefox (the machine's
 # Mesa paths).
+# Without a dump the page gets `?nodump`, so the interface stays on the start screen.
 # usage: shot.sh <out.png> [dump] [driver arguments]
 set -euo pipefail
 if [ "$#" -lt 1 ] || [[ "$1" == --* ]]; then
@@ -66,6 +67,9 @@ done
 if [ -z "$url" ]; then
     echo "verne serve printed no URL" >&2
     exit 1
+fi
+if [ -z "$dump" ]; then
+    url="${url}?nodump"
 fi
 
 mkdir -p "$(dirname "$out")"

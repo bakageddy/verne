@@ -20,7 +20,7 @@ use futures::future::{Either, join, select};
 use serde_json::Value;
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
-use web_sys::{File, HtmlInputElement, Response};
+use web_sys::{File, HtmlInputElement};
 
 use super::client::Client;
 use super::dump::GetDumpInfo;
@@ -61,7 +61,7 @@ pub(crate) fn start() {
         let result = match mode().as_deref() {
             Some("picked") => picked().await,
             Some("plumbing") => plumbing().await,
-            _ if served_dump().await => by_url().await,
+            _ if web::served_dump().await.is_some() => by_url().await,
             _ => plumbing().await,
         };
         let json = match result {
@@ -134,29 +134,6 @@ async fn plumbing() -> Result<Value, String> {
             "replies": [describe(&fetch), describe(&ask)],
         })),
     }
-}
-
-/// Whether `dump.json` next to the page answers with a dump's facts.
-async fn served_dump() -> bool {
-    let Some(window) = web_sys::window() else {
-        return false;
-    };
-    let url = format!("{}/dump.json", web::site_dir());
-    let Ok(resp) = JsFuture::from(window.fetch_with_str(&url)).await else {
-        return false;
-    };
-    let Ok(resp) = resp.dyn_into::<Response>() else {
-        return false;
-    };
-    if !resp.ok() {
-        return false;
-    }
-    let Ok(text) = resp.text() else {
-        return false;
-    };
-    let text = JsFuture::from(text).await.ok().and_then(|t| t.as_string());
-    text.and_then(|t| serde_json::from_str::<Value>(&t).ok())
-        .is_some_and(|v| v.get("bytes").is_some())
 }
 
 /// Opens the served dump by its URL.

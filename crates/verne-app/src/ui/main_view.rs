@@ -41,7 +41,7 @@ use crate::metrics;
 use crate::platform;
 use crate::remote::Ask as _;
 use crate::remote::asks::{ClassName, GoItem, GoMatches, ObjectFacts};
-use crate::remote::dump::GetDumpInfo;
+use crate::remote::dump::{DumpInfo, GetDumpInfo};
 use crate::ui::body::{AnyBody, AnyTable, BodyEvent, DumpState, Memory};
 use crate::ui::object_panel::{NEEDS_FULL, ObjectPanel, PanelTab};
 use crate::ui::registry::{self, Arg, Stage, ViewKind, ViewSpec};
@@ -235,9 +235,22 @@ impl Drop for Baseline {
 }
 
 impl MainView {
+    /// The main window of `heap`, read here (or through the `--remote` loopback).
     pub(crate) fn new(heap: Arc<Heap>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let info = GetDumpInfo.answer(&heap);
         let data = Data::of(heap.clone());
+        Self::over(heap, data, info, window, cx)
+    }
+
+    /// The main window of the dump `info` describes, its views reading through `data`; `heap`
+    /// is for the views that still read it directly.
+    pub(crate) fn over(
+        heap: Arc<Heap>,
+        data: Data,
+        info: DumpInfo,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let panel = cx.new(|_| ObjectPanel::new(data.clone(), info.has_full));
         let state = cx.new(|_| DumpState {
             heap: heap.clone(),
@@ -415,8 +428,12 @@ impl MainView {
         cx.notify();
     }
 
-    /// Asks for the baseline in the file dialog, then opens it.
+    /// Asks for the baseline in the file dialog, then opens it (not in the browser, which has no
+    /// local files).
     pub(crate) fn pick_baseline(window: &mut Window, cx: &mut Context<Self>) {
+        if cfg!(target_family = "wasm") {
+            return;
+        }
         let pick = platform::pick_dump(cx);
         cx.spawn_in(window, async move |this, cx| {
             if let Ok(Some(path)) = pick.await {
@@ -609,34 +626,42 @@ impl MainView {
             .is_some_and(|t| t.body.as_ref().is_none_or(|b| b.busy(cx).is_some()))
     }
 
-    /// Opens `kind` for `arg` (or focuses its tab) and records it in the history.
+    /// Opens `kind` for `arg` (or focuses its tab) and records it in the history; `None` when
+    /// this build does not offer it.
     pub(crate) fn open_view(
         &mut self,
         kind: ViewKind,
         arg: Arg,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> usize {
-        let i = self.show_view(kind, arg, window, cx);
+    ) -> Option<usize> {
+        let i = self.show_view(kind, arg, window, cx)?;
         self.record(Place {
             kind,
             arg,
             object: None,
         });
-        i
+        Some(i)
     }
 
+    /// Shows the tab of `kind` for `arg`, created if needed; `None` (and a note) when this build
+    /// does not offer the view.
     fn show_view(
         &mut self,
         kind: ViewKind,
         arg: Arg,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> usize {
+    ) -> Option<usize> {
+        let spec = registry::spec(kind);
+        if !registry::offered(spec) {
+            self.note = registry::not_offered(spec.title);
+            cx.notify();
+            return None;
+        }
         let i = if let Some(i) = self.tab_of(kind, arg) {
             i
         } else {
-            let spec = registry::spec(kind);
             self.next_tab += 1;
             self.tabs.push(Tab {
                 id: self.next_tab,
@@ -660,7 +685,7 @@ impl MainView {
         }
         self.focus_tab(i, window, cx);
         cx.notify();
-        i
+        Some(i)
     }
 
     /// Titles tab `id` with the name of its argument (at once with the index in this process).
@@ -1285,13 +1310,16 @@ impl MainView {
             let this4 = this.clone();
             let this5 = this.clone();
             let binary = crate::format::binary_sizes();
-            menu = menu.item(
-                PopupMenuItem::new("Compare with another dump\u{2026}").on_click(
-                    move |_, window, cx| {
-                        let _ = this4.update(cx, |_, cx| Self::pick_baseline(window, cx));
-                    },
-                ),
-            );
+            // The baseline is a local file, which the browser does not have.
+            if !cfg!(target_family = "wasm") {
+                menu = menu.item(
+                    PopupMenuItem::new("Compare with another dump\u{2026}").on_click(
+                        move |_, window, cx| {
+                            let _ = this4.update(cx, |_, cx| Self::pick_baseline(window, cx));
+                        },
+                    ),
+                );
+            }
             for r in recent.iter().take(5) {
                 let this = this.clone();
                 let path = r.clone();
