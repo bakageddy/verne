@@ -291,8 +291,8 @@ them, and `.gitignore` excludes dump and index files.
 ### In the browser
 
 The app also runs in a browser tab. The page is served from this machine and the tab reads the
-dump itself: nothing is uploaded, and the server answers only on 127.0.0.1, under a random
-token in the address.
+dump itself: nothing is uploaded, and the server answers only on 127.0.0.1. When it serves a
+dump, everything is under a random token in the address; without one the page is at `/`.
 
 ```
 just web-build        # the site, into target/web/site

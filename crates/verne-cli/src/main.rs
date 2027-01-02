@@ -406,9 +406,10 @@ enum Command {
     },
     /// Serve the browser build, and a dump if given, on 127.0.0.1.
     ///
-    /// Serve the browser build's page, and a dump if given, on 127.0.0.1 only, under a random
-    /// token in the URL (printed on stdout). The page reads the dump with HTTP Range requests
-    /// and opens the files picked in it. Serves until killed.
+    /// Serve the browser build's page, and a dump if given, on 127.0.0.1 only; the URL is
+    /// printed on stdout. With a dump it carries a random token, which guards the dump; with
+    /// none the page is at the root. The page reads the dump with HTTP Range requests and
+    /// opens the files picked in it. Serves until killed.
     #[cfg(feature = "web")]
     Serve {
         /// Path to the `.hprof` file (read only); without it only the site is served.

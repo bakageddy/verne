@@ -1,10 +1,14 @@
-//! `verne serve`: the browser build's page and, when given, a dump, on 127.0.0.1 only, under a
-//! random token.
+//! `verne serve`: the browser build's page and, when given, a dump, on 127.0.0.1 only.
 //!
-//! Paths (everything else, a wrong token included, is an empty 404):
+//! With a dump everything is under a random token, which is what keeps the dump from anyone
+//! who can reach the port and from other pages in the same browser. Paths (everything else,
+//! a wrong token included, is an empty 404):
 //! - `/<token>/` and the site's files (`.br` / `.gz` siblings sent when accepted);
-//! - `/<token>/dump`: the dump, with HTTP Range (404 without one);
-//! - `/<token>/dump.json`: its file name and length (404 without one).
+//! - `/<token>/dump`: the dump, with HTTP Range;
+//! - `/<token>/dump.json`: its file name and length.
+//!
+//! Without a dump there is nothing secret to guard, so there is no token: the site is at `/`,
+//! and `/dump` and `/dump.json` are 404.
 //!
 //! A `Host` other than `127.0.0.1:<port>` or `localhost:<port>` gets 403 (DNS rebinding).
 //! Nothing about requests is logged: the dump can hold secrets.
@@ -68,8 +72,9 @@ fn token() -> anyhow::Result<String> {
 struct Guard {
     /// The `Host` values a request may carry.
     hosts: [HeaderValue; 2],
-    /// `/<token>` without its slash, which the nested site would otherwise answer.
-    bare_root: String,
+    /// `/<token>` without its slash, which the nested site would otherwise answer (`None`
+    /// when there is no token).
+    bare_root: Option<String>,
 }
 
 /// Refuses requests for another host (403) and adds the headers every response carries.
@@ -80,7 +85,7 @@ async fn guard(State(g): State<Arc<Guard>>, req: Request, next: Next) -> Respons
         .is_some_and(|h| g.hosts.contains(h));
     let mut res = if !known {
         StatusCode::FORBIDDEN.into_response()
-    } else if req.uri().path() == g.bare_root {
+    } else if g.bare_root.as_deref() == Some(req.uri().path()) {
         StatusCode::NOT_FOUND.into_response()
     } else {
         next.run(req).await
@@ -119,11 +124,12 @@ fn describe(path: &Path) -> anyhow::Result<String> {
     Ok(serde_json::json!({ "name": name, "bytes": meta.len() }).to_string())
 }
 
-/// The routes under `/<token>/`.
+/// The routes: with a dump, everything under `/<token>/`; without one, the site at `/` (it
+/// holds nothing secret, so there is nothing for a token to guard).
 fn router(token: &str, site: &Path, dump: Option<Dump<'_>>, hosts: [HeaderValue; 2]) -> Router {
     let state = Arc::new(Guard {
         hosts,
-        bare_root: format!("/{token}"),
+        bare_root: dump.is_some().then(|| format!("/{token}")),
     });
     let index = ServeFile::new(site.join("index.html"))
         .precompressed_br()
@@ -137,7 +143,6 @@ fn router(token: &str, site: &Path, dump: Option<Dump<'_>>, hosts: [HeaderValue;
     let site = Router::new()
         .route_service("/", index)
         .fallback_service(files);
-    let (dump_path, json_path) = (format!("/{token}/dump"), format!("/{token}/dump.json"));
     let routes = if let Some(Dump { path, json }) = dump {
         let info = move || {
             let body = json.clone();
@@ -145,20 +150,18 @@ fn router(token: &str, site: &Path, dump: Option<Dump<'_>>, hosts: [HeaderValue;
         };
         Router::new()
             .route_service(
-                &dump_path,
+                &format!("/{token}/dump"),
                 ServeFile::new(path).with_buf_chunk_size(DUMP_CHUNK),
             )
-            .route(&json_path, axum::routing::get(info))
+            .route(&format!("/{token}/dump.json"), axum::routing::get(info))
+            .nest_service(&format!("/{token}"), site)
     } else {
         // Not left to the site, whose files could answer these paths.
         let none = || async { StatusCode::NOT_FOUND };
-        Router::new()
-            .route(&dump_path, axum::routing::any(none))
-            .route(&json_path, axum::routing::any(none))
+        site.route("/dump", axum::routing::any(none))
+            .route("/dump.json", axum::routing::any(none))
     };
-    routes
-        .nest_service(&format!("/{token}"), site)
-        .layer(middleware::from_fn_with_state(state, guard))
+    routes.layer(middleware::from_fn_with_state(state, guard))
 }
 
 /// `verne serve [<dump>] [--port N] [--site DIR]`: serves until killed.
@@ -192,13 +195,13 @@ pub(crate) fn run(args: &Args<'_>) -> anyhow::Result<()> {
             HeaderValue::from_str(&format!("127.0.0.1:{port}"))?,
             HeaderValue::from_str(&format!("localhost:{port}"))?,
         ];
-        let served = if dump.is_some() {
-            ""
+        let url = if dump.is_some() {
+            format!("http://127.0.0.1:{port}/{token}/\n")
         } else {
-            " (no dump served)"
+            format!("http://127.0.0.1:{port}/ (no dump served)\n")
         };
         let app = router(&token, &site, dump, hosts);
-        output::text(&format!("http://127.0.0.1:{port}/{token}/{served}\n"))?;
+        output::text(&url)?;
         // Without TCP_NODELAY each small response waits for the client's delayed ACK: about
         // 40 ms per Range request.
         let listener = listener.tap_io(|tcp| {

@@ -68,9 +68,14 @@ impl Server {
             .strip_prefix("http://127.0.0.1:")
             .unwrap_or_else(|| panic!("not the URL: {line:?}"));
         let (port, token) = rest.split_once('/').unwrap();
-        let token = token.strip_suffix('/').unwrap();
-        assert_eq!(token.len(), 32, "{line:?}");
-        assert!(token.bytes().all(|b| b.is_ascii_hexdigit()), "{line:?}");
+        // With a dump the address ends in `<token>/`; without one it is the root.
+        let token = token.strip_suffix('/').unwrap_or(token);
+        if dump.is_some() {
+            assert_eq!(token.len(), 32, "{line:?}");
+            assert!(token.bytes().all(|b| b.is_ascii_hexdigit()), "{line:?}");
+        } else {
+            assert!(token.is_empty(), "a token with no dump to guard: {line:?}");
+        }
         server.port = port.parse().unwrap();
         token.clone_into(&mut server.token);
         server
@@ -337,18 +342,20 @@ fn serves_only_the_site_without_a_dump() {
     std::fs::write(site.join("dump"), SECRET).unwrap();
     std::fs::write(site.join("dump.json"), SECRET).unwrap();
 
+    // Nothing secret is served, so the site is at the root with no token in the address.
     let s = Server::start(None, &site, " (no dump served)");
-    let t = s.token.clone();
-    let r = s.get(&format!("/{t}/"), &[]);
+    let r = s.get("/", &[]);
     assert_eq!(r.status, 200);
     assert_eq!(r.text(), INDEX);
     r.check_headers("index");
-    for p in [format!("/{t}/dump"), format!("/{t}/dump.json")] {
+    // The host check stays: it is not about the dump.
+    assert_eq!(s.get_as("evil.example", "/", &[]).status, 403);
+    for p in ["/dump", "/dump.json"] {
         for extra in [&[][..], &["Range: bytes=0-9"][..]] {
-            let r = s.get(&p, extra);
+            let r = s.get(p, extra);
             assert_eq!(r.status, 404, "{p} {extra:?}");
             assert!(r.body.is_empty(), "{p} {extra:?}");
-            r.check_headers(&p);
+            r.check_headers(p);
         }
     }
 }
