@@ -55,8 +55,9 @@ Early, and moving. What exists today:
 - Results identical to Eclipse MAT 1.17 on a 46-million-object dump: the same immediate
   dominator, retained size and class for every reachable object.
 
-Not built yet: a file-backed mode for dumps much larger than memory, and packaging. `docs/mat-parity.md`
-compares the features with Eclipse MAT's.
+Not built yet: a file-backed mode for dumps much larger than memory, "copy as SQL" and a
+settings screen in the app, and packaging (see "Roadmap"). `docs/mat-parity.md` compares the
+features with Eclipse MAT's, one by one.
 
 Known limits:
 
@@ -91,6 +92,9 @@ laptop with 8 cores, using 8 threads, with the dump in the page cache.
 
 Peak memory for the full analysis is 3.1 GB, with everything held in RAM. MAT was configured
 with a 16 GB heap.
+
+The web version opens the same dump, full analysis included, in about 70 s: it works on one
+thread, in WebAssembly, inside the tab's 4 GiB (Firefox 162).
 
 ## Build and try
 
@@ -207,9 +211,10 @@ The app's views are listed in a sidebar (overview, leak report, system propertie
 dominator tree, top consumers, big drops, unreachable objects, collections, arrays, duplicate
 strings, find strings, waste in char arrays, threads, GC roots, class loaders, duplicate
 classes) and open as tabs; the collections and arrays views switch between MAT's groupings
-(by size, fill ratio, map collisions; by size, fill ratio, constant values); a row's menu (right click, the Menu key or Shift+F10) opens more for its class
-or object: its instances, retained set, immediate dominators, its place in the dominator tree,
-its paths from the GC roots. The object panel under a view offers the same actions as buttons.
+(by size, fill ratio, map collisions; by size, fill ratio, constant values); a row's menu
+(right click, the Menu key or Shift+F10) opens more for its class or object: its instances,
+retained set, immediate dominators, its place in the dominator tree, its paths from the GC
+roots. The object panel under a view offers the same actions as buttons.
 The SQL view (sidebar group Query) runs a query with the engine of `verne sql` (Ctrl+Enter),
 streams its rows into a table that sorts by its headers, keeps at most 100,000 rows (10,000 by
 default), and opens a row with an `id` column in the object panel; Cancel stops the query, and
@@ -263,6 +268,10 @@ file picked in the browser. `--port` chooses the port (7878 by default); the sit
 `--site`, else `VERNE_WEB_DIR`, else `web` next to the executable. The built site is about
 185 MB (28 MB compressed), most of it the SQL engine.
 
+Three things of the desktop app are missing there: the list of dumps opened before, "Compare
+with another dump" with its comparison views, and the remembered theme (a pick lasts until the
+page is closed). The other limits are under "Known limits" above.
+
 ## Repository layout
 
 | Path | What it is |
@@ -273,10 +282,12 @@ file picked in the browser. `--port` chooses the port (7878 by default); the sit
 | `crates/verne-index` | The indexing pipeline: scan, address index, class table, reference graph, the full index, and its on-disk form. |
 | `crates/verne-engine` | Analyses over borrowed views of an index: the leak report, and per-object queries (decoding objects from the dump, references, paths, dominators, instances). |
 | `crates/verne-sql` | SQL over an index (Apache DataFusion): tables whose columns point into the index's mappings, table and scalar functions, the schema document. |
-| `crates/verne-cli` | The `verne` binary (`verne sql` and `verne schema` behind the default `sql` feature). |
-| `crates/verne-app` | The `verne-app` desktop app (GPUI): a registry of views shown as tabs (histogram, dominator tree, leak report, top consumers, GC roots and more) over row-index table and lazy tree-table widgets. Not built by `just ci`. |
+| `crates/verne-cli` | The `verne` binary (`verne sql` and `verne schema` behind the default `sql` feature; `verne serve` behind the `web` feature, off by default). |
+| `crates/verne-app` | The `verne-app` desktop app (GPUI), which also builds for wasm32 as the browser app: a registry of views shown as tabs (histogram, dominator tree, leak report, top consumers, GC roots and more) over row-index table and lazy tree-table widgets. `src/remote` is the protocol between the browser's page and its Web Worker, `web/` the page and the worker script. Not built by `just ci`. |
 | `fixtures/` | Java programs that produce small heap dumps with known contents, under nine JVM configurations. |
+| `fuzz/` | Fuzz targets for the parser and the index build (cargo-fuzz, a workspace of its own). |
 | `tools/mat-check` | Compares verne's results with Eclipse MAT's own index files for the same dump. |
+| `tools/web` | The browser checks behind `just web-selftest` and `just web-shot`: a WebDriver BiDi driver for Firefox and the two scripts. |
 | `spikes/` | Throwaway experiments behind design decisions (GPUI table, DataFusion). Results are in `docs/spikes.md`. |
 
 ## Development
@@ -314,23 +325,31 @@ CI runs `just ci` on Ubuntu, Fedora, Windows and macOS.
   is what makes the numbers comparable.
 - **Stable ids.** Objects are numbered in file order and never renumbered. Dominator order is
   stored as a separate permutation.
-- **Staged index (planned).** The default index will stop at the reference graph, which is
-  enough for histograms, instances, fields and references. Dominators and the leak report are
-  computed on request.
+- **Staged index.** The default index stops at the reference graph, which is enough for
+  histograms, instances, fields and references. Dominators, retained sizes and the leak report
+  are built on request, as a second stage stored next to the first.
+- **One interface, two homes for the data.** A view asks for pages of formatted rows through
+  one handle. On the desktop that handle reads the index in the process; in the browser it
+  sends messages to a Web Worker that holds the index.
 - **Borrow, do not copy.** Parsed records borrow from the input, and stages hand each other
   slices.
 - **Untrusted input.** A malformed dump produces an error, never a panic.
 
 ## Roadmap
 
-Done: the on-disk staged index, the commands, SQL over the index, the desktop app's views,
-with a SQL view, sorting by every table's headers and colour themes, and the web version.
-Next:
+Done: the on-disk staged index, the commands, SQL over the index, the comparison of two dumps,
+the desktop app's views with a SQL view, sorting by every table's headers and colour themes,
+and the web version. Next:
 
-1. Desktop app: "copy as SQL", settings, and less memory held after the collection and string
-   views.
-2. A file-backed mode for dumps much larger than memory.
-3. Packaging for Linux, macOS and Windows.
+1. Desktop app: "copy as SQL", a settings screen, and less memory held after the collection
+   and string views.
+2. A file-backed mode with a memory budget, for dumps much larger than memory (the 20 GB
+   class).
+3. macOS and Windows: run the builds, which so far are only compiled and linted.
+4. Packaging for Linux, macOS and Windows.
+
+Later: a compressed reference graph, for a smaller index. `docs/mat-parity.md` lists the
+Eclipse MAT features not covered yet.
 
 ## License
 
