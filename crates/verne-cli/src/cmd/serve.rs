@@ -75,6 +75,10 @@ struct Guard {
     /// `/<token>` without its slash, which the nested site would otherwise answer (`None`
     /// when there is no token).
     bare_root: Option<String>,
+    /// The `Cache-Control` of every response: `no-store` with a dump, so nothing of it is
+    /// kept; `no-cache` without one, so the browser keeps the site's files and asks whether
+    /// they changed instead of fetching them again.
+    cache: HeaderValue,
 }
 
 /// Refuses requests for another host (403) and adds the headers every response carries.
@@ -91,7 +95,7 @@ async fn guard(State(g): State<Arc<Guard>>, req: Request, next: Next) -> Respons
         next.run(req).await
     };
     let h = res.headers_mut();
-    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    h.insert(header::CACHE_CONTROL, g.cache.clone());
     h.insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
@@ -130,6 +134,11 @@ fn router(token: &str, site: &Path, dump: Option<Dump<'_>>, hosts: [HeaderValue;
     let state = Arc::new(Guard {
         hosts,
         bare_root: dump.is_some().then(|| format!("/{token}")),
+        cache: HeaderValue::from_static(if dump.is_some() {
+            "no-store"
+        } else {
+            "no-cache"
+        }),
     });
     let index = ServeFile::new(site.join("index.html"))
         .precompressed_br()

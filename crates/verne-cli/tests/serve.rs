@@ -156,7 +156,12 @@ impl Reply {
 
     /// The headers every response carries, and no CORS ones.
     fn check_headers(&self, what: &str) {
-        assert_eq!(self.header("cache-control"), Some("no-store"), "{what}");
+        self.check_headers_with("no-store", what);
+    }
+
+    /// The same, with the `Cache-Control` expected.
+    fn check_headers_with(&self, cache: &str, what: &str) {
+        assert_eq!(self.header("cache-control"), Some(cache), "{what}");
         assert_eq!(
             self.header("x-content-type-options"),
             Some("nosniff"),
@@ -347,7 +352,13 @@ fn serves_only_the_site_without_a_dump() {
     let r = s.get("/", &[]);
     assert_eq!(r.status, 200);
     assert_eq!(r.text(), INDEX);
-    r.check_headers("index");
+    // The site may be kept by the browser, which then asks whether it changed.
+    r.check_headers_with("no-cache", "index");
+    let modified = r.header("last-modified").expect("a date to ask with");
+    let again = s.get("/", &[&format!("If-Modified-Since: {modified}")]);
+    assert_eq!(again.status, 304);
+    assert!(again.body.is_empty(), "a body with 304");
+    again.check_headers_with("no-cache", "index, unchanged");
     // The host check stays: it is not about the dump.
     assert_eq!(s.get_as("evil.example", "/", &[]).status, 403);
     for p in ["/dump", "/dump.json"] {
@@ -355,7 +366,7 @@ fn serves_only_the_site_without_a_dump() {
             let r = s.get(p, extra);
             assert_eq!(r.status, 404, "{p} {extra:?}");
             assert!(r.body.is_empty(), "{p} {extra:?}");
-            r.check_headers(p);
+            r.check_headers_with("no-cache", p);
         }
     }
 }
