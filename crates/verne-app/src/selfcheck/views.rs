@@ -1032,7 +1032,8 @@ impl SelfCheck {
                     self.step_to(2);
                     return;
                 }
-                let Some(done) = t.model.revealed.clone().filter(|_| !t.model.revealing()) else {
+                let settled = !t.model.revealing() && t.model.pending == 0;
+                let Some(done) = t.model.revealed.clone().filter(|_| settled) else {
                     let _ = self.timed_out("show_in_dominator_tree");
                     return;
                 };
