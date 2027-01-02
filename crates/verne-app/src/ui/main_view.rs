@@ -415,8 +415,12 @@ impl MainView {
         cx.notify();
     }
 
-    /// Asks for the baseline in the file dialog, then opens it.
+    /// Asks for the baseline in the file dialog, then opens it (not in the browser, which has no
+    /// local files).
     pub(crate) fn pick_baseline(window: &mut Window, cx: &mut Context<Self>) {
+        if cfg!(target_family = "wasm") {
+            return;
+        }
         let pick = platform::pick_dump(cx);
         cx.spawn_in(window, async move |this, cx| {
             if let Ok(Some(path)) = pick.await {
@@ -609,34 +613,42 @@ impl MainView {
             .is_some_and(|t| t.body.as_ref().is_none_or(|b| b.busy(cx).is_some()))
     }
 
-    /// Opens `kind` for `arg` (or focuses its tab) and records it in the history.
+    /// Opens `kind` for `arg` (or focuses its tab) and records it in the history; `None` when
+    /// this build does not offer it.
     pub(crate) fn open_view(
         &mut self,
         kind: ViewKind,
         arg: Arg,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> usize {
-        let i = self.show_view(kind, arg, window, cx);
+    ) -> Option<usize> {
+        let i = self.show_view(kind, arg, window, cx)?;
         self.record(Place {
             kind,
             arg,
             object: None,
         });
-        i
+        Some(i)
     }
 
+    /// Shows the tab of `kind` for `arg`, created if needed; `None` (and a note) when this build
+    /// does not offer the view.
     fn show_view(
         &mut self,
         kind: ViewKind,
         arg: Arg,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> usize {
+    ) -> Option<usize> {
+        let spec = registry::spec(kind);
+        if !registry::offered(spec) {
+            self.note = registry::not_offered(spec.title);
+            cx.notify();
+            return None;
+        }
         let i = if let Some(i) = self.tab_of(kind, arg) {
             i
         } else {
-            let spec = registry::spec(kind);
             self.next_tab += 1;
             self.tabs.push(Tab {
                 id: self.next_tab,
@@ -660,7 +672,7 @@ impl MainView {
         }
         self.focus_tab(i, window, cx);
         cx.notify();
-        i
+        Some(i)
     }
 
     /// Titles tab `id` with the name of its argument (at once with the index in this process).
@@ -1285,13 +1297,16 @@ impl MainView {
             let this4 = this.clone();
             let this5 = this.clone();
             let binary = crate::format::binary_sizes();
-            menu = menu.item(
-                PopupMenuItem::new("Compare with another dump\u{2026}").on_click(
-                    move |_, window, cx| {
-                        let _ = this4.update(cx, |_, cx| Self::pick_baseline(window, cx));
-                    },
-                ),
-            );
+            // The baseline is a local file, which the browser does not have.
+            if !cfg!(target_family = "wasm") {
+                menu = menu.item(
+                    PopupMenuItem::new("Compare with another dump\u{2026}").on_click(
+                        move |_, window, cx| {
+                            let _ = this4.update(cx, |_, cx| Self::pick_baseline(window, cx));
+                        },
+                    ),
+                );
+            }
             for r in recent.iter().take(5) {
                 let this = this.clone();
                 let path = r.clone();
