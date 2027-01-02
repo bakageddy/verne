@@ -3,7 +3,8 @@
 use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 /// When `main` started, for [`mark`].
 static STARTED: OnceLock<Instant> = OnceLock::new();

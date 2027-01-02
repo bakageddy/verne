@@ -5,7 +5,8 @@
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::time::{Instant, SystemTime};
+use std::time::SystemTime;
+use web_time::Instant;
 
 use gpui_kit::component::{
     ActiveTheme as _, ElementExt as _, Icon, IconName,
@@ -95,9 +96,13 @@ pub(crate) fn recents(root: &IndexRoot) -> Vec<Recent> {
 
 /// "just now", "5 minutes ago", "3 days ago".
 fn ago(t: SystemTime) -> String {
-    let s = SystemTime::now()
-        .duration_since(t)
-        .map_or(0, |d| d.as_secs());
+    // The current time from web-time (std's panics in the browser); `t` is std's, so both
+    // are compared as time since the epoch.
+    let now = web_time::SystemTime::now()
+        .duration_since(web_time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let then = t.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    let s = now.saturating_sub(then).as_secs();
     let (n, unit) = match s {
         0..60 => return "just now".to_owned(),
         60..3600 => (s / 60, "minute"),

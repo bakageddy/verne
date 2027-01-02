@@ -2,7 +2,7 @@
 //! address index (with the permutation pass when needed), the class table, GC roots and pass 2,
 //! and times each stage.
 
-use std::time::Instant;
+use web_time::Instant;
 
 use verne_store::DumpSource;
 

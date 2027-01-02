@@ -8630,6 +8630,7 @@ dependencies = [
  "verne-index",
  "verne-sql",
  "verne-store",
+ "web-time",
 ]
 
 [[package]]
@@ -8695,6 +8696,7 @@ dependencies = [
  "verne-graph",
  "verne-hprof",
  "verne-store",
+ "web-time",
 ]
 
 [[package]]

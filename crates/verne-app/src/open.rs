@@ -9,7 +9,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
+use web_time::Instant;
 
 use verne_engine::Session;
 use verne_index::disk::{BuildOptions, BuildReport, StoredIndex, ensure_index_cancellable};

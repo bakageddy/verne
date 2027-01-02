@@ -5,7 +5,7 @@
 //! takes the group and its tabs away.
 
 use std::path::PathBuf;
-use std::time::Instant;
+use web_time::Instant;
 
 use gpui_kit::{Context, Entity, Window};
 use serde_json::json;

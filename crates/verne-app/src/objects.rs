@@ -895,7 +895,7 @@ impl Instances {
 
     /// Scans the heap for `class`'s objects in the order `sort` (column, descending).
     pub(crate) fn build_sorted(heap: Arc<Heap>, class: u32, sort: (usize, bool)) -> Self {
-        let t = std::time::Instant::now();
+        let t = web_time::Instant::now();
         let full = heap.has_full();
         let sort = if full || sort.0 < 2 { sort } else { (1, true) };
         let mut ids = heap
@@ -918,7 +918,7 @@ impl Instances {
     /// The same instances in another order: a copy of the ids, sorted (the current list stays
     /// on screen, and its pages in flight, until the new one replaces it). No rescan.
     pub(crate) fn sorted(&self, col: usize, descending: bool) -> Self {
-        let t = std::time::Instant::now();
+        let t = web_time::Instant::now();
         let mut ids = self.ids.clone();
         sort_objects(&self.heap, &mut ids, col, descending);
         Self {

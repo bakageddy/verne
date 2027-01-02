@@ -20,7 +20,7 @@
 //! freed once the offsets exist.
 
 use std::collections::BTreeMap;
-use std::time::Instant;
+use web_time::Instant;
 
 use verne_graph::dominance::{ColumnOffsets, Dominance, DominanceStage, OutputNames, dominance};
 use verne_graph::{

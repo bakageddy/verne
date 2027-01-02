@@ -506,7 +506,7 @@ impl FindView {
         cx.emit(BodyEvent::Changed);
         let heap = self.state.read(cx).heap.clone();
         let work = platform::background(cx, move || {
-            let t = std::time::Instant::now();
+            let t = web_time::Instant::now();
             let r = heap
                 .with(|q| {
                     find_strings(

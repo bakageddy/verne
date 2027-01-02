@@ -29,7 +29,8 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 use gpui_kit::{
     App, Context, Entity, Keystroke, MouseMoveEvent, PlatformInput, Point, ScrollDelta,
