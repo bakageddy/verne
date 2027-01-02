@@ -56,7 +56,7 @@ use crate::heap::Heap;
 /// right away), which makes every operator above them return too.
 struct Yielding<I> {
     it: I,
-    since: std::time::Instant,
+    since: web_time::Instant,
 }
 
 impl<I> Yielding<I> {
@@ -65,7 +65,7 @@ impl<I> Yielding<I> {
     fn new(it: I) -> Self {
         Self {
             it,
-            since: std::time::Instant::now(),
+            since: web_time::Instant::now(),
         }
     }
 }
@@ -77,7 +77,7 @@ impl<I: Iterator + Unpin> futures::Stream for Yielding<I> {
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<I::Item>> {
-        let now = std::time::Instant::now();
+        let now = web_time::Instant::now();
         if now.duration_since(self.since) > Self::SLICE {
             self.since = now;
             cx.waker().wake_by_ref();

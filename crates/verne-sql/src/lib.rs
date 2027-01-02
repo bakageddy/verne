@@ -9,12 +9,14 @@
 //!   or executor.
 //! - The schema is data ([`schema`]): the tables build their Arrow schemas from it and
 //!   `verne schema` prints it, so the documentation is the implementation's.
-//! - Native only: not part of the wasm32 build.
+//! - On wasm32 (the browser's worker) there are no threads and no files: a session runs on a
+//!   current-thread runtime that [`Sql::step`] drives, the passes over the dump run inside the
+//!   query's stream, nothing spills, and only [`Sql::open_memory`] exists.
 //!
-//! A session opens over a stored index ([`Sql::open`]) or over the in-memory index of a
-//! [`verne_engine::Session`] ([`Sql::open_memory`]), with the same tables and functions.
-//! Another (stored) dump can be attached to a session ([`Sql::attach`]): its tables under a schema of
-//! their own, its functions prefixed with that name.
+//! A session opens over a stored index (`Sql::open`, native only) or over the in-memory index
+//! of a [`verne_engine::Session`] ([`Sql::open_memory`]), with the same tables and functions.
+//! Another (stored) dump can be attached to a session (`Sql::attach`, native only): its tables
+//! under a schema of their own, its functions prefixed with that name.
 //!
 //! Tables: `objects` and `all_objects` (scans over the object arrays), `refs` and `all_refs`
 //! (over the outbound and inbound graphs), and small tables built once from the decoded
@@ -42,15 +44,21 @@ mod scan;
 pub mod schema;
 mod session;
 mod small;
+#[cfg(not(target_family = "wasm"))]
 mod stored;
 mod stream;
 mod tables;
 
 use std::sync::Arc;
 
+#[cfg(not(target_family = "wasm"))]
 use datafusion::arrow::datatypes::DataType;
-use datafusion::catalog::{MemorySchemaProvider, SchemaProvider as _, TableProvider};
+use datafusion::catalog::TableProvider;
+#[cfg(not(target_family = "wasm"))]
+use datafusion::catalog::{MemorySchemaProvider, SchemaProvider as _};
+#[cfg(not(target_family = "wasm"))]
 use datafusion::execution::FunctionRegistry as _;
+#[cfg(not(target_family = "wasm"))]
 use datafusion::logical_expr::{
     ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
 };
@@ -109,6 +117,7 @@ fn register(ctx: &SessionContext, heap: &Arc<Heap>) {
 /// Registers the tables of another dump's `heap` under the schema `schema` of `ctx`, and its
 /// functions as `<schema>_<function>` (`DataFusion` looks table functions up by their first
 /// name only, so `schema.function(...)` cannot name them).
+#[cfg(not(target_family = "wasm"))]
 fn register_attached(ctx: &SessionContext, schema: &str, heap: &Arc<Heap>) -> Result<(), Error> {
     let catalog_name = ctx.state().config_options().catalog.default_catalog.clone();
     let catalog = ctx.catalog(&catalog_name).ok_or_else(|| Error::Sql {
@@ -149,12 +158,14 @@ fn register_attached(ctx: &SessionContext, schema: &str, heap: &Arc<Heap>) -> Re
 }
 
 /// A scalar function under another name (an attached dump's `<schema>_<function>`).
+#[cfg(not(target_family = "wasm"))]
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct Renamed {
     name: String,
     inner: Arc<ScalarUDF>,
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl ScalarUDFImpl for Renamed {
     fn name(&self) -> &str {
         &self.name

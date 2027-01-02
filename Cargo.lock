@@ -8712,6 +8712,7 @@ dependencies = [
  "bytes",
  "datafusion",
  "futures",
+ "getrandom 0.3.4",
  "serde",
  "serde_json",
  "tempfile",
@@ -8722,6 +8723,7 @@ dependencies = [
  "verne-hprof",
  "verne-index",
  "verne-store",
+ "web-time",
 ]
 
 [[package]]

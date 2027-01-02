@@ -39,6 +39,7 @@ pub enum Error {
 }
 
 impl Error {
+    #[cfg(not(target_family = "wasm"))]
     pub(crate) fn store(e: verne_store::index::IndexError) -> Self {
         Self::Index(verne_index::IndexError::Stored(e))
     }
