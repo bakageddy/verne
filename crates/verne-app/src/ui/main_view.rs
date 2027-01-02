@@ -55,7 +55,7 @@ use crate::ui::views::histogram::{HistTable, HistogramView};
 use crate::ui::views::instances::{InstTable, InstancesView};
 use crate::ui::views::leaks::LeakView;
 use crate::ui::views::threads::{ThreadTable, ThreadsView};
-use crate::ui::vtable::{ObjectAction, TableEvent, Target};
+use crate::ui::vtable::{ObjectAction, TableEvent, TableModel, Target};
 
 /// Places remembered for Back.
 const HISTORY: usize = 1000;
@@ -1377,9 +1377,12 @@ impl MainView {
         )
     }
 
-    /// Histogram queries in flight.
+    /// Histogram queries in flight, and one while its table swaps new rows in.
     pub(crate) fn queries_pending(&self, cx: &App) -> usize {
-        self.histogram().map_or(0, |h| h.read(cx).queries_pending)
+        self.histogram().map_or(0, |h| {
+            let h = h.read(cx);
+            h.queries_pending + usize::from(TableModel::busy(&h.table.read(cx).model).is_some())
+        })
     }
 
     /// The instance view of the active tab, else the first one open.

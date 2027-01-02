@@ -667,7 +667,7 @@ impl SelfCheck {
             self.next(Phase::RowActions);
             return;
         };
-        let pending = hv.read(cx).queries_pending > 0;
+        let pending = m.read(cx).queries_pending(cx) > 0;
         let step = self.rs.step as usize;
         if step == 0 {
             m.update(cx, |v, cx| v.set_tab(ViewKind::Histogram, window, cx));

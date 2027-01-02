@@ -23,7 +23,7 @@ use crate::ui::paged::PagedModel;
 use crate::ui::registry::Arg;
 use crate::ui::style::{TEXT_SM, pal, sp};
 use crate::ui::views::{chip, toolbar};
-use crate::ui::vtable::{Anchor, ObjectAction, TableEvent, VTable};
+use crate::ui::vtable::{Anchor, ObjectAction, TableEvent, TableModel, VTable};
 
 pub(crate) type HistTable = VTable<PagedModel<Histogram>>;
 
@@ -238,8 +238,11 @@ impl Body for HistogramView {
         Some(Rc::new(self.table.clone()))
     }
 
-    fn busy(&self, _cx: &App) -> Option<SharedString> {
-        (self.queries_pending > 0).then(|| "Grouping, sorting and filtering".into())
+    fn busy(&self, cx: &App) -> Option<SharedString> {
+        if self.queries_pending > 0 {
+            return Some("Grouping, sorting and filtering".into());
+        }
+        TableModel::busy(&self.table.read(cx).model)
     }
 
     fn set_heap(
