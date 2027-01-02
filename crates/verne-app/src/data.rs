@@ -1,9 +1,9 @@
 //! Where a view gets the open dump's data: built in this process, or asked of a server
 //! through the [protocol](crate::remote).
 
-#![expect(
-    dead_code,
-    reason = "the views that read through this land in the next change"
+#![cfg_attr(
+    target_family = "wasm",
+    allow(dead_code, reason = "the browser's transport lands in a later change")
 )]
 
 use std::sync::Arc;
@@ -192,6 +192,10 @@ impl Data {
     }
 
     /// Asks `q` off the UI thread.
+    #[cfg_attr(
+        not(target_family = "wasm"),
+        expect(dead_code, reason = "no view asks through this yet")
+    )]
     pub(crate) fn ask<Q: Ask>(&self, q: Q, cx: &App) -> Task<Result<Q::Answer, String>> {
         match self {
             Self::Direct(heap) => {
@@ -204,6 +208,10 @@ impl Data {
 
     /// For a question that is quick to answer: `then` runs at once, on this call, when the
     /// index is in this process, and when the answer arrives otherwise.
+    #[cfg_attr(
+        not(target_family = "wasm"),
+        expect(dead_code, reason = "no view asks through this yet")
+    )]
     pub(crate) fn ask_then<Q: Ask, V: 'static>(
         &self,
         q: Q,

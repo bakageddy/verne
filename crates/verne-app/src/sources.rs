@@ -340,9 +340,10 @@ impl Histogram {
     }
 }
 
-impl RowSource for Histogram {
-    fn columns(&self) -> Vec<ColumnSpec> {
-        let first = match self.grouping {
+impl Histogram {
+    /// The columns of a histogram grouped by `grouping`.
+    pub(crate) fn columns_for(grouping: HistogramGrouping) -> Vec<ColumnSpec> {
+        let first = match grouping {
             HistogramGrouping::Class => "Class name",
             HistogramGrouping::Superclass => "Class and its subclasses",
             HistogramGrouping::ClassLoader => "Class loader",
@@ -355,6 +356,12 @@ impl RowSource for Histogram {
             ColumnSpec::number("Retained bytes (min)", 190.),
             ColumnSpec::share("% of shallow", 150.),
         ]
+    }
+}
+
+impl RowSource for Histogram {
+    fn columns(&self) -> Vec<ColumnSpec> {
+        Self::columns_for(self.grouping)
     }
 
     fn row_count(&self) -> u64 {

@@ -35,6 +35,7 @@ use gpui_kit::{
 };
 
 use crate::adapter::Heap;
+use crate::data::Data;
 use crate::format::{bytes, group_digits};
 use crate::metrics;
 use crate::platform;
@@ -255,6 +256,7 @@ impl MainView {
     pub(crate) fn new(heap: Arc<Heap>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let state = cx.new(|_| DumpState {
             heap: heap.clone(),
+            data: Data::of(heap.clone()),
             full_step: None,
             full_error: None,
             memory: None,
@@ -511,6 +513,7 @@ impl MainView {
     ) {
         self.state.update(cx, |s, cx| {
             s.heap = heap.clone();
+            s.data = Data::of(heap.clone());
             s.counts = heap.counts();
             s.full_step = None;
             cx.notify();

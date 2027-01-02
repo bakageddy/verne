@@ -16,10 +16,10 @@ use gpui_kit::{
 
 use verne_engine::HistogramGrouping;
 
-use crate::platform;
-use crate::sources::{HistCol, HistQuery, HistScope, Histogram};
+use crate::data::{Data, Src};
+use crate::sources::{HistCol, HistInfo, HistQuery, HistScope, Histogram};
 use crate::ui::body::{AnyBody, AnyTable, Body, BodyEvent, DumpState, forward_objects};
-use crate::ui::paged::{PagedModel, RowSource as _};
+use crate::ui::paged::PagedModel;
 use crate::ui::registry::Arg;
 use crate::ui::style::{TEXT_SM, pal, sp};
 use crate::ui::views::{chip, toolbar};
@@ -32,6 +32,8 @@ pub(crate) struct HistogramView {
     pub table: Entity<HistTable>,
     pub filter: Entity<InputState>,
     pub query: HistQuery,
+    /// What the last rows said about themselves (the footer reads it).
+    info: HistInfo,
     /// Bumped per query; results of older queries are dropped.
     query_gen: u64,
     /// Queries sent and not back yet.
@@ -69,7 +71,7 @@ const GROUPINGS: [(HistogramGrouping, &str); 4] = [
 ];
 
 /// What the rows count, under the table; or why there are none.
-fn footer(h: &Histogram, q: &HistQuery) -> SharedString {
+fn footer(h: &HistInfo, q: &HistQuery) -> SharedString {
     if let Some(e) = &h.error {
         return format!("No rows: {e}").into();
     }
@@ -81,7 +83,7 @@ fn footer(h: &Histogram, q: &HistQuery) -> SharedString {
     if q.grouping == HistogramGrouping::Superclass {
         return "Each class counts its own objects and its subclasses'.".into();
     }
-    if h.has_retained() {
+    if h.has_retained {
         "Reachable objects (as MAT). Retained (min): objects of the class not dominated by \
          another of the same class."
             .into()
@@ -99,17 +101,34 @@ impl HistogramView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let heap = state.read(cx).heap.clone();
         let query = HistQuery {
             scope,
             ..HistQuery::default()
         };
-        // The first page is there for the first frame: a class count of work, the only view
-        // built on the UI thread (it is what the window shows first).
-        let first = Arc::new(Histogram::build(heap, &query));
-        let note = footer(&first, &query);
+        // With the index in this process the first page is there for the first frame: a
+        // class count of work, the only view built on the UI thread (it is what the window
+        // shows first). Remote rows are asked for and arrive later.
+        let (first, info) = match &state.read(cx).data {
+            Data::Direct(heap) => {
+                let h = Histogram::build(heap.clone(), &query);
+                let info = HistInfo {
+                    error: h.error.clone(),
+                    has_retained: h.has_retained(),
+                };
+                (Src::Direct(Arc::new(h)), info)
+            }
+            Data::Remote { .. } => (
+                Src::Pending(Histogram::columns_for(query.grouping)),
+                HistInfo {
+                    error: None,
+                    has_retained: false,
+                },
+            ),
+        };
+        let pending = matches!(first, Src::Pending(_));
+        let note = footer(&info, &query);
         let table = cx.new(|cx| {
-            let mut t = VTable::new(PagedModel::new(first), cx);
+            let mut t = VTable::new(PagedModel::over(first), cx);
             t.status = note;
             t.default_action = ObjectAction::ListInstances;
             t
@@ -135,15 +154,20 @@ impl HistogramView {
             }),
             cx.observe(&state, |_, _, cx| cx.notify()),
         ];
-        Self {
+        let mut view = Self {
             state,
             table,
             filter,
             query,
+            info,
             query_gen: 0,
             queries_pending: 0,
             _subs: subs,
+        };
+        if pending {
+            view.requery(Anchor::Top, cx);
         }
+        view
     }
 
     /// Rebuilds the rows for the current query in the background.
@@ -152,31 +176,40 @@ impl HistogramView {
         self.queries_pending += 1;
         cx.emit(BodyEvent::Changed);
         let generation = self.query_gen;
-        let (heap, q) = (self.state.read(cx).heap.clone(), self.query.clone());
-        let work = platform::background(cx, move || Histogram::build(heap, &q));
+        let data = self.state.read(cx).data.clone();
+        let work = data.rows::<Histogram>(self.query.clone(), cx);
         cx.spawn(async move |this, cx| {
-            let h = Arc::new(work.await);
+            let rows = work.await.and_then(|src| Ok((src.info()?, src)));
             let _ = this.update(cx, |this, cx| {
                 this.queries_pending -= 1;
                 cx.emit(BodyEvent::Changed);
                 if generation != this.query_gen {
                     return;
                 }
-                let note = footer(&h, &this.query);
-                this.table.update(cx, |t, cx| {
-                    t.status = note;
-                    // The first column's title follows the grouping.
-                    t.columns = h.columns();
-                    t.mutate(anchor, cx, |m, _| m.set_source(h));
-                });
+                match rows {
+                    Ok((info, src)) => {
+                        let note = footer(&info, &this.query);
+                        this.info = info;
+                        this.table.update(cx, |t, cx| {
+                            t.status = note;
+                            // The first column's title follows the grouping.
+                            t.columns = src.columns();
+                            t.replace(anchor, src, cx);
+                        });
+                    }
+                    Err(e) => this.table.update(cx, |t, cx| {
+                        t.status = format!("No rows: {e}").into();
+                        cx.notify();
+                    }),
+                }
                 cx.notify();
             });
         })
         .detach();
     }
 
-    pub(crate) fn has_retained(&self, cx: &App) -> bool {
-        self.table.read(cx).model.source().has_retained()
+    pub(crate) fn has_retained(&self) -> bool {
+        self.info.has_retained
     }
 
     /// Groups the rows another way: the table starts at its top, sorted as it was.

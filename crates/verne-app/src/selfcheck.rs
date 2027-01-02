@@ -1205,7 +1205,7 @@ impl SelfCheck {
         if filled {
             self.note_histogram_drawn();
         }
-        let retained = mv.histogram().is_some_and(|h| h.read(cx).has_retained(cx))
+        let retained = mv.histogram().is_some_and(|h| h.read(cx).has_retained())
             && mv.queries_pending(cx) == 0;
         if !(filled && retained && n >= 10) {
             if self.timed_out("histogram_filled_with_retained_sizes") {

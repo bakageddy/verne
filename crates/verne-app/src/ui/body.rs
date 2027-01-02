@@ -16,6 +16,7 @@ use gpui_kit::{
 };
 
 use crate::adapter::Heap;
+use crate::data::Data;
 use crate::ui::main_view::MainView;
 use crate::ui::vtable::{
     LayoutProbe, ObjectAction, RowKey, SortKey, TableEvent, TableModel, Target, VTable,
@@ -24,6 +25,8 @@ use crate::ui::vtable::{
 /// The open dump, as every view sees it.
 pub(crate) struct DumpState {
     pub heap: Arc<Heap>,
+    /// Where the views that read through it get `heap`'s data.
+    pub data: Data,
     /// The full stage's step running now, while it builds.
     pub full_step: Option<SharedString>,
     /// Why the full stage could not be built.
