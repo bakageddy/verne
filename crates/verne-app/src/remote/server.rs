@@ -344,6 +344,12 @@ impl Server {
         self.queries.stop(query)
     }
 
+    /// The SQL session, once a query opened it.
+    #[cfg(all(test, feature = "sql"))]
+    pub(super) fn sql_session(&self) -> Option<&Arc<verne_sql::Sql>> {
+        self.queries.session()
+    }
+
     #[cfg(not(feature = "sql"))]
     #[expect(clippy::unused_self, reason = "the same call as with SQL")]
     fn start_query(&mut self, _heap: &Arc<Heap>, _text: &str, _max_rows: u64) -> Reply {

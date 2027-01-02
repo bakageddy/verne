@@ -122,6 +122,12 @@ impl Queries {
         }
         Some(stepped)
     }
+
+    /// The session, once a query opened it.
+    #[cfg(test)]
+    pub(super) fn session(&self) -> Option<&Arc<Sql>> {
+        self.session.as_ref()
+    }
 }
 
 impl Running {
@@ -187,5 +193,288 @@ fn next_by(rows: &mut Rows, deadline: Instant) -> Poll<Option<Result<Part, SqlEr
             return Poll::Pending;
         }
         thread::park_timeout(left);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use futures::executor::block_on;
+    use verne_sql::Part;
+    use web_time::Instant;
+
+    use super::super::client::{FinishedQuery, RemoteQuery, RemoteRows};
+    use super::super::loopback::connect;
+    use super::super::proto::{QueryState, Reply, Request};
+    use super::super::server::Server;
+    use super::super::server::tests::call;
+    use super::super::testheap::{heap_of, tiny_dump};
+    use crate::adapter::Heap;
+    use crate::sql_result::{SqlResult, error_text, open_session};
+    use crate::ui::paged::RowSource;
+
+    /// Queries over the tiny heap: every column type the view formats, nulls, an `id`.
+    const QUERIES: &[&str] = &[
+        "SELECT * FROM objects",
+        "SELECT id, CASE WHEN id % 2 = 0 THEN NULL ELSE 'odd' END AS parity, \
+         CAST(id AS DOUBLE) / 3 AS third, id * -1000 AS negative FROM objects",
+        "SELECT * FROM classes",
+    ];
+
+    /// `text` run here, in a session of its own, into a holder as the server fills it; and
+    /// whether the limit cut it.
+    fn direct(heap: &Arc<Heap>, text: &str, max: u64) -> Result<(SqlResult, bool), String> {
+        let sql = open_session(heap).unwrap();
+        let mut rows = sql.start(text, Some(max));
+        let mut result = None;
+        while let Some(part) = block_on(rows.next()) {
+            match part.map_err(|e| error_text(&e))? {
+                Part::Schema(s) => result = Some(SqlResult::new(Arc::clone(heap), s)),
+                Part::Batch(b) => result.as_mut().unwrap().push(b),
+            }
+        }
+        Ok((result.unwrap(), rows.truncated()))
+    }
+
+    /// `text` through `client`, the counts it reported on the way.
+    fn remote(
+        client: &Arc<super::super::client::Client>,
+        text: &str,
+        max: u64,
+    ) -> (Result<FinishedQuery, String>, Vec<u64>) {
+        let counts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&counts);
+        let q = block_on(RemoteQuery::start(client, text, max)).unwrap();
+        let got = block_on(q.finish(move |n| seen.lock().unwrap().push(n)));
+        let counts = counts.lock().unwrap().clone();
+        (got, counts)
+    }
+
+    /// Checks every fact and row of `got` against `want`, in pages of 3.
+    fn same_rows(got: &RemoteRows, want: &SqlResult, what: &str) {
+        let head = got.head();
+        let columns = want.columns();
+        assert_eq!(head.columns.len(), columns.len(), "{what}");
+        for (g, w) in head.columns.iter().zip(&columns) {
+            assert_eq!(g.name, w.name, "{what}");
+            assert_eq!(g.kind, w.kind, "{what}");
+            assert_eq!(g.flex, w.flex, "{what}");
+        }
+        let sortable: Vec<bool> = (0..columns.len()).map(|c| want.sortable(c)).collect();
+        assert_eq!(head.sortable, sortable, "{what}");
+        let order = want
+            .sort_order()
+            .map(|(c, d)| (u32::try_from(c).unwrap(), d));
+        assert_eq!(head.sort_order, order, "{what}");
+        assert!(!head.owner_sorts);
+        let n = want.row_count();
+        assert_eq!(head.row_count, n, "{what}");
+        let mut start = 0;
+        while start < n {
+            let page = block_on(got.fetch(start..start + 3)).unwrap();
+            let rows = want.fetch(start..(start + 3).min(n));
+            assert_eq!(page.len(), rows.len(), "{what} at {start}");
+            for ((g, w), i) in page.iter().zip(&rows).zip(start..) {
+                assert_eq!(g.row.cells, w.cells, "{what} row {i}");
+                assert_eq!(g.key, want.row_key(i), "{what} row {i}");
+                assert_eq!(g.target, want.target(i), "{what} row {i}");
+                let key = g.key.unwrap();
+                assert_eq!(block_on(got.row_of_key(key)).unwrap(), Some(i));
+            }
+            start += 3;
+        }
+        assert_eq!(block_on(got.row_of_key(u32::MAX)).unwrap(), None);
+    }
+
+    /// Each query through the loopback equals the holder filled here, and so does each
+    /// order a sortable column gives.
+    fn compare(heap: &Arc<Heap>, queries: &[&str], max: u64) {
+        let client = connect(Arc::clone(heap));
+        for &text in queries {
+            let (want, cut) = direct(heap, text, max).unwrap();
+            let (got, counts) = remote(&client, text, max);
+            let got = got.unwrap();
+            assert_eq!(counts.last(), Some(&want.row_count()), "{text}");
+            assert!(counts.windows(2).all(|w| w[0] <= w[1]), "{text}");
+            assert_eq!(got.cut_at, cut.then_some(max), "{text}");
+            assert_eq!(got.held_bytes, want.held_bytes() as u64, "{text}");
+            assert!(got.seconds >= 0.);
+            same_rows(&got.rows, &want, text);
+            for col in 0..want.columns().len() {
+                for descending in [false, true] {
+                    let what = format!("{text} by {col} {descending}");
+                    let Some(sorted) = want.sorted_by(col, descending) else {
+                        assert!(
+                            block_on(got.rows.sorted(col, descending)).is_err(),
+                            "{what}"
+                        );
+                        continue;
+                    };
+                    let remote = block_on(got.rows.sorted(col, descending)).unwrap();
+                    assert_eq!(sorted.sort_order(), Some((col, descending)));
+                    same_rows(&remote, &sorted, &what);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn queries_through_the_protocol_match_the_holder() {
+        let heap = heap_of(tiny_dump());
+        compare(&heap, QUERIES, 1000);
+        let (objects, _) = direct(&heap, QUERIES[0], 1000).unwrap();
+        assert!(objects.row_count() >= 8);
+        assert!((0..objects.row_count()).any(|r| objects.target(r).is_some()));
+        // Cut by the limit.
+        compare(&heap, &QUERIES[..1], 4);
+    }
+
+    #[test]
+    fn a_failing_query_answers_its_error() {
+        let heap = heap_of(tiny_dump());
+        let client = connect(Arc::clone(&heap));
+        for text in ["SELECT nope FROM objects", "DROP TABLE objects", "not sql"] {
+            let Err(want) = direct(&heap, text, 10) else {
+                panic!("{text} ran");
+            };
+            let Err(got) = remote(&client, text, 10).0 else {
+                panic!("{text} ran remotely");
+            };
+            assert_eq!(got, want, "{text}");
+        }
+        // The server still serves queries.
+        assert!(remote(&client, QUERIES[0], 10).0.is_ok());
+    }
+
+    /// Waits up to 10 s for `done`.
+    fn eventually(what: &str, done: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(Instant::now() < deadline, "{what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn a_query_closed_while_running_stops() {
+        let heap = heap_of(tiny_dump());
+        let mut server = Server::new();
+        server.set_heap(heap);
+        let mut id = 0;
+        let start = Request::StartQuery {
+            text: "SELECT count(*) FROM range(1000000000000)".to_owned(),
+            max_rows: 10,
+        };
+        let Reply::QueryStarted(query) = call(&mut server, &mut id, start) else {
+            panic!("not started");
+        };
+        let asked = Instant::now();
+        let Reply::QueryStep(step) = call(&mut server, &mut id, Request::StepQuery { query })
+        else {
+            panic!("not stepped");
+        };
+        assert!(matches!(step.state, QueryState::Running), "{step:?}");
+        assert!(asked.elapsed() < Duration::from_millis(500));
+        // Served between steps.
+        let other = Request::StepQuery { query: query + 1 };
+        assert!(matches!(
+            call(&mut server, &mut id, other),
+            Reply::Failed(_)
+        ));
+        let sql = Arc::clone(server.sql_session().unwrap());
+        assert!(sql.running_tasks() > 0);
+        let close = Request::CloseRows { rows: query };
+        assert!(matches!(call(&mut server, &mut id, close), Reply::Closed));
+        eventually("the query's tasks ended", || {
+            sql.running_tasks() == 0 && sql.running_producers() == 0
+        });
+        // It is gone.
+        let step = Request::StepQuery { query };
+        assert!(matches!(call(&mut server, &mut id, step), Reply::Failed(_)));
+    }
+
+    #[test]
+    fn dropping_a_remote_query_stops_it() {
+        let heap = heap_of(tiny_dump());
+        let client = connect(heap);
+        let q = block_on(RemoteQuery::start(
+            &client,
+            "SELECT count(*) FROM range(1000000000000)",
+            10,
+        ))
+        .unwrap();
+        let query = q.handle();
+        let step = || block_on(client.call(Request::StepQuery { query }));
+        assert!(matches!(step(), Reply::QueryStep(_)));
+        drop(q);
+        assert!(matches!(step(), Reply::Failed(_)));
+    }
+
+    #[test]
+    fn the_session_goes_with_the_heap() {
+        let heap = heap_of(tiny_dump());
+        let mut server = Server::new();
+        server.set_heap(Arc::clone(&heap));
+        let mut id = 0;
+        let start = Request::StartQuery {
+            text: QUERIES[0].to_owned(),
+            max_rows: 100,
+        };
+        let Reply::QueryStarted(query) = call(&mut server, &mut id, start) else {
+            panic!("not started");
+        };
+        loop {
+            let Reply::QueryStep(step) = call(&mut server, &mut id, Request::StepQuery { query })
+            else {
+                panic!("not stepped");
+            };
+            match step.state {
+                QueryState::Running => {}
+                QueryState::Done(_) => break,
+                QueryState::Failed(e) => panic!("{e}"),
+            }
+        }
+        let fetch = Request::Fetch {
+            rows: query,
+            start: 0,
+            end: 1,
+        };
+        assert!(matches!(call(&mut server, &mut id, fetch), Reply::Page(_)));
+        let sql = Arc::downgrade(server.sql_session().unwrap());
+        let weak = Arc::downgrade(&heap);
+        drop(heap);
+        server.set_heap(heap_of(tiny_dump()));
+        assert!(sql.upgrade().is_none(), "the session outlived its heap");
+        assert!(
+            weak.upgrade().is_none(),
+            "the heap outlived the server's letting go"
+        );
+        assert!(server.sql_session().is_none());
+    }
+
+    /// The same comparison over `${VERNE_FIXTURES}/graph-g1.hprof`.
+    #[test]
+    #[ignore = "needs VERNE_FIXTURES"]
+    fn fixture_queries_through_the_protocol_match() {
+        let dir = std::env::var("VERNE_FIXTURES")
+            .expect("set VERNE_FIXTURES to the folder that holds graph-g1.hprof");
+        let path = std::path::Path::new(&dir).join("graph-g1.hprof");
+        let dump =
+            std::fs::read(&path).unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()));
+        let heap = heap_of(dump);
+        compare(
+            &heap,
+            &[
+                "SELECT * FROM objects ORDER BY id LIMIT 300",
+                "SELECT * FROM classes",
+                "SELECT class_id, count(*) AS n, sum(shallow_size) AS bytes FROM objects \
+                 GROUP BY class_id ORDER BY class_id",
+            ],
+            10_000,
+        );
     }
 }

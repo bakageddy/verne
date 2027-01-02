@@ -310,6 +310,123 @@ impl RemoteRows {
     }
 }
 
+/// A SQL query running on the server. Dropping it before it ends sends `CloseRows`, which
+/// stops it (the reply is ignored).
+#[cfg(feature = "sql")]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the SQL view runs its queries here")
+)]
+pub(crate) struct RemoteQuery {
+    client: Arc<Client>,
+    handle: super::proto::Handle,
+    /// Set once the query ended or failed: its handle is then no longer a running query's.
+    ended: bool,
+}
+
+/// What a finished query gives: its rows as an open source, and the facts of its end.
+#[cfg(feature = "sql")]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the SQL view runs its queries here")
+)]
+pub(crate) struct FinishedQuery {
+    pub rows: RemoteRows,
+    pub seconds: f64,
+    /// The row limit, when it cut the result.
+    pub cut_at: Option<u64>,
+    /// Bytes of the batches the server holds for it.
+    pub held_bytes: u64,
+}
+
+#[cfg(feature = "sql")]
+impl Drop for RemoteQuery {
+    fn drop(&mut self) {
+        if !self.ended {
+            drop(self.client.call(Request::CloseRows { rows: self.handle }));
+        }
+    }
+}
+
+#[cfg(feature = "sql")]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the SQL view runs its queries here")
+)]
+impl RemoteQuery {
+    /// Starts the query `text` on the server, keeping at most `max_rows` rows.
+    pub(crate) fn start(
+        client: &Arc<Client>,
+        text: &str,
+        max_rows: u64,
+    ) -> impl Future<Output = Result<Self, String>> + Send + use<> {
+        let client = Arc::clone(client);
+        let call = client.call(Request::StartQuery {
+            text: text.to_owned(),
+            max_rows,
+        });
+        async move {
+            match call.await {
+                Reply::QueryStarted(handle) => Ok(Self {
+                    client,
+                    handle,
+                    ended: false,
+                }),
+                r => Err(unexpected(r)),
+            }
+        }
+    }
+
+    /// The handle the query, and its result once it ends, is named by.
+    pub(crate) fn handle(&self) -> super::proto::Handle {
+        self.handle
+    }
+
+    /// Steps the query until it ends, telling `on_rows` the rows so far after each step; its
+    /// rows and the facts of its end, or its error. Dropping the future stops the query.
+    pub(crate) fn finish<F: FnMut(u64) + Send + 'static>(
+        mut self,
+        mut on_rows: F,
+    ) -> impl Future<Output = Result<FinishedQuery, String>> + Send + use<F> {
+        use super::proto::QueryState;
+        async move {
+            loop {
+                let step = match self
+                    .client
+                    .call(Request::StepQuery { query: self.handle })
+                    .await
+                {
+                    Reply::QueryStep(step) => step,
+                    r => return Err(unexpected(r)),
+                };
+                match step.state {
+                    QueryState::Running => on_rows(step.rows),
+                    QueryState::Failed(e) => {
+                        // The server has let go of the handle.
+                        self.ended = true;
+                        drop(self);
+                        return Err(e);
+                    }
+                    QueryState::Done(done) => {
+                        self.ended = true;
+                        on_rows(step.rows);
+                        let rows = RemoteRows {
+                            client: Arc::clone(&self.client),
+                            head: done.head,
+                        };
+                        return Ok(FinishedQuery {
+                            rows,
+                            seconds: done.seconds,
+                            cut_at: done.cut_at,
+                            held_bytes: done.held_bytes,
+                        });
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// An open tree on the server. Dropping it sends `CloseTree` (the reply is ignored).
 ///
 /// Its calls are sent when made, so the server serves them in the order they were made.
