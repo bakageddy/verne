@@ -612,6 +612,16 @@ pub(crate) struct Dominators {
 }
 
 impl Dominators {
+    /// The tree's columns (what a remote view shows before the tree opens).
+    pub(crate) fn column_specs() -> Vec<ColumnSpec> {
+        vec![
+            ColumnSpec::name("Class name", 360.),
+            ColumnSpec::number("Shallow bytes", 140.),
+            ColumnSpec::number("Retained bytes", 170.),
+            ColumnSpec::share("% of reachable", 150.),
+        ]
+    }
+
     pub(crate) fn new(heap: Arc<Heap>) -> Self {
         let base = heap.reachable_bytes();
         Self {
@@ -690,12 +700,7 @@ impl TreeSource for Dominators {
     type Kids = DomKids;
 
     fn columns(&self) -> Vec<ColumnSpec> {
-        vec![
-            ColumnSpec::name("Class name", 360.),
-            ColumnSpec::number("Shallow bytes", 140.),
-            ColumnSpec::number("Retained bytes", 170.),
-            ColumnSpec::share("% of reachable", 150.),
-        ]
+        Self::column_specs()
     }
 
     fn root(&self) -> DomNode {

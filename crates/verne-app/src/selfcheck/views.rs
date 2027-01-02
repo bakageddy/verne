@@ -1032,7 +1032,8 @@ impl SelfCheck {
                     self.step_to(2);
                     return;
                 }
-                let Some(done) = t.model.revealed.clone().filter(|_| !t.model.revealing()) else {
+                let settled = !t.model.revealing() && t.model.pending == 0;
+                let Some(done) = t.model.revealed.clone().filter(|_| settled) else {
                     let _ = self.timed_out("show_in_dominator_tree");
                     return;
                 };
@@ -1118,11 +1119,20 @@ impl SelfCheck {
             _ => {
                 let mv = m.read(cx);
                 let shown = mv.panel.read(cx).subject;
+                let ok = mv.active_kind() == Some(TAB_DOMINATORS)
+                    && mv.current() == Some(obj)
+                    && shown == Some(obj);
+                // A remote tree selects the object when its answer arrives.
+                if !ok {
+                    if self.timed_out("forward_shows_the_next_object") {
+                        self.vs.step = 0;
+                        self.next(Phase::Threads);
+                    }
+                    return;
+                }
                 self.check(
                     "forward_shows_the_next_object",
-                    mv.active_kind() == Some(TAB_DOMINATORS)
-                        && mv.current() == Some(obj)
-                        && shown == Some(obj),
+                    ok,
                     format!("tab {:?}", mv.active_kind()),
                 );
                 self.vs.step = 0;

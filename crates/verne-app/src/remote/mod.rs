@@ -142,7 +142,6 @@ pub(crate) trait FromSpec: RowSource + Sized {
 /// A tree the server can build from a description of it.
 pub(crate) trait FromTreeSpec: TreeSource + Sized {
     /// The kind a client names it by in [`Request::OpenTree`](proto::Request::OpenTree).
-    #[cfg_attr(not(test), expect(dead_code, reason = "the tree client lands next"))]
     const KIND: TreeKind;
     /// What to build (the view's query).
     type Spec: Serialize + DeserializeOwned + Send + 'static;
