@@ -11,7 +11,7 @@ use std::borrow::Cow;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 #[cfg(not(target_family = "wasm"))]
 use std::time::{SystemTime, UNIX_EPOCH};
 use web_time::Instant;
@@ -21,16 +21,20 @@ use verne_engine::Session;
 use verne_index::disk::{BuildOptions, BuildReport, StoredIndex, ensure_index_cancellable};
 use verne_index::{Cancel, FrontOptions, IndexError, IndexOptions};
 use verne_store::DumpSource;
-use verne_store::config::Config;
+#[cfg(not(target_family = "wasm"))]
+use verne_store::config::FILE_BACKED_ABOVE;
+use verne_store::config::{Config, StorageMode};
 #[cfg(not(target_family = "wasm"))]
 use verne_store::index::{IndexError as StoreIndexError, IndexRoot, Stage};
 #[cfg(not(target_family = "wasm"))]
-use verne_store::{Fingerprint, SourceStat, StoreError};
+use verne_store::{Fingerprint, Placement, SourceStat, StoreError};
 
 #[cfg(not(target_family = "wasm"))]
 use crate::adapter::StageTimes;
 use crate::adapter::{Heap, RunInfo};
 use crate::platform;
+#[cfg(not(target_family = "wasm"))]
+use crate::{format, out};
 
 /// Set by the hidden `--in-memory` flag: dumps are indexed in memory.
 pub(crate) static IN_MEMORY: AtomicBool = AtomicBool::new(false);
@@ -215,10 +219,10 @@ pub(crate) fn query_threads() -> usize {
     *THREADS.get_or_init(|| Config::load().unwrap_or_default().threads().max(1))
 }
 
-/// Worker threads for indexing: the config file's `threads`, else one per physical core (so
-/// the second hardware thread of each core stays free for the UI).
-fn index_options() -> IndexOptions {
-    let threads = Config::load().unwrap_or_default().threads();
+/// Worker threads for indexing: `config`'s `threads`, else one per physical core (so the
+/// second hardware thread of each core stays free for the UI).
+fn index_options(config: &Config) -> IndexOptions {
+    let threads = config.threads();
     IndexOptions {
         front: FrontOptions {
             threads,
@@ -228,12 +232,46 @@ fn index_options() -> IndexOptions {
     }
 }
 
-/// How an index folder is built: [`index_options`].
+/// `--storage`, process-wide: set by `parse_args`; unset, the config file's `storage` counts.
+pub(crate) static STORAGE: OnceLock<StorageMode> = OnceLock::new();
+
+/// How an index folder of a dump of `dump_len` bytes is built.
 #[cfg(not(target_family = "wasm"))]
-fn build_options() -> BuildOptions {
-    BuildOptions {
-        index: index_options(),
-        ..BuildOptions::default()
+struct Build {
+    opts: BuildOptions,
+    /// Whether it was the `auto` rule that chose file-backed scratch arrays: the build says so
+    /// on stderr, with how to build in memory.
+    auto_file: bool,
+}
+
+/// How an index folder of a dump of `dump_len` bytes is built: [`index_options`], and the
+/// scratch arrays placed by `--storage`, else the config file's `storage`.
+#[cfg(not(target_family = "wasm"))]
+fn build_options(dump_len: u64) -> Build {
+    let config = Config::load().unwrap_or_default();
+    let mode = STORAGE.get().copied().unwrap_or_else(|| config.storage());
+    let scratch = mode.placement(dump_len);
+    Build {
+        opts: BuildOptions {
+            index: index_options(&config),
+            scratch,
+            ..BuildOptions::default()
+        },
+        auto_file: mode == StorageMode::Auto && scratch == Placement::File,
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl Build {
+    /// Called as the build starts its first step: the notice of an `auto` file-backed build.
+    fn announce(&self) {
+        if self.auto_file {
+            out::err(&format!(
+                "  file-backed, the dump is over {}: needs little memory, slower \
+                 (--storage memory to build in memory)",
+                format::bytes(FILE_BACKED_ABOVE)
+            ));
+        }
     }
 }
 
@@ -283,6 +321,7 @@ pub(crate) fn open_graph(req: &Request, progress: &SharedProgress) -> anyhow::Re
         return open_in_memory(req, progress);
     }
     let o = open_source(req)?;
+    let build = build_options(o.src.len());
     let mut first = true;
     let report = ensure_index_cancellable(
         &*o.src,
@@ -291,13 +330,14 @@ pub(crate) fn open_graph(req: &Request, progress: &SharedProgress) -> anyhow::Re
         &o.dir,
         Stage::Graph,
         false,
-        &build_options(),
+        &build.opts,
         &mut |stage| {
             Progress::push(progress, stage);
-            if std::mem::take(&mut first)
-                && let Some(g) = &req.hold_graph
-            {
-                g.wait();
+            if std::mem::take(&mut first) {
+                build.announce();
+                if let Some(g) = &req.hold_graph {
+                    g.wait();
+                }
             }
         },
         &req.cancel,
@@ -333,6 +373,8 @@ pub(crate) fn open_full(
         fingerprint: *fingerprint,
         dir: dir.clone(),
     };
+    let build = build_options(src.len());
+    let mut first = true;
     let report = ensure_index_cancellable(
         &*src,
         &req.path,
@@ -340,9 +382,13 @@ pub(crate) fn open_full(
         dir,
         Stage::Full,
         false,
-        &build_options(),
+        &build.opts,
         &mut |stage| {
             Progress::push(progress, stage);
+            // The graph stage's build, if there was one, said it too: each build is on its own.
+            if std::mem::take(&mut first) {
+                build.announce();
+            }
         },
         &req.cancel,
     )?;
@@ -398,7 +444,7 @@ pub(crate) fn index_in_memory(
     let t = Instant::now();
     let scan = verne_index::scan_cancellable(&*src, cancel)?;
     let scan_seconds = t.elapsed().as_secs_f64();
-    let mut opts = index_options();
+    let mut opts = index_options(&Config::load().unwrap_or_default());
     opts.front.max_objects = max_objects;
     let index = verne_index::build_index_cancellable(&*src, &scan, &opts, progress, cancel)?;
     let mut graph_times = vec![("scan".to_owned(), scan_seconds)];
