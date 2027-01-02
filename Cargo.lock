@@ -8619,7 +8619,7 @@ dependencies = [
 
 [[package]]
 name = "verne-app"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "futures",
@@ -8643,7 +8643,7 @@ dependencies = [
 
 [[package]]
 name = "verne-cli"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "axum",
@@ -8664,7 +8664,7 @@ dependencies = [
 
 [[package]]
 name = "verne-engine"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "rayon",
  "regex-lite",
@@ -8680,7 +8680,7 @@ dependencies = [
 
 [[package]]
 name = "verne-graph"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "rayon",
  "serde_json",
@@ -8690,11 +8690,11 @@ dependencies = [
 
 [[package]]
 name = "verne-hprof"
-version = "0.2.1"
+version = "0.2.2"
 
 [[package]]
 name = "verne-index"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "rayon",
  "serde",
@@ -8709,7 +8709,7 @@ dependencies = [
 
 [[package]]
 name = "verne-sql"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "async-trait",
  "bytes",
@@ -8732,7 +8732,7 @@ dependencies = [
 
 [[package]]
 name = "verne-store"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "directories",
  "libc",
