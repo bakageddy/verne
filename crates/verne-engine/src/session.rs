@@ -159,6 +159,8 @@ impl Session {
     }
 
     /// The in-memory index and the scan it was built from, when the session is over them.
+    // In the browser only the in-memory index exists, which is always there.
+    #[cfg_attr(target_family = "wasm", expect(clippy::unnecessary_wraps))]
     pub fn memory_index(&self) -> Option<(&HeapIndex, &Scan)> {
         match &self.owner {
             #[cfg(not(target_family = "wasm"))]
