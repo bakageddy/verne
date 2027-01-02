@@ -33,6 +33,12 @@ pub(crate) enum AskKind {
     DumpInfo,
     /// How much memory the server holds.
     ServerMemory,
+    /// What the main window reads of an object.
+    ObjectFacts,
+    /// A class's name.
+    ClassName,
+    /// The go-to box's matches.
+    GoMatches,
 }
 
 /// Where the dump to open is.

@@ -1890,16 +1890,19 @@ impl SelfCheck {
     }
 
     /// Prints the result and quits.
-    /// With `--remote`: the remote pages the tables received match the direct rows'.
+    /// With `--remote`: the remote pages the tables received match the direct rows', and the
+    /// remote answers the direct answers.
     #[cfg(not(target_family = "wasm"))]
     fn check_remote_pages(&mut self) {
         if crate::data::REMOTE.load(Ordering::Relaxed) {
             let (compared, differed) = crate::data::pages_compared();
+            let (asked, wrong) = crate::data::answers_compared();
             self.check(
                 "remote_pages_match_direct",
-                compared > 0 && differed == 0,
+                compared > 0 && differed == 0 && wrong == 0,
                 format!(
-                    "{compared} remote pages compared with the direct rows, {differed} differed"
+                    "{compared} remote pages compared with the direct rows, {differed} differed; \
+                     {asked} remote answers compared with the direct answers, {wrong} differed"
                 ),
             );
         }

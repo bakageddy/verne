@@ -95,6 +95,7 @@
     allow(dead_code, reason = "the browser's transport lands in a later change")
 )]
 
+pub(crate) mod asks;
 pub(crate) mod client;
 pub(crate) mod dump;
 #[cfg(not(target_family = "wasm"))]
@@ -163,7 +164,7 @@ pub(crate) trait Ask: Serialize + DeserializeOwned + Send + 'static {
     /// The kind a client names it by in [`Request::Ask`](proto::Request::Ask).
     const KIND: AskKind;
     /// What the server answers.
-    type Answer: Serialize + DeserializeOwned + Send + 'static;
+    type Answer: Serialize + DeserializeOwned + PartialEq + Send + 'static;
     /// Answers the question over `heap`.
     fn answer(&self, heap: &Arc<Heap>) -> Self::Answer;
 }

@@ -10,6 +10,7 @@ use verne_index::Cancel;
 use verne_store::DumpSource;
 use web_time::Instant;
 
+use super::asks::{ClassName, GoMatches, ObjectFacts};
 use super::dump::{GetDumpInfo, GetServerMemory};
 use super::proto::{
     AskKind, DumpRef, Envelope, Handle, PageRow, Reply, Request, RowsHead, RowsKind, TreeKind,
@@ -218,6 +219,9 @@ impl Server {
             Request::Ask { kind, body } => match kind {
                 AskKind::DumpInfo => answer::<GetDumpInfo>(&heap, &body),
                 AskKind::ServerMemory => answer::<GetServerMemory>(&heap, &body),
+                AskKind::ObjectFacts => answer::<ObjectFacts>(&heap, &body),
+                AskKind::ClassName => answer::<ClassName>(&heap, &body),
+                AskKind::GoMatches => answer::<GoMatches>(&heap, &body),
             },
             Request::OpenDump { source } => self.open_dump(&source, progress),
         }
