@@ -15,11 +15,12 @@ use gpui_kit::{App, Context, Task, Window};
 
 use crate::adapter::Heap;
 use crate::platform;
-use crate::remote::client::{Client, RemoteRows};
+use crate::remote::client::{Client, RemoteRows, RemoteTree};
 #[cfg(not(target_family = "wasm"))]
 use crate::remote::loopback;
-use crate::remote::{Ask, FromSpec};
+use crate::remote::{Ask, FromSpec, FromTreeSpec};
 use crate::ui::paged::RowSource;
+use crate::ui::tree_table::TreeSource;
 use crate::ui::vtable::ColumnSpec;
 
 /// Set by the hidden `--remote` flag: views that read through [`Data`] go through an
@@ -163,6 +164,90 @@ impl<S: FromSpec> Src<S> {
     }
 }
 
+/// A tree a table shows: built here, or open on a server.
+#[cfg_attr(
+    not(target_family = "wasm"),
+    expect(dead_code, reason = "the tree table's remote mode lands next")
+)]
+pub(crate) enum TreeSrc<S> {
+    Direct(Arc<S>),
+    Remote {
+        tree: Arc<RemoteTree>,
+        /// The same tree built here, which the self-check reads and compares pages with;
+        /// never what the table shows.
+        #[cfg(not(target_family = "wasm"))]
+        twin: Arc<S>,
+    },
+    /// No tree yet (a remote view before it opens): only the columns.
+    Pending(Vec<ColumnSpec>),
+}
+
+impl<S> Clone for TreeSrc<S> {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Direct(s) => Self::Direct(Arc::clone(s)),
+            Self::Remote {
+                tree,
+                #[cfg(not(target_family = "wasm"))]
+                twin,
+            } => Self::Remote {
+                tree: Arc::clone(tree),
+                #[cfg(not(target_family = "wasm"))]
+                twin: Arc::clone(twin),
+            },
+            Self::Pending(c) => Self::Pending(c.clone()),
+        }
+    }
+}
+
+#[cfg_attr(
+    not(target_family = "wasm"),
+    expect(dead_code, reason = "the tree table's remote mode lands next")
+)]
+impl<S: TreeSource> TreeSrc<S> {
+    pub(crate) fn columns(&self) -> Vec<ColumnSpec> {
+        match self {
+            Self::Direct(s) => s.columns(),
+            Self::Remote { tree, .. } => tree.head().columns.clone(),
+            Self::Pending(c) => c.clone(),
+        }
+    }
+
+    pub(crate) fn sortable(&self, col: usize) -> bool {
+        match self {
+            Self::Direct(s) => s.sortable(col),
+            Self::Remote { tree, .. } => tree.head().sortable.get(col).copied().unwrap_or(false),
+            Self::Pending(_) => false,
+        }
+    }
+
+    /// The order of each level's children; for a remote tree, as opened.
+    pub(crate) fn sort_order(&self) -> Option<(usize, bool)> {
+        match self {
+            Self::Direct(s) => s.sort_order(),
+            Self::Remote { tree, .. } => tree
+                .head()
+                .sort_order
+                .and_then(|(c, d)| Some((usize::try_from(c).ok()?, d))),
+            Self::Pending(_) => None,
+        }
+    }
+}
+
+#[cfg_attr(
+    not(target_family = "wasm"),
+    expect(dead_code, reason = "the tree table's remote mode lands next")
+)]
+impl<S: FromTreeSpec> TreeSrc<S> {
+    pub(crate) fn info(&self) -> Result<S::Info, String> {
+        match self {
+            Self::Direct(s) => Ok(s.info()),
+            Self::Remote { tree, .. } => tree.info::<S>(),
+            Self::Pending(_) => Err("no tree yet".into()),
+        }
+    }
+}
+
 /// Where the open dump's data comes from.
 #[derive(Clone)]
 pub(crate) enum Data {
@@ -217,6 +302,43 @@ impl Data {
                     let rows = Arc::new(open.await?);
                     Ok(Src::Remote {
                         rows,
+                        #[cfg(not(target_family = "wasm"))]
+                        twin: Arc::new(S::build(&heap, &spec)),
+                    })
+                })
+            }
+        }
+    }
+
+    /// Builds the tree `spec` describes, off the UI thread.
+    #[cfg_attr(
+        not(target_family = "wasm"),
+        expect(dead_code, reason = "the tree table's remote mode lands next")
+    )]
+    pub(crate) fn tree<S: FromTreeSpec>(
+        &self,
+        spec: S::Spec,
+        cx: &App,
+    ) -> Task<Result<TreeSrc<S>, String>> {
+        match self {
+            Self::Direct(heap) => {
+                let heap = Arc::clone(heap);
+                platform::background(cx, move || {
+                    Ok(TreeSrc::Direct(Arc::new(S::build(&heap, &spec))))
+                })
+            }
+            Self::Remote {
+                client,
+                #[cfg(not(target_family = "wasm"))]
+                heap,
+            } => {
+                let open = RemoteTree::open::<S>(client, &spec);
+                #[cfg(not(target_family = "wasm"))]
+                let heap = Arc::clone(heap);
+                cx.background_executor().spawn(async move {
+                    let tree = Arc::new(open.await?);
+                    Ok(TreeSrc::Remote {
+                        tree,
                         #[cfg(not(target_family = "wasm"))]
                         twin: Arc::new(S::build(&heap, &spec)),
                     })
