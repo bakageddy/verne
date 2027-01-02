@@ -181,6 +181,8 @@ struct Served<S: TreeSource> {
     changing: usize,
     /// Reveals sent and not answered.
     revealing: usize,
+    /// A row revealed before its page arrived: selected again when it does, for its target.
+    reselect: Option<u64>,
     #[cfg(not(target_family = "wasm"))]
     probe: Probe<S>,
 }
@@ -201,7 +203,7 @@ struct Probe<S: TreeSource> {
 
 /// The most rows a [`Probe`] asks for.
 #[cfg(not(target_family = "wasm"))]
-const PROBE_ROWS: u64 = 1 << 17;
+const PROBE_ROWS: u64 = 1 << 20;
 
 #[derive(Debug)]
 struct Reveal<N> {
@@ -249,6 +251,7 @@ impl<S: TreeSource> Local<S> {
 impl<S: TreeSource> Served<S> {
     /// Drops the pages and the keys: the tree changed shape.
     fn reset(&mut self) {
+        self.reselect = None;
         self.cache.reset();
         self.queued.clear();
         self.keys.clear();
@@ -285,6 +288,7 @@ impl<S: TreeSource> Served<S> {
             })
             .collect();
         self.count = count;
+        self.reselect = None;
         self.cache.reset();
         self.queued.clear();
         #[cfg(not(target_family = "wasm"))]
@@ -304,6 +308,18 @@ impl<S: TreeSource> Served<S> {
             if let Some(t) = self.cache.get(r) {
                 self.keys.insert(r, t.path.clone());
             }
+        }
+    }
+
+    /// Remembers the keys of rows `rows` the probe has (the self-check selects and scrolls
+    /// to rows whose pages may not be here yet).
+    #[cfg(not(target_family = "wasm"))]
+    fn probe_keys(&mut self, rows: Range<u64>) {
+        for r in rows {
+            let Some(t) = usize::try_from(r).ok().and_then(|i| self.probe.rows.get(i)) else {
+                break;
+            };
+            self.keys.entry(r).or_insert_with(|| t.path.clone());
         }
     }
 
@@ -339,27 +355,28 @@ impl<S: TreeSource> Served<S> {
 /// compared (their parents' lists cost more than [`SYNC_COST`] to compute).
 #[cfg(not(target_family = "wasm"))]
 fn same_tree_page<S: TreeSource>(twin: &S, page: &[TreeRow]) -> Option<bool> {
-    // Child lists by parent; `None` for one too costly to compute.
-    let mut lists: HashMap<S::Node, Option<S::Kids>> = HashMap::new();
+    // The child lists read, by parent.
+    let mut lists: HashMap<S::Node, S::Kids> = HashMap::new();
     let mut compared = false;
-    'rows: for t in page {
-        let (mut node, mut parent) = (twin.root(), twin.root());
-        if t.path.is_empty() {
+    for t in page {
+        let Some((&last, above)) = t.path.split_last() else {
             return Some(false);
-        }
-        for &i in &t.path {
-            parent = node;
-            let kids = lists
-                .entry(parent)
-                .or_insert_with(|| (twin.cost(parent) <= SYNC_COST).then(|| twin.children(parent)));
-            let Some(kids) = kids else {
-                continue 'rows;
-            };
+        };
+        let mut parent = twin.root();
+        for &i in above {
+            let kids = lists.entry(parent).or_insert_with(|| twin.children(parent));
             let Some(n) = kids.at(i) else {
                 return Some(false);
             };
-            node = n;
+            parent = n;
         }
+        if !lists.contains_key(&parent) && twin.cost(parent) > SYNC_COST {
+            continue;
+        }
+        let kids = lists.entry(parent).or_insert_with(|| twin.children(parent));
+        let Some(node) = kids.at(last) else {
+            return Some(false);
+        };
         let d = twin.cells(node, parent);
         let same = d.cells == t.row.cells
             && d.kind == t.row.kind
@@ -688,9 +705,15 @@ impl<S: TreeSource> TreeModel<S> {
                     };
                     r.in_flight -= 1;
                     // A failed fetch leaves the rows as placeholders.
+                    let mut reselect = None;
                     if r.cache.arrived(page, generation, page_rows) {
                         r.note_keys(rows);
+                        reselect = r.reselect.filter(|&s| r.cache.get(s).is_some());
                         cx.notify();
+                    }
+                    if let Some(row) = reselect {
+                        r.reselect = None;
+                        table.select(row, cx);
                     }
                     table.model.send_queued(cx);
                 });
@@ -725,6 +748,7 @@ impl<S: TreeSource> Mode<S> {
                     toggling: None,
                     changing: 0,
                     revealing: 0,
+                    reselect: None,
                     #[cfg(not(target_family = "wasm"))]
                     probe: Probe {
                         rows: Vec::new(),
@@ -790,6 +814,9 @@ impl<S: TreeSource> TableModel for TreeModel<S> {
                 })
             }
             Mode::Remote(r) => {
+                #[cfg(not(target_family = "wasm"))]
+                let t = r.known(row)?;
+                #[cfg(target_family = "wasm")]
                 let t = r.cache.get(row)?;
                 Some(TreeInfo {
                     depth: t.depth,
@@ -918,6 +945,8 @@ impl<S: TreeSource> TableModel for TreeModel<S> {
         let l = match &mut self.mode {
             Mode::Direct(l) => l,
             Mode::Remote(r) => {
+                #[cfg(not(target_family = "wasm"))]
+                r.probe_keys(rows.clone());
                 let reqs = r.cache.want(rows, r.count);
                 r.queued.extend(reqs);
                 self.send_queued(cx);
@@ -1208,6 +1237,7 @@ where
                             if let Mode::Remote(r) = &mut m.mode {
                                 r.count = count;
                                 r.reset();
+                                r.reselect = Some(row);
                             }
                         });
                         table.select(row, cx);
