@@ -24,6 +24,7 @@ verne-engine.workspace = true
 verne-hprof.workspace = true
 verne-sql = { workspace = true, optional = true }
 anyhow.workspace = true
+futures.workspace = true
 postcard.workspace = true
 serde.workspace = true
 serde_json.workspace = true
