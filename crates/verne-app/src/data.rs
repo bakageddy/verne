@@ -11,7 +11,7 @@ use std::sync::atomic::AtomicBool;
 #[cfg(not(target_family = "wasm"))]
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use gpui_kit::{App, Context, Task};
+use gpui_kit::{App, Context, Task, Window};
 
 use crate::adapter::Heap;
 use crate::platform;
@@ -33,6 +33,13 @@ static PAGES_COMPARED: AtomicU64 = AtomicU64::new(0);
 #[cfg(not(target_family = "wasm"))]
 static PAGES_DIFFERED: AtomicU64 = AtomicU64::new(0);
 
+/// Remote answers compared with the direct answer to the same question.
+#[cfg(not(target_family = "wasm"))]
+static ANSWERS_COMPARED: AtomicU64 = AtomicU64::new(0);
+/// Remote answers that differed from the direct answer (or failed).
+#[cfg(not(target_family = "wasm"))]
+static ANSWERS_DIFFERED: AtomicU64 = AtomicU64::new(0);
+
 /// Counts a remote page compared with its direct twin's.
 #[cfg(not(target_family = "wasm"))]
 pub(crate) fn count_page(same: bool) {
@@ -48,6 +55,24 @@ pub(crate) fn pages_compared() -> (u64, u64) {
     (
         PAGES_COMPARED.load(Ordering::Relaxed),
         PAGES_DIFFERED.load(Ordering::Relaxed),
+    )
+}
+
+/// Compares a remote answer to `q` with its direct answer over `heap` and counts it.
+#[cfg(not(target_family = "wasm"))]
+fn compare_answer<Q: Ask>(q: &Q, heap: &Arc<Heap>, answer: &Result<Q::Answer, String>) {
+    ANSWERS_COMPARED.fetch_add(1, Ordering::Relaxed);
+    if answer.as_ref().ok() != Some(&q.answer(heap)) {
+        ANSWERS_DIFFERED.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// `(compared, differed)`: remote answers compared with the direct answers so far.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn answers_compared() -> (u64, u64) {
+    (
+        ANSWERS_COMPARED.load(Ordering::Relaxed),
+        ANSWERS_DIFFERED.load(Ordering::Relaxed),
     )
 }
 
@@ -201,26 +226,32 @@ impl Data {
     }
 
     /// Asks `q` off the UI thread.
-    #[cfg_attr(
-        not(target_family = "wasm"),
-        expect(dead_code, reason = "no view asks through this yet")
-    )]
     pub(crate) fn ask<Q: Ask>(&self, q: Q, cx: &App) -> Task<Result<Q::Answer, String>> {
         match self {
             Self::Direct(heap) => {
                 let heap = Arc::clone(heap);
                 platform::background(cx, move || Ok(q.answer(&heap)))
             }
-            Self::Remote { client, .. } => cx.background_executor().spawn(client.ask(&q)),
+            Self::Remote {
+                client,
+                #[cfg(not(target_family = "wasm"))]
+                heap,
+            } => {
+                let answer = client.ask(&q);
+                #[cfg(not(target_family = "wasm"))]
+                let heap = Arc::clone(heap);
+                cx.background_executor().spawn(async move {
+                    let answer = answer.await;
+                    #[cfg(not(target_family = "wasm"))]
+                    compare_answer(&q, &heap, &answer);
+                    answer
+                })
+            }
         }
     }
 
     /// For a question that is quick to answer: `then` runs at once, on this call, when the
     /// index is in this process, and when the answer arrives otherwise.
-    #[cfg_attr(
-        not(target_family = "wasm"),
-        expect(dead_code, reason = "no view asks through this yet")
-    )]
     pub(crate) fn ask_then<Q: Ask, V: 'static>(
         &self,
         q: Q,
@@ -230,12 +261,36 @@ impl Data {
     ) {
         match self {
             Self::Direct(heap) => then(view, Ok(q.answer(heap)), cx),
-            Self::Remote { client, .. } => {
-                let answer = client.ask(&q);
+            Self::Remote { .. } => {
+                let answer = self.ask(q, cx);
                 cx.spawn(async move |this, cx| {
                     let answer = answer.await;
                     // The view may be gone by now.
                     this.update(cx, |view, cx| then(view, answer, cx)).ok();
+                })
+                .detach();
+            }
+        }
+    }
+
+    /// [`Data::ask_then`] for a `then` that needs the window.
+    pub(crate) fn ask_then_in<Q: Ask, V: 'static>(
+        &self,
+        q: Q,
+        view: &mut V,
+        window: &mut Window,
+        cx: &mut Context<V>,
+        then: impl FnOnce(&mut V, Result<Q::Answer, String>, &mut Window, &mut Context<V>) + 'static,
+    ) {
+        match self {
+            Self::Direct(heap) => then(view, Ok(q.answer(heap)), window, cx),
+            Self::Remote { .. } => {
+                let answer = self.ask(q, cx);
+                cx.spawn_in(window, async move |this, cx| {
+                    let answer = answer.await;
+                    // The view or its window may be gone by now.
+                    this.update_in(cx, |view, window, cx| then(view, answer, window, cx))
+                        .ok();
                 })
                 .detach();
             }

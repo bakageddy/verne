@@ -17,6 +17,10 @@ pub(crate) type Handle = u32;
 pub(crate) enum RowsKind {
     /// The class histogram (spec: a `HistQuery`).
     Histogram,
+    /// An object's fields and elements (spec: the object id).
+    Fields,
+    /// A collection's members (spec: the object id).
+    Contents,
 }
 
 /// The trees a client can open.
@@ -33,6 +37,14 @@ pub(crate) enum AskKind {
     DumpInfo,
     /// How much memory the server holds.
     ServerMemory,
+    /// What the main window reads of an object.
+    ObjectFacts,
+    /// A class's name.
+    ClassName,
+    /// The go-to box's matches.
+    GoMatches,
+    /// What the object panel's header shows of an object.
+    ObjectHeader,
 }
 
 /// Where the dump to open is.

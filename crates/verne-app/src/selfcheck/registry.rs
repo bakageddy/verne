@@ -12,8 +12,9 @@ use gpui_kit::{App, Context, Entity, Window};
 use serde_json::json;
 
 use super::{Phase, SelfCheck, round3, verify};
+use crate::remote::asks::GoItem;
 use crate::ui::body::AnyTable;
-use crate::ui::main_view::{GoItem, MainView};
+use crate::ui::main_view::MainView;
 use crate::ui::registry::{Arg, Takes, VIEWS, ViewKind};
 use crate::ui::shell::Shell;
 use crate::ui::vtable::{LayoutProbe, ObjectAction, SortKey};
@@ -666,7 +667,7 @@ impl SelfCheck {
             self.next(Phase::RowActions);
             return;
         };
-        let pending = hv.read(cx).queries_pending > 0;
+        let pending = m.read(cx).queries_pending(cx) > 0;
         let step = self.rs.step as usize;
         if step == 0 {
             m.update(cx, |v, cx| v.set_tab(ViewKind::Histogram, window, cx));

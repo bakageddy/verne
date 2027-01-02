@@ -11,11 +11,14 @@ use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
 use gpui_kit::SharedString;
+use serde::{Deserialize, Serialize};
 use verne_engine::{CollectionKind, ContentCursor, Query, RawMember};
 
 use crate::adapter::Heap;
 use crate::format::group_digits;
 use crate::objects::{ROW_STRING_CHARS, labelled, target_in};
+use crate::remote::FromSpec;
+use crate::remote::proto::RowsKind;
 use crate::ui::paged::RowSource;
 use crate::ui::vtable::{ColumnSpec, Row, SortKey, Target};
 
@@ -32,10 +35,11 @@ enum Order {
     Members(Vec<(u64, RawMember)>),
 }
 
-/// One collection's members.
+/// One collection's members (none for an object that is not a collection).
 pub(crate) struct Contents {
     heap: Arc<Heap>,
-    cursor: Mutex<ContentCursor>,
+    /// `None` for an object that is not a collection.
+    cursor: Option<Mutex<ContentCursor>>,
     kind: CollectionKind,
     rows: u64,
     /// What the tab says above the rows.
@@ -86,13 +90,26 @@ impl Contents {
         let summary = summary(&cursor, rows);
         Some(Self {
             heap,
-            cursor: Mutex::new(cursor),
+            cursor: Some(Mutex::new(cursor)),
             kind,
             rows,
             summary: summary.into(),
             sort: (0, false),
             order: Order::Position { descending: false },
         })
+    }
+
+    /// No members: what an object that is not a collection builds.
+    fn empty(heap: Arc<Heap>) -> Self {
+        Self {
+            heap,
+            cursor: None,
+            kind: CollectionKind::List,
+            rows: 0,
+            summary: SharedString::default(),
+            sort: (0, false),
+            order: Order::Position { descending: false },
+        }
     }
 
     /// Whether column `col` holds a member's key (else its value or element).
@@ -128,7 +145,7 @@ impl Contents {
 
     /// Members `rows` of the collection (fewer when it ends before).
     fn members(&self, q: &Query<'_, '_>, rows: Range<u64>) -> Vec<RawMember> {
-        let Ok(mut c) = self.cursor.lock() else {
+        let Some(Ok(mut c)) = self.cursor.as_ref().map(Mutex::lock) else {
             return Vec::new();
         };
         let want = usize::try_from(rows.end.saturating_sub(rows.start)).unwrap_or(usize::MAX);
@@ -142,6 +159,32 @@ impl Contents {
         });
         out.truncate(want);
         out
+    }
+}
+
+/// Whether the object is a collection verne reads, and what the Contents tab says above
+/// its members.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ContentsInfo {
+    pub collection: bool,
+    pub summary: String,
+}
+
+impl FromSpec for Contents {
+    const KIND: RowsKind = RowsKind::Contents;
+    /// The object.
+    type Spec = u32;
+    type Info = ContentsInfo;
+
+    fn build(heap: &Arc<Heap>, id: &u32) -> Self {
+        Self::open(Arc::clone(heap), *id).unwrap_or_else(|| Self::empty(Arc::clone(heap)))
+    }
+
+    fn info(&self) -> ContentsInfo {
+        ContentsInfo {
+            collection: self.cursor.is_some(),
+            summary: self.summary.to_string(),
+        }
     }
 }
 
@@ -275,7 +318,7 @@ impl RowSource for Contents {
     /// By position: no read. By key, value or element: every member read once (the cursor
     /// walks the collection), then sorted by class rank and address, ties by position.
     fn sorted_by(&self, col: usize, descending: bool) -> Option<Self> {
-        let cursor = self.cursor.lock().ok()?.clone();
+        let cursor = self.cursor.as_ref()?.lock().ok()?.clone();
         let order = if col == 0 {
             Order::Position { descending }
         } else {
@@ -310,7 +353,7 @@ impl RowSource for Contents {
         };
         Some(Self {
             heap: self.heap.clone(),
-            cursor: Mutex::new(cursor),
+            cursor: Some(Mutex::new(cursor)),
             kind: self.kind,
             rows: self.rows,
             summary: self.summary.clone(),

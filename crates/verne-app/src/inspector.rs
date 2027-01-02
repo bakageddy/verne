@@ -12,11 +12,14 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use gpui_kit::SharedString;
+use serde::{Deserialize, Serialize};
 use verne_engine::{Dominator, InspectOptions, ValueView, array_page, inspect};
 use verne_hprof::Value;
 
 use crate::adapter::Heap;
 use crate::objects::brief_label;
+use crate::remote::FromSpec;
+use crate::remote::proto::RowsKind;
 use crate::ui::paged::RowSource;
 use crate::ui::vtable::{ColumnSpec, Row, SortKey, Target};
 
@@ -387,14 +390,21 @@ impl Fields {
     }
 }
 
-impl RowSource for Fields {
-    fn columns(&self) -> Vec<ColumnSpec> {
+impl Fields {
+    /// The table's columns (the same for every object).
+    pub(crate) fn column_specs() -> Vec<ColumnSpec> {
         vec![
             ColumnSpec::mono("Name", 200.),
             ColumnSpec::mono("Type", 140.),
             ColumnSpec::text("Value", 360.).flexible(),
             ColumnSpec::text("Declared in", 260.),
         ]
+    }
+}
+
+impl RowSource for Fields {
+    fn columns(&self) -> Vec<ColumnSpec> {
+        Self::column_specs()
     }
 
     fn row_count(&self) -> u64 {
@@ -528,6 +538,44 @@ impl RowSource for Fields {
             object: id,
             class: self.heap.class_of(id),
         })
+    }
+}
+
+/// What the Fields tab says above the rows: the object's error, or what it holds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct FieldsInfo {
+    /// Why the object cannot be read.
+    pub error: Option<String>,
+    /// An array's element type (empty for other objects).
+    pub element_type: String,
+    /// An array's length.
+    pub length: u64,
+    pub fields: u64,
+    pub statics: u64,
+    /// Instance fields a class declares.
+    pub declared: u64,
+}
+
+impl FromSpec for Fields {
+    const KIND: RowsKind = RowsKind::Fields;
+    /// The object.
+    type Spec = u32;
+    type Info = FieldsInfo;
+
+    fn build(heap: &Arc<Heap>, id: &u32) -> Self {
+        Fields::build(Arc::clone(heap), *id)
+    }
+
+    fn info(&self) -> FieldsInfo {
+        let count = |k: RowKind| self.count(k) as u64;
+        FieldsInfo {
+            error: self.error.clone(),
+            element_type: self.element_type.to_owned(),
+            length: self.length,
+            fields: count(RowKind::Field),
+            statics: count(RowKind::Static),
+            declared: count(RowKind::InstanceFieldDecl),
+        }
     }
 }
 

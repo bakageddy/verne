@@ -10,6 +10,7 @@ use verne_index::Cancel;
 use verne_store::DumpSource;
 use web_time::Instant;
 
+use super::asks::{ClassName, GoMatches, ObjectFacts, ObjectHeader};
 use super::dump::{GetDumpInfo, GetServerMemory};
 use super::proto::{
     AskKind, DumpRef, Envelope, Handle, PageRow, Reply, Request, RowsHead, RowsKind, TreeKind,
@@ -18,6 +19,8 @@ use super::proto::{
 use super::tree::{OpenTree, ServedTree};
 use super::{Ask, FromSpec, FromTreeSpec};
 use crate::adapter::Heap;
+use crate::contents::Contents;
+use crate::inspector::Fields;
 use crate::open::index_in_memory;
 use crate::sources::{Dominators, Histogram};
 
@@ -149,6 +152,8 @@ impl Server {
         match req {
             Request::OpenRows { kind, spec } => match kind {
                 RowsKind::Histogram => self.open_rows::<Histogram>(&heap, &spec),
+                RowsKind::Fields => self.open_rows::<Fields>(&heap, &spec),
+                RowsKind::Contents => self.open_rows::<Contents>(&heap, &spec),
             },
             Request::Fetch { rows, start, end } => match self.open.get(&rows) {
                 Some(s) => Reply::Page(s.page(start, end)),
@@ -218,6 +223,10 @@ impl Server {
             Request::Ask { kind, body } => match kind {
                 AskKind::DumpInfo => answer::<GetDumpInfo>(&heap, &body),
                 AskKind::ServerMemory => answer::<GetServerMemory>(&heap, &body),
+                AskKind::ObjectFacts => answer::<ObjectFacts>(&heap, &body),
+                AskKind::ClassName => answer::<ClassName>(&heap, &body),
+                AskKind::GoMatches => answer::<GoMatches>(&heap, &body),
+                AskKind::ObjectHeader => answer::<ObjectHeader>(&heap, &body),
             },
             Request::OpenDump { source } => self.open_dump(&source, progress),
         }

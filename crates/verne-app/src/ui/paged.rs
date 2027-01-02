@@ -84,6 +84,8 @@ pub(crate) struct PagedModel<S: RowSource> {
     replace_gen: u64,
     /// The rows of the keys [`VTable::replace`] looked up in remote rows.
     found: Vec<(u32, Option<u64>)>,
+    /// A [`VTable::replace`] looking up keys before it swaps the rows in.
+    replacing: bool,
 }
 
 impl<S: RowSource> PagedModel<S> {
@@ -101,6 +103,7 @@ impl<S: RowSource> PagedModel<S> {
             in_flight: 0,
             replace_gen: 0,
             found: Vec::new(),
+            replacing: false,
         }
     }
 
@@ -179,10 +182,12 @@ impl<S: RowSource> PagedModel<S> {
                     let m = &mut table.model;
                     m.in_flight -= 1;
                     // A failed fetch leaves the rows as placeholders.
-                    if m.cache.arrived(page, generation, rows) {
+                    let arrived = m.cache.arrived(page, generation, rows);
+                    m.send_queued(cx);
+                    if arrived {
+                        table.report_selected(cx);
                         cx.notify();
                     }
-                    m.send_queued(cx);
                 });
             })
             .detach();
@@ -219,6 +224,7 @@ impl<S: RowSource> VTable<PagedModel<S>> {
         self.model.replace_gen += 1;
         let Src::Remote { rows, .. } = &src else {
             self.mutate(anchor, cx, |m, _| m.set_src(src));
+            self.set_replacing(false, cx);
             return;
         };
         let generation = self.model.replace_gen;
@@ -229,6 +235,7 @@ impl<S: RowSource> VTable<PagedModel<S>> {
             .flatten()
             .collect();
         let lookups: Vec<_> = keys.iter().map(|&k| rows.row_of_key(k)).collect();
+        self.set_replacing(true, cx);
         cx.spawn(async move |this, cx| {
             let mut found = Vec::with_capacity(keys.len());
             for (key, lookup) in keys.into_iter().zip(lookups) {
@@ -240,10 +247,20 @@ impl<S: RowSource> VTable<PagedModel<S>> {
                         m.set_src(src);
                         m.found = found;
                     });
+                    table.set_replacing(false, cx);
                 }
             });
         })
         .detach();
+    }
+
+    /// Marks a [`Self::replace`] looking up keys, or done ([`TableEvent::Busy`] on a change).
+    fn set_replacing(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.model.replacing != on {
+            self.model.replacing = on;
+            cx.emit(TableEvent::Busy);
+            cx.notify();
+        }
     }
 }
 
@@ -319,7 +336,11 @@ impl<S: RowSource> TableModel for PagedModel<S> {
     }
 
     fn busy(&self) -> Option<SharedString> {
-        self.sorting.then(|| "Sorting the rows".into())
+        if self.sorting {
+            Some("Sorting the rows".into())
+        } else {
+            self.replacing.then(|| "Reading the rows".into())
+        }
     }
 
     /// Sorts in the background; the rows on screen stay until the sorted ones replace them.

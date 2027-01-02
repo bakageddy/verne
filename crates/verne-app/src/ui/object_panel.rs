@@ -27,10 +27,12 @@ use gpui_kit::{
 
 use crate::adapter::Heap;
 use crate::contents::Contents;
+use crate::data::{Data, Src};
 use crate::format::{bytes, group_digits, percent};
-use crate::inspector::{Fields, RowKind};
-use crate::objects::{Dir, PathTree, RefTree, labelled, root_kinds_of};
+use crate::inspector::{Fields, FieldsInfo};
+use crate::objects::{Dir, PathTree, RefTree};
 use crate::platform;
+use crate::remote::asks::{Header, ObjectHeader};
 use crate::ui::paged::PagedModel;
 use crate::ui::registry::ViewKind;
 use crate::ui::style::{TEXT_MD, TEXT_SM, marker, name_runs, pal, sp};
@@ -80,8 +82,17 @@ pub(crate) type PanelEvent = TableEvent;
 pub(crate) const NEEDS_FULL: &str = "Computing dominators and retained sizes";
 
 pub(crate) struct ObjectPanel {
+    /// What the reference and path trees read.
     heap: Arc<Heap>,
+    /// What the header, the fields and the contents read.
+    data: Data,
+    /// Whether the dump has the full stage (the header's actions that need it).
+    full: bool,
     pub subject: Option<u32>,
+    /// What the header shows of the subject: `(subject, answer)`, once it arrives.
+    header: Option<(u32, Header)>,
+    /// Bumped by each header question: only the last one's answer is kept.
+    header_gen: u64,
     pub tab: PanelTab,
     pub outgoing: Option<Entity<RefTable>>,
     pub incoming: Option<Entity<RefTable>>,
@@ -113,10 +124,14 @@ pub(crate) struct ObjectPanel {
 impl EventEmitter<PanelEvent> for ObjectPanel {}
 
 impl ObjectPanel {
-    pub(crate) fn new(heap: Arc<Heap>) -> Self {
+    pub(crate) fn new(heap: Arc<Heap>, data: Data, full: bool) -> Self {
         Self {
             heap,
+            data,
+            full,
             subject: None,
+            header: None,
+            header_gen: 0,
             tab: PanelTab::Outgoing,
             outgoing: None,
             incoming: None,
@@ -140,10 +155,19 @@ impl ObjectPanel {
     }
 
     /// Swaps in the full stage: the outgoing tree keeps its place, the rest is read again.
-    pub(crate) fn set_heap(&mut self, heap: Arc<Heap>, cx: &mut Context<Self>) {
+    pub(crate) fn set_heap(
+        &mut self,
+        heap: Arc<Heap>,
+        data: Data,
+        full: bool,
+        cx: &mut Context<Self>,
+    ) {
         self.heap = heap;
+        self.data = data;
+        self.full = full;
         self.full_step = None;
         let Some(id) = self.subject else { return };
+        self.ask_header(cx);
         if let Some(out) = &self.outgoing {
             let src = Arc::new(RefTree::new(self.heap.clone(), id, Dir::Outgoing));
             out.update(cx, |t, cx| {
@@ -179,6 +203,8 @@ impl ObjectPanel {
             return;
         }
         self.subject = Some(id);
+        self.header = None;
+        self.ask_header(cx);
         self.subs.clear();
         let out = self.ref_table(id, Dir::Outgoing, cx);
         let inc = self.ref_table(id, Dir::Incoming, cx);
@@ -206,22 +232,40 @@ impl ObjectPanel {
             .collect()
     }
 
+    /// Asks what the header shows of the subject (answered at once with the index here).
+    fn ask_header(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.subject else { return };
+        self.header_gen += 1;
+        let generation = self.header_gen;
+        let data = self.data.clone();
+        data.ask_then(ObjectHeader { id }, self, cx, move |this, answer, cx| {
+            if this.header_gen != generation {
+                return;
+            }
+            // A failed question leaves the header at the object's id.
+            if let Ok(h) = answer {
+                this.header = Some((id, h));
+                cx.notify();
+            }
+        });
+    }
+
     /// Reads whether the subject is a collection, and its header, in the background.
     fn read_contents(&mut self, cx: &mut Context<Self>) {
         let Some(id) = self.subject else { return };
         self.contents_pending = Some(id);
-        let heap = self.heap.clone();
-        let work = platform::background(cx, move || Contents::open(heap, id));
+        let work = self.data.rows::<Contents>(id, cx);
         cx.spawn(async move |this, cx| {
-            let contents = work.await;
+            let contents = work.await.and_then(|src| Ok((src.info()?, src)));
             let _ = this.update(cx, |this, cx| {
                 if this.contents_pending != Some(id) {
                     return;
                 }
                 this.contents_pending = None;
-                if let Some(c) = contents {
-                    this.contents_summary = c.summary.clone();
-                    let table = cx.new(|cx| VTable::new(PagedModel::new(Arc::new(c)), cx));
+                // A failed read offers no Contents tab, as for an object that is no collection.
+                if let Some((info, src)) = contents.ok().filter(|(i, _)| i.collection) {
+                    this.contents_summary = info.summary.into();
+                    let table = cx.new(|cx| VTable::new(PagedModel::over(src), cx));
                     this.contents_sub =
                         Some(cx.subscribe(&table, |_, _, e: &TableEvent, cx| cx.emit(*e)));
                     this.contents = Some(table);
@@ -343,48 +387,22 @@ impl ObjectPanel {
             return;
         }
         self.fields_pending = Some(id);
-        let heap = self.heap.clone();
-        let work = platform::background(cx, move || Fields::build(heap, id));
+        let work = self.data.rows::<Fields>(id, cx);
         cx.spawn(async move |this, cx| {
-            let fields = Arc::new(work.await);
+            let fields = work.await.and_then(|src| Ok((src.info()?, src)));
             let _ = this.update(cx, |this, cx| {
-                if this.fields_pending != Some(fields.object) {
+                if this.fields_pending != Some(id) {
                     return;
                 }
                 this.fields_pending = None;
-                let count = |k: RowKind| fields.head.iter().filter(|r| r.kind == k).count();
-                let (n_fields, n_statics) = (count(RowKind::Field), count(RowKind::Static));
-                let plural = |n: usize, one: &str, many: &str| {
-                    format!(
-                        "{} {}",
-                        group_digits(n as u64),
-                        if n == 1 { one } else { many }
-                    )
+                let (summary, src) = match fields {
+                    Ok((info, src)) => (fields_summary(&info), src),
+                    Err(e) => (
+                        format!("Cannot read the object: {e}").into(),
+                        Src::Pending(Fields::column_specs()),
+                    ),
                 };
-                let summary: SharedString = match (&fields.error, fields.element_type) {
-                    (Some(e), _) => format!("Cannot read the object: {e}").into(),
-                    (None, "") if n_statics > 0 => format!(
-                        "A class: {} of its own, {}",
-                        plural(n_statics, "static field", "static fields"),
-                        plural(
-                            count(RowKind::InstanceFieldDecl),
-                            "instance field declared",
-                            "instance fields declared"
-                        )
-                    )
-                    .into(),
-                    (None, "") => plural(n_fields, "field", "fields").into(),
-                    (None, t) => format!(
-                        "An array of {}, type {t}",
-                        plural(
-                            usize::try_from(fields.length).unwrap_or(usize::MAX),
-                            "element",
-                            "elements"
-                        )
-                    )
-                    .into(),
-                };
-                let table = cx.new(|cx| VTable::new(PagedModel::new(fields), cx));
+                let table = cx.new(|cx| VTable::new(PagedModel::over(src), cx));
                 this.fields_sub =
                     Some(cx.subscribe(&table, |_, _, e: &TableEvent, cx| cx.emit(*e)));
                 this.fields_summary = summary;
@@ -401,20 +419,15 @@ impl ObjectPanel {
     fn render_summary(&self, id: u32, cx: &mut Context<Self>) -> AnyElement {
         let p = pal(cx);
         let mono = cx.theme().mono_font_family.clone();
-        let h = &self.heap;
-        let retained = h.has_full().then(|| h.retained(id));
-        let roots = root_kinds_of(h, id);
-        let (label, kind, address, class) = h
-            .with(|q| {
-                let (label, kind) = labelled(q, id, crate::objects::ROW_STRING_CHARS);
-                (
-                    label,
-                    kind,
-                    q.index.address_of(id).unwrap_or(0),
-                    q.index.class_of(id),
-                )
-            })
-            .unwrap_or_else(|_| (format!("object {id}"), None, 0, None));
+        // Until the answer arrives the header shows the object's id only.
+        let h = self
+            .header
+            .as_ref()
+            .filter(|(i, _)| *i == id)
+            .map(|(_, h)| h);
+        let label = h.map_or_else(|| format!("object {id}").into(), |h| h.label.clone());
+        let kind = h.and_then(|h| h.kind);
+        let class = h.and_then(|h| h.class);
         let target = Target { object: id, class };
         let fact = |k: &'static str, v: String| {
             h_flex()
@@ -422,7 +435,7 @@ impl ObjectPanel {
                 .child(div().text_color(p.text_muted).child(k))
                 .child(div().font_family(mono.clone()).child(v))
         };
-        let full = h.has_full();
+        let full = self.full;
         let action = |name: &'static str,
                       icon: IconName,
                       label: &'static str,
@@ -457,7 +470,7 @@ impl ObjectPanel {
                             .whitespace_nowrap()
                             .text_size(px(TEXT_MD + 1.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(name_runs(label.into(), p)),
+                            .child(name_runs(label, p)),
                     )
                     .children(kind.map(|k| {
                         div()
@@ -471,25 +484,37 @@ impl ObjectPanel {
                     .gap(px(sp::XL))
                     .flex_wrap()
                     .child(fact("id", id.to_string()))
-                    .child(fact("address", format!("{address:#x}")))
-                    .child(fact("shallow", bytes(h.shallow(id))))
-                    .child(fact(
-                        "retained",
-                        retained.map_or_else(
-                            || "\u{2026}".to_owned(),
-                            |r| {
-                                format!(
-                                    "{} ({} of reachable)",
-                                    bytes(r),
-                                    percent(r, h.reachable_bytes())
-                                )
-                            },
-                        ),
-                    ))
-                    .child(fact(
-                        "GC root",
-                        if roots.is_empty() { "no".into() } else { roots },
-                    )),
+                    .children(
+                        h.map(|h| {
+                            [
+                                fact("address", format!("{:#x}", h.address)),
+                                fact("shallow", bytes(h.shallow)),
+                                fact(
+                                    "retained",
+                                    h.retained.map_or_else(
+                                        || "\u{2026}".to_owned(),
+                                        |(r, reachable)| {
+                                            format!(
+                                                "{} ({} of reachable)",
+                                                bytes(r),
+                                                percent(r, reachable)
+                                            )
+                                        },
+                                    ),
+                                ),
+                                fact(
+                                    "GC root",
+                                    if h.roots.is_empty() {
+                                        "no".into()
+                                    } else {
+                                        h.roots.clone()
+                                    },
+                                ),
+                            ]
+                        })
+                        .into_iter()
+                        .flatten(),
+                    ),
             )
             .child(
                 h_flex()
@@ -586,6 +611,32 @@ impl ObjectPanel {
             )
             .child(div().flex_1().min_h_0().child(body))
             .into_any_element()
+    }
+}
+
+/// What the Fields tab says first: an array's length and type, or how many fields.
+fn fields_summary(info: &FieldsInfo) -> SharedString {
+    let plural = |n: u64, one: &str, many: &str| {
+        format!("{} {}", group_digits(n), if n == 1 { one } else { many })
+    };
+    match (&info.error, info.element_type.as_str()) {
+        (Some(e), _) => format!("Cannot read the object: {e}").into(),
+        (None, "") if info.statics > 0 => format!(
+            "A class: {} of its own, {}",
+            plural(info.statics, "static field", "static fields"),
+            plural(
+                info.declared,
+                "instance field declared",
+                "instance fields declared"
+            )
+        )
+        .into(),
+        (None, "") => plural(info.fields, "field", "fields").into(),
+        (None, t) => format!(
+            "An array of {}, type {t}",
+            plural(info.length, "element", "elements")
+        )
+        .into(),
     }
 }
 
