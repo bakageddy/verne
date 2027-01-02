@@ -1,6 +1,6 @@
 //! The stable commands: `index`, `info`, `histogram`, `report`, `inspect`, `refs`, `path`,
-//! `dominators`, `instances`, `threads`, `cache`, `config`, and with the `sql` feature `sql`
-//! and `schema`. Their JSON is documented in `docs/cli-json.md`.
+//! `dominators`, `instances`, `threads`, `cache`, `config`, with the `sql` feature `sql` and
+//! `schema`, and with the `web` feature `serve`. Their JSON is documented in `docs/cli-json.md`.
 //!
 //! Each command resolves the configuration and the index root the same way ([`Context`]),
 //! prints its result on stdout in the chosen [`Format`], and reports failures through
@@ -28,6 +28,8 @@ pub(crate) mod roots;
 #[cfg(feature = "sql")]
 pub(crate) mod schema;
 pub(crate) mod select;
+#[cfg(feature = "web")]
+pub(crate) mod serve;
 #[cfg(feature = "sql")]
 pub(crate) mod sql;
 pub(crate) mod strings;

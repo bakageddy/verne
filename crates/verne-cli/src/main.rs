@@ -80,6 +80,7 @@ const GROUPS: &[(&str, &[&str])] = &[
     ),
     ("Two dumps", &["diff"]),
     ("SQL", &["sql", "schema"]),
+    ("Browser", &["serve"]),
     ("Housekeeping", &["cache", "config", "debug", "help"]),
 ];
 
@@ -398,6 +399,22 @@ enum Command {
         /// Output format (default: table on a terminal, json otherwise).
         #[arg(long, value_enum)]
         format: Option<output::Format>,
+    },
+    /// Serve the browser build and a dump on 127.0.0.1.
+    ///
+    /// Serve the browser build's page and a dump on 127.0.0.1 only, under a random token in
+    /// the URL (printed on stdout). The page reads the dump with HTTP Range requests. Serves
+    /// until killed.
+    #[cfg(feature = "web")]
+    Serve {
+        /// Path to the `.hprof` file (read only).
+        dump: PathBuf,
+        /// Port on 127.0.0.1 (0: any free port).
+        #[arg(long, default_value_t = 7878)]
+        port: u16,
+        /// The site directory (default: `VERNE_WEB_DIR`, else `web` next to the executable).
+        #[arg(long, value_name = "DIR")]
+        site: Option<PathBuf>,
     },
     /// The retained set of a set of objects, exactly.
     ///
@@ -1300,6 +1317,12 @@ fn main() -> ExitCode {
         Command::Sql(args) => return cmd::sql::main(&args),
         #[cfg(feature = "sql")]
         Command::Schema { format } => cmd::schema::run(format),
+        #[cfg(feature = "web")]
+        Command::Serve { dump, port, site } => cmd::serve::run(&cmd::serve::Args {
+            dump: &dump,
+            port,
+            site: site.as_deref(),
+        }),
         Command::Retained {
             dump,
             set,
@@ -1694,10 +1717,11 @@ mod tests {
             assert!(!about.is_empty() && about.len() < 80, "{name}: {about:?}");
             assert!(!about.contains('\n'), "{name}: {about:?}");
         }
-        // Without the sql feature its commands are missing; every other name is a command.
+        // Without the sql and web features their commands are missing; every other name is a
+        // command.
         for name in seen.keys() {
             assert!(
-                c.find_subcommand(name).is_some() || ["sql", "schema"].contains(name),
+                c.find_subcommand(name).is_some() || ["sql", "schema", "serve"].contains(name),
                 "{name} is no command"
             );
         }

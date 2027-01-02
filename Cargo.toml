@@ -34,6 +34,8 @@ verne-engine = { path = "crates/verne-engine" }
 verne-sql = { path = "crates/verne-sql" }
 verne-graph = { path = "crates/verne-graph", default-features = false }
 anyhow = "1.0.105"
+# The CLI's `web` feature only (`verne serve`): the local server for the browser build.
+axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"] }
 # SQL only (`crates/verne-sql`, behind the CLI's `sql` feature): the query engine and what its
 # API needs. Neither is compiled by `just ci`.
 async-trait = "0.1.95"
@@ -50,6 +52,8 @@ datafusion = { version = "56.1.0", default-features = false, features = [
 ] }
 directories = "6.0.0"
 futures = "0.3.34"
+# The server's token (`verne serve`).
+getrandom = "0.4.4"
 # The desktop app only (`crates/verne-app`); it pins and re-exports GPUI.
 gpui-kit = "1.2.0"
 libc = "0.2.192"
@@ -61,9 +65,12 @@ serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.158"
 tempfile = "3.27.0"
 thiserror = "2.0.29"
-# verne-sql only: DataFusion runs on it. No other crate may depend on it.
+# verne-sql, and the CLI's `web` feature (`verne serve`), only: DataFusion and the local
+# server run on it. No other crate may depend on it.
 tokio = { version = "1.55.1", default-features = false, features = ["rt-multi-thread", "time"] }
 toml = { version = "1.2.3", default-features = false, features = ["std", "parse", "serde"] }
+# The CLI's `web` feature only: static files and the dump with HTTP Range.
+tower-http = { version = "0.6.11", default-features = false, features = ["fs"] }
 xxhash-rust = { version = "0.8.21", features = ["xxh3"] }
 
 [workspace.lints.rust]
