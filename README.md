@@ -131,6 +131,12 @@ For a dump on a network file system, `--no-mmap` on any command that reads a dum
 positional reads instead. verne takes no lock on the dump: if another program truncates it while
 verne reads it, verne says so and exits with code 3 (as when it changes in any other way).
 
+An index build keeps large scratch arrays while it runs. `--storage memory|file|auto` (on the
+CLI and on `verne-app`), or `storage` in the config file, says where: in memory, or file-backed
+in scratch files of the dump's index folder. File-backed needs little memory and is slower.
+`auto`, the default, indexes a dump file over 2 GiB file-backed and a smaller one in memory.
+The index is the same either way.
+
 ```
 ./target/release/verne debug index /path/to/dump.hprof
 ```
