@@ -1,6 +1,30 @@
-# verne
+<p align="center">
+  <img src="packaging/verne.svg" alt="verne's icon: a little black sun with a face" width="128" height="128">
+</p>
 
-A fast, low-memory analyzer for JVM heap dumps (HPROF), written in Rust.
+<h1 align="center">verne</h1>
+
+<p align="center">A fast, low-memory analyzer for JVM heap dumps (HPROF), written in Rust.</p>
+
+<p align="center">
+  <a href="https://github.com/bakageddy/verne/actions/workflows/ci.yaml"><img src="https://github.com/bakageddy/verne/actions/workflows/ci.yaml/badge.svg?branch=main" alt="CI status"></a>
+  <a href="https://github.com/bakageddy/verne/actions/workflows/release.yaml"><img src="https://github.com/bakageddy/verne/actions/workflows/release.yaml/badge.svg" alt="Release build status"></a>
+  <a href="https://github.com/bakageddy/verne/releases/latest"><img src="https://img.shields.io/github/v/release/bakageddy/verne" alt="Latest release"></a>
+  <a href="https://github.com/bakageddy/verne/releases"><img src="https://img.shields.io/github/downloads/bakageddy/verne/total" alt="Downloads"></a>
+  <a href="https://github.com/bakageddy/verne/issues"><img src="https://img.shields.io/github/issues/bakageddy/verne" alt="Open issues"></a>
+  <a href="https://github.com/bakageddy/verne/pulls"><img src="https://img.shields.io/github/issues-pr/bakageddy/verne" alt="Open pull requests"></a>
+  <a href="#license"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue" alt="License: MIT or Apache 2.0"></a>
+  <img src="https://img.shields.io/badge/rust-1.100-orange" alt="Rust 1.100">
+</p>
+
+<p align="center">
+  <a href="#status">Status</a> ·
+  <a href="#speed">Speed</a> ·
+  <a href="#build-and-try">Build and try</a> ·
+  <a href="https://github.com/bakageddy/verne/releases/latest">Download</a> ·
+  <a href="#development">Development</a> ·
+  <a href="#roadmap">Roadmap</a>
+</p>
 
 verne answers the questions Eclipse MAT answers (what is on the heap, what keeps it alive, what
 is leaking) in seconds instead of minutes. It is one engine with three faces: a command line
