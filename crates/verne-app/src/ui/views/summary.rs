@@ -8,6 +8,7 @@
 //! state where the table goes while it computes. When the full stage arrives the summary is
 //! computed again and its table keeps its scroll, selection, sort and expanded rows.
 
+use serde::{Deserialize, Serialize};
 use std::rc::Rc;
 use std::sync::Arc;
 use web_time::Instant;
@@ -28,7 +29,7 @@ use crate::ui::body::{AnyBody, AnyTable, Body, BodyEvent, DumpState, forward_obj
 use crate::ui::registry::Arg;
 use crate::ui::style::{StateTone, TEXT_SM, centred_state, pal, sp};
 use crate::ui::tree_table::{TreeModel, TreeSource as _};
-use crate::ui::views::{Figure, Work, chip, figures, toolbar};
+use crate::ui::views::{Figure, Work, chip, collections, figures, strings, summaries, toolbar};
 use crate::ui::vtable::{Anchor, ObjectAction, VTable};
 
 pub(crate) type RecTable = VTable<TreeModel<Records>>;
@@ -71,6 +72,41 @@ impl Built {
 /// 0 for views with one).
 pub(crate) type Build = fn(&Arc<Heap>, Arg, usize) -> Result<Built, String>;
 
+/// The summaries a summary view computes over one dump, named so a server can build them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum SummaryKind {
+    GcRoots,
+    ClassLoaders,
+    DuplicateClasses,
+    TopConsumers,
+    BigDrops,
+    RetainedSet,
+    ImmediateDominators,
+    Collections,
+    Arrays,
+    DuplicateStrings,
+    CharWaste,
+}
+
+impl SummaryKind {
+    /// The function that computes this summary.
+    pub(crate) fn build(self) -> Build {
+        match self {
+            Self::GcRoots => summaries::build_gc_roots,
+            Self::ClassLoaders => summaries::build_class_loaders,
+            Self::DuplicateClasses => summaries::build_duplicate_classes,
+            Self::TopConsumers => summaries::build_top_consumers,
+            Self::BigDrops => summaries::build_big_drops,
+            Self::RetainedSet => summaries::build_retained_set,
+            Self::ImmediateDominators => summaries::build_immediate_dominators,
+            Self::Collections => collections::build_collections,
+            Self::Arrays => collections::build_arrays,
+            Self::DuplicateStrings => strings::build_duplicates,
+            Self::CharWaste => strings::build_char_waste,
+        }
+    }
+}
+
 /// What a comparison view asks for: its mode, the name filter and whether unchanged rows go.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct DiffAsk {
@@ -86,7 +122,7 @@ pub(crate) type BuildDiff = fn(&Arc<Heap>, &Arc<Heap>, &DiffAsk) -> Result<Built
 /// How a summary view computes its rows.
 #[derive(Clone, Copy)]
 pub(crate) enum Builder {
-    One(Build),
+    One(SummaryKind),
     /// Over the baseline and the dump open; `bool`: it offers the filter and "changed only".
     Two(BuildDiff, bool),
 }
@@ -122,10 +158,10 @@ pub(crate) fn open_with(
     state: &Entity<DumpState>,
     arg: Arg,
     what: &'static str,
-    build: Build,
+    kind: SummaryKind,
     cx: &mut App,
 ) -> Rc<dyn AnyBody> {
-    open_modes(state, arg, what, build, &[], cx)
+    open_modes(state, arg, what, kind, &[], cx)
 }
 
 /// Opens a summary view with a mode switch.
@@ -133,7 +169,7 @@ pub(crate) fn open_modes(
     state: &Entity<DumpState>,
     arg: Arg,
     what: &'static str,
-    build: Build,
+    kind: SummaryKind,
     modes: &'static [&'static str],
     cx: &mut App,
 ) -> Rc<dyn AnyBody> {
@@ -145,7 +181,7 @@ pub(crate) fn open_modes(
             table: Work::running(what),
             what,
             arg,
-            build: Builder::One(build),
+            build: Builder::One(kind),
             filter: None,
             changed_only: false,
             _filter_sub: None,
@@ -239,7 +275,7 @@ impl SummaryView {
         let work = platform::background(cx, move || {
             let t = Instant::now();
             let r = match build {
-                Builder::One(b) => b(&heap, arg, mode),
+                Builder::One(kind) => kind.build()(&heap, arg, mode),
                 Builder::Two(b, _) => match &baseline {
                     Some(base) => b(base, &heap, &ask),
                     None => Err("No baseline is open: compare with another dump first".into()),

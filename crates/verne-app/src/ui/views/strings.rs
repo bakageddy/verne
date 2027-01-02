@@ -34,7 +34,7 @@ use crate::ui::body::{AnyBody, AnyTable, Body, BodyEvent, DumpState, forward_obj
 use crate::ui::paged::{PagedModel, RowSource};
 use crate::ui::registry::Arg;
 use crate::ui::style::{Kind, TEXT_SM, pal};
-use crate::ui::views::summary::{Built, open_with};
+use crate::ui::views::summary::{Built, SummaryKind, open_with};
 use crate::ui::views::{Figure, Work, chip, toolbar};
 use crate::ui::vtable::{Anchor, ColumnSpec, ObjectAction, Row, SortKey, Target, VTable};
 
@@ -69,7 +69,7 @@ pub(crate) fn open_duplicates(
         s,
         arg,
         "Finding strings with the same text",
-        build_duplicates,
+        SummaryKind::DuplicateStrings,
         cx,
     )
 }
@@ -176,7 +176,7 @@ pub(crate) fn open_char_waste(
         s,
         arg,
         "Reading the strings' character arrays",
-        build_char_waste,
+        SummaryKind::CharWaste,
         cx,
     )
 }

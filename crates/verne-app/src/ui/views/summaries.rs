@@ -18,7 +18,7 @@ use crate::records::{Kids, Name, ObjCol, Rec, Records, Val};
 use crate::ui::body::{AnyBody, DumpState};
 use crate::ui::registry::Arg;
 use crate::ui::style::Kind;
-use crate::ui::views::summary::{Built, open_with};
+use crate::ui::views::summary::{Built, SummaryKind, open_with};
 use crate::ui::vtable::{ColumnSpec, ObjectAction, Target};
 
 /// The most objects a GC root row lists when expanded (the roots of one kind and class).
@@ -79,11 +79,11 @@ pub(crate) fn open_gc_roots(
     _: &mut Window,
     cx: &mut App,
 ) -> Rc<dyn AnyBody> {
-    open_with(s, arg, "Reading the GC roots", build_gc_roots, cx)
+    open_with(s, arg, "Reading the GC roots", SummaryKind::GcRoots, cx)
 }
 
 /// Kind, then class, then the objects (read when a class row is expanded).
-fn build_gc_roots(heap: &Arc<Heap>, _: Arg, _: usize) -> Result<Built, String> {
+pub(crate) fn build_gc_roots(heap: &Arc<Heap>, _: Arg, _: usize) -> Result<Built, String> {
     let total = heap.reachable_bytes();
     run(heap, |v| {
         let r = gc_roots(v);
@@ -174,10 +174,16 @@ pub(crate) fn open_class_loaders(
     _: &mut Window,
     cx: &mut App,
 ) -> Rc<dyn AnyBody> {
-    open_with(s, arg, "Reading the class loaders", build_class_loaders, cx)
+    open_with(
+        s,
+        arg,
+        "Reading the class loaders",
+        SummaryKind::ClassLoaders,
+        cx,
+    )
 }
 
-fn build_class_loaders(heap: &Arc<Heap>, _: Arg, _: usize) -> Result<Built, String> {
+pub(crate) fn build_class_loaders(heap: &Arc<Heap>, _: Arg, _: usize) -> Result<Built, String> {
     let rows = heap
         .with(|q| {
             class_loaders(&q.objects).map(|rows| {
@@ -230,13 +236,13 @@ pub(crate) fn open_duplicate_classes(
         s,
         arg,
         "Finding classes defined more than once",
-        build_duplicate_classes,
+        SummaryKind::DuplicateClasses,
         cx,
     )
 }
 
 /// Each class name several loaders define, then each definition with its loader.
-fn build_duplicate_classes(heap: &Arc<Heap>, _: Arg, _: usize) -> Result<Built, String> {
+pub(crate) fn build_duplicate_classes(heap: &Arc<Heap>, _: Arg, _: usize) -> Result<Built, String> {
     run(heap, |v| {
         let dups = duplicate_classes(v);
         let mut recs = Vec::new();
@@ -300,13 +306,19 @@ pub(crate) fn open_top_consumers(
     _: &mut Window,
     cx: &mut App,
 ) -> Rc<dyn AnyBody> {
-    open_with(s, arg, "Finding the top consumers", build_top_consumers, cx)
+    open_with(
+        s,
+        arg,
+        "Finding the top consumers",
+        SummaryKind::TopConsumers,
+        cx,
+    )
 }
 
 /// Four groups: the biggest objects, classes, class loaders and the package tree, each by
 /// retained size (what retains more than 1% of the reachable heap).
 #[allow(clippy::too_many_lines)] // four groups, one after the other
-fn build_top_consumers(heap: &Arc<Heap>, _: Arg, _: usize) -> Result<Built, String> {
+pub(crate) fn build_top_consumers(heap: &Arc<Heap>, _: Arg, _: usize) -> Result<Built, String> {
     run(heap, |v| {
         let t = top_consumers(v, None, THRESHOLD_PERCENT).map_err(|e| e.to_string())?;
         let mut recs = Vec::new();
@@ -445,14 +457,14 @@ pub(crate) fn open_big_drops(
         s,
         arg,
         "Finding the big drops in the dominator tree",
-        build_big_drops,
+        SummaryKind::BigDrops,
         cx,
     )
 }
 
 /// The accumulation points: where a dominator's retained size drops sharply across its
 /// children (many small objects adding up), nested as they are in the dominator tree.
-fn build_big_drops(heap: &Arc<Heap>, _: Arg, _: usize) -> Result<Built, String> {
+pub(crate) fn build_big_drops(heap: &Arc<Heap>, _: Arg, _: usize) -> Result<Built, String> {
     let skip = Pattern::whole(JDK_CLASSES).map_err(|e| e.to_string())?;
     run(heap, |v| {
         let d = big_drops(v, THRESHOLD_PERCENT, Some(&skip)).map_err(|e| e.to_string())?;
@@ -531,11 +543,17 @@ pub(crate) fn open_retained_set(
     _: &mut Window,
     cx: &mut App,
 ) -> Rc<dyn AnyBody> {
-    open_with(s, arg, "Computing the retained set", build_retained_set, cx)
+    open_with(
+        s,
+        arg,
+        "Computing the retained set",
+        SummaryKind::RetainedSet,
+        cx,
+    )
 }
 
 /// What would be freed with the objects: their retained set, by class.
-fn build_retained_set(heap: &Arc<Heap>, arg: Arg, _: usize) -> Result<Built, String> {
+pub(crate) fn build_retained_set(heap: &Arc<Heap>, arg: Arg, _: usize) -> Result<Built, String> {
     run(heap, |v| {
         let set = members(v, arg)?;
         let rs = retained_set_of(v, &set).map_err(|e| e.to_string())?;
@@ -598,13 +616,17 @@ pub(crate) fn open_immediate_dominators(
         s,
         arg,
         "Finding the immediate dominators",
-        build_immediate_dominators,
+        SummaryKind::ImmediateDominators,
         cx,
     )
 }
 
 /// Who keeps the objects alive: their nearest dominators not of a JDK class, by class.
-fn build_immediate_dominators(heap: &Arc<Heap>, arg: Arg, _: usize) -> Result<Built, String> {
+pub(crate) fn build_immediate_dominators(
+    heap: &Arc<Heap>,
+    arg: Arg,
+    _: usize,
+) -> Result<Built, String> {
     let skip = Pattern::whole(JDK_CLASSES).map_err(|e| e.to_string())?;
     run(heap, |v| {
         let set = members(v, arg)?;

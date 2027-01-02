@@ -26,7 +26,7 @@ use crate::ui::body::{AnyBody, DumpState};
 use crate::ui::registry::Arg;
 use crate::ui::views::Figure;
 use crate::ui::views::summaries::members;
-use crate::ui::views::summary::{Built, open_modes};
+use crate::ui::views::summary::{Built, SummaryKind, open_modes};
 use crate::ui::vtable::ColumnSpec;
 
 /// Buckets per unit of a ratio (MAT's default).
@@ -47,7 +47,7 @@ pub(crate) fn open_collections(
         s,
         arg,
         "Reading the collections",
-        build_collections,
+        SummaryKind::Collections,
         &COLLECTION_MODES,
         cx,
     )
@@ -59,7 +59,14 @@ pub(crate) fn open_arrays(
     _: &mut Window,
     cx: &mut App,
 ) -> Rc<dyn AnyBody> {
-    open_modes(s, arg, "Reading the arrays", build_arrays, &ARRAY_MODES, cx)
+    open_modes(
+        s,
+        arg,
+        "Reading the arrays",
+        SummaryKind::Arrays,
+        &ARRAY_MODES,
+        cx,
+    )
 }
 
 /// A bucket's bound as MAT prints it (at most five decimals), `> upper` for the overflow.
