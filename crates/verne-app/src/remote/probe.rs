@@ -47,18 +47,30 @@ const QUERIES: [(&str, &str); 6] = [
     ("strings", "SELECT id, length FROM strings"),
 ];
 
-/// Asks for the rows of each of [`QUERIES`]: `[{"kind", "rows", "seconds"}]`.
+/// Runs each of [`QUERIES`] to its end through the protocol's query requests, counted by the
+/// server (`SELECT count(*) FROM (query)`: one row, so a limit of one cannot cut it, and the
+/// worker holds no more than that row): `[{"kind", "rows", "seconds"}]`.
 #[cfg(feature = "sql")]
 async fn sql(client: &Arc<Client>) -> Result<Value, String> {
+    use super::client::RemoteQuery;
+
     let mut out = Vec::new();
     for (kind, sql) in QUERIES {
         let asked = Instant::now();
-        let rows = client
-            .ask(&super::asks::SqlRowCount {
-                sql: sql.to_owned(),
-            })
+        let text = format!("SELECT count(*) FROM ({sql})");
+        let done = RemoteQuery::start(client, &text, 1)
             .await?
+            .finish(|_| {})
+            .await
             .map_err(|e| format!("{kind}: {e}"))?;
+        let page = done.rows.fetch(0..1).await?;
+        // The count's cell is grouped for display ("1,234").
+        let rows: u64 = page
+            .first()
+            .and_then(|r| r.row.cells.first())
+            .map(|c| c.to_string().replace(',', ""))
+            .and_then(|c| c.parse().ok())
+            .ok_or_else(|| format!("{kind}: no count in {page:?}"))?;
         out.push(json!({ "kind": kind, "rows": rows, "seconds": asked.elapsed().as_secs_f64() }));
     }
     Ok(Value::Array(out))

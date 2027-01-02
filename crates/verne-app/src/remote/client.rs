@@ -314,7 +314,7 @@ impl RemoteRows {
 /// stops it (the reply is ignored).
 #[cfg(feature = "sql")]
 #[cfg_attr(
-    not(test),
+    not(any(test, target_family = "wasm")),
     expect(dead_code, reason = "the SQL view runs its queries here")
 )]
 pub(crate) struct RemoteQuery {

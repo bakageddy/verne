@@ -280,8 +280,6 @@ impl Server {
                 AskKind::Jvm => answer::<GetJvm>(&heap, &body),
                 AskKind::LeakReport => answer::<GetLeakReport>(&heap, &body),
                 AskKind::SearchText => answer::<SearchText>(&heap, &body),
-                #[cfg(feature = "sql")]
-                AskKind::SqlRowCount => answer::<super::asks::SqlRowCount>(&heap, &body),
             },
             Request::OpenDump { source } => self.open_dump(&source, progress),
             Request::StartQuery { text, max_rows } => self.start_query(&heap, &text, max_rows),
