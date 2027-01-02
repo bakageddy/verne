@@ -211,7 +211,7 @@ pub(crate) static VIEWS: &[ViewSpec] = &[
         needs: Stage::Full,
         takes: Takes::Nothing,
         panel: true,
-        through_data: false,
+        through_data: true,
         open: summaries::open_top_consumers,
     },
     ViewSpec {
@@ -222,7 +222,7 @@ pub(crate) static VIEWS: &[ViewSpec] = &[
         needs: Stage::Full,
         takes: Takes::Nothing,
         panel: true,
-        through_data: false,
+        through_data: true,
         open: summaries::open_big_drops,
     },
     ViewSpec {
@@ -233,7 +233,7 @@ pub(crate) static VIEWS: &[ViewSpec] = &[
         needs: Stage::Full,
         takes: Takes::Nothing,
         panel: true,
-        through_data: false,
+        through_data: true,
         open: crate::ui::views::histogram::open_unreachable,
     },
     ViewSpec {
@@ -244,7 +244,7 @@ pub(crate) static VIEWS: &[ViewSpec] = &[
         needs: Stage::Graph,
         takes: Takes::Nothing,
         panel: true,
-        through_data: false,
+        through_data: true,
         open: summaries::open_gc_roots,
     },
     ViewSpec {
@@ -255,7 +255,7 @@ pub(crate) static VIEWS: &[ViewSpec] = &[
         needs: Stage::Graph,
         takes: Takes::Nothing,
         panel: true,
-        through_data: false,
+        through_data: true,
         open: summaries::open_class_loaders,
     },
     ViewSpec {
@@ -266,7 +266,7 @@ pub(crate) static VIEWS: &[ViewSpec] = &[
         needs: Stage::Graph,
         takes: Takes::Nothing,
         panel: true,
-        through_data: false,
+        through_data: true,
         open: summaries::open_duplicate_classes,
     },
     ViewSpec {
@@ -277,7 +277,7 @@ pub(crate) static VIEWS: &[ViewSpec] = &[
         needs: Stage::Full,
         takes: Takes::ClassOrObject,
         panel: true,
-        through_data: false,
+        through_data: true,
         open: summaries::open_retained_set,
     },
     ViewSpec {
@@ -288,7 +288,7 @@ pub(crate) static VIEWS: &[ViewSpec] = &[
         needs: Stage::Full,
         takes: Takes::ClassOrObject,
         panel: true,
-        through_data: false,
+        through_data: true,
         open: summaries::open_immediate_dominators,
     },
     ViewSpec {
@@ -299,7 +299,7 @@ pub(crate) static VIEWS: &[ViewSpec] = &[
         needs: Stage::Graph,
         takes: Takes::OptionalClass,
         panel: false,
-        through_data: false,
+        through_data: true,
         open: collections::open_collections,
     },
     ViewSpec {
@@ -310,7 +310,7 @@ pub(crate) static VIEWS: &[ViewSpec] = &[
         needs: Stage::Graph,
         takes: Takes::OptionalClass,
         panel: false,
-        through_data: false,
+        through_data: true,
         open: collections::open_arrays,
     },
     ViewSpec {
@@ -321,7 +321,7 @@ pub(crate) static VIEWS: &[ViewSpec] = &[
         needs: Stage::Graph,
         takes: Takes::Nothing,
         panel: true,
-        through_data: false,
+        through_data: true,
         open: strings::open_duplicates,
     },
     ViewSpec {
@@ -343,7 +343,7 @@ pub(crate) static VIEWS: &[ViewSpec] = &[
         needs: Stage::Graph,
         takes: Takes::Nothing,
         panel: true,
-        through_data: false,
+        through_data: true,
         open: strings::open_char_waste,
     },
     ViewSpec {
