@@ -11,12 +11,13 @@
 use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut};
 
-use crate::{Backing, Element, HugePageArray, StoreError};
+use crate::{Backing, Element, HugePageArray, Scratch, StoreError};
 
 /// Where an output array lives.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Placement {
     /// A [`HugePageArray`], saved to the index after it is complete.
+    #[default]
     Ram,
     /// Mapped from its index file and written in place.
     File,
@@ -115,6 +116,9 @@ pub struct Outputs<'w> {
     writer: Option<&'w crate::index::IndexWriter>,
     /// Placement by array name; `None` puts everything in RAM.
     policy: Option<&'w (dyn Fn(&str) -> Placement + Sync)>,
+    /// Where the stage's scratch arrays go. It travels with the outputs so that the stages,
+    /// which already take an `Outputs`, need no other argument for it.
+    scratch: Scratch<'w>,
     _w: PhantomData<&'w ()>,
 }
 
@@ -139,6 +143,7 @@ impl Outputs<'static> {
         #[cfg(not(target_family = "wasm"))]
         writer: None,
         policy: None,
+        scratch: Scratch::RAM,
         _w: PhantomData,
     };
 }
@@ -150,11 +155,13 @@ impl<'w> Outputs<'w> {
             #[cfg(not(target_family = "wasm"))]
             writer: None,
             policy: None,
+            scratch: Scratch::ram(),
             _w: PhantomData,
         }
     }
 
-    /// Arrays for `writer`'s index, placed by `policy` (array name → placement).
+    /// Arrays for `writer`'s index, placed by `policy` (array name → placement). Scratch
+    /// arrays stay in RAM unless [`with_scratch`](Self::with_scratch) says otherwise.
     #[cfg(not(target_family = "wasm"))]
     pub fn to_index(
         writer: &'w crate::index::IndexWriter,
@@ -163,8 +170,30 @@ impl<'w> Outputs<'w> {
         Self {
             writer: Some(writer),
             policy: Some(policy),
+            scratch: Scratch::ram(),
             _w: PhantomData,
         }
+    }
+
+    /// The same outputs with scratch arrays placed by `placement`: [`Placement::File`] puts
+    /// them in scratch files of the writer's index folder. Without a writer (and in the
+    /// browser) there is no folder, so they stay in RAM.
+    #[must_use]
+    pub fn with_scratch(mut self, placement: Placement) -> Self {
+        self.scratch = Scratch::ram();
+        #[cfg(not(target_family = "wasm"))]
+        if placement == Placement::File
+            && let Some(w) = self.writer
+        {
+            self.scratch = Scratch::files(w);
+        }
+        let _ = placement;
+        self
+    }
+
+    /// Where the stage's scratch arrays are allocated.
+    pub fn scratch(&self) -> Scratch<'w> {
+        self.scratch
     }
 
     /// Whether arrays go to an index at all.
