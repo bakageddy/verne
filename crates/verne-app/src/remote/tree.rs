@@ -385,7 +385,7 @@ pub(super) mod tests {
             .map(|c| direct.sortable(c))
             .collect();
         assert_eq!(opened.sortable, sortable);
-        assert_eq!(opened.sort_order, Some((2, true)));
+        assert_eq!(opened.sort_order, Some((3, true)));
         decode::<()>(&opened.info).unwrap();
         let page = f.rows(opened.handle, 0, u64::MAX);
         assert_eq!(page.len() as u64, kids.count());

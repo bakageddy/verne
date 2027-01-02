@@ -8,7 +8,8 @@ use std::sync::{Arc, Mutex};
 use gpui_kit::SharedString;
 use serde::{Deserialize, Serialize};
 use verne_engine::{
-    DomChildren, HistogramGrouping, HistogramOptions, HistogramScope, HistogramSort, Pattern, Query,
+    DomChildren, HistogramGrouping, HistogramOptions, HistogramScope, HistogramSort, Pattern,
+    Query, Via, first_vias_to,
 };
 use verne_index::HeapView as IndexView;
 
@@ -598,8 +599,11 @@ impl ChildList<DomNode> for DomKids {
 
 /// The dominator tree's columns.
 const DOM_NAME: usize = 0;
-const DOM_RETAINED: usize = 2;
-const DOM_SHARE: usize = 3;
+/// The member of the parent that holds the object; does not sort.
+const DOM_THROUGH: usize = 1;
+const DOM_SHALLOW: usize = 2;
+const DOM_RETAINED: usize = 3;
+const DOM_SHARE: usize = 4;
 
 /// The dominator tree (needs the full stage).
 pub(crate) struct Dominators {
@@ -616,6 +620,7 @@ impl Dominators {
     pub(crate) fn column_specs() -> Vec<ColumnSpec> {
         vec![
             ColumnSpec::name("Class name", 360.),
+            ColumnSpec::mono("Through", 150.),
             ColumnSpec::number("Shallow bytes", 140.),
             ColumnSpec::number("Retained bytes", 170.),
             ColumnSpec::share("% of reachable", 150.),
@@ -771,11 +776,14 @@ impl TreeSource for Dominators {
             .unwrap_or_else(|| Row::from([SharedString::default()]))
     }
 
+    /// The "Through" cells walk each parent's references once per call, for all of its rows.
     fn cells_batch(&self, rows: &[(DomNode, DomNode)]) -> Vec<Row> {
         self.heap
             .with(|q| {
+                let through = dom_through(q, rows);
                 rows.iter()
-                    .map(|&(node, _)| dom_row(q, node, self.base))
+                    .zip(through)
+                    .map(|(&(node, _), via)| dom_row(q, node, via, self.base))
                     .collect()
             })
             .unwrap_or_default()
@@ -789,16 +797,22 @@ impl TreeSource for Dominators {
     }
 
     fn sortable(&self, col: usize) -> bool {
-        col <= DOM_SHARE
+        col != DOM_THROUGH && col <= DOM_SHARE
     }
 
     fn sort_order(&self) -> Option<(usize, bool)> {
         Some(self.sort)
     }
 
-    /// The share sorts as the retained size it is a share of.
+    /// The share sorts as the retained size it is a share of. [`crate::objects::object_key`]
+    /// numbers its columns name, shallow, retained.
     fn sort_key(&self, node: DomNode, col: usize) -> Option<SortKey> {
-        let col = if col == DOM_SHARE { DOM_RETAINED } else { col };
+        let col = match col {
+            DOM_NAME => 0,
+            DOM_SHALLOW => 1,
+            DOM_RETAINED | DOM_SHARE => 2,
+            _ => return None,
+        };
         crate::objects::object_key(&self.heap, node, col)
     }
 
@@ -841,10 +855,41 @@ impl FromTreeSpec for Dominators {
     }
 }
 
-fn dom_row(q: &Query<'_, '_>, node: DomNode, base: u64) -> Row {
+/// For each row, the member of its parent that refers to it, as the path tree's "Through"
+/// shows it: `None` for the first level (no parent object) and where the parent dominates the
+/// row through other objects. The rows are grouped by parent, so each parent's references are
+/// walked once.
+fn dom_through<'v>(q: &Query<'v, '_>, rows: &[(DomNode, DomNode)]) -> Vec<Option<Via<'v>>> {
+    let mut through = vec![None; rows.len()];
+    let mut order: Vec<usize> = (0..rows.len())
+        .filter(|&i| rows.get(i).is_some_and(|r| r.1 != DOM_ROOT))
+        .collect();
+    order.sort_by_key(|&i| rows.get(i).map(|r| r.1));
+    let mut children = Vec::new();
+    for group in order.chunk_by(|&i, &j| rows.get(i).map(|r| r.1) == rows.get(j).map(|r| r.1)) {
+        let Some(&(_, parent)) = group.first().and_then(|&i| rows.get(i)) else {
+            continue;
+        };
+        children.clear();
+        children.extend(group.iter().filter_map(|&i| rows.get(i).map(|r| r.0)));
+        // A parent that cannot be read leaves its rows without the member, not without rows.
+        let Ok(vias) = first_vias_to(&q.objects, parent, &children) else {
+            continue;
+        };
+        for (&i, via) in group.iter().zip(vias) {
+            if let Some(slot) = through.get_mut(i) {
+                *slot = via;
+            }
+        }
+    }
+    through
+}
+
+fn dom_row(q: &Query<'_, '_>, node: DomNode, through: Option<Via<'_>>, base: u64) -> Row {
     let [a, b, c] = size_cells(q, node, base);
     let (label, kind) = crate::objects::labelled(q, node, 0);
-    let cells: [SharedString; 4] = [label.into(), a, b, c];
+    let through = through.map_or_else(SharedString::default, |v| v.to_string().into());
+    let cells: [SharedString; 5] = [label.into(), through, a, b, c];
     Row::from(cells).with_kind(kind)
 }
 

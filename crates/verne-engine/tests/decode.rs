@@ -13,8 +13,8 @@
 
 use verne_engine::{
     AllReferences, Body, DumpReader, InspectOptions, MatExcludes, ObjectKind, Objects, PathOptions,
-    PathStatus, ValueView, Via, for_each_outgoing, incoming, inspect, merged_paths, outgoing,
-    path_to_root, primitive_element,
+    PathStatus, ValueView, Via, first_vias_to, for_each_outgoing, incoming, inspect, merged_paths,
+    outgoing, path_to_root, primitive_element,
 };
 use verne_hprof::testkit::{ClassDumpSpec, HprofBuilder};
 use verne_hprof::{BasicType, GcRoot, GcRootKind, IdSize, LoadClass, Value};
@@ -484,6 +484,23 @@ fn labelled_references_are_the_stored_ones() {
                 Via::Element { index: 0 },
                 Via::Element { index: 2 },
                 Via::Element { index: 4 }
+            ]
+        );
+        // The first reference to each child, in one walk: a field, elements (the marker is
+        // held twice by the array, the first wins) and children not referred to.
+        let leaf = first_vias_to(&objects, id(LEAF), &[id(UTF16), id(MARKER), id(LATIN1)])
+            .unwrap()
+            .into_iter()
+            .map(|v| v.map(|v| v.to_string()))
+            .collect::<Vec<_>>();
+        assert_eq!(leaf, [None, Some("ref".into()), Some("leafOnly".into())]);
+        let objs = first_vias_to(&objects, id(OBJS), &[id(LEAF), id(MARKER), id(UTF16)]).unwrap();
+        assert_eq!(
+            objs,
+            [
+                Some(Via::Element { index: 2 }),
+                Some(Via::Element { index: 0 }),
+                None
             ]
         );
         let page = outgoing(&objects, id(OBJS), 2, 1, 0).unwrap();

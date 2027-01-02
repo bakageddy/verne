@@ -222,7 +222,8 @@ Sans; figures and addresses in the bundled Geist Mono.
 The app's views are listed in a sidebar (overview, leak report, system properties, histogram,
 dominator tree, top consumers, big drops, unreachable objects, collections, arrays, duplicate
 strings, find strings, waste in char arrays, threads, GC roots, class loaders, duplicate
-classes) and open as tabs; the collections and arrays views switch between MAT's groupings
+classes) and open as tabs; the dominator tree names, for each object, the member of its parent
+that holds it (a field, an array index) when the parent refers to it directly; the collections and arrays views switch between MAT's groupings
 (by size, fill ratio, map collisions; by size, fill ratio, constant values); a row's menu
 (right click, the Menu key or Shift+F10) opens more for its class or object: its instances,
 retained set, immediate dominators, its place in the dominator tree, its paths from the GC

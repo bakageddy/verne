@@ -376,6 +376,9 @@ pub(crate) struct SelfCheck {
     load_start: Option<[f64; 3]>,
     expansions: Vec<Expansion>,
     expand_ms: Vec<f64>,
+    /// Whether an expanded level's "Through" cells were compared (once, on the first level
+    /// with rows of the fixture's classes).
+    through_checked: bool,
     pending: Option<Expansion>,
     saved: (u64, f64, Option<u64>),
     /// What the staged check remembered: (histogram selected row's class, first visible
@@ -591,6 +594,7 @@ impl SelfCheck {
             load_start: metrics::load_average(),
             expansions: Vec::new(),
             expand_ms: Vec::new(),
+            through_checked: false,
             pending: None,
             saved: (0, 0.0, None),
             staged: None,
@@ -1640,7 +1644,86 @@ impl SelfCheck {
             exact,
             format!("{} + {sum} vs {parent_ret}", heap.shallow(e.node)),
         );
+        if !self.through_checked {
+            self.check_through(d, e, cx);
+        }
         first_expandable
+    }
+
+    /// The "Through" cells of the children of `e`: each row of one of the fixture's classes
+    /// whose parent refers to it directly names the member, and every row's cell is what the
+    /// engine reads. Done once, on the first expanded level (from the second level of the tree
+    /// down) where the parent holds rows of the fixture's classes directly: the fixture's
+    /// second level may hold only JDK objects. Formatted from the source, as the rows below
+    /// the screen have no cells yet. Never done on other dumps.
+    fn check_through(&mut self, d: &Entity<DomTable>, e: Expansion, cx: &App) {
+        let tb = d.read(cx);
+        let src = tb.model.source();
+        let heap = src.heap.clone();
+        let rows: Vec<(DomNode, DomNode)> = (e.row + 1..)
+            .map_while(|k| tb.model.row(k))
+            .take_while(|r| r.depth > e.depth)
+            .filter(|r| r.depth == e.depth + 1)
+            .take(200)
+            .map(|r| (r.node, r.parent))
+            .collect();
+        let Ok(v) = heap.session.index() else {
+            return;
+        };
+        let fixture: Vec<bool> = rows
+            .iter()
+            .map(|&(n, _)| {
+                v.class_of(n)
+                    .and_then(|c| v.classes.get(c))
+                    .is_some_and(|c| c.name.starts_with("fixture."))
+            })
+            .collect();
+        if !fixture.contains(&true) {
+            return;
+        }
+        let children: Vec<u32> = rows.iter().map(|r| r.0).collect();
+        let want = heap
+            .with(|q| {
+                verne_engine::first_vias_to(&q.objects, e.node, &children).map(|vias| {
+                    vias.into_iter()
+                        .map(|v| v.map(|v| v.to_string()))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default();
+        let cells = crate::ui::tree_table::TreeSource::cells_batch(&**src, &rows);
+        let (mut named, mut ok) = (
+            0usize,
+            want.len() == rows.len() && cells.len() == rows.len(),
+        );
+        for ((cell, w), fx) in cells.iter().zip(&want).zip(&fixture) {
+            let got = cell.get(1).map_or("", |c| c.as_ref());
+            ok &= got == w.as_deref().unwrap_or_default();
+            if *fx && w.is_some() {
+                ok &= !got.is_empty();
+                named += 1;
+            }
+        }
+        // None held directly here, and no cell that disagrees: the next level may have some.
+        if named == 0 && ok {
+            return;
+        }
+        self.through_checked = true;
+        let class = v
+            .class_of(e.node)
+            .and_then(|c| v.classes.get(c))
+            .map_or("?", |c| c.name.as_str());
+        self.check(
+            "dominator_rows_name_the_member_through",
+            ok && named > 0,
+            format!(
+                "level {}: {named} of {} rows held directly by a {class}",
+                e.depth + 2,
+                rows.len()
+            ),
+        );
     }
 
     fn dom_expand(&mut self, m: &Entity<MainView>, cx: &mut Context<Shell>) {

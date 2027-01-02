@@ -446,6 +446,44 @@ pub fn vias_to<'v>(
     Ok(vias)
 }
 
+/// For each of `children`, the first reference of `parent` to it in the index's order, or
+/// `None` where `parent` does not refer to it directly. A child listed twice gets the same
+/// answer twice.
+///
+/// One walk over the references of `parent` serves the whole list and stops once every child
+/// is found, so the cost is that of the references up to the last child found, or all of them
+/// when one is missing: an object array is read up to that element, which for an array of
+/// millions can be most of it. The children are sorted once to be looked up (`n log n`).
+pub fn first_vias_to<'v>(
+    objects: &Objects<'v, '_>,
+    parent: u32,
+    children: &[u32],
+) -> Result<Vec<Option<Via<'v>>>, QueryError> {
+    let mut found = vec![None; children.len()];
+    if children.is_empty() {
+        return Ok(found);
+    }
+    // Positions in `children`, by child id, so that a target is looked up by binary search and
+    // every position of a child listed twice is filled at once.
+    let mut order: Vec<usize> = (0..children.len()).collect();
+    order.sort_unstable_by_key(|&i| children.get(i).copied());
+    let mut left = order.len();
+    for_each_outgoing(objects, parent, |via, t| {
+        let start = order.partition_point(|&i| children.get(i).is_some_and(|&c| c < t));
+        for &i in order.get(start..).unwrap_or_default() {
+            if children.get(i) != Some(&t) {
+                break;
+            }
+            if let Some(slot @ None) = found.get_mut(i) {
+                *slot = Some(via);
+                left -= 1;
+            }
+        }
+        left > 0
+    })?;
+    Ok(found)
+}
+
 /// Incoming references of `id` (needs the full stage: the inbound graph, whose referrers are
 /// reachable objects only): distinct referrers `offset..offset + limit`, ascending by id, each
 /// with every field of it that points here.
