@@ -80,6 +80,7 @@ pub(super) fn page_of<S: RowSource>(src: &S, start: u64, end: u64) -> Vec<PageRo
             row,
             key: src.row_key(i),
             target: src.target(i),
+            faint: src.faint(i),
         })
         .collect()
 }

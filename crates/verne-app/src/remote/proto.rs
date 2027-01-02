@@ -226,6 +226,9 @@ pub(crate) struct PageRow {
     pub key: Option<u32>,
     /// The object it stands for (`RowSource::target`).
     pub target: Option<Target>,
+    /// The columns whose cells are drawn dimmed (`RowSource::faint`): a SQL result's nulls;
+    /// empty, one byte on the wire and no allocation, for every other table.
+    pub faint: Vec<u32>,
 }
 
 /// What a client knows about an open tree without fetching rows.

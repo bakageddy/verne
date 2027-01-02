@@ -383,8 +383,8 @@ fn key_at(a: &dyn Array, i: usize) -> Option<SortKey> {
     }
 }
 
-/// Cells come as the SQL view shows them; a null cell is the text `NULL` (a [`Row`] does not
-/// say which cells are null: [`SqlResult::format`] does).
+/// Cells come as the SQL view shows them; a null cell is the text `NULL`, and one of the row's
+/// [`RowSource::faint`] columns.
 impl RowSource for SqlResult {
     fn columns(&self) -> Vec<ColumnSpec> {
         // The first text column takes the width the others leave.
@@ -412,6 +412,17 @@ impl RowSource for SqlResult {
 
     fn fetch(&self, rows: Range<u64>) -> Vec<Row> {
         self.format(rows).cells
+    }
+
+    fn faint(&self, row: u64) -> Vec<u32> {
+        let Some((batch, i)) = self.locate(row) else {
+            return Vec::new();
+        };
+        (0..)
+            .zip(batch.columns())
+            .filter(|(_, a)| a.is_null(i))
+            .map(|(c, _)| c)
+            .collect()
     }
 
     fn row_key(&self, row: u64) -> Option<u32> {
