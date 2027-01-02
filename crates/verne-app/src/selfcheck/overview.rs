@@ -1,9 +1,10 @@
 //! The overview: at the graph stage its pie waits as a ring, at the full stage the pie's
 //! slices add up to the reachable heap, largest first, one per top dominator of at least 1%
-//! of it (at most twelve) and the remainder last; a click on a slice selects its object, a
-//! link opens its view, a folded section opens and folds again; and the page lays out (labels
-//! inside the chart and apart, the pie inside it, the sections one under the other) in both
-//! themes at both stages.
+//! of it (at most twelve) and the remainder last; a click on a slice selects its object
+//! (then Ctrl+J closes the object panel, a row selected in the histogram leaves it closed,
+//! Ctrl+J opens it on that row), a link opens its view, a folded section opens and folds
+//! again; and the page lays out (labels inside the chart and apart, the pie inside it, the
+//! sections one under the other) in both themes at both stages.
 
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::theme::{Theme, ThemeMode};
@@ -30,6 +31,8 @@ pub(super) struct State {
     graph_chart: Option<Bounds<Pixels>>,
     /// The object of the slice clicked.
     clicked: Option<u32>,
+    /// The object of the histogram row selected while the panel is closed.
+    other: Option<u32>,
     /// Where the link clicked was.
     link: Option<Bounds<Pixels>>,
     /// The page was scrolled to bring the link on screen; the link was on screen when pressed.
@@ -109,6 +112,22 @@ fn layout(pr: &Probe, placeholder: bool) -> Result<String, String> {
         f32::from(chart.size.width),
         f32::from(chart.size.height)
     ))
+}
+
+/// A point in the middle of slice `i` of the pie (as last painted) and the slice's object:
+/// where a click selects it. `None` for a slice without an object (the remainder).
+fn slice_click(o: &OverviewView, i: usize) -> Option<(Bounds<Pixels>, u32)> {
+    let pr = o.probe.borrow();
+    let pie = o.pie()?;
+    let id = pie.slices.get(i)?.target?.object;
+    let v: Vec<u64> = pie.slices.iter().map(|s| s.retained).collect();
+    let (a0, a1) = pie::angles(&v).get(i).copied().unwrap_or_default();
+    let at = pie::polar(pr.center, pr.radius * 0.6, f32::midpoint(a0, a1));
+    let b = Bounds {
+        origin: point(px(at.0), px(at.1)),
+        size: size(px(0.), px(0.)),
+    };
+    Some((b, id))
 }
 
 /// The left button down (after the pointer moved there) or up, in the middle of `b`.
@@ -438,47 +457,102 @@ impl SelfCheck {
             }
             // A click in the middle of the biggest slice.
             9 => {
-                let (at, id) = {
-                    let r = o.read(cx);
-                    let pr = r.probe.borrow();
-                    let id = r
-                        .pie()
-                        .and_then(|p| p.slices.first())
-                        .and_then(|s| s.target)
-                        .map(|t| t.object);
-                    let (a0, a1) = r.pie().map_or((0.0, 0.0), |p| {
-                        let v: Vec<u64> = p.slices.iter().map(|s| s.retained).collect();
-                        pie::angles(&v).first().copied().unwrap_or_default()
-                    });
-                    (
-                        pie::polar(pr.center, pr.radius * 0.6, f32::midpoint(a0, a1)),
-                        id,
-                    )
-                };
-                if let Some(id) = id {
+                if let Some((b, id)) = slice_click(o.read(cx), 0) {
                     self.os.clicked = Some(id);
-                    let b = Bounds {
-                        origin: point(px(at.0), px(at.1)),
-                        size: size(px(0.), px(0.)),
-                    };
                     window.defer(cx, move |window, cx| click(window, cx, b));
                 }
                 self.os_step(10);
             }
-            _ => {
+            10 => {
                 let shown = m.read(cx).panel.read(cx).subject;
                 let visible = m.read(cx).panel_visible(cx);
                 // Without an object of 1% there is nothing to click (the remainder is all).
-                if self.os.clicked.is_some() {
-                    self.check(
-                        "overview_click_on_a_slice_selects_its_object",
-                        shown == self.os.clicked && visible,
-                        format!(
-                            "panel shows {shown:?}, slice {:?}, panel visible {visible}",
-                            self.os.clicked
-                        ),
-                    );
+                if self.os.clicked.is_none() {
+                    self.os_step(15);
+                    return;
                 }
+                self.check(
+                    "overview_click_on_a_slice_selects_its_object",
+                    shown == self.os.clicked && visible,
+                    format!(
+                        "panel shows {shown:?}, slice {:?}, panel visible {visible}",
+                        self.os.clicked
+                    ),
+                );
+                // Ctrl+J from inside the main window (the focus on a section's header).
+                o.update(cx, |o, cx| o.focus_header(Section::Dump, window, cx));
+                key(window, cx, "ctrl-j");
+                self.os_step(11);
+            }
+            // The panel closed. Another object is selected in the histogram's table: the pie
+            // can have a single slice with an object (the fixture's has), the table has rows.
+            11 => {
+                let visible = m.read(cx).panel_visible(cx);
+                let open = m.read(cx).panel_open;
+                self.check(
+                    "overview_ctrl_j_closes_the_object_panel",
+                    !visible && !open,
+                    format!("panel visible {visible}, open {open}"),
+                );
+                m.update(cx, |v, cx| v.set_tab(TAB_HISTOGRAM, window, cx));
+                self.os_step(12);
+            }
+            // A frame later the table is drawn and takes the keys: Down selects a row.
+            12 => {
+                if let Some(t) = m.read(cx).active_table(cx) {
+                    t.focus(cx).focus(window, cx);
+                }
+                key(window, cx, "down");
+                self.os_step(13);
+            }
+            13 => {
+                let (shown, visible, current, selected) = {
+                    let v = m.read(cx);
+                    let selected = v
+                        .active_table(cx)
+                        .and_then(|t| t.target(t.selected(cx)?, cx))
+                        .map(|t| t.object);
+                    (
+                        v.panel.read(cx).subject,
+                        v.panel_visible(cx),
+                        v.history.get(v.history_pos).and_then(|p| p.object),
+                        selected,
+                    )
+                };
+                self.os.other = selected;
+                // The selection is recorded in the history as with the panel open; the panel
+                // stays closed and keeps the slice's object (nothing loaded into it).
+                self.check(
+                    "overview_selection_leaves_a_closed_panel_closed",
+                    !visible
+                        && shown == self.os.clicked
+                        && selected.is_some()
+                        && selected != self.os.clicked
+                        && current == selected,
+                    format!(
+                        "panel visible {visible}, shows {shown:?}, slice {:?}, row selected \
+                         {selected:?}, history at {current:?}",
+                        self.os.clicked
+                    ),
+                );
+                key(window, cx, "ctrl-j");
+                self.os_step(14);
+            }
+            14 => {
+                let shown = m.read(cx).panel.read(cx).subject;
+                let visible = m.read(cx).panel_visible(cx);
+                self.check(
+                    "overview_ctrl_j_opens_the_panel_on_the_selection",
+                    visible && shown.is_some() && shown == self.os.other,
+                    format!(
+                        "panel visible {visible}, shows {shown:?}, row selected {:?}",
+                        self.os.other
+                    ),
+                );
+                m.update(cx, |v, cx| v.set_tab(TAB_OVERVIEW, window, cx));
+                self.os_step(15);
+            }
+            _ => {
                 o.update(cx, |o, _| o.probe.borrow_mut().on = false);
                 self.os = State::default();
                 self.next(Phase::Registry);
