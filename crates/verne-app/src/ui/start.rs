@@ -119,6 +119,30 @@ fn ago(t: SystemTime) -> String {
     format!("{n} {unit}{} ago", if n == 1 { "" } else { "s" })
 }
 
+/// Whether this is the browser build, whose texts differ where the desktop's are false there.
+const WEB: bool = cfg!(target_family = "wasm");
+
+/// The start screen's line beside the open key.
+const OPEN_HINT: &str = if WEB {
+    "The dump is read in this tab: nothing is uploaded."
+} else {
+    "or drop a .hprof file on the window"
+};
+
+/// What the indexing screen says about where the index goes.
+const INDEX_KEPT: &str = if WEB {
+    "The index is built in this tab's memory."
+} else {
+    "The index is built once and kept: the next open is immediate."
+};
+
+/// What the indexing screen says about going back.
+const GOING_BACK: &str = if WEB {
+    "Going back stops the build."
+} else {
+    "Going back leaves the build to finish in the background; the dump then opens at once."
+};
+
 /// Where each recent row was last painted (the self-check clicks one).
 pub(crate) type RecentRows = Rc<RefCell<Vec<(PathBuf, Bounds<Pixels>)>>>;
 
@@ -161,7 +185,15 @@ pub(crate) fn render_start(
                 .text_size(px(TEXT_SM))
                 .text_color(p.text_faint)
                 .child(key_cap("Ctrl O", p))
-                .child("or drop a .hprof file on the window"),
+                .map(|row| {
+                    if WEB {
+                        // Longer than the column: wrapped beside the key.
+                        row.items_start()
+                            .child(div().flex_1().min_w_0().child(OPEN_HINT))
+                    } else {
+                        row.child(OPEN_HINT)
+                    }
+                }),
         )
         .children(error.map(|e| {
             div()
@@ -170,7 +202,7 @@ pub(crate) fn render_start(
                 .child(e.clone())
         }));
     // The column is there before the list is read: the open button does not move when it
-    // arrives.
+    // arrives. The browser keeps no recent dumps.
     let list = Some(recents.unwrap_or_default()).map(|rs| {
         let items = rs.iter().enumerate().map(|(i, r)| {
             let name = r.path.file_name().map_or_else(
@@ -259,7 +291,7 @@ pub(crate) fn render_start(
         .justify_center()
         .gap(px(sp::XXXL * 2.))
         .child(open)
-        .when_some(list, |d, l| {
+        .when_some(list.filter(|_| !WEB), |d, l| {
             d.child(div().w(px(1.)).h(px(280.)).bg(p.border)).child(l)
         })
         .into_any_element()
@@ -337,7 +369,7 @@ pub(crate) fn render_indexing(ix: &Indexing, cx: &mut Context<Shell>) -> AnyElem
                         .text_size(px(TEXT_SM))
                         .text_color(p.text_muted)
                         .child(format!(
-                            "The index is built once and kept: the next open is immediate. Elapsed {}, memory {}.",
+                            "{INDEX_KEPT} Elapsed {}, memory {}.",
                             seconds(ix.started.elapsed().as_secs_f64()),
                             crate::metrics::rss_bytes().map_or_else(|| "n/a".into(), bytes)
                         )),
@@ -363,7 +395,7 @@ pub(crate) fn render_indexing(ix: &Indexing, cx: &mut Context<Shell>) -> AnyElem
                     div()
                         .text_size(px(TEXT_SM))
                         .text_color(p.text_faint)
-                        .child("Going back leaves the build to finish in the background; the dump then opens at once."),
+                        .child(GOING_BACK),
                 ),
         )
         .into_any_element()

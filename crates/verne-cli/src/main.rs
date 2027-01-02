@@ -400,15 +400,15 @@ enum Command {
         #[arg(long, value_enum)]
         format: Option<output::Format>,
     },
-    /// Serve the browser build and a dump on 127.0.0.1.
+    /// Serve the browser build, and a dump if given, on 127.0.0.1.
     ///
-    /// Serve the browser build's page and a dump on 127.0.0.1 only, under a random token in
-    /// the URL (printed on stdout). The page reads the dump with HTTP Range requests. Serves
-    /// until killed.
+    /// Serve the browser build's page, and a dump if given, on 127.0.0.1 only, under a random
+    /// token in the URL (printed on stdout). The page reads the dump with HTTP Range requests
+    /// and opens the files picked in it. Serves until killed.
     #[cfg(feature = "web")]
     Serve {
-        /// Path to the `.hprof` file (read only).
-        dump: PathBuf,
+        /// Path to the `.hprof` file (read only); without it only the site is served.
+        dump: Option<PathBuf>,
         /// Port on 127.0.0.1 (0: any free port).
         #[arg(long, default_value_t = 7878)]
         port: u16,
@@ -1319,7 +1319,7 @@ fn main() -> ExitCode {
         Command::Schema { format } => cmd::schema::run(format),
         #[cfg(feature = "web")]
         Command::Serve { dump, port, site } => cmd::serve::run(&cmd::serve::Args {
-            dump: &dump,
+            dump: dump.as_deref(),
             port,
             site: site.as_deref(),
         }),

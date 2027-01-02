@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # A screenshot of the browser app as Firefox draws it: serves target/web/site (`just web-build`)
-# and <dump> when given (else a scratch file that is not opened), opens the site in a normal
-# Firefox on a private Xvfb display (where Mesa's software Vulkan and GL give WebGPU and WebGL2),
+# and <dump> when given (else only the site), opens the site in a normal Firefox on a private
+# Xvfb display (where Mesa's software Vulkan and GL give WebGPU and WebGL2),
 # waits until the page says the app started and writes <out.png>. Other arguments go to
 # tools/web/drive.mjs (e.g. --settle ms, --click x,y[,after_ms], --ff-log, --timeout ms).
 # When VERNE_WEB_GL_ENV names a file, it is sourced for the driver and Firefox (the machine's
 # Mesa paths).
-# Without a dump the page gets `?nodump`, so the interface stays on the start screen.
+# Without a dump the interface stays on the start screen (until a file is set in its input).
 # usage: shot.sh <out.png> [dump] [driver arguments]
 set -euo pipefail
 if [ "$#" -lt 1 ] || [[ "$1" == --* ]]; then
@@ -42,14 +42,7 @@ cleanup() {
     rm -rf "$scratch"
 }
 trap cleanup EXIT
-if [ -n "$dump" ]; then
-    served=$dump
-else
-    # Without a dump the server only needs a file to serve.
-    served=$scratch/scratch.hprof
-    printf 'JAVA PROFILE 1.0.2\0' >"$served"
-fi
-./target/debug/verne serve "$served" --port 0 --site "$site" \
+./target/debug/verne serve ${dump:+"$dump"} --port 0 --site "$site" \
     >"$scratch/serve.out" 2>"$scratch/serve.err" &
 pid=$!
 
@@ -67,9 +60,6 @@ done
 if [ -z "$url" ]; then
     echo "verne serve printed no URL" >&2
     exit 1
-fi
-if [ -z "$dump" ]; then
-    url="${url}?nodump"
 fi
 
 mkdir -p "$(dirname "$out")"

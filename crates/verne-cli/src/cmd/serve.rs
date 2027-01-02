@@ -1,9 +1,10 @@
-//! `verne serve`: the browser build's page and a dump, on 127.0.0.1 only, under a random token.
+//! `verne serve`: the browser build's page and, when given, a dump, on 127.0.0.1 only, under a
+//! random token.
 //!
 //! Paths (everything else, a wrong token included, is an empty 404):
 //! - `/<token>/` and the site's files (`.br` / `.gz` siblings sent when accepted);
-//! - `/<token>/dump`: the dump, with HTTP Range;
-//! - `/<token>/dump.json`: its file name and length.
+//! - `/<token>/dump`: the dump, with HTTP Range (404 without one);
+//! - `/<token>/dump.json`: its file name and length (404 without one).
 //!
 //! A `Host` other than `127.0.0.1:<port>` or `localhost:<port>` gets 403 (DNS rebinding).
 //! Nothing about requests is logged: the dump can hold secrets.
@@ -32,7 +33,7 @@ const DUMP_CHUNK: usize = 1 << 20;
 /// What `verne serve` was given.
 #[derive(Debug)]
 pub(crate) struct Args<'a> {
-    pub(crate) dump: &'a Path,
+    pub(crate) dump: Option<&'a Path>,
     pub(crate) port: u16,
     pub(crate) site: Option<&'a Path>,
 }
@@ -97,14 +98,29 @@ async fn guard(State(g): State<Arc<Guard>>, req: Request, next: Next) -> Respons
     res
 }
 
+/// The served dump: its path and its `dump.json`.
+#[derive(Debug)]
+struct Dump<'a> {
+    path: &'a Path,
+    json: String,
+}
+
+/// The dump's `dump.json`, after checking that it is a readable file.
+fn describe(path: &Path) -> anyhow::Result<String> {
+    let meta = std::fs::File::open(path)
+        .and_then(|f| f.metadata())
+        .with_context(|| format!("reading {}", path.display()))?;
+    if !meta.is_file() {
+        anyhow::bail!("not a file: {}", path.display());
+    }
+    let name = path
+        .file_name()
+        .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+    Ok(serde_json::json!({ "name": name, "bytes": meta.len() }).to_string())
+}
+
 /// The routes under `/<token>/`.
-fn router(
-    token: &str,
-    site: &Path,
-    dump: &Path,
-    dump_json: String,
-    hosts: [HeaderValue; 2],
-) -> Router {
+fn router(token: &str, site: &Path, dump: Option<Dump<'_>>, hosts: [HeaderValue; 2]) -> Router {
     let state = Arc::new(Guard {
         hosts,
         bare_root: format!("/{token}"),
@@ -117,25 +133,35 @@ fn router(
         .append_index_html_on_directories(false)
         .precompressed_br()
         .precompressed_gzip();
-    let info = move || {
-        let body = dump_json.clone();
-        async move { ([(header::CONTENT_TYPE, "application/json")], body) }
-    };
     // A router as the nested service sees the path after the token: `/` is the root.
     let site = Router::new()
         .route_service("/", index)
         .fallback_service(files);
-    Router::new()
-        .route_service(
-            &format!("/{token}/dump"),
-            ServeFile::new(dump).with_buf_chunk_size(DUMP_CHUNK),
-        )
-        .route(&format!("/{token}/dump.json"), axum::routing::get(info))
+    let (dump_path, json_path) = (format!("/{token}/dump"), format!("/{token}/dump.json"));
+    let routes = if let Some(Dump { path, json }) = dump {
+        let info = move || {
+            let body = json.clone();
+            async move { ([(header::CONTENT_TYPE, "application/json")], body) }
+        };
+        Router::new()
+            .route_service(
+                &dump_path,
+                ServeFile::new(path).with_buf_chunk_size(DUMP_CHUNK),
+            )
+            .route(&json_path, axum::routing::get(info))
+    } else {
+        // Not left to the site, whose files could answer these paths.
+        let none = || async { StatusCode::NOT_FOUND };
+        Router::new()
+            .route(&dump_path, axum::routing::any(none))
+            .route(&json_path, axum::routing::any(none))
+    };
+    routes
         .nest_service(&format!("/{token}"), site)
         .layer(middleware::from_fn_with_state(state, guard))
 }
 
-/// `verne serve <dump> [--port N] [--site DIR]`: serves until killed.
+/// `verne serve [<dump>] [--port N] [--site DIR]`: serves until killed.
 pub(crate) fn run(args: &Args<'_>) -> anyhow::Result<()> {
     let site = site_dir(args.site)?;
     if !site.join("index.html").is_file() {
@@ -144,17 +170,13 @@ pub(crate) fn run(args: &Args<'_>) -> anyhow::Result<()> {
             site.display()
         );
     }
-    let meta = std::fs::File::open(args.dump)
-        .and_then(|f| f.metadata())
-        .with_context(|| format!("reading {}", args.dump.display()))?;
-    if !meta.is_file() {
-        anyhow::bail!("not a file: {}", args.dump.display());
-    }
-    let name = args
-        .dump
-        .file_name()
-        .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-    let dump_json = serde_json::json!({ "name": name, "bytes": meta.len() }).to_string();
+    let dump = match args.dump {
+        Some(path) => Some(Dump {
+            path,
+            json: describe(path)?,
+        }),
+        None => None,
+    };
     let token = token()?;
 
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -170,8 +192,13 @@ pub(crate) fn run(args: &Args<'_>) -> anyhow::Result<()> {
             HeaderValue::from_str(&format!("127.0.0.1:{port}"))?,
             HeaderValue::from_str(&format!("localhost:{port}"))?,
         ];
-        let app = router(&token, &site, args.dump, dump_json, hosts);
-        output::text(&format!("http://127.0.0.1:{port}/{token}/\n"))?;
+        let served = if dump.is_some() {
+            ""
+        } else {
+            " (no dump served)"
+        };
+        let app = router(&token, &site, dump, hosts);
+        output::text(&format!("http://127.0.0.1:{port}/{token}/{served}\n"))?;
         // Without TCP_NODELAY each small response waits for the client's delayed ACK: about
         // 40 ms per Range request.
         let listener = listener.tap_io(|tcp| {

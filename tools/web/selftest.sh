@@ -2,7 +2,7 @@
 # The browser build's self-test: serves target/web/site (`just web-build`) and opens it in
 # headless Firefox (tools/web/drive.mjs; other arguments go to it), prints the self-test's JSON
 # and exits 0 only when it says ok.
-#   selftest.sh                  the plumbing check (a scratch file is served, not opened)
+#   selftest.sh                  the plumbing check (no dump is served)
 #   selftest.sh <dump>           serves <dump>; the page opens it by URL
 #   selftest.sh <dump> --picked  serves <dump>; the page opens it as a file the user picked
 # usage: selftest.sh [dump] [--picked] [driver arguments]
@@ -44,14 +44,7 @@ cleanup() {
     rm -rf "$scratch"
 }
 trap cleanup EXIT
-if [ -n "$dump" ]; then
-    served=$dump
-else
-    # The plumbing check opens no dump; the server only needs a file to serve.
-    served=$scratch/scratch.hprof
-    printf 'JAVA PROFILE 1.0.2\0' >"$served"
-fi
-./target/debug/verne serve "$served" --port 0 --site "$site" \
+./target/debug/verne serve ${dump:+"$dump"} --port 0 --site "$site" \
     >"$scratch/serve.out" 2>"$scratch/serve.err" &
 pid=$!
 

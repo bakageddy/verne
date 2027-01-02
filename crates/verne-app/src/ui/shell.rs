@@ -110,6 +110,15 @@ pub(crate) struct Shell {
     told: &'static str,
 }
 
+/// Where a dump opened in a worker comes from.
+#[cfg(target_family = "wasm")]
+enum Source {
+    /// The dump the site serves, by its file name.
+    Served(String),
+    /// A file picked on the page.
+    Picked(web_sys::File),
+}
+
 /// An open under way: started before the window (see [`Shell::begin`]).
 pub(crate) struct Pending {
     req: Request,
@@ -190,7 +199,10 @@ impl Shell {
             self.adopt(p, window, cx);
         }
         #[cfg(target_family = "wasm")]
-        Self::open_served(window, cx);
+        {
+            Self::watch_picker(window, cx);
+            Self::open_served(window, cx);
+        }
     }
 
     /// Shows the indexing screen for an open [`Shell::begin`] started, then the dump.
@@ -434,49 +446,87 @@ impl Shell {
         }
     }
 
-    /// Opens the dump the site serves, if it serves one, through a new worker (not with
-    /// `?nodump` in the page's URL: the server has only a scratch file then).
+    /// Opens the dump the site serves, if it serves one, through a new worker.
     #[cfg(target_family = "wasm")]
     fn open_served(window: &mut Window, cx: &mut Context<Self>) {
-        if crate::remote::web::query_has("nodump") {
-            return;
-        }
         cx.spawn_in(window, async move |this, cx| {
             let Some(name) = crate::remote::web::served_dump().await else {
                 return;
             };
             let _ = this.update_in(cx, |this, window, cx| {
                 if matches!(this.screen, Screen::Start { .. }) {
-                    this.open_remote(name, window, cx);
+                    this.open_remote(Source::Served(name), window, cx);
                 }
             });
         })
         .detach();
     }
 
-    /// Indexes the served dump `name` in a new worker, with the indexing screen showing its
-    /// stages, then shows the main window over the worker.
+    /// Opens each file picked on the page through a new worker.
     #[cfg(target_family = "wasm")]
-    fn open_remote(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
+    fn watch_picker(window: &mut Window, cx: &mut Context<Self>) {
+        use futures::StreamExt as _;
+        let Some(mut files) = crate::remote::web::picked_files() else {
+            web_sys::console::error_1(&"the page has no input to pick dumps with".into());
+            return;
+        };
+        cx.spawn_in(window, async move |this, cx| {
+            while let Some(file) = files.next().await {
+                let opened = this.update_in(cx, |this, window, cx| {
+                    this.open_remote(Source::Picked(file), window, cx);
+                });
+                if opened.is_err() {
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Indexes the dump from `source` in a new worker, with the indexing screen showing its
+    /// stages, then shows the main window over the worker. The window names the dump by its
+    /// file name.
+    #[cfg(target_family = "wasm")]
+    fn open_remote(&mut self, source: Source, window: &mut Window, cx: &mut Context<Self>) {
+        use std::future::Future;
+        use std::pin::Pin;
+
+        use crate::remote::dump::DumpInfo;
         use crate::remote::proto::DumpRef;
+        use crate::remote::web;
+        /// The open under way in the worker.
+        type Opened = Pin<Box<dyn Future<Output = Result<DumpInfo, String>>>>;
         self.stop_building();
         self.generation += 1;
         let generation = self.generation;
         self.index_ready = None;
         self.full_ready = None;
         self.showed_indexing = false;
-        let client = crate::remote::web::connect();
-        let progress: SharedProgress = Arc::new(Mutex::new(Progress::default()));
-        let p = progress.clone();
-        let url = format!("{}/dump", crate::remote::web::site_dir());
-        let opened = client.open_dump(DumpRef::Url(url), move |stage| Progress::push(&p, stage));
-        self.remote = Some(client);
+        let (name, picked) = match source {
+            Source::Served(name) => (name, None),
+            Source::Picked(file) => (file.name(), Some(file)),
+        };
         let path = PathBuf::from(name);
+        let progress: SharedProgress = Arc::new(Mutex::new(Progress::default()));
+        // The old screen goes first: a main window holds its worker's client. Then that worker
+        // ends (the old views may still hold the client), so its memory is free before the new
+        // index is built.
         self.screen = Screen::Indexing(Indexing {
             path: path.clone(),
             started: Instant::now(),
-            progress,
+            progress: progress.clone(),
         });
+        web::end_all();
+        let client = web::connect();
+        let on_progress = move |stage| Progress::push(&progress, stage);
+        let opened: Opened = match picked {
+            None => {
+                let url = format!("{}/dump", web::site_dir());
+                Box::pin(client.open_dump(DumpRef::Url(url), on_progress))
+            }
+            Some(file) => Box::pin(web::open_picked(&client, file, on_progress)),
+        };
+        self.remote = Some(client);
         cx.spawn_in(window, async move |this, cx| {
             let res = opened.await;
             let _ = this.update_in(cx, |this, window, cx| {
@@ -492,7 +542,8 @@ impl Shell {
                 });
                 match opened {
                     Ok((mut info, heap)) => {
-                        // The server knows the dump by its URL; the window names it.
+                        // The server knows the dump by its URL or as a picked file; the window
+                        // names it.
                         info.run.path = path;
                         this.index_ready = Some(this.started.elapsed());
                         this.full_ready = this.index_ready.filter(|_| info.has_full);
@@ -556,6 +607,7 @@ impl Shell {
     }
 
     /// Asks for a dump with the file dialog, then opens it.
+    #[cfg(not(target_family = "wasm"))]
     pub(crate) fn pick(window: &mut Window, cx: &mut Context<Self>) {
         let picked = platform::pick_dump(cx);
         cx.spawn_in(window, async move |this, cx| {
@@ -572,6 +624,17 @@ impl Shell {
             });
         })
         .detach();
+    }
+
+    /// Opens the browser's file dialog: a click on the page's picker, from the click or key
+    /// handler itself (the browser opens the dialog only then). The files set in the picker
+    /// open as [`Shell::watch_picker`] sees them.
+    #[cfg(target_family = "wasm")]
+    pub(crate) fn pick(_: &mut Window, _: &mut Context<Self>) {
+        match crate::remote::web::picker() {
+            Some(input) => input.click(),
+            None => web_sys::console::error_1(&"the page has no input to pick dumps with".into()),
+        }
     }
 
     fn render_failed(
