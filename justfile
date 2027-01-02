@@ -53,6 +53,18 @@ wasm-check:
 web-check:
     cargo clippy -p verne-app --no-default-features --target wasm32-unknown-unknown -- -D warnings
 
+# Build the browser site into target/web/site (app, glue, page, worker, the kit's icons).
+web-build:
+    cargo build --release -p verne-app --no-default-features --target wasm32-unknown-unknown
+    wasm-bindgen --target web --no-typescript --out-dir target/web/site/app target/wasm32-unknown-unknown/release/verne-app.wasm
+    cp crates/verne-app/web/index.html crates/verne-app/web/worker.js target/web/site/
+    rm -rf target/web/site/assets
+    cp -r "$(cargo metadata --format-version 1 | node -e 'let s = ""; process.stdin.on("data", (c) => (s += c)).on("end", () => console.log(require("path").dirname(JSON.parse(s).packages.find((p) => p.name === "gpui-kit-assets").manifest_path)))')/assets" target/web/site/assets
+
+# Check the site's page, worker and codec in headless Firefox (after `web-build`; prints JSON).
+web-selftest *args:
+    bash tools/web/selftest.sh {{ args }}
+
 # Everything CI runs on every platform (`sql-check` runs on Ubuntu as its own job).
 ci: fmt-check clippy test wasm-check
 
