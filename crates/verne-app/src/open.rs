@@ -6,20 +6,29 @@
 //! flag: `VERNE_INDEX_DIR`, then the config file, then the OS cache folder); new folders are
 //! created with mode 0700 by the index writer.
 
-use std::path::{Path, PathBuf};
+#[cfg(not(target_family = "wasm"))]
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
+#[cfg(not(target_family = "wasm"))]
 use std::time::{SystemTime, UNIX_EPOCH};
 use web_time::Instant;
 
 use verne_engine::Session;
+#[cfg(not(target_family = "wasm"))]
 use verne_index::disk::{BuildOptions, BuildReport, StoredIndex, ensure_index_cancellable};
 use verne_index::{Cancel, FrontOptions, IndexError, IndexOptions};
+use verne_store::DumpSource;
 use verne_store::config::Config;
+#[cfg(not(target_family = "wasm"))]
 use verne_store::index::{IndexError as StoreIndexError, IndexRoot, Stage};
-use verne_store::{DumpSource, Fingerprint, SourceStat, StoreError};
+#[cfg(not(target_family = "wasm"))]
+use verne_store::{Fingerprint, SourceStat, StoreError};
 
-use crate::adapter::{Heap, RunInfo, StageTimes};
+#[cfg(not(target_family = "wasm"))]
+use crate::adapter::StageTimes;
+use crate::adapter::{Heap, RunInfo};
 use crate::platform;
 
 /// Set by the hidden `--in-memory` flag: dumps are indexed in memory.
@@ -50,6 +59,7 @@ impl Progress {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Failure {
     /// Another process is writing the index (it may be `verne index`, or another window).
+    #[cfg_attr(target_family = "wasm", expect(dead_code))]
     Locked {
         dir: PathBuf,
         holder: Option<String>,
@@ -72,6 +82,7 @@ impl Failure {
                 Some(IndexError::DumpChanged) => {
                     return Self::Changed("its records no longer match the index".into());
                 }
+                #[cfg(not(target_family = "wasm"))]
                 Some(IndexError::Stored(StoreIndexError::Locked { dir, holder })) => {
                     return Self::Locked {
                         dir: dir.clone(),
@@ -80,6 +91,7 @@ impl Failure {
                 }
                 _ => {}
             }
+            #[cfg(not(target_family = "wasm"))]
             if let Some(StoreIndexError::Locked { dir, holder }) =
                 cause.downcast_ref::<StoreIndexError>()
             {
@@ -109,6 +121,8 @@ impl Gate {
         }
     }
 
+    // The gates hold back index folder builds only.
+    #[cfg_attr(target_family = "wasm", expect(dead_code))]
     fn wait(&self) {
         let Ok(mut g) = self.open.lock() else { return };
         while !*g {
@@ -126,6 +140,8 @@ pub(crate) struct Request {
     pub path: PathBuf,
     /// Build the whole index in memory instead of using an index folder (the browser build's
     /// way; hidden `--in-memory` flag).
+    // Every index is in memory in the browser.
+    #[cfg_attr(target_family = "wasm", expect(dead_code))]
     pub in_memory: bool,
     /// The index root; `None` resolves it as the CLI does.
     pub root: Option<PathBuf>,
@@ -158,12 +174,14 @@ impl Request {
 }
 
 /// The dump opened for reading: the source shared by every stage's session.
+#[cfg(not(target_family = "wasm"))]
 struct Opened {
     src: Arc<dyn DumpSource>,
     fingerprint: Fingerprint,
     dir: PathBuf,
 }
 
+#[cfg(not(target_family = "wasm"))]
 fn open_source(req: &Request) -> anyhow::Result<Opened> {
     let config = Config::load()?;
     let src: Arc<dyn DumpSource> = Arc::from(platform::open_dump(&req.path, &config)?);
@@ -196,22 +214,29 @@ pub(crate) fn query_threads() -> usize {
     *THREADS.get_or_init(|| Config::load().unwrap_or_default().threads().max(1))
 }
 
-/// Worker threads for building: the config file's `threads`, else one per physical core (so
+/// Worker threads for indexing: the config file's `threads`, else one per physical core (so
 /// the second hardware thread of each core stays free for the UI).
-fn build_options() -> BuildOptions {
+fn index_options() -> IndexOptions {
     let threads = Config::load().unwrap_or_default().threads();
-    BuildOptions {
-        index: IndexOptions {
-            front: FrontOptions {
-                threads,
-                ..FrontOptions::default()
-            },
-            ..IndexOptions::default()
+    IndexOptions {
+        front: FrontOptions {
+            threads,
+            ..FrontOptions::default()
         },
+        ..IndexOptions::default()
+    }
+}
+
+/// How an index folder is built: [`index_options`].
+#[cfg(not(target_family = "wasm"))]
+fn build_options() -> BuildOptions {
+    BuildOptions {
+        index: index_options(),
         ..BuildOptions::default()
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 fn times(stages: &[verne_index::disk::StageSeconds]) -> StageTimes {
     stages
         .iter()
@@ -220,6 +245,7 @@ fn times(stages: &[verne_index::disk::StageSeconds]) -> StageTimes {
 }
 
 /// Bytes of the files in `dir` (apparent sizes; one `stat` per file).
+#[cfg(not(target_family = "wasm"))]
 pub(crate) fn folder_bytes(dir: &Path) -> Option<u64> {
     let mut n = 0;
     for e in std::fs::read_dir(dir).ok()? {
@@ -228,6 +254,7 @@ pub(crate) fn folder_bytes(dir: &Path) -> Option<u64> {
     Some(n)
 }
 
+#[cfg(not(target_family = "wasm"))]
 fn run_info(req: &Request, o: &Opened, report: &BuildReport) -> RunInfo {
     let meta = &report.meta;
     RunInfo {
@@ -249,6 +276,7 @@ fn run_info(req: &Request, o: &Opened, report: &BuildReport) -> RunInfo {
 
 /// Opens `req`'s dump with at least the graph stage, building it if missing. `progress` gets
 /// each stage as it starts (nothing when the index is there already).
+#[cfg(not(target_family = "wasm"))]
 pub(crate) fn open_graph(req: &Request, progress: &SharedProgress) -> anyhow::Result<Heap> {
     if req.in_memory {
         return open_in_memory(req, progress);
@@ -278,7 +306,14 @@ pub(crate) fn open_graph(req: &Request, progress: &SharedProgress) -> anyhow::Re
     Ok(Heap::new(session, run_info(req, &o, &report)))
 }
 
+/// Opens `req`'s dump: the browser has no index folders, so it is indexed in memory.
+#[cfg(target_family = "wasm")]
+pub(crate) fn open_graph(req: &Request, progress: &SharedProgress) -> anyhow::Result<Heap> {
+    open_in_memory(req, progress)
+}
+
 /// Adds the full stage to `graph`'s index and opens it (seconds of work on a large dump).
+#[cfg(not(target_family = "wasm"))]
 pub(crate) fn open_full(
     req: &Request,
     graph: &Heap,
@@ -318,6 +353,12 @@ pub(crate) fn open_full(
     Ok(Heap::new(session, run))
 }
 
+/// In the browser every index is in memory and has both stages already.
+#[cfg(target_family = "wasm")]
+pub(crate) fn open_full(_: &Request, _: &Heap, _: &SharedProgress) -> anyhow::Result<Heap> {
+    anyhow::bail!("the index is not in a folder")
+}
+
 /// Scans and indexes the dump in memory, both stages at once (no index folder).
 fn open_in_memory(req: &Request, progress: &SharedProgress) -> anyhow::Result<Heap> {
     let config = Config::load()?;
@@ -329,7 +370,7 @@ fn open_in_memory(req: &Request, progress: &SharedProgress) -> anyhow::Result<He
     let index = verne_index::build_index_cancellable(
         &*src,
         &scan,
-        &build_options().index,
+        &index_options(),
         &mut |stage| {
             Progress::push(progress, stage);
         },
@@ -351,8 +392,10 @@ fn open_in_memory(req: &Request, progress: &SharedProgress) -> anyhow::Result<He
 
 /// A source whose file seems to change while it is read: its modification time now is a
 /// second later than when it was opened. Only for the self-check of that error.
+#[cfg(not(target_family = "wasm"))]
 struct Changing(Arc<dyn DumpSource>);
 
+#[cfg(not(target_family = "wasm"))]
 impl DumpSource for Changing {
     fn len(&self) -> u64 {
         self.0.len()

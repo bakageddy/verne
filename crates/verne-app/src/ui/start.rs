@@ -8,6 +8,8 @@ use std::rc::Rc;
 use std::time::SystemTime;
 use web_time::Instant;
 
+#[cfg(not(target_family = "wasm"))]
+use gpui_kit::App;
 use gpui_kit::component::{
     ActiveTheme as _, ElementExt as _, Icon, IconName,
     button::{Button, ButtonVariants as _},
@@ -15,14 +17,17 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, Bounds, Context, FontWeight, InteractiveElement as _, IntoElement,
+    AnyElement, Bounds, Context, FontWeight, InteractiveElement as _, IntoElement,
     ParentElement as _, Pixels, SharedString, StatefulInteractiveElement as _, Styled as _, div,
     px,
 };
+#[cfg(not(target_family = "wasm"))]
 use verne_store::config::Config;
+#[cfg(not(target_family = "wasm"))]
 use verne_store::index::{IndexRoot, IndexState, RootSource};
 
 use crate::format::{bytes, seconds};
+#[cfg(not(target_family = "wasm"))]
 use crate::platform::Scripted;
 use crate::ui::shell::{Indexing, Shell};
 use crate::ui::style::{
@@ -45,6 +50,7 @@ pub(crate) struct Recent {
 /// The index root the recent list reads. A scripted run (self-checks, shots) reads only the
 /// root it was given or `VERNE_INDEX_DIR`: never the user's own, whose dumps must not show
 /// in a screenshot.
+#[cfg(not(target_family = "wasm"))]
 pub(crate) fn recents_root(cx: &App) -> Option<IndexRoot> {
     if let Some(s) = cx.try_global::<Scripted>() {
         return s.index_root.clone().map(IndexRoot::new).or_else(|| {
@@ -58,6 +64,7 @@ pub(crate) fn recents_root(cx: &App) -> Option<IndexRoot> {
 
 /// The dumps of `root`'s complete indexes that still exist, most recently used first, one
 /// per path (a few `stat`s per index folder; run it off the UI thread).
+#[cfg(not(target_family = "wasm"))]
 pub(crate) fn recents(root: &IndexRoot) -> Vec<Recent> {
     let Ok(list) = root.list() else {
         return Vec::new();

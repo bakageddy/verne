@@ -32,7 +32,9 @@ use crate::open::{self, Failure, Progress, Request, SharedProgress};
 use crate::platform;
 use crate::selfcheck::SelfCheck;
 use crate::ui::main_view::MainView;
-use crate::ui::start::{Recent, RecentRows, recents, recents_root, render_indexing, render_start};
+use crate::ui::start::{Recent, RecentRows, render_indexing, render_start};
+#[cfg(not(target_family = "wasm"))]
+use crate::ui::start::{recents, recents_root};
 
 actions!(shell, [OpenDump]);
 
@@ -94,6 +96,8 @@ pub(crate) struct Shell {
     building: Option<verne_index::Cancel>,
     /// The start screen's recent dumps: `None` until read (after the start screen shows).
     pub recents: Option<Vec<Recent>>,
+    // No recent list in the browser.
+    #[cfg_attr(target_family = "wasm", expect(dead_code))]
     recents_loading: bool,
     /// Where the recent rows were painted.
     pub recent_rows: RecentRows,
@@ -355,6 +359,7 @@ impl Shell {
     }
 
     /// Reads the recent dumps in the background, once per visit of the start screen.
+    #[cfg(not(target_family = "wasm"))]
     fn load_recents(&mut self, cx: &mut Context<Self>) {
         if self.recents_loading || self.recents.is_some() {
             return;
@@ -374,6 +379,12 @@ impl Shell {
             });
         })
         .detach();
+    }
+
+    /// The recent dumps come from index folders, which the browser does not have.
+    #[cfg(target_family = "wasm")]
+    fn load_recents(&mut self, _: &mut Context<Self>) {
+        self.recents = Some(Vec::new());
     }
 
     /// Back to the start screen from the indexing screen: the build stops (within a step of

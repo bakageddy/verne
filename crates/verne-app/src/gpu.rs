@@ -2,21 +2,32 @@
 //! and no error (seen with a `VK_ICD_FILENAMES` that points at drivers the system Vulkan loader
 //! rejects). If no frame is painted within [`FIRST_FRAME_TIMEOUT`], the watchdog says what is
 //! wrong; if `VK_ICD_FILENAMES` is set it restarts the app once without it (the loader then
-//! finds the system drivers), otherwise it exits with status 3.
+//! finds the system drivers), otherwise it exits with status 3. It does not run in the browser,
+//! which has no threads to wait on and no process to restart.
 
+#[cfg(not(target_family = "wasm"))]
 use std::ffi::OsString;
+#[cfg(not(target_family = "wasm"))]
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
+#[cfg(not(target_family = "wasm"))]
+use std::sync::atomic::Ordering;
 use std::time::Duration;
+#[cfg(not(target_family = "wasm"))]
 use web_time::Instant;
 
+#[cfg(not(target_family = "wasm"))]
 use crate::metrics::FIRST_FRAME;
+#[cfg(not(target_family = "wasm"))]
 use crate::out;
 
 /// Default wait for the first frame; `VERNE_APP_FIRST_FRAME_TIMEOUT_MS` overrides it.
+#[cfg(not(target_family = "wasm"))]
 pub(crate) const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(8);
+#[cfg(not(target_family = "wasm"))]
 const TIMEOUT_ENV: &str = "VERNE_APP_FIRST_FRAME_TIMEOUT_MS";
 
+#[cfg(not(target_family = "wasm"))]
 fn timeout() -> Duration {
     std::env::var(TIMEOUT_ENV)
         .ok()
@@ -26,7 +37,9 @@ fn timeout() -> Duration {
 /// Set in the restarted process (to the milliseconds the first attempt took) so it restarts at
 /// most once and the self-check's time limit covers both attempts.
 pub(crate) const RETRY_ENV: &str = "VERNE_APP_GPU_RETRY";
+#[cfg(not(target_family = "wasm"))]
 const ICD_ENV: &str = "VK_ICD_FILENAMES";
+#[cfg(not(target_family = "wasm"))]
 pub(crate) const EXIT_NO_GPU: i32 = 3;
 
 /// Set once this process has started the restart: from then on the restarted process speaks
@@ -47,6 +60,7 @@ pub(crate) fn time_before_retry() -> Duration {
 }
 
 /// Starts the watchdog thread.
+#[cfg(not(target_family = "wasm"))]
 pub(crate) fn watch(started: Instant) {
     let spawned = std::thread::Builder::new()
         .name("first-frame-watchdog".into())
@@ -69,6 +83,7 @@ pub(crate) fn watch(started: Instant) {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 fn no_frame(limit: Duration, started: Instant) -> ! {
     out::err(&format!(
         "verne-app: no frame was drawn {:.1} s after start: the GPU renderer did not come up.",
@@ -96,6 +111,7 @@ fn no_frame(limit: Duration, started: Instant) -> ! {
     std::process::exit(EXIT_NO_GPU)
 }
 
+#[cfg(not(target_family = "wasm"))]
 fn restart_without_icd(started: Instant) -> ! {
     let exe = std::env::current_exe();
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
@@ -122,6 +138,7 @@ fn restart_without_icd(started: Instant) -> ! {
 }
 
 /// Vulkan driver manifests installed by the system (Linux).
+#[cfg(not(target_family = "wasm"))]
 fn system_icds() -> Vec<String> {
     let mut v: Vec<String> = std::fs::read_dir("/usr/share/vulkan/icd.d")
         .into_iter()
