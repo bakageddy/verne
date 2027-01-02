@@ -1,6 +1,7 @@
 name: Release
 
-# A tag `v<version>` builds the packages below and publishes them as a GitHub release. A push
+# A tag `v<version>` creates a GitHub release and builds the packages below; each job adds its
+# packages to the release as soon as it has them, so one that fails holds nothing back. A push
 # to main that changes this file, `packaging/` or the flake, and a manual run, build and
 # collect the same packages without publishing: that is how a change to the release is tried.
 on:
@@ -31,6 +32,8 @@ jobs:
   version:
     name: Version
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     outputs:
       version: ${{ steps.read.outputs.version }}
     steps:
@@ -46,12 +49,25 @@ jobs:
             exit 1
           fi
 
+      # The release exists before anything is built, so each job below adds its packages the
+      # moment it has them, and a job that fails or never starts holds nothing else back.
+      - name: Create the release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1 ||
+            gh release create "$GITHUB_REF_NAME" --title "verne ${GITHUB_REF_NAME#v}" --generate-notes --verify-tag
+
   # The CLI and the desktop app as a .deb each. dpkg finds the libraries the binaries link;
   # what the app loads when it starts (Vulkan, fontconfig, Wayland) is named by hand.
   deb:
     name: Ubuntu (deb)
     needs: version
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     env:
       VERSION: ${{ needs.version.outputs.version }}
     steps:
@@ -118,19 +134,29 @@ jobs:
           path: dist/
           if-no-files-found: error
 
+      - name: Add the packages to the release
+        if: github.ref_type == 'tag'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+
   # GitHub has no Fedora runner, so the .rpm packages are built in a container on an Ubuntu
   # host. rpmbuild finds the libraries the binaries link.
   rpm:
     name: Fedora (rpm)
     needs: version
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     container: fedora:latest
     env:
       VERSION: ${{ needs.version.outputs.version }}
     steps:
       - name: Install build tools and the GUI libraries the desktop app builds against
         run: |
-          dnf -y install git gcc gcc-c++ make cmake clang curl tar gzip rpm-build \
+          dnf -y install git gh gcc gcc-c++ make cmake clang curl tar gzip rpm-build \
             libxkbcommon-devel libxkbcommon-x11-devel libxcb-devel libX11-devel \
             wayland-devel fontconfig-devel freetype-devel vulkan-loader-devel
 
@@ -202,11 +228,21 @@ jobs:
           path: dist/
           if-no-files-found: error
 
+      - name: Add the packages to the release
+        if: github.ref_type == 'tag'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+
   # The CLI as a .tar.gz and the app as Verne.app in a .zip and in a .dmg, for Apple silicon.
   macos:
     name: macOS
     needs: version
     runs-on: macos-latest
+    permissions:
+      contents: write
     env:
       VERSION: ${{ needs.version.outputs.version }}
     steps:
@@ -258,11 +294,21 @@ jobs:
           path: dist/
           if-no-files-found: error
 
+      - name: Add the packages to the release
+        if: github.ref_type == 'tag'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+
   # The CLI and the app as a .zip each, and both in one installer.
   windows:
     name: Windows
     needs: version
     runs-on: windows-latest
+    permissions:
+      contents: write
     env:
       VERSION: ${{ needs.version.outputs.version }}
     steps:
@@ -311,12 +357,22 @@ jobs:
           path: dist/
           if-no-files-found: error
 
+      - name: Add the packages to the release
+        if: github.ref_type == 'tag'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+
   # The web version, for Linux: `verne` with `serve`, and beside it the site it serves (in
   # `web`, where `verne serve` looks).
   server:
     name: Server (Linux)
     needs: version
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     env:
       VERSION: ${{ needs.version.outputs.version }}
     steps:
@@ -366,6 +422,14 @@ jobs:
           path: dist/
           if-no-files-found: error
 
+      - name: Add the packages to the release
+        if: github.ref_type == 'tag'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+
   # The flake builds for Nix users (`nix build`, `nix run`). It is checked here and does not
   # feed the release: the packages above are the ones that run on a stock system.
   nix:
@@ -380,10 +444,12 @@ jobs:
       - name: Build the CLI and the desktop app
         run: nix build .#verne .#verne-app --print-build-logs
 
-  # Every package above with their checksums, and on a tag the GitHub release that holds them.
+  # The checksums of whatever was built, once every package job has ended, failed ones
+  # included.
   release:
-    name: Release
+    name: Checksums
     needs: [deb, rpm, macos, windows, server]
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -399,9 +465,9 @@ jobs:
           sha256sum * > SHA256SUMS
           cat SHA256SUMS
 
-      - name: Create the release
+      - name: Add the checksums to the release
         if: github.ref_type == 'tag'
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: gh release create "$GITHUB_REF_NAME" dist/* --title "verne ${GITHUB_REF_NAME#v}" --generate-notes --verify-tag
+        run: gh release upload "$GITHUB_REF_NAME" dist/SHA256SUMS --clobber
