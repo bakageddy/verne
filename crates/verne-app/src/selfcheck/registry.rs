@@ -12,8 +12,9 @@ use gpui_kit::{App, Context, Entity, Window};
 use serde_json::json;
 
 use super::{Phase, SelfCheck, round3, verify};
+use crate::remote::asks::GoItem;
 use crate::ui::body::AnyTable;
-use crate::ui::main_view::{GoItem, MainView};
+use crate::ui::main_view::MainView;
 use crate::ui::registry::{Arg, Takes, VIEWS, ViewKind};
 use crate::ui::shell::Shell;
 use crate::ui::vtable::{LayoutProbe, ObjectAction, SortKey};

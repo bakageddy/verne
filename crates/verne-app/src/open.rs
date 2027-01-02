@@ -359,6 +359,15 @@ pub(crate) fn open_full(_: &Request, _: &Heap, _: &SharedProgress) -> anyhow::Re
     anyhow::bail!("the index is not in a folder")
 }
 
+/// Opens `req`'s dump with both stages: the full stage is added unless the index has it.
+pub(crate) fn open_both(req: &Request, progress: &SharedProgress) -> anyhow::Result<Heap> {
+    let graph = open_graph(req, progress)?;
+    if graph.has_full() {
+        return Ok(graph);
+    }
+    open_full(req, &graph, progress)
+}
+
 /// Scans and indexes the dump in memory, both stages at once (no index folder).
 fn open_in_memory(req: &Request, progress: &SharedProgress) -> anyhow::Result<Heap> {
     let config = Config::load()?;

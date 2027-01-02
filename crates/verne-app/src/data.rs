@@ -11,7 +11,7 @@ use std::sync::atomic::AtomicBool;
 #[cfg(not(target_family = "wasm"))]
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use gpui_kit::{App, Context, Task};
+use gpui_kit::{App, Context, Task, Window};
 
 use crate::adapter::Heap;
 use crate::platform;
@@ -226,10 +226,6 @@ impl Data {
     }
 
     /// Asks `q` off the UI thread.
-    #[cfg_attr(
-        not(target_family = "wasm"),
-        expect(dead_code, reason = "no view asks through this yet")
-    )]
     pub(crate) fn ask<Q: Ask>(&self, q: Q, cx: &App) -> Task<Result<Q::Answer, String>> {
         match self {
             Self::Direct(heap) => {
@@ -256,10 +252,6 @@ impl Data {
 
     /// For a question that is quick to answer: `then` runs at once, on this call, when the
     /// index is in this process, and when the answer arrives otherwise.
-    #[cfg_attr(
-        not(target_family = "wasm"),
-        expect(dead_code, reason = "no view asks through this yet")
-    )]
     pub(crate) fn ask_then<Q: Ask, V: 'static>(
         &self,
         q: Q,
@@ -275,6 +267,30 @@ impl Data {
                     let answer = answer.await;
                     // The view may be gone by now.
                     this.update(cx, |view, cx| then(view, answer, cx)).ok();
+                })
+                .detach();
+            }
+        }
+    }
+
+    /// [`Data::ask_then`] for a `then` that needs the window.
+    pub(crate) fn ask_then_in<Q: Ask, V: 'static>(
+        &self,
+        q: Q,
+        view: &mut V,
+        window: &mut Window,
+        cx: &mut Context<V>,
+        then: impl FnOnce(&mut V, Result<Q::Answer, String>, &mut Window, &mut Context<V>) + 'static,
+    ) {
+        match self {
+            Self::Direct(heap) => then(view, Ok(q.answer(heap)), window, cx),
+            Self::Remote { .. } => {
+                let answer = self.ask(q, cx);
+                cx.spawn_in(window, async move |this, cx| {
+                    let answer = answer.await;
+                    // The view or its window may be gone by now.
+                    this.update_in(cx, |view, window, cx| then(view, answer, window, cx))
+                        .ok();
                 })
                 .detach();
             }

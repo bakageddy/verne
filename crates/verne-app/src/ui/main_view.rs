@@ -40,6 +40,7 @@ use crate::format::{bytes, group_digits};
 use crate::metrics;
 use crate::platform;
 use crate::remote::Ask as _;
+use crate::remote::asks::{ClassName, GoItem, GoMatches, ObjectFacts};
 use crate::remote::dump::GetDumpInfo;
 use crate::ui::body::{AnyBody, AnyTable, BodyEvent, DumpState, Memory};
 use crate::ui::object_panel::{NEEDS_FULL, ObjectPanel, PanelTab};
@@ -62,10 +63,6 @@ const HISTORY: usize = 1000;
 const MEMORY_EVERY: Duration = Duration::from_secs(2);
 /// How often views computing redraw their elapsed time.
 const TICK: Duration = Duration::from_millis(500);
-/// Matches the go-to box lists.
-pub(crate) const GOTO_MAX: usize = 12;
-/// Class names the go-to box ranks before keeping [`GOTO_MAX`].
-const GOTO_CANDIDATES: usize = 400;
 
 actions!(
     main_view,
@@ -165,13 +162,6 @@ pub(crate) struct Tab {
     pub body: Option<Rc<dyn AnyBody>>,
 }
 
-/// A match of the go-to box.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum GoItem {
-    Object { id: u32, label: SharedString },
-    Class { id: u32, name: SharedString },
-}
-
 #[derive(Clone)]
 struct SplitDrag;
 
@@ -217,22 +207,12 @@ pub(crate) struct MainView {
     _subs: Vec<Subscription>,
 }
 
-fn title_of(spec: &ViewSpec, arg: Arg, heap: &Heap) -> SharedString {
-    if let (ViewKind::FindStrings, Arg::Object(id)) = (spec.kind, arg) {
-        let label = heap
-            .with(|q| crate::objects::object_label(q, id, 40))
-            .unwrap_or_else(|_| format!("object {id}"));
-        return format!("Strings like {label}").into();
-    }
-    match arg {
-        Arg::None => spec.title.into(),
-        Arg::Class(c) => format!("{} of {}", spec.title, heap.class_name(c)).into(),
-        Arg::Object(id) => {
-            let label = heap
-                .with(|q| crate::objects::object_label(q, id, 40))
-                .unwrap_or_else(|_| format!("object {id}"));
-            format!("{} of {label}", spec.title).into()
-        }
+/// A tab's title for an object whose label is `label`.
+fn object_title(spec: &ViewSpec, label: &str) -> SharedString {
+    if spec.kind == ViewKind::FindStrings {
+        format!("Strings like {label}").into()
+    } else {
+        format!("{} of {label}", spec.title).into()
     }
 }
 
@@ -360,13 +340,7 @@ impl MainView {
             error: None,
         });
         let p = progress.clone();
-        let work = platform::background(cx, move || {
-            let graph = crate::open::open_graph(&req, &p)?;
-            if graph.has_full() {
-                return Ok(graph);
-            }
-            crate::open::open_full(&req, &graph, &p)
-        });
+        let work = platform::background(cx, move || crate::open::open_both(&req, &p));
         // The step shown while it opens.
         cx.spawn_in(window, async move |this, cx| {
             loop {
@@ -658,15 +632,15 @@ impl MainView {
             i
         } else {
             let spec = registry::spec(kind);
-            let heap = self.heap(cx);
             self.next_tab += 1;
             self.tabs.push(Tab {
                 id: self.next_tab,
                 kind,
                 arg,
-                title: title_of(spec, arg, &heap),
+                title: spec.title.into(),
                 body: None,
             });
+            self.title_tab(self.next_tab, spec, arg, cx);
             let i = self.tabs.len() - 1;
             if spec.needs == Stage::Graph || self.has_full(cx) {
                 self.create_body(i, window, cx);
@@ -682,6 +656,31 @@ impl MainView {
         self.focus_tab(i, window, cx);
         cx.notify();
         i
+    }
+
+    /// Titles tab `id` with the name of its argument (at once with the index in this process).
+    fn title_tab(&mut self, id: u64, spec: &'static ViewSpec, arg: Arg, cx: &mut Context<Self>) {
+        fn set(this: &mut MainView, id: u64, title: SharedString, cx: &mut Context<MainView>) {
+            if let Some(t) = this.tabs.iter_mut().find(|t| t.id == id) {
+                t.title = title;
+                cx.notify();
+            }
+        }
+        let data = self.state.read(cx).data.clone();
+        match arg {
+            Arg::None => {}
+            Arg::Class(class) => {
+                data.ask_then(ClassName { class }, self, cx, move |this, name, cx| {
+                    if let Ok(name) = name {
+                        set(this, id, format!("{} of {name}", spec.title).into(), cx);
+                    }
+                });
+            }
+            Arg::Object(o) => data.ask_then(ObjectFacts { id: o }, self, cx, move |this, f, cx| {
+                let label = f.map_or_else(|_| format!("object {o}"), |f| f.label);
+                set(this, id, object_title(spec, &label), cx);
+            }),
+        }
     }
 
     fn create_body(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -870,54 +869,79 @@ impl MainView {
                 None => self.note = "That object has no class".into(),
             },
             ObjectAction::Collections => match target.class {
-                Some(c) => {
-                    // Array classes go to the arrays view, the others to the collections view.
-                    let kind = if self.heap(cx).class_name(c).ends_with("[]") {
-                        ViewKind::Arrays
-                    } else {
-                        ViewKind::Collections
-                    };
-                    self.open_view(kind, Arg::Class(c), window, cx);
+                Some(class) => {
+                    let data = self.state.read(cx).data.clone();
+                    data.ask_then_in(
+                        ClassName { class },
+                        self,
+                        window,
+                        cx,
+                        move |this, name, window, cx| match name {
+                            Ok(name) => {
+                                // Array classes go to the arrays view, the others to the
+                                // collections view.
+                                let kind = if name.ends_with("[]") {
+                                    ViewKind::Arrays
+                                } else {
+                                    ViewKind::Collections
+                                };
+                                this.open_view(kind, Arg::Class(class), window, cx);
+                            }
+                            Err(e) => this.failed(&e, cx),
+                        },
+                    );
                 }
                 None => self.note = "That object has no class".into(),
             },
             ObjectAction::StringsWithText => {
-                let heap = self.heap(cx);
-                let is_string = heap
-                    .class_of(target.object)
-                    .is_some_and(|c| heap.class_name(c) == "java.lang.String");
-                if is_string {
-                    self.open_view(
-                        ViewKind::FindStrings,
-                        Arg::Object(target.object),
-                        window,
-                        cx,
-                    );
-                } else {
-                    self.note = "That object is not a string".into();
-                }
+                let (data, id) = (self.state.read(cx).data.clone(), target.object);
+                data.ask_then_in(
+                    ObjectFacts { id },
+                    self,
+                    window,
+                    cx,
+                    move |this, facts, window, cx| match facts {
+                        Ok(f) if f.class_name.as_deref() == Some("java.lang.String") => {
+                            this.open_view(ViewKind::FindStrings, Arg::Object(id), window, cx);
+                        }
+                        Ok(_) => {
+                            this.note = "That object is not a string".into();
+                            cx.notify();
+                        }
+                        Err(e) => this.failed(&e, cx),
+                    },
+                );
             }
             ObjectAction::PathsFromRoots => {
                 self.inspect(target.object, cx);
                 self.panel_tab(PanelTab::Path, window, cx);
             }
             ObjectAction::CopyAddress => {
-                let heap = self.heap(cx);
-                let address = heap
-                    .with(|q| q.index.address_of(target.object).unwrap_or(0))
-                    .unwrap_or(0);
-                platform::copy_text(cx, format!("{address:#x}"));
-                self.note = "Copied the address".into();
+                let data = self.state.read(cx).data.clone();
+                let id = target.object;
+                data.ask_then(ObjectFacts { id }, self, cx, |this, facts, cx| {
+                    let address = facts.map_or(0, |f| f.address);
+                    platform::copy_text(cx, format!("{address:#x}"));
+                    this.note = "Copied the address".into();
+                    cx.notify();
+                });
             }
             ObjectAction::CopyClassName => {
-                let heap = self.heap(cx);
-                let class = target.class.or_else(|| heap.class_of(target.object));
-                match class {
-                    Some(c) => {
-                        platform::copy_text(cx, heap.class_name(c));
-                        self.note = "Copied the class name".into();
+                let data = self.state.read(cx).data.clone();
+                match target.class {
+                    Some(class) => {
+                        data.ask_then(ClassName { class }, self, cx, |this, name, cx| {
+                            this.copy_class(name.map(Some), cx);
+                        });
                     }
-                    None => self.note = "That object has no class".into(),
+                    None => data.ask_then(
+                        ObjectFacts { id: target.object },
+                        self,
+                        cx,
+                        |this, facts, cx| {
+                            this.copy_class(facts.map(|f| f.class_name), cx);
+                        },
+                    ),
                 }
             }
             ObjectAction::RetainedSet | ObjectAction::ImmediateDominators => {
@@ -949,6 +973,25 @@ impl MainView {
             });
         }
         self.panel.update(cx, |p, cx| p.show(id, cx));
+        cx.notify();
+    }
+
+    /// Copies a class name (`None`: the object has no class).
+    fn copy_class(&mut self, name: Result<Option<String>, String>, cx: &mut Context<Self>) {
+        match name {
+            Ok(Some(name)) => {
+                platform::copy_text(cx, name);
+                self.note = "Copied the class name".into();
+            }
+            Ok(None) => self.note = "That object has no class".into(),
+            Err(e) => self.note = e.into(),
+        }
+        cx.notify();
+    }
+
+    /// Notes a question the index could not answer.
+    fn failed(&mut self, why: &str, cx: &mut Context<Self>) {
+        self.note = why.to_owned().into();
         cx.notify();
     }
 
@@ -1058,10 +1101,9 @@ impl MainView {
             return;
         }
         self.goto_pending += 1;
-        let heap = self.heap(cx);
-        let work = platform::background(cx, move || go_matches(&heap, text.trim()));
+        let work = self.state.read(cx).data.ask(GoMatches { text }, cx);
         cx.spawn(async move |this, cx| {
-            let found = work.await;
+            let found = work.await.unwrap_or_default();
             let _ = this.update(cx, |this, cx| {
                 this.goto_pending -= 1;
                 if generation == this.goto_gen {
@@ -1073,6 +1115,14 @@ impl MainView {
         })
         .detach();
         cx.notify();
+    }
+
+    /// Shows `id` in the object panel (opening the histogram when no view shows the panel).
+    fn go_to_panel(&mut self, id: u32, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.shows_panel() {
+            self.open_view(ViewKind::Histogram, Arg::None, window, cx);
+        }
+        self.inspect(id, cx);
     }
 
     fn go_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1095,14 +1145,24 @@ impl MainView {
         match *item {
             GoItem::Class { id, .. } => self.list_instances(id, window, cx),
             GoItem::Object { id, .. } => {
-                if self.has_full(cx) && crate::objects::dominators_of(&self.heap(cx), id).is_some()
-                {
-                    self.show_in_dominator_tree(id, window, cx);
+                if self.has_full(cx) {
+                    let data = self.state.read(cx).data.clone();
+                    data.ask_then_in(
+                        ObjectFacts { id },
+                        self,
+                        window,
+                        cx,
+                        move |this, facts, window, cx| {
+                            if facts.is_ok_and(|f| f.dominated) {
+                                this.show_in_dominator_tree(id, window, cx);
+                            } else {
+                                this.go_to_panel(id, window, cx);
+                            }
+                            cx.notify();
+                        },
+                    );
                 } else {
-                    if !self.shows_panel() {
-                        self.open_view(ViewKind::Histogram, Arg::None, window, cx);
-                    }
-                    self.inspect(id, cx);
+                    self.go_to_panel(id, window, cx);
                 }
             }
         }
@@ -1980,69 +2040,6 @@ impl MainView {
                 anon.map_or_else(|| "n/a".into(), bytes)
             ))
     }
-}
-
-/// The matches of `text` in the go-to box: at most [`GOTO_MAX`].
-pub(crate) fn go_matches(heap: &Heap, text: &str) -> Vec<GoItem> {
-    let mut out = Vec::new();
-    let _ = heap.with(|q| {
-        let count = u64::from(q.index.objects);
-        let object = |id: u32| GoItem::Object {
-            id,
-            label: crate::objects::object_label(q, id, crate::objects::ROW_STRING_CHARS).into(),
-        };
-        if let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
-            if let Some(id) = u64::from_str_radix(hex, 16)
-                .ok()
-                .and_then(|a| q.objects.id_at(a))
-            {
-                out.push(object(id));
-            }
-            return;
-        }
-        if let Ok(id) = text.parse::<u32>()
-            && u64::from(id) < count
-        {
-            out.push(object(id));
-        }
-        // Class names containing the text: exact simple names first, then shorter names.
-        let needle = text.to_ascii_lowercase();
-        let classes = &q.index.classes;
-        let mut found: Vec<(u8, usize, u32)> = Vec::new();
-        for c in 0..u32::try_from(classes.len()).unwrap_or(u32::MAX) {
-            let Some(cl) = classes.get(c) else { continue };
-            let name = cl.name.as_str();
-            if !contains_ignore_case(name, &needle) {
-                continue;
-            }
-            let simple = &name[style::package_len(name)..];
-            let rank = if simple.eq_ignore_ascii_case(text) {
-                0
-            } else if simple.to_ascii_lowercase().starts_with(&needle) {
-                1
-            } else {
-                2
-            };
-            found.push((rank, name.len(), c));
-            if found.len() >= GOTO_CANDIDATES {
-                break;
-            }
-        }
-        found.sort_unstable();
-        for (_, _, c) in found.into_iter().take(GOTO_MAX.saturating_sub(out.len())) {
-            let name = classes.get(c).map_or("?", |cl| cl.name.as_str());
-            out.push(GoItem::Class {
-                id: c,
-                name: name.to_owned().into(),
-            });
-        }
-    });
-    out
-}
-
-fn contains_ignore_case(haystack: &str, lower_needle: &str) -> bool {
-    let (h, n) = (haystack.as_bytes(), lower_needle.as_bytes());
-    n.is_empty() || h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
 }
 
 impl Render for MainView {
