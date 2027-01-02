@@ -585,6 +585,37 @@ fn scratch_arrays_live_in_files_outside_the_index() {
 }
 
 #[test]
+fn scratch_places_arrays_in_ram_or_files() {
+    use crate::{Backing, Placement, Scratch};
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = folder(&tmp);
+    let w = new_writer(&dir);
+    assert_eq!(Scratch::ram().placement(), Placement::Ram);
+    assert_eq!(Scratch::RAM.placement(), Placement::Ram);
+    assert_eq!(Scratch::default().placement(), Placement::Ram);
+    let files = Scratch::files(&w);
+    assert_eq!(files.placement(), Placement::File);
+
+    let mut r = Scratch::ram()
+        .array::<u32>("s", 100, Backing::Heap)
+        .unwrap();
+    let mut f = files.array::<u32>("s", 100, Backing::Heap).unwrap();
+    assert_eq!(r.placement(), Placement::Ram);
+    assert_eq!(f.placement(), Placement::File);
+    for c in [&mut r, &mut f] {
+        assert_eq!(c.len(), 100);
+        assert!(c.iter().all(|&x| x == 0));
+        c[99] = 5;
+        c.truncate(50);
+        assert_eq!(c.len(), 50);
+    }
+    assert!(dir.join("s.scratch").exists());
+    drop((r, f));
+    assert!(!dir.join("s.scratch").exists());
+    w.finish(Stage::Graph, &()).unwrap();
+}
+
+#[test]
 fn extending_removes_stray_scratch_files() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = folder(&tmp);

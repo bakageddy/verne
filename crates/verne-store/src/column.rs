@@ -22,7 +22,7 @@ pub enum Placement {
     File,
 }
 
-/// An output array: in RAM or mapped from its index file. Derefs to `[T]`.
+/// An output or scratch array: in RAM or mapped from a file. Derefs to `[T]`.
 #[derive(Debug)]
 pub struct Column<'w, T: Element> {
     inner: Inner<'w, T>,
@@ -33,6 +33,16 @@ enum Inner<'w, T: Element> {
     Ram(HugePageArray<T>, PhantomData<&'w ()>),
     #[cfg(not(target_family = "wasm"))]
     File(crate::index::FileArray<'w, T>),
+}
+
+impl<'w, T: Element> Column<'w, T> {
+    /// A column mapped from a file (an index array or a scratch array).
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn file(f: crate::index::FileArray<'w, T>) -> Self {
+        Self {
+            inner: Inner::File(f),
+        }
+    }
 }
 
 impl<T: Element> Column<'_, T> {
@@ -195,9 +205,7 @@ impl<'w> Outputs<'w> {
             let f = w
                 .array::<T>(name, len as u64)
                 .map_err(|e| StoreError::Index(Box::new(e)))?;
-            return Ok(Column {
-                inner: Inner::File(f),
-            });
+            return Ok(Column::file(f));
         }
         let _ = name;
         Ok(Column::zeroed(len, backing))
