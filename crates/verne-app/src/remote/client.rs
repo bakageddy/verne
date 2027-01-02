@@ -65,6 +65,8 @@ fn unexpected(reply: Reply) -> String {
         Reply::TreePage(_) => "a page of a tree",
         Reply::TreeChanged { .. } => "a changed tree",
         Reply::Revealed { .. } => "revealed",
+        Reply::QueryStarted(_) => "a started query",
+        Reply::QueryStep(_) => "a query's step",
     };
     format!("unexpected reply: {name}")
 }

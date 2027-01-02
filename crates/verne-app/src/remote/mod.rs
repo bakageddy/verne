@@ -103,6 +103,8 @@ pub(crate) mod loopback;
 #[cfg(any(target_family = "wasm", test))]
 mod probe;
 pub(crate) mod proto;
+#[cfg(feature = "sql")]
+mod query;
 #[cfg(target_family = "wasm")]
 pub(crate) mod selftest;
 mod server;

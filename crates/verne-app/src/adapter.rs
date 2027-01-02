@@ -57,6 +57,18 @@ pub(crate) struct Heap {
     ranks: OnceLock<Box<[u32]>>,
 }
 
+/// What a SQL session over the in-memory index keeps alive.
+#[cfg(feature = "sql")]
+impl verne_sql::SessionOwner for Heap {
+    fn session(&self) -> &Session {
+        &self.session
+    }
+
+    fn dump_path(&self) -> Option<&str> {
+        self.run.path.to_str().filter(|p| !p.is_empty())
+    }
+}
+
 impl std::fmt::Debug for Heap {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Heap")

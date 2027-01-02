@@ -126,6 +126,12 @@ pub(crate) enum Request {
     /// Index the dump at `source` and serve it from now on; answered with zero or more
     /// [`Reply::Progress`], then [`Reply::Opened`]. Served without a heap.
     OpenDump { source: DumpRef },
+    /// Start the SQL query `text`, keeping at most `max_rows` rows (and never more than the
+    /// server's cap); answered [`Reply::QueryStarted`] at once, the query running.
+    StartQuery { text: String, max_rows: u64 },
+    /// Take the parts of a running query that arrive within a short wait; answered
+    /// [`Reply::QueryStep`].
+    StepQuery { query: Handle },
 }
 
 /// What the server answers to one [`Request`] (one reply, except for
@@ -155,8 +161,43 @@ pub(crate) enum Reply {
     Progress(String),
     /// The dump was opened and is served from now on.
     Opened(Box<DumpInfo>),
+    /// A query was started under this handle.
+    QueryStarted(Handle),
+    /// Where a query stands after a [`Request::StepQuery`].
+    QueryStep(QueryStep),
     /// Why the request could not be served.
     Failed(String),
+}
+
+/// Where a running query stands.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct QueryStep {
+    /// Rows so far.
+    pub rows: u64,
+    pub state: QueryState,
+}
+
+/// Whether a query runs, ended or failed.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) enum QueryState {
+    Running,
+    /// The query ended: its handle is an open source from now on.
+    Done(Box<QueryDone>),
+    /// The query failed (its error as the SQL view says it); its handle is gone.
+    Failed(String),
+}
+
+/// What a query's end tells.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct QueryDone {
+    /// From its start to its end.
+    pub seconds: f64,
+    /// The row limit, when it cut the result.
+    pub cut_at: Option<u64>,
+    /// Bytes of the batches the server holds for it.
+    pub held_bytes: u64,
+    /// The result as an open source, under the query's handle.
+    pub head: RowsHead,
 }
 
 /// What a client knows about an open source without fetching rows.

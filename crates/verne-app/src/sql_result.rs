@@ -2,8 +2,8 @@
 //! the order a sort asked for and the `id` column that makes rows stand for objects. The SQL
 //! view's table wraps it; the protocol's server serves it as a [`RowSource`].
 //!
-//! Also a session over a heap's index folder ([`open_stored`]) and a query's error as the
-//! app says it ([`error_text`]).
+//! Also the session a heap's queries run in ([`open_session`]) and a query's error as the app
+//! says it ([`error_text`]).
 
 use std::ops::Range;
 use std::path::Path;
@@ -14,7 +14,7 @@ use verne_sql::arrow::array::{Array, ArrayRef, AsArray as _, RecordBatch};
 use verne_sql::arrow::compute::{SortOptions, concat, concat_batches, sort_to_indices};
 use verne_sql::arrow::datatypes::{DataType, SchemaRef};
 use verne_sql::arrow::util::display::{ArrayFormatter, FormatOptions};
-use verne_sql::{Error as SqlError, Options, Sql};
+use verne_sql::{Error as SqlError, Options, SessionOwner, Sql};
 
 use crate::adapter::Heap;
 use crate::format::group_digits;
@@ -464,6 +464,17 @@ impl RowSource for SqlResult {
         };
         sorted.sort(col, descending).then_some(sorted)
     }
+}
+
+/// The session a heap's queries run in: as `verne sql` opens one over its index folder (the
+/// configured threads and memory budget, spill files under the index root), or over the
+/// index in memory when the heap has no folder.
+pub(crate) fn open_session(heap: &Arc<Heap>) -> Result<Sql, String> {
+    if let Some(dir) = heap.run.index_dir.as_deref() {
+        return open_stored(heap, dir);
+    }
+    let opts = options(heap, std::env::temp_dir().join("verne-sql-scratch"));
+    Sql::open_memory(Arc::clone(heap) as Arc<dyn SessionOwner>, &opts).map_err(|e| e.to_string())
 }
 
 /// A session over the index folder `dir` of `heap`.
