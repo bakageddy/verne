@@ -297,8 +297,22 @@ pub(crate) fn render_start(
         .into_any_element()
 }
 
+/// The indexing screen's memory clause: natively the process's memory. The browser leaves it
+/// out: the worker answers one request at a time, so it cannot tell its memory while it
+/// indexes.
+fn indexing_memory() -> String {
+    if cfg!(target_family = "wasm") {
+        String::new()
+    } else {
+        format!(
+            ", memory {}",
+            crate::metrics::rss_bytes().map_or_else(|| "n/a".into(), bytes)
+        )
+    }
+}
+
 /// The indexing screen: the dump, the stages run so far with their times (the current one
-/// marked), the elapsed time and the process's memory, and "Back to start".
+/// marked), the elapsed time and (natively) the process's memory, and "Back to start".
 pub(crate) fn render_indexing(ix: &Indexing, cx: &mut Context<Shell>) -> AnyElement {
     let p = pal(cx);
     let now = Instant::now();
@@ -344,6 +358,7 @@ pub(crate) fn render_indexing(ix: &Indexing, cx: &mut Context<Shell>) -> AnyElem
         || ix.path.display().to_string(),
         |n| n.to_string_lossy().into_owned(),
     );
+    let memory = indexing_memory();
     v_flex()
         .size_full()
         .items_center()
@@ -369,9 +384,8 @@ pub(crate) fn render_indexing(ix: &Indexing, cx: &mut Context<Shell>) -> AnyElem
                         .text_size(px(TEXT_SM))
                         .text_color(p.text_muted)
                         .child(format!(
-                            "{INDEX_KEPT} Elapsed {}, memory {}.",
+                            "{INDEX_KEPT} Elapsed {}{memory}.",
                             seconds(ix.started.elapsed().as_secs_f64()),
-                            crate::metrics::rss_bytes().map_or_else(|| "n/a".into(), bytes)
                         )),
                 )
                 .child(
