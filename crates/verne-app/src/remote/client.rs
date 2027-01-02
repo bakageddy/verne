@@ -11,8 +11,10 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use futures::channel::oneshot;
 
 use super::dump::DumpInfo;
-use super::proto::{DumpRef, Envelope, PageRow, Reply, Request, RowsHead, decode, encode};
-use super::{Ask, FromSpec};
+use super::proto::{
+    DumpRef, Envelope, PageRow, Reply, Request, RowsHead, TreeHead, TreeRow, decode, encode,
+};
+use super::{Ask, FromSpec, FromTreeSpec};
 
 /// Carries encoded `Envelope<Request>`s to the server; replies come back through
 /// [`Client::deliver`].
@@ -298,6 +300,142 @@ impl RemoteRows {
         async move {
             match call.await {
                 Reply::RowOfKey(row) => Ok(row),
+                r => Err(unexpected(r)),
+            }
+        }
+    }
+}
+
+/// An open tree on the server. Dropping it sends `CloseTree` (the reply is ignored).
+///
+/// Its calls are sent when made, so the server serves them in the order they were made.
+pub(crate) struct RemoteTree {
+    client: Arc<Client>,
+    /// The head as opened.
+    head: TreeHead,
+}
+
+impl Drop for RemoteTree {
+    fn drop(&mut self) {
+        // The request is sent on the call; its reply is dropped with the future.
+        drop(self.client.call(Request::CloseTree {
+            tree: self.head.handle,
+        }));
+    }
+}
+
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the tree table's remote mode lands next")
+)]
+impl RemoteTree {
+    /// Opens the `S` that `spec` describes; fails early if the head's info does not decode as
+    /// `S::Info`.
+    pub(crate) fn open<S: FromTreeSpec>(
+        client: &Arc<Client>,
+        spec: &S::Spec,
+    ) -> impl Future<Output = Result<Self, String>> + Send + use<S> {
+        let client = Arc::clone(client);
+        let call = encode(spec)
+            .map_err(|e| format!("cannot encode the spec: {e}"))
+            .map(|spec| {
+                client.call(Request::OpenTree {
+                    kind: S::KIND,
+                    spec,
+                })
+            });
+        async move {
+            match call?.await {
+                Reply::Tree(head) => {
+                    let tree = Self { client, head };
+                    // On failure `tree` drops here, which closes it.
+                    tree.info::<S>().map(|_| tree)
+                }
+                r => Err(unexpected(r)),
+            }
+        }
+    }
+
+    /// The head as opened (a sort answers a new one, which the caller keeps).
+    pub(crate) fn head(&self) -> &TreeHead {
+        &self.head
+    }
+
+    pub(crate) fn info<S: FromTreeSpec>(&self) -> Result<S::Info, String> {
+        decode(&self.head.info).map_err(|e| format!("undecodable info: {e}"))
+    }
+
+    /// Visible rows `rows`.
+    pub(crate) fn rows(
+        &self,
+        rows: Range<u64>,
+    ) -> impl Future<Output = Result<Vec<TreeRow>, String>> + Send + use<> {
+        let call = self.client.call(Request::TreeRows {
+            tree: self.head.handle,
+            start: rows.start,
+            end: rows.end,
+        });
+        async move {
+            match call.await {
+                Reply::TreePage(page) => Ok(page),
+                r => Err(unexpected(r)),
+            }
+        }
+    }
+
+    /// Expands or collapses visible row `row`; the new row count.
+    pub(crate) fn toggle(
+        &self,
+        row: u64,
+    ) -> impl Future<Output = Result<u64, String>> + Send + use<> {
+        let call = self.client.call(Request::ToggleTree {
+            tree: self.head.handle,
+            row,
+        });
+        async move {
+            match call.await {
+                Reply::TreeChanged { row_count } => Ok(row_count),
+                r => Err(unexpected(r)),
+            }
+        }
+    }
+
+    /// Orders every level by column `col`; the new head (same handle).
+    pub(crate) fn sort(
+        &self,
+        col: usize,
+        descending: bool,
+    ) -> impl Future<Output = Result<TreeHead, String>> + Send + use<> {
+        let call = u32::try_from(col)
+            .map_err(|_| format!("no column {col}"))
+            .map(|col| {
+                self.client.call(Request::SortTree {
+                    tree: self.head.handle,
+                    col,
+                    descending,
+                })
+            });
+        async move {
+            match call?.await {
+                Reply::Tree(head) => Ok(head),
+                r => Err(unexpected(r)),
+            }
+        }
+    }
+
+    /// Expands down to the node that stands for `object`; its row (`None` when the tree does
+    /// not show it) and the row count.
+    pub(crate) fn reveal(
+        &self,
+        object: u32,
+    ) -> impl Future<Output = Result<(Option<u64>, u64), String>> + Send + use<> {
+        let call = self.client.call(Request::RevealInTree {
+            tree: self.head.handle,
+            object,
+        });
+        async move {
+            match call.await {
+                Reply::Revealed { row, row_count } => Ok((row, row_count)),
                 r => Err(unexpected(r)),
             }
         }

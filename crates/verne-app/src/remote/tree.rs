@@ -188,7 +188,7 @@ impl<S: FromTreeSpec> OpenTree for ServedTree<S> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     #![allow(clippy::unwrap_used)]
 
     use std::sync::Arc;
@@ -267,7 +267,7 @@ mod tests {
 
     /// Checks `page` (the first visible rows) is `src`'s tree with the rows it marks expanded
     /// expanded: each row's cells, kind, depth, path and target, in `src`'s order.
-    fn check_flat(page: &[TreeRow], src: &Dominators) {
+    pub(in crate::remote) fn check_flat(page: &[TreeRow], src: &Dominators) {
         fn walk(
             page: &[TreeRow],
             src: &Dominators,
@@ -302,7 +302,10 @@ mod tests {
     }
 
     /// The first expandable child of `node` with its index.
-    fn first_expandable(src: &Dominators, node: DomNode) -> Option<(u32, DomNode)> {
+    pub(in crate::remote) fn first_expandable(
+        src: &Dominators,
+        node: DomNode,
+    ) -> Option<(u32, DomNode)> {
         let kids = src.children(node);
         let n = u32::try_from(kids.count().min(10_000)).unwrap();
         (0..n)

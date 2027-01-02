@@ -78,17 +78,21 @@ mod tests {
     use verne_index::Cancel;
     use verne_store::MemorySource;
 
-    use super::super::client::{Client, RemoteRows, Transport};
+    use super::super::client::{Client, RemoteRows, RemoteTree, Transport};
     use super::super::dump::{DumpInfo, GetDumpInfo};
     use super::super::proto::{DumpRef, Envelope, Reply, Request, encode};
     use super::super::server::Server;
     use super::super::testheap::{heap_of, tiny_dump, tiny_opener};
-    use super::super::{Ask, FromSpec};
+    use super::super::tree::tests::{check_flat, first_expandable};
+    use super::super::{Ask, FromSpec, FromTreeSpec};
     use super::{connect, connect_with, spawn};
+    use crate::adapter::DOM_ROOT;
     use crate::adapter::Heap;
+    use crate::lazy_tree::ChildList;
     use crate::open::index_in_memory;
-    use crate::sources::{HistInfo, HistQuery, Histogram};
+    use crate::sources::{DomSpec, Dominators, HistInfo, HistQuery, Histogram};
     use crate::ui::paged::RowSource;
+    use crate::ui::tree_table::TreeSource;
 
     fn failed(r: &Reply) -> bool {
         matches!(r, Reply::Failed(_))
@@ -314,6 +318,128 @@ mod tests {
         assert!(matches!(block_on(client.call(fetch())), Reply::Page(_)));
         drop(rows);
         assert!(failed(&block_on(client.call(fetch()))));
+    }
+
+    /// The tiny heap's dominator tree through a loopback server, and built here.
+    fn remote_tree() -> (Arc<Client>, RemoteTree, Dominators) {
+        let heap = heap_of(tiny_dump());
+        let client = connect(Arc::clone(&heap));
+        let direct = <Dominators as FromTreeSpec>::build(&heap, &DomSpec::default());
+        let tree = block_on(RemoteTree::open::<Dominators>(&client, &DomSpec::default())).unwrap();
+        (client, tree, direct)
+    }
+
+    #[test]
+    fn remote_tree_matches_the_direct_one() {
+        let (_client, tree, direct) = remote_tree();
+        let opened = tree.head();
+        let columns = direct.columns();
+        assert_eq!(opened.columns.len(), columns.len());
+        for (got, want) in opened.columns.iter().zip(&columns) {
+            assert_eq!(got.name, want.name);
+            assert_eq!(got.kind, want.kind);
+        }
+        assert_eq!(opened.row_count, direct.children(DOM_ROOT).count());
+        let sortable: Vec<bool> = (0..columns.len()).map(|c| direct.sortable(c)).collect();
+        assert_eq!(opened.sortable, sortable);
+        let order = direct
+            .sort_order()
+            .map(|(c, d)| (u32::try_from(c).unwrap(), d));
+        assert_eq!(opened.sort_order, order);
+        tree.info::<Dominators>().unwrap();
+        let page = block_on(tree.rows(0..opened.row_count)).unwrap();
+        assert_eq!(page.len() as u64, opened.row_count);
+        check_flat(&page, &direct);
+    }
+
+    #[test]
+    fn remote_tree_toggles() {
+        let (_client, tree, direct) = remote_tree();
+        let count = tree.head().row_count;
+        let (i, node) = first_expandable(&direct, DOM_ROOT).unwrap();
+        let kids = direct.children(node).count();
+        let n = block_on(tree.toggle(u64::from(i))).unwrap();
+        assert_eq!(n, count + kids);
+        let page = block_on(tree.rows(0..n)).unwrap();
+        assert_eq!(page.len() as u64, n);
+        check_flat(&page, &direct);
+        let i = usize::try_from(i).unwrap();
+        assert!(page[i].expanded);
+        let below = &page[i + 1..=i + usize::try_from(kids).unwrap()];
+        assert!(
+            below
+                .iter()
+                .all(|r| r.depth == 1 && r.path[0] == page[i].path[0])
+        );
+        assert_eq!(
+            block_on(tree.toggle(u64::try_from(i).unwrap())).unwrap(),
+            count
+        );
+    }
+
+    #[test]
+    fn remote_tree_sorts_under_the_same_handle() {
+        let (_client, tree, direct) = remote_tree();
+        let opened = tree.head();
+        let col = (0..opened.columns.len())
+            .find(|&c| direct.sortable(c) && direct.sort_order().map(|(o, _)| o) != Some(c))
+            .unwrap();
+        let after = block_on(tree.sort(col, false)).unwrap();
+        assert_eq!(after.handle, opened.handle);
+        assert_eq!(after.sort_order, Some((u32::try_from(col).unwrap(), false)));
+        let sorted = direct.sorted_by(col, false).unwrap();
+        let page = block_on(tree.rows(0..after.row_count)).unwrap();
+        assert_eq!(page.len() as u64, after.row_count);
+        check_flat(&page, &sorted);
+        // A column that does not exist.
+        assert!(block_on(tree.sort(99, false)).is_err());
+    }
+
+    #[test]
+    fn remote_tree_reveals() {
+        let (_client, tree, direct) = remote_tree();
+        let (_, a) = first_expandable(&direct, DOM_ROOT).unwrap();
+        let (_, b) = first_expandable(&direct, a).unwrap();
+        let (_, c) = first_expandable(&direct, b).unwrap();
+        let (row, count) = block_on(tree.reveal(c)).unwrap();
+        let row = row.unwrap();
+        assert!(count > tree.head().row_count);
+        let page = block_on(tree.rows(0..count)).unwrap();
+        assert_eq!(page.len() as u64, count);
+        check_flat(&page, &direct);
+        let got = &page[usize::try_from(row).unwrap()];
+        assert_eq!(got.target, direct.target(c));
+        assert_eq!(got.depth, 2);
+        // Not in the tree: nothing changes.
+        assert_eq!(block_on(tree.reveal(u32::MAX)).unwrap(), (None, count));
+    }
+
+    #[test]
+    fn dropping_a_remote_tree_closes_it() {
+        let (client, tree, _) = remote_tree();
+        let handle = tree.head().handle;
+        let rows = || Request::TreeRows {
+            tree: handle,
+            start: 0,
+            end: 1,
+        };
+        assert!(matches!(block_on(client.call(rows())), Reply::TreePage(_)));
+        drop(tree);
+        assert!(failed(&block_on(client.call(rows()))));
+    }
+
+    #[test]
+    fn remote_tree_calls_are_served_in_order() {
+        let (_client, tree, direct) = remote_tree();
+        let (i, node) = first_expandable(&direct, DOM_ROOT).unwrap();
+        let toggle = tree.toggle(u64::from(i));
+        let rows = tree.rows(0..u64::MAX);
+        let (n, page) = block_on(async { (toggle.await, rows.await) });
+        let n = n.unwrap();
+        assert_eq!(n, tree.head().row_count + direct.children(node).count());
+        let page = page.unwrap();
+        assert_eq!(page.len() as u64, n);
+        check_flat(&page, &direct);
     }
 
     /// Takes every message and never answers.
