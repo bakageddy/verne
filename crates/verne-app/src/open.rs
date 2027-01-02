@@ -415,9 +415,10 @@ pub(crate) fn index_in_memory(
     Ok(Heap::new(Session::in_memory(index, scan, src)?, run))
 }
 
-/// The index of a dump with a header and no records, held in memory. The browser's main window
-/// hands it to the views that do not read through [`crate::data::Data`] yet, which still hold a
-/// heap; the browser does not offer them.
+/// The index of a dump with a header and no records, held in memory: what the browser's main
+/// window keeps where the desktop keeps the dump's heap. No view reads it (they read through
+/// [`crate::data::Data`]); only the self-check's own checks read the heap, and they do not run
+/// in the browser.
 #[cfg(target_family = "wasm")]
 pub(crate) fn stand_in() -> anyhow::Result<Heap> {
     let mut bytes = b"JAVA PROFILE 1.0.2\0".to_vec();

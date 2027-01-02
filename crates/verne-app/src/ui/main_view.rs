@@ -668,39 +668,32 @@ impl MainView {
             .is_some_and(|t| t.body.as_ref().is_none_or(|b| b.busy(cx).is_some()))
     }
 
-    /// Opens `kind` for `arg` (or focuses its tab) and records it in the history; `None` when
-    /// this build does not offer it.
+    /// Opens `kind` for `arg` (or focuses its tab) and records it in the history.
     pub(crate) fn open_view(
         &mut self,
         kind: ViewKind,
         arg: Arg,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Option<usize> {
-        let i = self.show_view(kind, arg, window, cx)?;
+    ) -> usize {
+        let i = self.show_view(kind, arg, window, cx);
         self.record(Place {
             kind,
             arg,
             object: None,
         });
-        Some(i)
+        i
     }
 
-    /// Shows the tab of `kind` for `arg`, created if needed; `None` (and a note) when this build
-    /// does not offer the view.
+    /// Shows the tab of `kind` for `arg`, created if needed.
     fn show_view(
         &mut self,
         kind: ViewKind,
         arg: Arg,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Option<usize> {
+    ) -> usize {
         let spec = registry::spec(kind);
-        if !registry::offered(spec) {
-            self.note = registry::not_offered(spec.title);
-            cx.notify();
-            return None;
-        }
         let i = if let Some(i) = self.tab_of(kind, arg) {
             i
         } else {
@@ -727,7 +720,7 @@ impl MainView {
         }
         self.focus_tab(i, window, cx);
         cx.notify();
-        Some(i)
+        i
     }
 
     /// Titles tab `id` with the name of its argument (at once with the index in this process).

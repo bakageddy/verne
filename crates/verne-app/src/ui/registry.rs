@@ -9,7 +9,7 @@
 use std::rc::Rc;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::{App, Entity, SharedString, Window};
+use gpui_kit::{App, Entity, Window};
 
 use crate::ui::body::{AnyBody, DumpState};
 use crate::ui::views::{collections, compare, strings, summaries};
@@ -130,8 +130,6 @@ pub(crate) struct ViewSpec {
     pub takes: Takes,
     /// Whether the object panel shows under it (views that list objects).
     pub panel: bool,
-    /// Whether the view reads only through [`crate::data::Data`].
-    pub through_data: bool,
     pub open: Open,
 }
 
@@ -145,7 +143,6 @@ pub(crate) static VIEWS: &[ViewSpec] = &[
         takes: Takes::Nothing,
         // A click on a slice of its pie shows that object.
         panel: true,
-        through_data: true,
         open: crate::ui::views::overview::open,
     },
     ViewSpec {
@@ -156,7 +153,6 @@ pub(crate) static VIEWS: &[ViewSpec] = &[
         needs: Stage::Full,
         takes: Takes::Nothing,
         panel: false,
-        through_data: true,
         open: crate::ui::views::leaks::open,
     },
     ViewSpec {
@@ -167,7 +163,6 @@ pub(crate) static VIEWS: &[ViewSpec] = &[
         needs: Stage::Graph,
         takes: Takes::Nothing,
         panel: true,
-        through_data: true,
         open: crate::ui::views::histogram::open,
     },
     ViewSpec {
@@ -178,7 +173,6 @@ pub(crate) static VIEWS: &[ViewSpec] = &[
         needs: Stage::Full,
         takes: Takes::Nothing,
         panel: true,
-        through_data: true,
         open: crate::ui::views::dominators::open,
     },
     ViewSpec {
@@ -189,7 +183,6 @@ pub(crate) static VIEWS: &[ViewSpec] = &[
         needs: Stage::Full,
         takes: Takes::Nothing,
         panel: true,
-        through_data: true,
         open: crate::ui::views::threads::open,
     },
     ViewSpec {
@@ -200,7 +193,6 @@ pub(crate) static VIEWS: &[ViewSpec] = &[
         needs: Stage::Graph,
         takes: Takes::Class,
         panel: true,
-        through_data: true,
         open: crate::ui::views::instances::open,
     },
     ViewSpec {
@@ -211,7 +203,6 @@ pub(crate) static VIEWS: &[ViewSpec] = &[
         needs: Stage::Full,
         takes: Takes::Nothing,
         panel: true,
-        through_data: true,
         open: summaries::open_top_consumers,
     },
     ViewSpec {
@@ -222,7 +213,6 @@ pub(crate) static VIEWS: &[ViewSpec] = &[
         needs: Stage::Full,
         takes: Takes::Nothing,
         panel: true,
-        through_data: true,
         open: summaries::open_big_drops,
     },
     ViewSpec {
@@ -233,7 +223,6 @@ pub(crate) static VIEWS: &[ViewSpec] = &[
         needs: Stage::Full,
         takes: Takes::Nothing,
         panel: true,
-        through_data: true,
         open: crate::ui::views::histogram::open_unreachable,
     },
     ViewSpec {
@@ -244,7 +233,6 @@ pub(crate) static VIEWS: &[ViewSpec] = &[
         needs: Stage::Graph,
         takes: Takes::Nothing,
         panel: true,
-        through_data: true,
         open: summaries::open_gc_roots,
     },
     ViewSpec {
@@ -255,7 +243,6 @@ pub(crate) static VIEWS: &[ViewSpec] = &[
         needs: Stage::Graph,
         takes: Takes::Nothing,
         panel: true,
-        through_data: true,
         open: summaries::open_class_loaders,
     },
     ViewSpec {
@@ -266,7 +253,6 @@ pub(crate) static VIEWS: &[ViewSpec] = &[
         needs: Stage::Graph,
         takes: Takes::Nothing,
         panel: true,
-        through_data: true,
         open: summaries::open_duplicate_classes,
     },
     ViewSpec {
@@ -277,7 +263,6 @@ pub(crate) static VIEWS: &[ViewSpec] = &[
         needs: Stage::Full,
         takes: Takes::ClassOrObject,
         panel: true,
-        through_data: true,
         open: summaries::open_retained_set,
     },
     ViewSpec {
@@ -288,7 +273,6 @@ pub(crate) static VIEWS: &[ViewSpec] = &[
         needs: Stage::Full,
         takes: Takes::ClassOrObject,
         panel: true,
-        through_data: true,
         open: summaries::open_immediate_dominators,
     },
     ViewSpec {
@@ -299,7 +283,6 @@ pub(crate) static VIEWS: &[ViewSpec] = &[
         needs: Stage::Graph,
         takes: Takes::OptionalClass,
         panel: false,
-        through_data: true,
         open: collections::open_collections,
     },
     ViewSpec {
@@ -310,7 +293,6 @@ pub(crate) static VIEWS: &[ViewSpec] = &[
         needs: Stage::Graph,
         takes: Takes::OptionalClass,
         panel: false,
-        through_data: true,
         open: collections::open_arrays,
     },
     ViewSpec {
@@ -321,7 +303,6 @@ pub(crate) static VIEWS: &[ViewSpec] = &[
         needs: Stage::Graph,
         takes: Takes::Nothing,
         panel: true,
-        through_data: true,
         open: strings::open_duplicates,
     },
     ViewSpec {
@@ -332,7 +313,6 @@ pub(crate) static VIEWS: &[ViewSpec] = &[
         needs: Stage::Graph,
         takes: Takes::OptionalObject,
         panel: true,
-        through_data: true,
         open: strings::open_find,
     },
     ViewSpec {
@@ -343,7 +323,6 @@ pub(crate) static VIEWS: &[ViewSpec] = &[
         needs: Stage::Graph,
         takes: Takes::Nothing,
         panel: true,
-        through_data: true,
         open: strings::open_char_waste,
     },
     ViewSpec {
@@ -354,7 +333,6 @@ pub(crate) static VIEWS: &[ViewSpec] = &[
         needs: Stage::Graph,
         takes: Takes::Nothing,
         panel: true,
-        through_data: true,
         open: strings::open_props,
     },
     ViewSpec {
@@ -365,7 +343,6 @@ pub(crate) static VIEWS: &[ViewSpec] = &[
         needs: Stage::Graph,
         takes: Takes::Nothing,
         panel: true,
-        through_data: true,
         open: compare::open_histogram_diff,
     },
     ViewSpec {
@@ -376,7 +353,6 @@ pub(crate) static VIEWS: &[ViewSpec] = &[
         needs: Stage::Full,
         takes: Takes::Nothing,
         panel: true,
-        through_data: true,
         open: compare::open_dominator_diff,
     },
     ViewSpec {
@@ -387,7 +363,6 @@ pub(crate) static VIEWS: &[ViewSpec] = &[
         needs: Stage::Full,
         takes: Takes::Nothing,
         panel: true,
-        through_data: true,
         open: compare::open_thread_diff,
     },
     #[cfg(feature = "sql")]
@@ -399,7 +374,6 @@ pub(crate) static VIEWS: &[ViewSpec] = &[
         needs: Stage::Graph,
         takes: Takes::Nothing,
         panel: true,
-        through_data: true,
         open: crate::ui::views::sql::open,
     },
 ];
@@ -409,27 +383,12 @@ pub(crate) fn spec(kind: ViewKind) -> &'static ViewSpec {
     VIEWS.iter().find(|s| s.kind == kind).unwrap_or(&VIEWS[0])
 }
 
-/// Whether this build offers the view: every view natively, in the browser only those that
-/// read through [`crate::data::Data`].
-pub(crate) fn offered(s: &ViewSpec) -> bool {
-    !cfg!(target_family = "wasm") || s.through_data
-}
-
-/// Why `what` cannot be used in this build.
-pub(crate) fn not_offered(what: &str) -> SharedString {
-    format!("{what} is not in the browser build yet").into()
-}
-
-/// The sidebar's offered views in order; the comparison views only while `comparing`.
+/// The sidebar's views in order; the comparison views only while `comparing`.
 pub(crate) fn sidebar(comparing: bool) -> impl Iterator<Item = &'static ViewSpec> {
     Group::ALL
         .into_iter()
         .filter(move |g| comparing || *g != Group::Comparison)
-        .flat_map(|g| {
-            VIEWS
-                .iter()
-                .filter(move |s| s.group == Some(g) && offered(s))
-        })
+        .flat_map(|g| VIEWS.iter().filter(move |s| s.group == Some(g)))
 }
 
 #[cfg(test)]

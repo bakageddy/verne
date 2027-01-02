@@ -445,9 +445,6 @@ impl OverviewView {
         let LinkTo::View(kind) = to else {
             return None;
         };
-        if !crate::ui::registry::offered(spec(kind)) {
-            return Some(crate::ui::registry::not_offered(spec(kind).title));
-        }
         let st = self.state.read(cx);
         if spec(kind).needs == Stage::Graph || st.info.has_full {
             return None;
