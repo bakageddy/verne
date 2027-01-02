@@ -39,6 +39,7 @@ mod scan;
 pub mod schema;
 mod session;
 mod small;
+mod stored;
 mod stream;
 mod tables;
 

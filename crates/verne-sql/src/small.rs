@@ -13,10 +13,9 @@ use datafusion::arrow::array::{
 };
 use datafusion::arrow::datatypes::SchemaRef;
 use verne_hprof::{BasicType, GcRootKind};
-use verne_index::disk::Tables;
 
 use crate::error::Error;
-use crate::heap::Heap;
+use crate::heap::{Heap, Tables};
 
 /// Named columns, put in the schema's order (columns the stage lacks are dropped).
 struct Rows {
@@ -170,7 +169,7 @@ pub(crate) fn classes(h: &Heap, schema: &SchemaRef) -> Result<RecordBatch, Error
 
 /// Thread serial to thread object id (`thread_object` roots; a later record wins, as in the
 /// index).
-fn thread_by_serial(t: &Tables) -> HashMap<u32, u32> {
+fn thread_by_serial(t: &Tables<'_>) -> HashMap<u32, u32> {
     t.roots
         .entries
         .iter()
@@ -181,7 +180,7 @@ fn thread_by_serial(t: &Tables) -> HashMap<u32, u32> {
 
 pub(crate) fn gc_roots(h: &Heap, schema: &SchemaRef) -> Result<RecordBatch, Error> {
     let t = h.tables()?;
-    let threads = thread_by_serial(t);
+    let threads = thread_by_serial(&t);
     let (mut obj, mut kind, mut thread, mut frame, mut via) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for r in &t.roots.entries {
@@ -208,7 +207,7 @@ pub(crate) fn gc_roots(h: &Heap, schema: &SchemaRef) -> Result<RecordBatch, Erro
 }
 
 /// Thread objects with their serials, ascending ids.
-fn thread_list(t: &Tables) -> Vec<(u32, u32)> {
+fn thread_list(t: &Tables<'_>) -> Vec<(u32, u32)> {
     let mut v: Vec<(u32, u32)> = thread_by_serial(t)
         .into_iter()
         .map(|(s, id)| (id, s))
@@ -229,7 +228,7 @@ struct FrameRow {
 
 /// Resolves stack frames by id: the frame records and the class names of their classes.
 struct Frames<'a> {
-    t: &'a Tables,
+    t: Tables<'a>,
     strings: verne_index::StringTable<verne_store::Borrowed<'a>>,
     by_id: HashMap<u64, usize>,
     class_by_serial: HashMap<u32, u64>,
@@ -240,7 +239,7 @@ impl<'a> Frames<'a> {
         let t = h.tables()?;
         Ok(Self {
             t,
-            strings: h.index.strings()?,
+            strings: h.strings()?,
             by_id: t
                 .frames
                 .iter()
@@ -283,7 +282,7 @@ impl<'a> Frames<'a> {
 
 /// `(thread, depth, object, kind)` of the thread-held objects, one row per thread, frame and
 /// object, in record order.
-fn locals(t: &Tables) -> Vec<(u32, Option<u32>, u32, &'static str)> {
+fn locals(t: &Tables<'_>) -> Vec<(u32, Option<u32>, u32, &'static str)> {
     let mut seen = std::collections::HashSet::new();
     t.roots
         .thread_locals
@@ -295,15 +294,15 @@ fn locals(t: &Tables) -> Vec<(u32, Option<u32>, u32, &'static str)> {
 
 pub(crate) fn threads(h: &Heap, schema: &SchemaRef) -> Result<RecordBatch, Error> {
     let t = h.tables()?;
-    let list = thread_list(t);
+    let list = thread_list(&t);
     let frames = Frames::new(h)?;
-    let strings = h.index.strings()?;
+    let strings = h.strings()?;
     let names: HashMap<u32, u64> = t
         .threads
         .iter()
         .map(|s| (s.thread_serial, s.name_id))
         .collect();
-    let locals = locals(t);
+    let locals = locals(&t);
     let mut per_thread: HashMap<u32, u32> = HashMap::new();
     for l in &locals {
         *per_thread.entry(l.0).or_default() += 1;
@@ -362,7 +361,7 @@ pub(crate) fn stack_frames(h: &Heap, schema: &SchemaRef) -> Result<RecordBatch, 
     let t = h.tables()?;
     let frames = Frames::new(h)?;
     let (mut thread, mut depth, mut rows) = (Vec::new(), Vec::new(), Vec::new());
-    for (id, serial) in thread_list(t) {
+    for (id, serial) in thread_list(&t) {
         for (d, &fid) in (0u32..).zip(frames.trace(serial)) {
             let r = frames.frame(fid).unwrap_or(FrameRow {
                 class: "?".to_owned(),
@@ -404,7 +403,7 @@ pub(crate) fn stack_frames(h: &Heap, schema: &SchemaRef) -> Result<RecordBatch, 
 
 pub(crate) fn frame_locals(h: &Heap, schema: &SchemaRef) -> Result<RecordBatch, Error> {
     let t = h.tables()?;
-    let l = locals(t);
+    let l = locals(&t);
     Rows::new(l.len())
         .u32("thread_id", l.iter().map(|e| e.0).collect())
         .u32n("depth", l.iter().map(|e| e.1).collect())
@@ -414,7 +413,7 @@ pub(crate) fn frame_locals(h: &Heap, schema: &SchemaRef) -> Result<RecordBatch, 
 }
 
 pub(crate) fn unreachable_classes(h: &Heap, schema: &SchemaRef) -> Result<RecordBatch, Error> {
-    let u = h.full_tables()?.map_or(&[][..], |f| &f.unreachable[..]);
+    let u = h.unreachable()?;
     Rows::new(u.len())
         .u32("class_id", u.iter().map(|c| c.class).collect())
         .u64("objects", u.iter().map(|c| c.objects).collect())
@@ -435,7 +434,7 @@ fn primitive(ty: BasicType, v: u64) -> Option<String> {
 
 pub(crate) fn static_fields(h: &Heap, schema: &SchemaRef) -> Result<RecordBatch, Error> {
     let t = h.tables()?;
-    let strings = h.index.strings()?;
+    let strings = h.strings()?;
     let ai = h.address_index()?;
     let (mut class, mut name, mut ty, mut obj, mut val) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
@@ -463,7 +462,7 @@ pub(crate) fn static_fields(h: &Heap, schema: &SchemaRef) -> Result<RecordBatch,
 
 pub(crate) fn instance_fields(h: &Heap, schema: &SchemaRef) -> Result<RecordBatch, Error> {
     let t = h.tables()?;
-    let strings = h.index.strings()?;
+    let strings = h.strings()?;
     let (mut class, mut pos, mut name, mut ty) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for (c, info) in (0u32..).zip(&t.classes.classes) {
         for (p, f) in (0u32..).zip(info.fields.iter()) {
@@ -505,18 +504,16 @@ pub(crate) fn system_properties(h: &Heap, schema: &SchemaRef) -> Result<RecordBa
 }
 
 pub(crate) fn summary(h: &Heap, schema: &SchemaRef) -> Result<RecordBatch, Error> {
-    let m = h.index.meta();
-    let path = h.index.files().meta().dump.path.clone();
-    let roots = m.graph.gc_roots + m.graph.thread_local_roots;
+    let m = &h.facts;
     let mut rows = Rows::new(1)
         .str("stage", &[h.stage().name()])
-        .str("dump_path", &[path])
-        .u64("objects", vec![m.graph.objects])
-        .u64("classes", vec![m.graph.classes])
-        .u64("refs", vec![m.graph.outbound_edges])
-        .u64("gc_roots", vec![roots])
-        .u32("id_size", vec![m.dump.id_size])
-        .u64("timestamp_ms", vec![m.dump.timestamp_ms]);
+        .str("dump_path", &[&m.dump_path])
+        .u64("objects", vec![m.objects])
+        .u64("classes", vec![m.classes])
+        .u64("refs", vec![m.refs])
+        .u64("gc_roots", vec![m.roots])
+        .u32("id_size", vec![m.id_size])
+        .u64("timestamp_ms", vec![m.timestamp_ms]);
     let f = m.full.as_ref();
     if h.full.is_some() {
         rows = rows

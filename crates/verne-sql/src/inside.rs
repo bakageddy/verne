@@ -46,10 +46,7 @@ pub(crate) fn with_objects<R>(
         }
         .into_datafusion());
     };
-    let view = h
-        .index
-        .view()
-        .map_err(|e| Error::Index(e).into_datafusion())?;
+    let view = h.view().map_err(Error::into_datafusion)?;
     let reader = DumpReader::new(&view, &**src);
     let objects = Objects::new(&view, &reader);
     f(&objects)
