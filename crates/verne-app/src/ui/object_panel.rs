@@ -76,6 +76,11 @@ impl PanelTab {
 /// What the panel reports: an action on an object in one of its tables.
 pub(crate) type PanelEvent = TableEvent;
 
+/// The header's close button was clicked. An event of its own rather than a
+/// [`TableEvent`] variant, which every table of the app would then have to handle.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ClosePanel;
+
 /// Said where a view waits for the full stage.
 pub(crate) const NEEDS_FULL: &str = "Computing dominators and retained sizes";
 
@@ -120,6 +125,7 @@ pub(crate) struct ObjectPanel {
 }
 
 impl EventEmitter<PanelEvent> for ObjectPanel {}
+impl EventEmitter<ClosePanel> for ObjectPanel {}
 
 impl ObjectPanel {
     pub(crate) fn new(data: Data, full: bool) -> Self {
@@ -379,6 +385,19 @@ impl ObjectPanel {
         }
     }
 
+    /// Whether the focus is in one of the panel's tables (closing the panel moves it out).
+    pub(crate) fn has_focus(&self, window: &Window, cx: &gpui_kit::App) -> bool {
+        let out = self.outgoing.as_ref().map(|t| t.read(cx).focus.clone());
+        let inc = self.incoming.as_ref().map(|t| t.read(cx).focus.clone());
+        let path = self.path.as_ref().map(|t| t.read(cx).focus.clone());
+        let fields = self.fields.as_ref().map(|t| t.read(cx).focus.clone());
+        let contents = self.contents.as_ref().map(|t| t.read(cx).focus.clone());
+        [out, inc, path, fields, contents]
+            .into_iter()
+            .flatten()
+            .any(|f| f.contains_focused(window, cx))
+    }
+
     /// Searches the paths from GC roots to the subject in the background.
     fn find_path(&mut self, cx: &mut Context<Self>) {
         let Some(id) = self.subject else { return };
@@ -519,7 +538,15 @@ impl ObjectPanel {
                             .flex_shrink_0()
                             .text_color(p.text_faint)
                             .child(k.name())
-                    })),
+                    }))
+                    .child(
+                        Button::new("p-close")
+                            .ghost()
+                            .xsmall()
+                            .icon(Icon::from(IconName::Close))
+                            .tooltip("Close the object panel (Ctrl+J)")
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(ClosePanel))),
+                    ),
             )
             .child(
                 h_flex()

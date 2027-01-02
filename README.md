@@ -249,6 +249,7 @@ differences. The menu also switches sizes between exact bytes and binary units. 
 | Ctrl+B, Ctrl+0 | main window | Fold the sidebar; move the focus to it (then Up, Down, Enter) |
 | Ctrl+F | main window | Focus the view's filter |
 | F6 | main window | Move the focus between the view and the object panel |
+| Ctrl+J | main window | Show or hide the object panel |
 | Alt+O, Alt+I, Alt+P, Alt+F | main window | The object panel's outgoing and incoming references, paths from GC roots, fields |
 | Up, Down, Page Up, Page Down, Home, End | tables | Move the selection |
 | Left, Right | trees | Collapse (or go to the parent row), expand |

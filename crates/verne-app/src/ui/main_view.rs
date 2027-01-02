@@ -42,7 +42,7 @@ use crate::remote::Ask as _;
 use crate::remote::asks::{ClassName, GoItem, GoMatches, ObjectFacts};
 use crate::remote::dump::{DumpInfo, GetDumpInfo};
 use crate::ui::body::{AnyBody, AnyTable, BodyEvent, DumpState, Memory};
-use crate::ui::object_panel::{NEEDS_FULL, ObjectPanel, PanelTab};
+use crate::ui::object_panel::{ClosePanel, NEEDS_FULL, ObjectPanel, PanelTab};
 use crate::ui::registry::{self, Arg, Stage, ViewKind, ViewSpec};
 use crate::ui::style::{
     self, PANEL_H, PANEL_MIN_H, RADIUS, SIDEBAR_FOLDED_W, SIDEBAR_W, SPLITTER_H, STATUSBAR_H,
@@ -73,6 +73,7 @@ actions!(
         PrevTab,
         GoTo,
         ToggleSidebar,
+        TogglePanel,
         FocusSidebar,
         SidebarUp,
         SidebarDown,
@@ -109,6 +110,8 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-k", GoTo, ctx),
         KeyBinding::new("cmd-k", GoTo, ctx),
         KeyBinding::new("ctrl-b", ToggleSidebar, ctx),
+        KeyBinding::new("ctrl-j", TogglePanel, ctx),
+        KeyBinding::new("cmd-j", TogglePanel, ctx),
         KeyBinding::new("ctrl-0", FocusSidebar, ctx),
         KeyBinding::new("ctrl-1", View1, ctx),
         KeyBinding::new("ctrl-2", View2, ctx),
@@ -184,6 +187,10 @@ pub(crate) struct MainView {
     /// Why an action did nothing (the status bar).
     pub note: SharedString,
     pub sidebar_open: bool,
+    /// Whether the object panel may show. While it is closed a selection loads nothing into
+    /// it (loading reads the dump); an explicit request to see an object opens it. Per window
+    /// and per run: not saved in the config file.
+    pub panel_open: bool,
     pub sidebar_focus: FocusHandle,
     /// The sidebar row the keys move (an index into [`registry::sidebar`]).
     pub sidebar_sel: usize,
@@ -275,6 +282,13 @@ impl MainView {
                 },
             ),
             cx.subscribe_in(
+                &panel,
+                window,
+                |this: &mut Self, _, _: &ClosePanel, window, cx| {
+                    this.set_panel_open(false, window, cx);
+                },
+            ),
+            cx.subscribe_in(
                 &goto,
                 window,
                 |this: &mut Self, state, e: &InputEvent, window, cx| match e {
@@ -302,6 +316,7 @@ impl MainView {
             history_pos: 0,
             note: SharedString::default(),
             sidebar_open: true,
+            panel_open: true,
             sidebar_focus: cx.focus_handle(),
             sidebar_sel: 0,
             focus: cx.focus_handle(),
@@ -906,7 +921,11 @@ impl MainView {
             return;
         };
         self.show_view(p.kind, p.arg, window, cx);
-        if let Some(id) = p.object {
+        // A step in the history is not a request to see the object: a closed panel stays
+        // closed and empty.
+        if let Some(id) = p.object
+            && self.panel_open
+        {
             self.panel.update(cx, |panel, cx| panel.show(id, cx));
         }
         cx.notify();
@@ -925,7 +944,8 @@ impl MainView {
     ) {
         match action {
             ObjectAction::Select if from == From::Panel => {}
-            ObjectAction::Select | ObjectAction::Inspect => self.inspect(target.object, cx),
+            ObjectAction::Select => self.select(target.object, cx),
+            ObjectAction::Inspect => self.inspect(target.object, cx),
             ObjectAction::ShowInDominatorTree => {
                 self.show_in_dominator_tree(target.object, window, cx);
             }
@@ -1027,8 +1047,16 @@ impl MainView {
         cx.notify();
     }
 
-    /// Shows `id` in the object panel and records it in the history.
+    /// Shows `id` in the object panel, opening it if it is closed (an explicit request to see
+    /// the object), and records it in the history.
     pub(crate) fn inspect(&mut self, id: u32, cx: &mut Context<Self>) {
+        self.panel_open = true;
+        self.select(id, cx);
+    }
+
+    /// A row selected: records `id` in the history and shows it in the panel if the panel is
+    /// open. A closed panel stays closed and loads nothing.
+    fn select(&mut self, id: u32, cx: &mut Context<Self>) {
         if let Some(t) = self.active.and_then(|i| self.tabs.get(i)) {
             let (kind, arg) = (t.kind, t.arg);
             self.record(Place {
@@ -1037,7 +1065,40 @@ impl MainView {
                 object: Some(id),
             });
         }
-        self.panel.update(cx, |p, cx| p.show(id, cx));
+        if self.panel_open {
+            self.panel.update(cx, |p, cx| p.show(id, cx));
+        }
+        cx.notify();
+    }
+
+    /// Opens or closes the object panel (Ctrl+J, the top bar's button, the panel's close
+    /// button). Opening shows the object selected in the active view, which a closed panel
+    /// did not load; with none it keeps what it showed last. Closing moves the focus out of
+    /// the panel, to the view's table, so the keys keep working.
+    pub(crate) fn set_panel_open(
+        &mut self,
+        open: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if open == self.panel_open {
+            return;
+        }
+        if open {
+            self.panel_open = true;
+            if let Some(id) = self.selected_object(cx) {
+                self.panel.update(cx, |p, cx| p.show(id, cx));
+            }
+        } else {
+            let had_focus = self.panel.read(cx).has_focus(window, cx);
+            self.panel_open = false;
+            if had_focus {
+                match self.active_table(cx).map(|t| t.focus(cx)) {
+                    Some(f) => f.focus(window, cx),
+                    None => self.focus.focus(window, cx),
+                }
+            }
+        }
         cx.notify();
     }
 
@@ -1090,7 +1151,33 @@ impl MainView {
         self.open_view(ViewKind::Instances, Arg::Class(class), window, cx);
     }
 
+    /// The object the active view stands on: the history's current place when it is in this
+    /// view (what an open panel would show, after Back and Forward too, and in views without a
+    /// table such as the overview's chart), else the row selected in the view's table.
+    fn selected_object(&self, cx: &App) -> Option<u32> {
+        let tab = self.active.and_then(|i| self.tabs.get(i))?;
+        let here = self
+            .history
+            .get(self.history_pos)
+            .filter(|p| p.kind == tab.kind && p.arg == tab.arg)
+            .and_then(|p| p.object);
+        here.or_else(|| {
+            let t = self.active_table(cx)?;
+            t.target(t.selected(cx)?, cx).map(|t| t.object)
+        })
+    }
+
+    /// Ctrl+J and the top bar's button. Under a view that does not list objects (the button is
+    /// disabled there) it does nothing, rather than change a state nothing on screen shows.
+    pub(crate) fn toggle_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.shows_panel() {
+            self.set_panel_open(!self.panel_open, window, cx);
+        }
+    }
+
+    /// Alt+O, I, P, F: a tab of the panel, opening the panel if it is closed.
     fn panel_tab(&mut self, tab: PanelTab, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_panel_open(true, window, cx);
         self.panel.update(cx, |p, cx| {
             p.set_tab(tab, cx);
             p.focus_table(window, cx);
@@ -1104,10 +1191,10 @@ impl MainView {
             .is_some_and(|t| t.body.is_some() && registry::spec(t.kind).panel)
     }
 
-    /// Whether the panel is on screen: under a view that lists objects, once it has an object
-    /// to show (until then the view takes the whole height).
+    /// Whether the panel is on screen: open, under a view that lists objects, once it has an
+    /// object to show (until then the view takes the whole height).
     pub(crate) fn panel_visible(&self, cx: &App) -> bool {
-        self.shows_panel() && self.panel.read(cx).subject.is_some()
+        self.panel_open && self.shows_panel() && self.panel.read(cx).subject.is_some()
     }
 
     /// F6: the sidebar, the view's table, the panel's table, in turn.
@@ -1627,6 +1714,24 @@ impl MainView {
                     this.sidebar_open = !this.sidebar_open;
                     cx.notify();
                 })),
+            )
+            .child(
+                Self::icon_button(
+                    "panel-toggle",
+                    // The kit has no panel-bottom-close: the plain bottom-panel icon stands for
+                    // "close" as PanelLeftClose does for the sidebar.
+                    if self.panel_open {
+                        IconName::PanelBottom
+                    } else {
+                        IconName::PanelBottomOpen
+                    },
+                    self.shows_panel(),
+                    cx,
+                )
+                .tooltip(|w, cx| {
+                    Tooltip::new("Show or hide the object panel (Ctrl+J)").build(w, cx)
+                })
+                .on_click(cx.listener(|this, _, window, cx| this.toggle_panel(window, cx))),
             )
             .child(
                 h_flex()
@@ -2151,6 +2256,7 @@ impl Render for MainView {
                 this.sidebar_open = !this.sidebar_open;
                 cx.notify();
             }))
+            .on_action(cx.listener(|this, _: &TogglePanel, w, cx| this.toggle_panel(w, cx)))
             .on_action(cx.listener(|this, _: &FocusSidebar, w, cx| this.focus_sidebar(w, cx)))
             .on_action(cx.listener(|this, _: &View1, w, cx| this.open_nth(0, w, cx)))
             .on_action(cx.listener(|this, _: &View2, w, cx| this.open_nth(1, w, cx)))
