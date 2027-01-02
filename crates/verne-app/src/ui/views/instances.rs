@@ -5,13 +5,15 @@ use std::sync::Arc;
 
 use gpui_kit::{
     App, AppContext as _, Context, Entity, EventEmitter, IntoElement, Render, SharedString,
-    Subscription, Window, div,
+    Subscription, Task, Window, div,
 };
 
 use crate::adapter::Heap;
+use crate::data::Src;
 use crate::format::{group_digits, seconds};
-use crate::objects::Instances;
+use crate::objects::{InstInfo, InstSpec, Instances};
 use crate::platform;
+use crate::remote::asks::ObjectFacts;
 use crate::ui::body::{AnyBody, AnyTable, Body, BodyEvent, DumpState, forward_objects};
 use crate::ui::paged::PagedModel;
 use crate::ui::registry::Arg;
@@ -36,53 +38,59 @@ pub(crate) fn open(
     _: &mut Window,
     cx: &mut App,
 ) -> Rc<dyn AnyBody> {
-    let class = match arg {
-        Arg::Class(c) => c,
-        // Opened for one object: the instances of its class.
-        Arg::Object(id) => state.read(cx).heap.class_of(id).unwrap_or(0),
-        Arg::None => 0,
-    };
     let state = state.clone();
     Rc::new(cx.new(|cx| {
         let mut v = InstancesView {
             state,
-            class,
+            class: match arg {
+                Arg::Class(c) => c,
+                Arg::Object(_) | Arg::None => 0,
+            },
             table: Work::running("Listing the instances"),
             pending: None,
             generation: 0,
             subs: Vec::new(),
         };
-        v.list(None, Anchor::Top, cx);
+        if let Arg::Object(id) = arg {
+            // Opened for one object: the instances of its class.
+            let data = v.state.read(cx).data.clone();
+            data.ask_then(ObjectFacts { id }, &mut v, cx, |v, facts, cx| {
+                v.class = facts.ok().and_then(|f| f.class).unwrap_or(0);
+                v.list(None, Anchor::Top, cx);
+            });
+        } else {
+            v.list(None, Anchor::Top, cx);
+        }
         v
     }))
 }
 
-fn status(list: &Instances) -> SharedString {
-    let which = if list.full {
+fn status(count: u64, info: &InstInfo) -> SharedString {
+    let which = if info.full {
         "reachable instances"
     } else {
         "instances (reachable or not; retained sizes follow)"
     };
     format!(
         "{} {which} of {}, listed in {}",
-        group_digits(list.ids.len() as u64),
-        list.class_name(),
-        seconds(list.seconds)
+        group_digits(count),
+        info.class_name,
+        seconds(info.seconds)
     )
     .into()
 }
 
 impl InstancesView {
-    /// Lists the class's instances (or sorts `from` again) in the background.
+    /// Lists the class's instances (or sorts `from` again by a column) in the background.
     fn list(
         &mut self,
-        from: Option<(Arc<Instances>, usize, bool)>,
+        from: Option<(Src<Instances>, usize, bool)>,
         anchor: Anchor,
         cx: &mut Context<Self>,
     ) {
         self.generation += 1;
         let generation = self.generation;
-        let heap = self.state.read(cx).heap.clone();
+        let data = self.state.read(cx).data.clone();
         let class = self.class;
         self.pending = Some(if from.is_some() {
             "Sorting the instances".into()
@@ -90,12 +98,22 @@ impl InstancesView {
             "Listing the instances".into()
         });
         cx.emit(BodyEvent::Changed);
-        let work = platform::background(cx, move || match from {
-            Some((list, col, desc)) => list.sorted(col, desc),
-            None => Instances::build(heap, class),
-        });
+        let work: Task<Result<Src<Instances>, String>> = match from {
+            // Rows in this process are sorted as a copy, without a rescan.
+            Some((Src::Direct(list), col, desc)) => platform::background(cx, move || {
+                Ok(Src::Direct(Arc::new(list.sorted(col, desc))))
+            }),
+            Some((_, col, desc)) => data.rows::<Instances>(
+                InstSpec {
+                    class,
+                    sort: Some((u32::try_from(col).unwrap_or(u32::MAX), desc)),
+                },
+                cx,
+            ),
+            None => data.rows::<Instances>(InstSpec { class, sort: None }, cx),
+        };
         cx.spawn(async move |this, cx| {
-            let list = Arc::new(work.await);
+            let list = work.await.and_then(|src| Ok((src.info()?, src)));
             let _ = this.update(cx, |this, cx| {
                 if generation != this.generation {
                     return;
@@ -109,18 +127,39 @@ impl InstancesView {
         cx.notify();
     }
 
-    fn arrived(&mut self, list: Arc<Instances>, anchor: Anchor, cx: &mut Context<Self>) {
-        let note = status(&list);
+    fn arrived(
+        &mut self,
+        list: Result<(InstInfo, Src<Instances>), String>,
+        anchor: Anchor,
+        cx: &mut Context<Self>,
+    ) {
+        let (info, src) = match list {
+            Ok(list) => list,
+            Err(e) => {
+                let note: SharedString = format!("The instances cannot be listed: {e}").into();
+                if let Work::Done(t) = &self.table {
+                    t.update(cx, |t, cx| {
+                        t.status = note;
+                        cx.notify();
+                    });
+                } else {
+                    self.table = Work::Failed(note);
+                }
+                cx.notify();
+                return;
+            }
+        };
+        let note = status(src.row_count(), &info);
         if let Work::Done(t) = &self.table {
             t.update(cx, |t, cx| {
                 t.status = note;
-                t.mutate(anchor, cx, |m, _| m.set_source(list));
+                t.replace(anchor, src, cx);
             });
             cx.notify();
             return;
         }
         let table = cx.new(|cx| {
-            let mut t = VTable::new(PagedModel::new(list), cx);
+            let mut t = VTable::new(PagedModel::over(src), cx);
             t.status = note;
             t
         });
@@ -128,8 +167,8 @@ impl InstancesView {
             forward_objects(&table, cx),
             cx.subscribe(&table, |this, t, e: &TableEvent, cx| {
                 if let TableEvent::Sort { col, descending } = *e {
-                    let list = t.read(cx).model.source().clone();
-                    this.list(Some((list, col, descending)), Anchor::Top, cx);
+                    let src = t.read(cx).model.src().clone();
+                    this.list(Some((src, col, descending)), Anchor::Top, cx);
                 }
             }),
         ];

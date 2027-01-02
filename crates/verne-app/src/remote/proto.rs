@@ -21,6 +21,8 @@ pub(crate) enum RowsKind {
     Fields,
     /// A collection's members (spec: the object id).
     Contents,
+    /// A class's instances (spec: an `InstSpec`).
+    Instances,
 }
 
 /// The trees a client can open.
@@ -32,6 +34,8 @@ pub(crate) enum TreeKind {
     References,
     /// The shortest paths from GC roots to an object (spec: a `PathSpec`).
     Paths,
+    /// The threads with their frames and what each holds (spec: nothing).
+    Threads,
 }
 
 /// The questions a client can ask.

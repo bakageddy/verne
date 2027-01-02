@@ -21,7 +21,7 @@ use super::{Ask, FromSpec, FromTreeSpec};
 use crate::adapter::Heap;
 use crate::contents::Contents;
 use crate::inspector::Fields;
-use crate::objects::{PathTree, RefTree};
+use crate::objects::{Instances, PathTree, RefTree, ThreadTree};
 use crate::open::index_in_memory;
 use crate::sources::{Dominators, Histogram};
 
@@ -155,6 +155,7 @@ impl Server {
                 RowsKind::Histogram => self.open_rows::<Histogram>(&heap, &spec),
                 RowsKind::Fields => self.open_rows::<Fields>(&heap, &spec),
                 RowsKind::Contents => self.open_rows::<Contents>(&heap, &spec),
+                RowsKind::Instances => self.open_rows::<Instances>(&heap, &spec),
             },
             Request::Fetch { rows, start, end } => match self.open.get(&rows) {
                 Some(s) => Reply::Page(s.page(start, end)),
@@ -185,6 +186,7 @@ impl Server {
                 TreeKind::Dominators => self.open_tree::<Dominators>(&heap, &spec),
                 TreeKind::References => self.open_tree::<RefTree>(&heap, &spec),
                 TreeKind::Paths => self.open_tree::<PathTree>(&heap, &spec),
+                TreeKind::Threads => self.open_tree::<ThreadTree>(&heap, &spec),
             },
             Request::TreeRows { tree, start, end } => match self.trees.get(&tree) {
                 Some(t) => Reply::TreePage(t.page(start, end)),
