@@ -12,6 +12,8 @@
 //! rows (two at a time), and a toggle, a sort or a reveal is sent and answered with the new row
 //! count, after which the pages are asked for again.
 
+#[cfg(not(target_family = "wasm"))]
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::Hash;
 #[cfg(target_family = "wasm")]
@@ -115,6 +117,13 @@ pub(crate) struct TreeModel<S: TreeSource> {
 }
 
 /// What a [`TreeModel`] shows.
+#[cfg_attr(
+    not(target_family = "wasm"),
+    expect(
+        clippy::large_enum_variant,
+        reason = "one per table, and the pending state is short-lived"
+    )
+)]
 enum Mode<S: TreeSource> {
     Direct(Local<S>),
     Remote(Served<S>),
@@ -172,7 +181,27 @@ struct Served<S: TreeSource> {
     changing: usize,
     /// Reveals sent and not answered.
     revealing: usize,
+    #[cfg(not(target_family = "wasm"))]
+    probe: Probe<S>,
 }
+
+/// Natively, all visible rows of a remote tree (up to [`PROBE_ROWS`]), asked for again after
+/// each change: what the self-check reads of rows off the screen ([`TreeModel::row`]).
+#[cfg(not(target_family = "wasm"))]
+struct Probe<S: TreeSource> {
+    /// The rows as of the last change, or none.
+    rows: Vec<TreeRow>,
+    /// Bumped when the tree changes shape: an older fetch is dropped.
+    shape: u64,
+    /// Fetches sent and not answered.
+    out: usize,
+    /// The twin's child lists read so far.
+    kids: RefCell<HashMap<S::Node, S::Kids>>,
+}
+
+/// The most rows a [`Probe`] asks for.
+#[cfg(not(target_family = "wasm"))]
+const PROBE_ROWS: u64 = 1 << 17;
 
 #[derive(Debug)]
 struct Reveal<N> {
@@ -223,6 +252,12 @@ impl<S: TreeSource> Served<S> {
         self.cache.reset();
         self.queued.clear();
         self.keys.clear();
+        #[cfg(not(target_family = "wasm"))]
+        {
+            self.probe.rows.clear();
+            self.probe.shape += 1;
+            self.probe.kids.get_mut().clear();
+        }
     }
 
     /// A toggle of `row` answered: the new row count, the keys seen moved as the rows did.
@@ -252,6 +287,11 @@ impl<S: TreeSource> Served<S> {
         self.count = count;
         self.cache.reset();
         self.queued.clear();
+        #[cfg(not(target_family = "wasm"))]
+        {
+            self.probe.rows.clear();
+            self.probe.shape += 1;
+        }
     }
 
     /// Remembers the keys of rows `rows`, now in the cache.
@@ -267,25 +307,32 @@ impl<S: TreeSource> Served<S> {
         }
     }
 
-    /// The twin's node and parent of cached row `row`.
+    /// Row `row` from the cache or the probe.
+    #[cfg(not(target_family = "wasm"))]
+    fn known(&self, row: u64) -> Option<&TreeRow> {
+        self.cache
+            .get(row)
+            .or_else(|| self.probe.rows.get(usize::try_from(row).ok()?))
+    }
+
+    /// The twin's node and parent of known row `row`, found by walking its path.
     #[cfg(not(target_family = "wasm"))]
     fn twin_row(&self, row: u64) -> Option<(S::Node, S::Node)> {
-        twin_node(&*self.twin, &self.cache.get(row)?.path)
+        let path = &self.known(row)?.path;
+        if path.is_empty() {
+            return None;
+        }
+        let mut kids = self.probe.kids.borrow_mut();
+        let (mut node, mut parent) = (self.twin.root(), self.twin.root());
+        for &i in path {
+            parent = node;
+            node = kids
+                .entry(parent)
+                .or_insert_with(|| self.twin.children(parent))
+                .at(i)?;
+        }
+        Some((node, parent))
     }
-}
-
-/// The node at `path` (child indices from the root) in `src`, and its parent.
-#[cfg(not(target_family = "wasm"))]
-fn twin_node<S: TreeSource>(src: &S, path: &[u32]) -> Option<(S::Node, S::Node)> {
-    if path.is_empty() {
-        return None;
-    }
-    let (mut node, mut parent) = (src.root(), src.root());
-    for &i in path {
-        parent = node;
-        node = src.children(parent).at(i)?;
-    }
-    Some((node, parent))
 }
 
 /// Whether a remote page matches the twin's nodes at its rows' paths; `None` when no row was
@@ -430,7 +477,7 @@ impl<S: TreeSource> TreeModel<S> {
             Mode::Remote(_) => None,
             #[cfg(not(target_family = "wasm"))]
             Mode::Remote(r) => {
-                let t = r.cache.get(row)?;
+                let t = r.known(row)?;
                 let (node, parent) = r.twin_row(row)?;
                 Some(RowRef {
                     node,
@@ -448,6 +495,9 @@ impl<S: TreeSource> TreeModel<S> {
     pub(crate) fn loaded(&self) -> bool {
         match &self.mode {
             Mode::Direct(l) => l.tree.root_loaded(),
+            #[cfg(not(target_family = "wasm"))]
+            Mode::Remote(r) => r.probe.out == 0,
+            #[cfg(target_family = "wasm")]
             Mode::Remote(_) => true,
             Mode::Pending(_) => false,
         }
@@ -551,6 +601,50 @@ impl<S: TreeSource> TreeModel<S> {
         }
     }
 
+    /// Natively, asks a remote tree for all its visible rows (when there are at most
+    /// [`PROBE_ROWS`]), counted in `pending`, compared with the twin as a page is.
+    #[cfg(not(target_family = "wasm"))]
+    fn probe_all(&mut self, cx: &mut Context<VTable<Self>>) {
+        let serial = self.serial;
+        let Mode::Remote(r) = &mut self.mode else {
+            return;
+        };
+        if r.count > PROBE_ROWS {
+            return;
+        }
+        let fetch = r.tree.rows(0..r.count);
+        let twin = Arc::clone(&r.twin);
+        let shape = r.probe.shape;
+        let work = cx.background_executor().spawn(async move {
+            let rows = fetch.await.ok();
+            if let Some(same) = rows.as_deref().and_then(|p| same_tree_page(&*twin, p)) {
+                crate::data::count_page(same);
+            }
+            rows
+        });
+        r.probe.out += 1;
+        self.pending += 1;
+        cx.emit(TableEvent::Busy);
+        cx.spawn(async move |this, cx| {
+            let rows = work.await;
+            let _ = this.update(cx, |table, cx| {
+                if table.model.serial != serial {
+                    return;
+                }
+                table.model.pending -= 1;
+                if let Mode::Remote(r) = &mut table.model.mode {
+                    r.probe.out -= 1;
+                    if let Some(rows) = rows.filter(|_| r.probe.shape == shape) {
+                        r.probe.rows = rows;
+                    }
+                }
+                cx.emit(TableEvent::Busy);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// Sends waiting remote page requests while a slot is free and no change is waiting for
     /// its answer, skipping those cancelled.
     fn send_queued(&mut self, cx: &mut Context<VTable<Self>>) {
@@ -626,6 +720,13 @@ impl<S: TreeSource> Mode<S> {
                     toggling: None,
                     changing: 0,
                     revealing: 0,
+                    #[cfg(not(target_family = "wasm"))]
+                    probe: Probe {
+                        rows: Vec::new(),
+                        shape: 0,
+                        out: 0,
+                        kids: RefCell::new(HashMap::new()),
+                    },
                 })
             }
             TreeSrc::Pending(c) => Self::Pending(c),
@@ -697,6 +798,8 @@ impl<S: TreeSource> TableModel for TreeModel<S> {
     }
 
     fn start(&mut self, cx: &mut Context<VTable<Self>>) {
+        #[cfg(not(target_family = "wasm"))]
+        self.probe_all(cx);
         let Some(l) = self.local() else {
             return;
         };
@@ -778,6 +881,8 @@ impl<S: TreeSource> TableModel for TreeModel<S> {
                             });
                         }
                         table.model.send_queued(cx);
+                        #[cfg(not(target_family = "wasm"))]
+                        table.model.probe_all(cx);
                         cx.emit(TableEvent::Busy);
                         cx.notify();
                     });
@@ -903,6 +1008,8 @@ impl<S: TreeSource> TableModel for TreeModel<S> {
                             }
                         });
                         table.model.send_queued(cx);
+                        #[cfg(not(target_family = "wasm"))]
+                        table.model.probe_all(cx);
                         cx.emit(TableEvent::Busy);
                     });
                 })
@@ -1107,6 +1214,8 @@ where
                     });
                 }
                 table.model.send_queued(cx);
+                #[cfg(not(target_family = "wasm"))]
+                table.model.probe_all(cx);
                 cx.emit(TableEvent::Busy);
                 cx.notify();
             });
