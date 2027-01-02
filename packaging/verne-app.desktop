@@ -4,6 +4,7 @@ Name=Verne
 GenericName=Heap Dump Analyzer
 Comment=Analyze JVM heap dumps (HPROF)
 Exec=env MALLOC_ARENA_MAX=2 verne-app %f
+Icon=com.github.bakageddy.verne
 Terminal=false
 Categories=Development;Profiling;
 StartupWMClass=com.github.bakageddy.verne

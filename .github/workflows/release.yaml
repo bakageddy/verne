@@ -90,6 +90,7 @@ jobs:
             recommends=
             if [ "$name" = verne-app ]; then
               install -Dm644 packaging/verne-app.desktop "$stage/usr/share/applications/$APP_ID.desktop"
+              install -Dm644 packaging/verne.svg "$stage/usr/share/icons/hicolor/scalable/apps/$APP_ID.svg"
               depends="$depends, libvulkan1, libfontconfig1"
               recommends='libwayland-client0, mesa-vulkan-drivers'
               summary='Fast analyzer for JVM heap dumps (HPROF), the desktop app'
@@ -181,12 +182,14 @@ jobs:
               echo "install -Dm644 -t %{buildroot}%{_datadir}/licenses/$name $root/LICENSE-MIT $root/LICENSE-APACHE"
               if [ "$name" = verne-app ]; then
                 echo "install -Dm644 $root/packaging/verne-app.desktop %{buildroot}%{_datadir}/applications/$APP_ID.desktop"
+                echo "install -Dm644 $root/packaging/verne.svg %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/$APP_ID.svg"
               fi
               echo '%files'
               echo "%{_bindir}/$name"
               echo "%license %{_datadir}/licenses/$name"
               if [ "$name" = verne-app ]; then
                 echo "%{_datadir}/applications/$APP_ID.desktop"
+                echo "%{_datadir}/icons/hicolor/scalable/apps/$APP_ID.svg"
               fi
             } > "$top/SPECS/$name.spec"
             rpmbuild -bb --define "_topdir $top" "$top/SPECS/$name.spec"
