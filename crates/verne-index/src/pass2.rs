@@ -62,7 +62,7 @@ use std::collections::BTreeMap;
 use std::sync::{Condvar, Mutex, PoisonError};
 
 use verne_hprof::{BasicType, IdSize, IdSlice};
-use verne_store::{Backing, Borrowed, Column, DumpSource, HugePageArray, Outputs, Owned, Storage};
+use verne_store::{Backing, Borrowed, Column, DumpSource, Outputs, Owned, Storage};
 
 use crate::address::AddressIndex;
 use crate::cancel::Cancel;
@@ -148,7 +148,7 @@ impl Pass2Stats {
 /// count and only its used prefix is exposed (untouched pages are never resident).
 #[derive(Debug)]
 pub struct RawGraph<'o> {
-    degree: HugePageArray<u32>,
+    degree: Column<'o, u32>,
     targets: Column<'o, u32>,
     edges: usize,
     shallow: Column<'o, u32>,
@@ -362,8 +362,8 @@ impl<'o> RawGraph<'o> {
 /// The pieces of a [`RawGraph`], from [`RawGraph::into_parts`].
 #[derive(Debug)]
 pub struct RawGraphParts<'o> {
-    /// Out-degree per raw id.
-    pub degree: HugePageArray<u32>,
+    /// Out-degree per raw id (scratch: in RAM or a scratch file, see [`Pass2Outputs`]).
+    pub degree: Column<'o, u32>,
     /// All adjacency lists concatenated, exactly the edge count long.
     pub targets: Column<'o, u32>,
     /// Shallow size per raw id ([`SHALLOW_OVERFLOW`] → `shallow_overflow`).
@@ -954,8 +954,9 @@ pub struct Pass2Options {
     pub pending_limit: u64,
 }
 
-/// Where pass 2 puts the arrays it keeps: shallow sizes and edge targets, by name (the
-/// out-degrees are scratch and stay in RAM).
+/// Where pass 2 puts the arrays it keeps: shallow sizes and edge targets, by name. The
+/// out-degrees are scratch, not part of the index: they go where [`Outputs::scratch`] says,
+/// in RAM or in a scratch file of the index folder.
 #[derive(Debug, Clone, Copy)]
 pub struct Pass2Outputs<'a, 'o> {
     pub out: &'a Outputs<'o>,
@@ -1084,7 +1085,10 @@ pub(crate) fn pass2_in<'o, S: DumpSource + ?Sized>(
 
     let n = usize::try_from(index.len()).map_err(|_| IndexError::TooManyObjects)?;
     let class_count = classes.len();
-    let mut degree = HugePageArray::<u32>::zeroed(n);
+    let mut degree = out
+        .out
+        .scratch()
+        .array::<u32>("degree", n, Backing::HugePages)?;
     let mut shallow = out.out.array::<u32>(out.shallow, n, Backing::HugePages)?;
     let non_class: u64 = input.unit_objects.iter().map(|&c| u64::from(c)).sum();
     let checkpoint_len =

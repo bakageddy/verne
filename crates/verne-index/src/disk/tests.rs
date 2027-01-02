@@ -7,7 +7,7 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use verne_hprof::IdSize;
 use verne_store::index::Stage;
-use verne_store::{DumpSource, Fingerprint, MemorySource, SourceStat, StoreError};
+use verne_store::{DumpSource, Fingerprint, MemorySource, Placement, SourceStat, StoreError};
 
 use super::*;
 use crate::tests::{
@@ -334,6 +334,108 @@ fn slices_and_positional_reads_give_identical_index_files() {
                     "{what}, {threads} threads: {name} differs"
                 );
             }
+        }
+    }
+}
+
+/// The scratch files in an index folder, by name.
+fn scratch_files(dir: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|x| x == "scratch"))
+        .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+        .collect()
+}
+
+/// [`ensure`] with scratch arrays placed by `scratch`, returning every scratch file seen in
+/// `dir` as a step started: a file-backed build that left them in RAM would see none.
+fn ensure_with_scratch(
+    src: &FakeFile,
+    dir: &Path,
+    want: Stage,
+    scratch: Placement,
+) -> (BuildReport, Vec<String>) {
+    let o = BuildOptions {
+        scratch,
+        ..opts(3, PlacementPolicy::Auto)
+    };
+    let fp = fingerprint(src);
+    let mut seen = Vec::new();
+    let r = ensure_index(
+        src,
+        Path::new("/dumps/test.hprof"),
+        &fp,
+        dir,
+        want,
+        false,
+        &o,
+        &mut |_| seen.extend(scratch_files(dir)),
+    )
+    .unwrap();
+    seen.sort_unstable();
+    seen.dedup();
+    (r, seen)
+}
+
+#[test]
+fn memory_and_file_scratch_give_identical_index_files() {
+    for (what, data) in dumps() {
+        let src = FakeFile::new(data);
+        let (tmp_a, tmp_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (dir_a, dir_b) = (folder(&tmp_a, &src), folder(&tmp_b, &src));
+        let (_, in_ram) = ensure_with_scratch(&src, &dir_a, Stage::Full, Placement::Ram);
+        let (_, in_files) = ensure_with_scratch(&src, &dir_b, Stage::Full, Placement::File);
+        assert!(in_ram.is_empty(), "{what}: {in_ram:?}");
+        assert!(
+            in_files.iter().any(|n| n == "degree.scratch"),
+            "{what}: {in_files:?}"
+        );
+        assert!(
+            in_files.iter().any(|n| n == "order.scratch"),
+            "{what}: {in_files:?}"
+        );
+        assert!(scratch_files(&dir_b).is_empty(), "{what}");
+        let (a, b) = (index_files(&dir_a), index_files(&dir_b));
+        assert!(a.len() > 10, "{what}: {} files", a.len());
+        assert_eq!(a.keys().collect::<Vec<_>>(), b.keys().collect::<Vec<_>>());
+        for (name, bytes) in &a {
+            assert!(b[name] == *bytes, "{what}: {name} differs");
+        }
+    }
+}
+
+#[test]
+fn a_full_stage_added_file_backed_equals_a_direct_build() {
+    for (what, data) in dumps() {
+        let src = FakeFile::new(data);
+        let tmp_a = tempfile::tempdir().unwrap();
+        let dir_a = folder(&tmp_a, &src);
+        let (r, _) = ensure_with_scratch(&src, &dir_a, Stage::Graph, Placement::Ram);
+        assert_eq!(r.built, [Stage::Graph]);
+        let (r, seen) = ensure_with_scratch(&src, &dir_a, Stage::Full, Placement::File);
+        assert_eq!(r.built, [Stage::Full]);
+        assert!(
+            seen.iter().any(|n| n == "order.scratch"),
+            "{what}: {seen:?}"
+        );
+        assert!(scratch_files(&dir_a).is_empty(), "{what}");
+        let upgraded = array_files(&dir_a);
+
+        let tmp_b = tempfile::tempdir().unwrap();
+        let dir_b = folder(&tmp_b, &src);
+        let (r, _) = ensure_with_scratch(&src, &dir_b, Stage::Full, Placement::Ram);
+        assert_eq!(r.built, [Stage::Graph, Stage::Full]);
+        let direct = array_files(&dir_b);
+        assert_eq!(
+            upgraded.keys().collect::<Vec<_>>(),
+            direct.keys().collect::<Vec<_>>(),
+            "{what}"
+        );
+        for (name, bytes) in &direct {
+            assert!(upgraded[name] == *bytes, "{what}: {name} differs");
         }
     }
 }
