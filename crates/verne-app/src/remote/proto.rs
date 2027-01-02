@@ -45,6 +45,10 @@ pub(crate) enum AskKind {
     GoMatches,
     /// What the object panel's header shows of an object.
     ObjectHeader,
+    /// The classes and objects that retain most (the overview's).
+    Biggest,
+    /// What the dump tells of the JVM.
+    Jvm,
 }
 
 /// Where the dump to open is.

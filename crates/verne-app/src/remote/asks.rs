@@ -1,16 +1,18 @@
 //! The main window's questions about objects and classes: what its tab titles, object
-//! actions, go-to box and object panel header read of the index.
+//! actions, go-to box, object panel header and overview read of the index.
 
 use std::sync::Arc;
 
 use gpui_kit::SharedString;
 use serde::{Deserialize, Serialize};
+use verne_engine::{DomChildren, JvmInfo};
 
 use super::Ask;
 use super::proto::AskKind;
 use crate::adapter::Heap;
 use crate::objects;
 use crate::ui::style;
+use crate::ui::vtable::Target;
 
 /// Matches the go-to box lists.
 pub(crate) const GOTO_MAX: usize = 12;
@@ -210,4 +212,178 @@ fn go_matches(heap: &Heap, text: &str) -> Vec<GoItem> {
 fn contains_ignore_case(haystack: &str, lower_needle: &str) -> bool {
     let (h, n) = (haystack.as_bytes(), lower_needle.as_bytes());
     n.is_empty() || h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+}
+
+/// Classes in the overview's list of the biggest classes.
+const TOP_CLASSES: usize = 8;
+/// Slices of the overview's pie, besides the remainder.
+pub(crate) const MAX_SLICES: usize = 12;
+/// A slice's least share of the reachable heap, in percent.
+pub(crate) const MIN_SHARE_PCT: u64 = 1;
+
+/// Asks for the overview's [`Biggest`].
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub(crate) struct GetBiggest;
+
+/// What the full stage gives the overview: the classes and the objects that retain most.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Biggest {
+    /// The pie's slices: the biggest objects, largest first, then the remainder (none
+    /// without the full stage).
+    pub slices: Vec<Slice>,
+    /// Bytes of the reachable heap (what the slices add up to).
+    pub total: u64,
+    /// The [`TOP_CLASSES`] classes by retained size, largest first.
+    pub classes: Vec<ClassEntry>,
+}
+
+/// A slice of the overview's pie: one of the biggest objects, or (the last one) the remainder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Slice {
+    /// The object; `None` for the remainder.
+    pub target: Option<Target>,
+    pub name: SharedString,
+    pub kind: Option<style::Kind>,
+    pub shallow: u64,
+    pub retained: u64,
+}
+
+/// One entry of the overview's list of the biggest classes: what it opens, its name, and its
+/// retained bytes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ClassEntry {
+    pub target: Target,
+    pub name: SharedString,
+    pub kind: Option<style::Kind>,
+    pub retained: u64,
+}
+
+impl Ask for GetBiggest {
+    const KIND: AskKind = AskKind::Biggest;
+    type Answer = Biggest;
+
+    /// The pie is the dominator tree's top entries of at least [`MIN_SHARE_PCT`] percent of
+    /// the reachable heap (at most [`MAX_SLICES`]) and the rest as one slice.
+    fn answer(&self, heap: &Arc<Heap>) -> Biggest {
+        heap.with(|q| {
+            let v = q.index;
+            let Some(f) = v.full.as_ref() else {
+                return Biggest::default();
+            };
+            let mut classes: Vec<(u32, u64)> = f
+                .class_retained
+                .iter()
+                .enumerate()
+                .filter_map(|(c, &r)| Some((u32::try_from(c).ok()?, r)))
+                .filter(|&(_, r)| r > 0)
+                .collect();
+            classes.sort_by_key(|&(c, r)| (std::cmp::Reverse(r), c));
+            classes.truncate(TOP_CLASSES);
+            let classes = classes
+                .into_iter()
+                .map(|(c, r)| ClassEntry {
+                    target: Target {
+                        object: c,
+                        class: Some(c),
+                    },
+                    name: v
+                        .classes
+                        .get(c)
+                        .map_or_else(|| "?".into(), |x| x.name.clone().into()),
+                    kind: Some(style::Kind::Class),
+                    retained: r,
+                })
+                .collect();
+            let total = f.reachable_bytes;
+            let mut slices = Vec::with_capacity(MAX_SLICES + 1);
+            if let Some(h) = q.heap.as_ref() {
+                // In retained order: the first too small ends the pie.
+                let top = DomChildren::new(h, None);
+                for i in 0..top.len().min(MAX_SLICES as u64) {
+                    let Some(id) = top.get(h, i) else { break };
+                    let retained = f.retained.get(id as usize).copied().unwrap_or(0);
+                    if u128::from(retained) * 100 < u128::from(total) * u128::from(MIN_SHARE_PCT)
+                        || retained == 0
+                    {
+                        break;
+                    }
+                    let (name, kind) = objects::labelled(q, id, 60);
+                    slices.push(Slice {
+                        target: Some(Target {
+                            object: id,
+                            class: v.class_of(id),
+                        }),
+                        name: name.into(),
+                        kind,
+                        shallow: v.shallow_of(id).unwrap_or(0),
+                        retained,
+                    });
+                }
+            }
+            let rest = total.saturating_sub(slices.iter().map(|s| s.retained).sum());
+            slices.push(Slice {
+                target: None,
+                name: "Remainder".into(),
+                kind: None,
+                shallow: 0,
+                retained: rest,
+            });
+            Biggest {
+                slices,
+                total,
+                classes,
+            }
+        })
+        .unwrap_or_default()
+    }
+}
+
+/// Asks for what the dump tells of the JVM ([`Jvm`]).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub(crate) struct GetJvm;
+
+/// The overview's JVM facts: [`verne_engine::JvmInfo`]'s, and the class loaders.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Jvm {
+    /// `java.version`, `java.vm.name`, `java.vm.version` and `java.vendor` from the system
+    /// properties (`None` when missing).
+    pub java_version: Option<String>,
+    pub vm_name: Option<String>,
+    pub vm_version: Option<String>,
+    pub vendor: Option<String>,
+    /// `sun.java.command`: the main class or jar and the program's arguments.
+    pub command: Option<String>,
+    /// The JVM's own arguments (`-Xmx…`, `-D…`), `None` when nothing in the JVM had asked
+    /// for them before the dump.
+    pub arguments: Option<Vec<String>>,
+    pub loaders: u64,
+}
+
+impl Ask for GetJvm {
+    const KIND: AskKind = AskKind::Jvm;
+    type Answer = Jvm;
+
+    fn answer(&self, heap: &Arc<Heap>) -> Jvm {
+        heap.with(|q| {
+            let JvmInfo {
+                java_version,
+                vm_name,
+                vm_version,
+                vendor,
+                command,
+                arguments,
+            } = verne_engine::jvm_info(&q.objects).unwrap_or_default();
+            Jvm {
+                java_version,
+                vm_name,
+                vm_version,
+                vendor,
+                command,
+                arguments,
+                loaders: verne_engine::class_loaders(&q.objects)
+                    .map_or(0, |l| u64::try_from(l.len()).unwrap_or(u64::MAX)),
+            }
+        })
+        .unwrap_or_default()
+    }
 }
