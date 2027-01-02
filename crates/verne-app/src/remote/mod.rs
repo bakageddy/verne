@@ -99,6 +99,8 @@ pub(crate) mod client;
 pub(crate) mod dump;
 #[cfg(not(target_family = "wasm"))]
 pub(crate) mod loopback;
+#[cfg(any(target_family = "wasm", test))]
+mod probe;
 pub(crate) mod proto;
 #[cfg(target_family = "wasm")]
 pub(crate) mod selftest;

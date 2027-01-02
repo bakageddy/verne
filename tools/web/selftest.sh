@@ -1,8 +1,31 @@
 #!/usr/bin/env bash
-# The browser build's plumbing check: serves target/web/site (`just web-build`) with a scratch
-# file as the dump, opens `<url>?selftest` in headless Firefox (tools/web/drive.mjs; extra
-# arguments go to it), prints the self-test's JSON and exits 0 only when it says ok.
+# The browser build's self-test: serves target/web/site (`just web-build`) and opens it in
+# headless Firefox (tools/web/drive.mjs; other arguments go to it), prints the self-test's JSON
+# and exits 0 only when it says ok.
+#   selftest.sh                  the plumbing check (a scratch file is served, not opened)
+#   selftest.sh <dump>           serves <dump>; the page opens it by URL
+#   selftest.sh <dump> --picked  serves <dump>; the page opens it as a file the user picked
+# usage: selftest.sh [dump] [--picked] [driver arguments]
 set -euo pipefail
+dump=
+picked=
+rest=()
+for arg in "$@"; do
+    case "$arg" in
+        --picked) picked=1 ;;
+        *)
+            if [ -z "$dump" ] && [ "${#rest[@]}" -eq 0 ] && [ -f "$arg" ]; then
+                dump=$(realpath "$arg")
+            else
+                rest+=("$arg")
+            fi
+            ;;
+    esac
+done
+if [ -n "$picked" ] && [ -z "$dump" ]; then
+    echo "--picked needs a dump" >&2
+    exit 2
+fi
 cd "$(dirname "$0")/../.."
 site=target/web/site
 if [ ! -f "$site/index.html" ] || [ ! -f "$site/app/verne-app_bg.wasm" ]; then
@@ -21,9 +44,14 @@ cleanup() {
     rm -rf "$scratch"
 }
 trap cleanup EXIT
-# The self-test opens no dump; the server only needs a file to serve.
-printf 'JAVA PROFILE 1.0.2\0' >"$scratch/scratch.hprof"
-./target/debug/verne serve "$scratch/scratch.hprof" --port 0 --site "$site" \
+if [ -n "$dump" ]; then
+    served=$dump
+else
+    # The plumbing check opens no dump; the server only needs a file to serve.
+    served=$scratch/scratch.hprof
+    printf 'JAVA PROFILE 1.0.2\0' >"$served"
+fi
+./target/debug/verne serve "$served" --port 0 --site "$site" \
     >"$scratch/serve.out" 2>"$scratch/serve.err" &
 pid=$!
 
@@ -43,9 +71,16 @@ if [ -z "$url" ]; then
     exit 1
 fi
 
+if [ -n "$picked" ]; then
+    drive=("${url}?selftest=picked" --timeout 300000 --set-file "$dump")
+elif [ -n "$dump" ]; then
+    drive=("${url}?selftest" --timeout 300000)
+else
+    drive=("${url}?selftest=plumbing" --timeout 20000)
+fi
 status=0
-node tools/web/drive.mjs "${url}?selftest" --timeout 20000 \
-    --until 'window.__verne_selftest' --eval 'window.__verne_selftest' "$@" \
+node tools/web/drive.mjs "${drive[@]}" \
+    --until 'window.__verne_selftest' --eval 'window.__verne_selftest' ${rest[@]+"${rest[@]}"} \
     >"$scratch/drive.out" || status=$?
 grep -v '^EVAL ' "$scratch/drive.out" >&2 || true
 json=$(sed -n 's/^EVAL //p' "$scratch/drive.out")

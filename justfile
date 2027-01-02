@@ -61,7 +61,8 @@ web-build:
     rm -rf target/web/site/assets
     cp -r "$(cargo metadata --format-version 1 | node -e 'let s = ""; process.stdin.on("data", (c) => (s += c)).on("end", () => console.log(require("path").dirname(JSON.parse(s).packages.find((p) => p.name === "gpui-kit-assets").manifest_path)))')/assets" target/web/site/assets
 
-# Check the site's page, worker and codec in headless Firefox (after `web-build`; prints JSON).
+# Check the site's page, worker and codec in headless Firefox (after `web-build`; prints JSON);
+# with `<dump>` the page opens that dump by URL, with `<dump> --picked` as a picked file.
 web-selftest *args:
     bash tools/web/selftest.sh {{ args }}
 
