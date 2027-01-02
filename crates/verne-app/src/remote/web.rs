@@ -13,7 +13,7 @@ use js_sys::{Array, Uint8Array};
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::{Closure, JsValue};
 use web_sys::{
-    DedicatedWorkerGlobalScope, ErrorEvent, MessageEvent, Worker, WorkerOptions, WorkerType,
+    DedicatedWorkerGlobalScope, ErrorEvent, Event, MessageEvent, Worker, WorkerOptions, WorkerType,
 };
 
 use super::client::{Client, Transport};
@@ -173,8 +173,12 @@ pub(crate) fn connect() -> Arc<Client> {
         on_message(key, &weak, &ev);
     });
     let weak = Arc::downgrade(&client);
-    let on_err = Closure::<dyn FnMut(ErrorEvent)>::new(move |ev: ErrorEvent| {
-        web_sys::console::error_2(&"the worker failed:".into(), &ev.message().into());
+    let on_err = Closure::<dyn FnMut(Event)>::new(move |ev: Event| {
+        // A script error is an `ErrorEvent`; a worker that fails to load sends a plain event.
+        let why = ev
+            .dyn_ref::<ErrorEvent>()
+            .map_or_else(|| "it did not load".to_owned(), ErrorEvent::message);
+        web_sys::console::error_2(&"the worker failed:".into(), &why.into());
         disconnect(key, &weak);
     });
     worker.set_onmessage(Some(on_msg.as_ref().unchecked_ref()));

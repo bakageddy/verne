@@ -48,6 +48,7 @@ web-sys = { workspace = true, features = [
     "console",
     "DedicatedWorkerGlobalScope",
     "ErrorEvent",
+    "Event",
     "Location",
     "MessageEvent",
     "Window",
