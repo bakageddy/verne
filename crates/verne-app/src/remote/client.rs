@@ -15,6 +15,8 @@ use super::proto::{
     DumpRef, Envelope, PageRow, Reply, Request, RowsHead, TreeHead, TreeRow, decode, encode,
 };
 use super::{Ask, FromSpec, FromTreeSpec};
+use crate::records::Records;
+use crate::ui::views::summary::DiffSpec;
 
 /// Carries encoded `Envelope<Request>`s to the server; replies come back through
 /// [`Client::deliver`].
@@ -331,15 +333,30 @@ impl RemoteTree {
         client: &Arc<Client>,
         spec: &S::Spec,
     ) -> impl Future<Output = Result<Self, String>> + Send + use<S> {
+        Self::open_with::<S>(client, encode(spec), |spec| Request::OpenTree {
+            kind: S::KIND,
+            spec,
+        })
+    }
+
+    /// Opens the comparison that `spec` describes, over the server's baseline and heap.
+    pub(crate) fn open_diff(
+        client: &Arc<Client>,
+        spec: &DiffSpec,
+    ) -> impl Future<Output = Result<Self, String>> + Send + use<> {
+        Self::open_with::<Records>(client, encode(spec), |spec| Request::OpenDiff { spec })
+    }
+
+    /// Sends the request `ask` makes of `spec` (encoded); the reply opens an `S`.
+    fn open_with<S: FromTreeSpec>(
+        client: &Arc<Client>,
+        spec: Result<Vec<u8>, postcard::Error>,
+        ask: fn(Vec<u8>) -> Request,
+    ) -> impl Future<Output = Result<Self, String>> + Send + use<S> {
         let client = Arc::clone(client);
-        let call = encode(spec)
+        let call = spec
             .map_err(|e| format!("cannot encode the spec: {e}"))
-            .map(|spec| {
-                client.call(Request::OpenTree {
-                    kind: S::KIND,
-                    spec,
-                })
-            });
+            .map(|spec| client.call(ask(spec)));
         async move {
             match call?.await {
                 Reply::Tree(head) => {

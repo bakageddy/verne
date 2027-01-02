@@ -260,7 +260,7 @@ impl MainView {
             full_step: None,
             full_error: None,
             memory: None,
-            baseline: None,
+            baseline_open: false,
         });
         let goto = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Go to an object id, an 0x address or a class")
@@ -329,7 +329,7 @@ impl MainView {
 
     /// Whether a baseline is open (the comparison views are listed then).
     pub(crate) fn comparing(&self, cx: &App) -> bool {
-        self.state.read(cx).baseline.is_some()
+        self.state.read(cx).baseline_open
     }
 
     /// Opens `path` as the baseline: both stages, through the same path as any dump (its index
@@ -390,7 +390,8 @@ impl MainView {
                             b.ready = true;
                         }
                         this.state.update(cx, |s, cx| {
-                            s.baseline = Some(heap);
+                            s.data.set_baseline(Some(heap));
+                            s.baseline_open = true;
                             cx.notify();
                         });
                         this.open_view(ViewKind::HistogramDiff, Arg::None, window, cx);
@@ -412,9 +413,10 @@ impl MainView {
     pub(crate) fn close_baseline(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Dropping it stops its build.
         self.baseline = None;
-        if self.state.read(cx).baseline.is_some() {
+        if self.state.read(cx).baseline_open {
             self.state.update(cx, |s, cx| {
-                s.baseline = None;
+                s.data.set_baseline(None);
+                s.baseline_open = false;
                 cx.notify();
             });
         }
@@ -514,7 +516,7 @@ impl MainView {
     ) {
         self.state.update(cx, |s, cx| {
             s.heap = heap.clone();
-            s.data = Data::of(heap.clone());
+            s.data = s.data.of_stage(heap.clone());
             s.info = GetDumpInfo.answer(&heap);
             s.counts = s.info.counts;
             s.full_step = None;

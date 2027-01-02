@@ -6,21 +6,23 @@
     allow(dead_code, reason = "the browser's transport lands in a later change")
 )]
 
-use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 #[cfg(not(target_family = "wasm"))]
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use gpui_kit::{App, Context, Task, Window};
 
 use crate::adapter::Heap;
 use crate::platform;
+use crate::records::Records;
 use crate::remote::client::{Client, RemoteRows, RemoteTree};
 #[cfg(not(target_family = "wasm"))]
 use crate::remote::loopback;
 use crate::remote::{Ask, FromSpec, FromTreeSpec};
 use crate::ui::paged::RowSource;
 use crate::ui::tree_table::TreeSource;
+use crate::ui::views::summary::{DiffAsk, DiffKind, DiffSpec, NO_BASELINE};
 use crate::ui::vtable::ColumnSpec;
 
 /// Set by the hidden `--remote` flag: views that read through [`Data`] go through an
@@ -244,11 +246,28 @@ impl<S: FromTreeSpec> TreeSrc<S> {
     }
 }
 
+/// The dump the comparisons compare with, as the clones of one [`Data`] share it.
+#[derive(Clone, Default)]
+pub(crate) struct Baseline(Arc<Mutex<Option<Arc<Heap>>>>);
+
+impl Baseline {
+    fn get(&self) -> Option<Arc<Heap>> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn set(&self, heap: Option<Arc<Heap>>) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = heap;
+    }
+}
+
 /// Where the open dump's data comes from.
 #[derive(Clone)]
 pub(crate) enum Data {
     /// The index is in this process: sources are built and questions answered here.
-    Direct(Arc<Heap>),
+    Direct(Arc<Heap>, Baseline),
     /// The index is behind a server.
     Remote {
         client: Arc<Client>,
@@ -256,6 +275,12 @@ pub(crate) enum Data {
         /// direct twins the self-check compares with.
         #[cfg(not(target_family = "wasm"))]
         heap: Arc<Heap>,
+        /// The baseline the server has, for the direct twins.
+        #[cfg(not(target_family = "wasm"))]
+        baseline: Baseline,
+        /// Hands the in-process server its baseline.
+        #[cfg(not(target_family = "wasm"))]
+        control: loopback::Control,
     },
 }
 
@@ -263,14 +288,113 @@ impl Data {
     /// The open dump's data: `heap` read here, or through an in-process server with the
     /// `--remote` flag.
     pub(crate) fn of(heap: Arc<Heap>) -> Self {
+        Self::sharing(heap, Baseline::default())
+    }
+
+    /// The data of `heap` (the same dump, another stage), comparing with this data's baseline
+    /// (shared with its clones).
+    pub(crate) fn of_stage(&self, heap: Arc<Heap>) -> Self {
+        let baseline = match self {
+            Self::Direct(_, b) => b.clone(),
+            #[cfg(not(target_family = "wasm"))]
+            Self::Remote { baseline, .. } => baseline.clone(),
+            #[cfg(target_family = "wasm")]
+            Self::Remote { .. } => Baseline::default(),
+        };
+        let data = Self::sharing(heap, baseline);
+        #[cfg(not(target_family = "wasm"))]
+        if let Self::Remote {
+            baseline, control, ..
+        } = &data
+        {
+            control.set_baseline(baseline.get());
+        }
+        data
+    }
+
+    fn sharing(heap: Arc<Heap>, baseline: Baseline) -> Self {
         #[cfg(not(target_family = "wasm"))]
         if REMOTE.load(Ordering::Relaxed) {
+            let (client, control) = loopback::connect_controlled(Arc::clone(&heap));
             return Self::Remote {
-                client: loopback::connect(Arc::clone(&heap)),
+                client,
                 heap,
+                baseline,
+                control,
             };
         }
-        Self::Direct(heap)
+        Self::Direct(heap, baseline)
+    }
+
+    /// The baseline compared with, where this process holds it (for the self-check's own
+    /// figures).
+    pub(crate) fn baseline(&self) -> Option<Arc<Heap>> {
+        match self {
+            #[cfg(not(target_family = "wasm"))]
+            Self::Direct(_, b) | Self::Remote { baseline: b, .. } => b.get(),
+            #[cfg(target_family = "wasm")]
+            Self::Direct(_, b) => b.get(),
+            #[cfg(target_family = "wasm")]
+            Self::Remote { .. } => None,
+        }
+    }
+
+    /// Compares with `heap` from now on (`None`: with none), in every clone of this data.
+    pub(crate) fn set_baseline(&self, heap: Option<Arc<Heap>>) {
+        match self {
+            Self::Direct(_, b) => b.set(heap),
+            #[cfg(not(target_family = "wasm"))]
+            Self::Remote {
+                baseline, control, ..
+            } => {
+                baseline.set(heap.clone());
+                control.set_baseline(heap);
+            }
+            // The browser opens no baseline yet.
+            #[cfg(target_family = "wasm")]
+            Self::Remote { .. } => drop(heap),
+        }
+    }
+
+    /// Builds the comparison `kind` of the baseline with the dump, off the UI thread.
+    pub(crate) fn diff(
+        &self,
+        kind: DiffKind,
+        ask: DiffAsk,
+        cx: &App,
+    ) -> Task<Result<TreeSrc<Records>, String>> {
+        let spec = DiffSpec { kind, ask };
+        match self {
+            Self::Direct(heap, baseline) => {
+                let (heap, baseline) = (Arc::clone(heap), baseline.get());
+                platform::background(cx, move || {
+                    let base = baseline.ok_or(NO_BASELINE)?;
+                    Ok(TreeSrc::Direct(Arc::new(spec.build(&base, &heap))))
+                })
+            }
+            Self::Remote {
+                client,
+                #[cfg(not(target_family = "wasm"))]
+                heap,
+                #[cfg(not(target_family = "wasm"))]
+                baseline,
+                ..
+            } => {
+                let open = RemoteTree::open_diff(client, &spec);
+                #[cfg(not(target_family = "wasm"))]
+                let (heap, baseline) = (Arc::clone(heap), baseline.get());
+                cx.background_executor().spawn(async move {
+                    let tree = Arc::new(open.await?);
+                    #[cfg(not(target_family = "wasm"))]
+                    let twin = Arc::new(spec.build(&baseline.ok_or(NO_BASELINE)?, &heap));
+                    Ok(TreeSrc::Remote {
+                        tree,
+                        #[cfg(not(target_family = "wasm"))]
+                        twin,
+                    })
+                })
+            }
+        }
     }
 
     /// Builds the rows `spec` describes, off the UI thread.
@@ -280,7 +404,7 @@ impl Data {
         cx: &App,
     ) -> Task<Result<Src<S>, String>> {
         match self {
-            Self::Direct(heap) => {
+            Self::Direct(heap, _) => {
                 let heap = Arc::clone(heap);
                 platform::background(cx, move || {
                     Ok(Src::Direct(Arc::new(S::build(&heap, &spec))))
@@ -290,6 +414,7 @@ impl Data {
                 client,
                 #[cfg(not(target_family = "wasm"))]
                 heap,
+                ..
             } => {
                 let open = RemoteRows::open::<S>(client, &spec);
                 #[cfg(not(target_family = "wasm"))]
@@ -313,7 +438,7 @@ impl Data {
         cx: &App,
     ) -> Task<Result<TreeSrc<S>, String>> {
         match self {
-            Self::Direct(heap) => {
+            Self::Direct(heap, _) => {
                 let heap = Arc::clone(heap);
                 platform::background(cx, move || {
                     Ok(TreeSrc::Direct(Arc::new(S::build(&heap, &spec))))
@@ -323,6 +448,7 @@ impl Data {
                 client,
                 #[cfg(not(target_family = "wasm"))]
                 heap,
+                ..
             } => {
                 let open = RemoteTree::open::<S>(client, &spec);
                 #[cfg(not(target_family = "wasm"))]
@@ -342,7 +468,7 @@ impl Data {
     /// Asks `q` off the UI thread.
     pub(crate) fn ask<Q: Ask>(&self, q: Q, cx: &App) -> Task<Result<Q::Answer, String>> {
         match self {
-            Self::Direct(heap) => {
+            Self::Direct(heap, _) => {
                 let heap = Arc::clone(heap);
                 platform::background(cx, move || Ok(q.answer(&heap)))
             }
@@ -350,6 +476,7 @@ impl Data {
                 client,
                 #[cfg(not(target_family = "wasm"))]
                 heap,
+                ..
             } => {
                 let answer = client.ask(&q);
                 #[cfg(not(target_family = "wasm"))]
@@ -374,7 +501,7 @@ impl Data {
         then: impl FnOnce(&mut V, Result<Q::Answer, String>, &mut Context<V>) + 'static,
     ) {
         match self {
-            Self::Direct(heap) => then(view, Ok(q.answer(heap)), cx),
+            Self::Direct(heap, _) => then(view, Ok(q.answer(heap)), cx),
             Self::Remote { .. } => {
                 let answer = self.ask(q, cx);
                 cx.spawn(async move |this, cx| {
@@ -397,7 +524,7 @@ impl Data {
         then: impl FnOnce(&mut V, Result<Q::Answer, String>, &mut Window, &mut Context<V>) + 'static,
     ) {
         match self {
-            Self::Direct(heap) => then(view, Ok(q.answer(heap)), window, cx),
+            Self::Direct(heap, _) => then(view, Ok(q.answer(heap)), window, cx),
             Self::Remote { .. } => {
                 let answer = self.ask(q, cx);
                 cx.spawn_in(window, async move |this, cx| {

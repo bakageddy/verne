@@ -30,7 +30,7 @@ use crate::ui::body::{AnyBody, DumpState};
 use crate::ui::registry::Arg;
 use crate::ui::style::Kind;
 use crate::ui::views::Figure;
-use crate::ui::views::summary::{Built, DiffAsk, open_diff};
+use crate::ui::views::summary::{Built, DiffAsk, DiffKind, open_diff};
 use crate::ui::vtable::{ColumnSpec, Target};
 
 /// Levels of the dominator difference listed.
@@ -59,7 +59,7 @@ pub(crate) fn open_histogram_diff(
     open_diff(
         s,
         "Comparing the histograms",
-        build_histogram_diff,
+        DiffKind::Histogram,
         &GROUPINGS,
         true,
         window,
@@ -76,7 +76,7 @@ pub(crate) fn open_dominator_diff(
     open_diff(
         s,
         "Comparing the dominator trees",
-        build_dominator_diff,
+        DiffKind::Dominators,
         &[],
         false,
         window,
@@ -93,7 +93,7 @@ pub(crate) fn open_thread_diff(
     open_diff(
         s,
         "Comparing the threads",
-        build_thread_diff,
+        DiffKind::Threads,
         &[],
         false,
         window,

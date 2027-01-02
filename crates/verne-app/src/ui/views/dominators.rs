@@ -42,7 +42,7 @@ pub(crate) fn open(
         // With the index in this process the tree is built at once; a remote one is opened
         // and replaces the columns when it arrives.
         let src = match &data {
-            Data::Direct(heap) => TreeSrc::Direct(Arc::new(Dominators::new(heap.clone()))),
+            Data::Direct(heap, _) => TreeSrc::Direct(Arc::new(Dominators::new(heap.clone()))),
             Data::Remote { .. } => TreeSrc::Pending(Dominators::column_specs()),
         };
         let pending = matches!(src, TreeSrc::Pending(_));

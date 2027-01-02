@@ -365,7 +365,7 @@ pub(crate) static VIEWS: &[ViewSpec] = &[
         needs: Stage::Graph,
         takes: Takes::Nothing,
         panel: true,
-        through_data: false,
+        through_data: true,
         open: compare::open_histogram_diff,
     },
     ViewSpec {
@@ -376,7 +376,7 @@ pub(crate) static VIEWS: &[ViewSpec] = &[
         needs: Stage::Full,
         takes: Takes::Nothing,
         panel: true,
-        through_data: false,
+        through_data: true,
         open: compare::open_dominator_diff,
     },
     ViewSpec {
@@ -387,7 +387,7 @@ pub(crate) static VIEWS: &[ViewSpec] = &[
         needs: Stage::Full,
         takes: Takes::Nothing,
         panel: true,
-        through_data: false,
+        through_data: true,
         open: compare::open_thread_diff,
     },
     #[cfg(feature = "sql")]

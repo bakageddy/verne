@@ -162,7 +162,7 @@ impl ObjectPanel {
         self.refs_gen += 1;
         if let Some(out) = self.outgoing.clone() {
             match &self.data {
-                Data::Direct(heap) => {
+                Data::Direct(heap, _) => {
                     let src = Arc::new(RefTree::new(Arc::clone(heap), id, Dir::Outgoing));
                     out.update(cx, |t, cx| {
                         t.mutate(Anchor::Keep, cx, |m, _| m.set_source(src));
@@ -190,7 +190,7 @@ impl ObjectPanel {
     /// and replaces the columns when it arrives.
     fn ref_table(&mut self, id: u32, dir: Dir, cx: &mut Context<Self>) -> Entity<RefTable> {
         let src = match &self.data {
-            Data::Direct(heap) => {
+            Data::Direct(heap, _) => {
                 TreeSrc::Direct(Arc::new(RefTree::new(Arc::clone(heap), id, dir)))
             }
             Data::Remote { .. } => TreeSrc::Pending(RefTree::column_specs(dir)),

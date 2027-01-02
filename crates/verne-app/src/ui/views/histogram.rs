@@ -109,7 +109,7 @@ impl HistogramView {
         // class count of work, the only view built on the UI thread (it is what the window
         // shows first). Remote rows are asked for and arrive later.
         let (first, info) = match &state.read(cx).data {
-            Data::Direct(heap) => {
+            Data::Direct(heap, _) => {
                 let h = Histogram::build(heap.clone(), &query);
                 let info = HistInfo {
                     error: h.error.clone(),
