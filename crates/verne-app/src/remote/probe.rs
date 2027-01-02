@@ -47,38 +47,47 @@ const QUERIES: [(&str, &str); 6] = [
     ("strings", "SELECT id, length FROM strings"),
 ];
 
-/// Runs each of [`QUERIES`] to its end through the protocol's query requests, counted by the
-/// server (`SELECT count(*) FROM (query)`: one row, so a limit of one cannot cut it, and the
-/// worker holds no more than that row): `[{"kind", "rows", "seconds"}]`.
+/// Runs each of [`QUERIES`] to its end through the protocol's query requests:
+/// `[{"kind", "rows", "seconds"}]`, with `"error"` in place of `"rows"` for a query that
+/// failed (a large dump's join can pass the worker's memory budget).
 #[cfg(feature = "sql")]
-async fn sql(client: &Arc<Client>) -> Result<Value, String> {
-    use super::client::RemoteQuery;
-
+async fn sql(client: &Arc<Client>) -> Value {
     let mut out = Vec::new();
     for (kind, sql) in QUERIES {
         let asked = Instant::now();
-        let text = format!("SELECT count(*) FROM ({sql})");
-        let done = RemoteQuery::start(client, &text, 1)
-            .await?
-            .finish(|_| {})
-            .await
-            .map_err(|e| format!("{kind}: {e}"))?;
-        let page = done.rows.fetch(0..1).await?;
-        // The count's cell is grouped for display ("1,234").
-        let rows: u64 = page
-            .first()
-            .and_then(|r| r.row.cells.first())
-            .map(|c| c.to_string().replace(',', ""))
-            .and_then(|c| c.parse().ok())
-            .ok_or_else(|| format!("{kind}: no count in {page:?}"))?;
-        out.push(json!({ "kind": kind, "rows": rows, "seconds": asked.elapsed().as_secs_f64() }));
+        let counted = count(client, sql).await;
+        let seconds = asked.elapsed().as_secs_f64();
+        out.push(match counted {
+            Ok(rows) => json!({ "kind": kind, "rows": rows, "seconds": seconds }),
+            Err(error) => json!({ "kind": kind, "error": error, "seconds": seconds }),
+        });
     }
-    Ok(Value::Array(out))
+    Value::Array(out)
+}
+
+/// The rows `sql` gives, counted by the server (`SELECT count(*) FROM (query)`: one row, so a
+/// limit of one cannot cut it, and the worker holds no more than that row).
+#[cfg(feature = "sql")]
+async fn count(client: &Arc<Client>, sql: &str) -> Result<u64, String> {
+    use super::client::RemoteQuery;
+
+    let text = format!("SELECT count(*) FROM ({sql})");
+    let done = RemoteQuery::start(client, &text, 1)
+        .await?
+        .finish(|_| {})
+        .await?;
+    let page = done.rows.fetch(0..1).await?;
+    // The count's cell is grouped for display ("1,234").
+    page.first()
+        .and_then(|r| r.row.cells.first())
+        .map(|c| c.to_string().replace(',', ""))
+        .and_then(|c| c.parse().ok())
+        .ok_or_else(|| format!("no count in {page:?}"))
 }
 
 /// Opens the dump with `open` (handed what hears the stages), asks for its info and the
 /// server's memory, and fetches the first page of the class histogram:
-/// `{"ok": true, "source", "stages", "objects", "classes", "total_bytes", "has_full",
+/// `{"ok", "source", "stages", "objects", "classes", "total_bytes", "has_full",
 /// "hist_rows", "first", "seconds": {"open", "first_page"}, "server_memory", "sql"}` (`"sql"`
 /// with the `sql` feature: what [`QUERIES`] give).
 pub(crate) async fn probe<O, F>(
@@ -114,11 +123,15 @@ where
         .collect();
     let stages = std::mem::take(&mut *stages.lock().unwrap_or_else(PoisonError::into_inner));
     #[cfg(feature = "sql")]
-    let sql = sql(client).await?;
+    let sql = sql(client).await;
     #[cfg(not(feature = "sql"))]
     let sql = Value::Null;
+    // A query that failed fails the probe, with everything else still reported.
+    let ok = sql
+        .as_array()
+        .is_none_or(|queries| queries.iter().all(|q| q.get("error").is_none()));
     Ok(json!({
-        "ok": true,
+        "ok": ok,
         "source": source,
         "stages": stages,
         "objects": info.counts.objects,
