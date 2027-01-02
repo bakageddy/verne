@@ -89,6 +89,10 @@ pub(crate) struct SqlResult {
     order: Option<Vec<u32>>,
     /// The order the rows are in: (column, descending).
     pub sorted: Option<(usize, bool)>,
+    /// Whether the rows come in a defined order (the query orders them, or there is at most
+    /// one): another run of the query has them row for row (`RowSource::ordered`).
+    #[cfg(not(target_family = "wasm"))]
+    pub ordered: bool,
 }
 
 impl SqlResult {
@@ -113,6 +117,8 @@ impl SqlResult {
             id_col,
             order: None,
             sorted: None,
+            #[cfg(not(target_family = "wasm"))]
+            ordered: true,
         }
     }
 
@@ -458,6 +464,11 @@ impl RowSource for SqlResult {
         self.sorted
     }
 
+    #[cfg(not(target_family = "wasm"))]
+    fn ordered(&self) -> bool {
+        self.ordered
+    }
+
     fn sort_key(&self, row: u64, col: usize) -> Option<SortKey> {
         let (batch, i) = self.locate(row)?;
         key_at(batch.columns().get(col)?.as_ref(), i)
@@ -475,6 +486,8 @@ impl RowSource for SqlResult {
             id_col: self.id_col,
             order: None,
             sorted: None,
+            #[cfg(not(target_family = "wasm"))]
+            ordered: self.ordered,
         };
         sorted.sort(col, descending).then_some(sorted)
     }

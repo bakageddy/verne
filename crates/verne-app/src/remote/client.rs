@@ -313,10 +313,6 @@ impl RemoteRows {
 /// A SQL query running on the server. Dropping it before it ends sends `CloseRows`, which
 /// stops it (the reply is ignored).
 #[cfg(feature = "sql")]
-#[cfg_attr(
-    not(any(test, target_family = "wasm")),
-    expect(dead_code, reason = "the SQL view runs its queries here")
-)]
 pub(crate) struct RemoteQuery {
     client: Arc<Client>,
     handle: super::proto::Handle,
@@ -326,10 +322,6 @@ pub(crate) struct RemoteQuery {
 
 /// What a finished query gives: its rows as an open source, and the facts of its end.
 #[cfg(feature = "sql")]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the SQL view runs its queries here")
-)]
 pub(crate) struct FinishedQuery {
     pub rows: RemoteRows,
     pub seconds: f64,
@@ -349,10 +341,6 @@ impl Drop for RemoteQuery {
 }
 
 #[cfg(feature = "sql")]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the SQL view runs its queries here")
-)]
 impl RemoteQuery {
     /// Starts the query `text` on the server, keeping at most `max_rows` rows.
     pub(crate) fn start(
@@ -378,6 +366,7 @@ impl RemoteQuery {
     }
 
     /// The handle the query, and its result once it ends, is named by.
+    #[cfg(test)]
     pub(crate) fn handle(&self) -> super::proto::Handle {
         self.handle
     }

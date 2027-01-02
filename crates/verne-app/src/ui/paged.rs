@@ -43,6 +43,12 @@ pub(crate) trait RowSource: Send + Sync + 'static {
     fn faint(&self, _row: u64) -> Vec<u32> {
         Vec::new()
     }
+    /// Whether the rows come in a defined order, so another run of the same source (a remote
+    /// copy) has them row for row: only then are its pages compared with this one's.
+    #[cfg(not(target_family = "wasm"))]
+    fn ordered(&self) -> bool {
+        true
+    }
     /// Whether column `col` sorts ([`TableModel::sortable`]).
     fn sortable(&self, _col: usize) -> bool {
         false
@@ -163,7 +169,9 @@ impl<S: RowSource> PagedModel<S> {
             let work = cx.background_executor().spawn(async move {
                 let page = fetch.await.ok();
                 #[cfg(not(target_family = "wasm"))]
-                if let Some(page) = &page {
+                if let Some(page) = &page
+                    && twin.ordered()
+                {
                     crate::data::count_page(same_page(&*twin, range, page));
                 }
                 page
