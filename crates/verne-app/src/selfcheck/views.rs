@@ -762,11 +762,14 @@ impl SelfCheck {
                 let ready = p.subject == Some(obj)
                     && p.outgoing.as_ref().is_some_and(|t| {
                         let t = t.read(cx);
-                        t.model.loaded() && (t.count() == 0 || t.cell_text(0, 1).is_some())
+                        t.model.loaded()
+                            && t.model.pending == 0
+                            && (t.count() == 0 || t.cell_text(0, 1).is_some())
                     })
-                    && p.incoming
-                        .as_ref()
-                        .is_some_and(|t| t.read(cx).model.loaded());
+                    && p.incoming.as_ref().is_some_and(|t| {
+                        let t = t.read(cx);
+                        t.model.loaded() && t.model.pending == 0
+                    });
                 if !ready {
                     if self.timed_out("object_panel_shows_selection") {
                         self.next(Phase::Threads);
@@ -875,6 +878,11 @@ impl SelfCheck {
                     return;
                 };
                 let o = out.read(cx);
+                // A remote tree answers the toggle later.
+                if o.model.pending != 0 {
+                    let _ = self.timed_out("outgoing_expand_follows_the_reference");
+                    return;
+                }
                 let Some(class) = o.model.row(0).map(|r| r.node.id) else {
                     return;
                 };
