@@ -17,7 +17,7 @@ default-members = [
 exclude = ["spikes", "fuzz", "tools"]
 
 [workspace.package]
-version = "0.2.2"
+version = "0.2.3"
 edition = "2024"
 rust-version = "1.100"
 publish = false
