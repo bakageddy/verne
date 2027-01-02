@@ -1,10 +1,12 @@
 //! The SQL view: a query over the dump's index (`verne-sql`, the engine of `verne sql`), its
 //! result as a table, and the schema to pick names from.
 //!
-//! The query runs on `verne-sql`'s own runtime ([`Sql::start`]); this view awaits its parts on
-//! the UI thread's executor, which only receives them: the schema first, then the batches as
-//! they are made, up to the row limit. Dropping the task that awaits them (Cancel, a new query,
-//! closing the tab) drops the query, which stops it as the CLI's timeout does.
+//! With the index in this process the query runs on `verne-sql`'s own runtime ([`Sql::start`]);
+//! this view awaits its parts on the UI thread's executor, which only receives them: the schema
+//! first, then the batches as they are made, up to the row limit. With the index behind a server
+//! the query runs there ([`RemoteQuery`]): the view hears the rows so far while it runs, and
+//! pages through its result once it ended. Dropping the task that awaits either (Cancel, a new
+//! query, closing the tab) drops the query, which stops it as the CLI's timeout does.
 //!
 //! What is held: the Arrow batches of the result, at most [`MAX_LIMIT`] rows (batches that
 //! point into the index's mappings stay there; a batch that is a small window on a large
@@ -19,12 +21,13 @@ use std::rc::Rc;
 use std::sync::Arc;
 use web_time::Instant;
 
+use futures::StreamExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, EventEmitter, Focusable as _, Global,
+    AnyElement, App, AppContext as _, Context, Entity, EventEmitter, Focusable as _, Global,
     InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div, px,
 };
@@ -34,14 +37,16 @@ use verne_sql::schema::{EXAMPLES, FUNCTIONS, TABLES};
 use verne_sql::{Error as SqlError, Part, Sql};
 
 use crate::adapter::Heap;
+use crate::data::{Data, Src};
 use crate::format::{group_digits, seconds};
 use crate::platform;
+use crate::remote::client::{Client, FinishedQuery, RemoteQuery};
 pub(crate) use crate::sql_result::MAX_LIMIT;
-#[cfg(not(target_family = "wasm"))]
-use crate::sql_result::open_stored;
 use crate::sql_result::{Fmt, Formatted, SqlResult, error_text};
+#[cfg(not(target_family = "wasm"))]
+use crate::sql_result::{open_session, open_stored};
 use crate::ui::body::{AnyBody, AnyTable, Body, BodyEvent, DumpState, forward_objects};
-use crate::ui::paged::RowSource;
+use crate::ui::paged::{PagedModel, RowSource};
 use crate::ui::registry::Arg;
 use crate::ui::style::{RADIUS, TEXT_MD, TEXT_SM, heading, pal, sp};
 use crate::ui::views::{chip, toolbar};
@@ -210,6 +215,77 @@ impl TableModel for SqlRows {
     }
 }
 pub(crate) type SqlTable = VTable<SqlRows>;
+/// A finished query's rows on a server, paged through.
+pub(crate) type RemoteSqlTable = VTable<PagedModel<SqlResult>>;
+
+/// The result's table: a query's own rows, or a finished query's rows on a server.
+pub(crate) enum ResultTable {
+    Direct(Entity<SqlTable>),
+    Remote {
+        table: Entity<RemoteSqlTable>,
+        /// Bytes of the batches the server holds for it.
+        held_bytes: u64,
+    },
+}
+
+impl ResultTable {
+    fn any(&self) -> Rc<dyn AnyTable> {
+        match self {
+            Self::Direct(t) => Rc::new(t.clone()),
+            Self::Remote { table, .. } => Rc::new(table.clone()),
+        }
+    }
+
+    fn element(&self) -> AnyElement {
+        match self {
+            Self::Direct(t) => t.clone().into_any_element(),
+            Self::Remote { table, .. } => table.clone().into_any_element(),
+        }
+    }
+}
+
+/// Whether `text` orders its rows: an `ORDER BY` outside parentheses and quotes.
+#[cfg(not(target_family = "wasm"))]
+fn orders_rows(text: &str) -> bool {
+    let mut depth = 0_u32;
+    let mut quote = None;
+    let top: String = text
+        .chars()
+        .map(|c| {
+            match (quote, c) {
+                (Some(q), _) if c == q => quote = None,
+                (None, '\'' | '"') => quote = Some(c),
+                (None, '(') => depth += 1,
+                (None, ')') => depth = depth.saturating_sub(1),
+                (None, _) if depth == 0 => return c.to_ascii_lowercase(),
+                _ => {}
+            }
+            ' '
+        })
+        .collect();
+    let words: Vec<&str> = top.split_whitespace().collect();
+    words.windows(2).any(|w| w == ["order", "by"])
+}
+
+/// `text` run in `sql` and collected: the direct twin of a remote query's result.
+#[cfg(not(target_family = "wasm"))]
+async fn collect(sql: &Sql, heap: &Arc<Heap>, text: &str, limit: u64) -> Result<SqlResult, String> {
+    let mut rows = sql.start(text, Some(limit));
+    let mut result = None;
+    while let Some(part) = rows.next().await {
+        match part.map_err(|e| error_text(&e))? {
+            Part::Schema(schema) => result = Some(SqlResult::new(Arc::clone(heap), schema)),
+            Part::Batch(batch) => {
+                if let Some(r) = &mut result {
+                    r.push(batch);
+                }
+            }
+        }
+    }
+    let mut result = result.ok_or("the query gave no schema")?;
+    result.ordered = orders_rows(text) || result.total <= 1;
+    Ok(result)
+}
 
 // ---- the view ----
 
@@ -235,6 +311,8 @@ pub(crate) enum Status {
     Cancelled {
         rows: u64,
         seconds: f64,
+        /// Whether the rows that came are shown (a server's are not, as the query did not end).
+        shown: bool,
     },
     Failed(SharedString),
 }
@@ -243,14 +321,15 @@ pub(crate) struct SqlView {
     state: Entity<DumpState>,
     pub editor: Entity<TextareaState>,
     pub limit_input: Entity<InputState>,
-    /// The session over the heap it was opened for (a new one with the full stage).
+    /// The session over the heap it was opened for (a new one with the full stage): the
+    /// queries' own, or natively with a server the direct twins'.
     sql: Option<(Arc<Heap>, Arc<Sql>)>,
     /// Awaits the running query's parts; dropping it stops the query.
     task: Option<Task<()>>,
     pub status: Status,
     /// Said next to the status: the limit was capped, the field was not a number.
     pub limit_note: Option<SharedString>,
-    pub result: Option<Entity<SqlTable>>,
+    pub result: Option<ResultTable>,
     pub show_schema: bool,
     /// Tables whose columns the schema list shows.
     open_tables: Vec<&'static str>,
@@ -266,7 +345,7 @@ pub(crate) fn open(
     cx: &mut App,
 ) -> Rc<dyn AnyBody> {
     let state = state.clone();
-    let dump = state.read(cx).heap.run.path.clone();
+    let dump = state.read(cx).info.run.path.clone();
     let text = saved_text(&dump, cx).unwrap_or_default();
     Rc::new(cx.new(|cx| {
         let editor = cx.new(|cx| {
@@ -412,14 +491,44 @@ impl SqlView {
                 return;
             }
         };
-        let heap = self.state.read(cx).heap.clone();
-        let generation = self.generation;
         let since = Instant::now();
-        let session = self
-            .sql
+        match self.state.read(cx).data.clone() {
+            Data::Direct(heap, _) => self.run_direct(heap, text, limit, since, cx),
+            Data::Remote {
+                client,
+                #[cfg(not(target_family = "wasm"))]
+                heap,
+                ..
+            } => {
+                #[cfg(not(target_family = "wasm"))]
+                self.run_remote(&client, heap, text, limit, since, cx);
+                #[cfg(target_family = "wasm")]
+                self.run_remote(&client, text, limit, since, cx);
+            }
+        }
+        cx.emit(BodyEvent::Changed);
+        cx.notify();
+    }
+
+    /// The open session over `heap`, if any.
+    fn session_over(&self, heap: &Arc<Heap>) -> Option<Arc<Sql>> {
+        self.sql
             .as_ref()
-            .filter(|(h, _)| Arc::ptr_eq(h, &heap))
-            .map(|(_, s)| s.clone());
+            .filter(|(h, _)| Arc::ptr_eq(h, heap))
+            .map(|(_, s)| s.clone())
+    }
+
+    /// Runs `text` in this process's session over `heap`, the parts arriving in the table.
+    fn run_direct(
+        &mut self,
+        heap: Arc<Heap>,
+        text: String,
+        limit: u64,
+        since: Instant,
+        cx: &mut Context<Self>,
+    ) {
+        let generation = self.generation;
+        let session = self.session_over(&heap);
         let opening = if let Some(s) = session.clone() {
             Task::ready(Ok(s))
         } else {
@@ -441,9 +550,9 @@ impl SqlView {
                 }
             };
             let mut rows = sql.start(&text, Some(limit));
-            let keep = Arc::clone(&sql);
+            let keep = (Arc::clone(&heap), Arc::clone(&sql));
             let ok = this.update(cx, |v, cx| {
-                v.sql = Some((heap, keep));
+                v.sql = Some(keep);
                 v.status = Status::Running { since, rows: 0 };
                 cx.notify();
             });
@@ -451,7 +560,7 @@ impl SqlView {
                 return;
             }
             while let Some(part) = rows.next().await {
-                let ok = this.update(cx, |v, cx| v.on_part(generation, part, cx));
+                let ok = this.update(cx, |v, cx| v.on_part(generation, &heap, part, cx));
                 if !ok.unwrap_or(false) {
                     return;
                 }
@@ -473,6 +582,125 @@ impl SqlView {
             // The session lives as long as its query (the view may have let it go).
             drop(sql);
         }));
+    }
+
+    /// Runs `text` on the server behind `client`: the status follows its steps, and its result
+    /// is the table once it ended. Natively the same query runs here too, into the direct twin
+    /// the table's pages are compared with.
+    fn run_remote(
+        &mut self,
+        client: &Arc<Client>,
+        #[cfg(not(target_family = "wasm"))] heap: Arc<Heap>,
+        text: String,
+        limit: u64,
+        since: Instant,
+        cx: &mut Context<Self>,
+    ) {
+        let generation = self.generation;
+        let (tx, mut steps) = futures::channel::mpsc::unbounded::<u64>();
+        let start = RemoteQuery::start(client, &text, limit);
+        let work = cx.background_executor().spawn(async move {
+            let query = start.await?;
+            query
+                .finish(move |rows| {
+                    // A run given up has nobody to tell.
+                    tx.unbounded_send(rows).ok();
+                })
+                .await
+        });
+        #[cfg(not(target_family = "wasm"))]
+        let opening = if let Some(s) = self.session_over(&heap) {
+            Task::ready(Ok(s))
+        } else {
+            let h = Arc::clone(&heap);
+            let t = platform::background(cx, move || open_session(&h).map(Arc::new));
+            cx.spawn(async move |_, _| t.await)
+        };
+        self.status = Status::Running { since, rows: 0 };
+        self.task = Some(cx.spawn(async move |this, cx| {
+            // The steps end with the query.
+            while let Some(rows) = steps.next().await {
+                let ok = this.update(cx, |v, cx| v.on_rows(generation, rows, cx));
+                if !ok.unwrap_or(false) {
+                    return;
+                }
+            }
+            let FinishedQuery {
+                rows,
+                seconds,
+                cut_at,
+                held_bytes,
+            } = match work.await {
+                Ok(f) => f,
+                Err(e) => {
+                    let _ = this.update(cx, |v, cx| v.failed(generation, e.into(), cx));
+                    return;
+                }
+            };
+            #[cfg(not(target_family = "wasm"))]
+            let twin = {
+                let twin = match opening.await {
+                    Ok(sql) => {
+                        let keep = (Arc::clone(&heap), Arc::clone(&sql));
+                        let _ = this.update(cx, |v, _| v.sql = Some(keep));
+                        collect(&sql, &heap, &text, limit).await
+                    }
+                    Err(e) => Err(e),
+                };
+                match twin {
+                    Ok(t) => t,
+                    Err(e) => {
+                        let e = format!("The query's direct twin failed: {e}");
+                        let _ = this.update(cx, |v, cx| v.failed(generation, e.into(), cx));
+                        return;
+                    }
+                }
+            };
+            let status = Status::Done {
+                rows: rows.head().row_count,
+                seconds,
+                cut_at,
+            };
+            let src = Src::Remote {
+                rows: Arc::new(rows),
+                #[cfg(not(target_family = "wasm"))]
+                twin: Arc::new(twin),
+            };
+            let _ = this.update(cx, |v, cx| {
+                v.remote_done(generation, src, held_bytes, status, cx);
+            });
+        }));
+    }
+
+    /// The rows so far of the query running on a server; `false` stops awaiting it.
+    fn on_rows(&mut self, generation: u64, so_far: u64, cx: &mut Context<Self>) -> bool {
+        if self.generation != generation {
+            return false;
+        }
+        if let Status::Running { rows, .. } = &mut self.status {
+            *rows = so_far;
+        }
+        cx.notify();
+        true
+    }
+
+    /// A query on a server ended: its rows, paged through, replace the last result.
+    fn remote_done(
+        &mut self,
+        generation: u64,
+        src: Src<SqlResult>,
+        held_bytes: u64,
+        status: Status,
+        cx: &mut Context<Self>,
+    ) {
+        if self.generation != generation {
+            return;
+        }
+        let table = cx.new(|cx| VTable::new(PagedModel::over(src), cx));
+        forward_objects(&table, cx).detach();
+        self.result = Some(ResultTable::Remote { table, held_bytes });
+        self.status = status;
+        self.task = None;
         cx.emit(BodyEvent::Changed);
         cx.notify();
     }
@@ -491,6 +719,7 @@ impl SqlView {
     fn on_part(
         &mut self,
         generation: u64,
+        heap: &Arc<Heap>,
         part: Result<Part, SqlError>,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -504,10 +733,10 @@ impl SqlView {
             }
             Ok(Part::Schema(schema)) => {
                 // The query planned: its (empty) result replaces the last one.
-                let heap = self.state.read(cx).heap.clone();
+                let heap = Arc::clone(heap);
                 let table = cx.new(|cx| VTable::new(SqlRows::new(heap, schema), cx));
                 forward_objects(&table, cx).detach();
-                self.result = Some(table);
+                self.result = Some(ResultTable::Direct(table));
                 cx.notify();
                 true
             }
@@ -516,7 +745,7 @@ impl SqlView {
                 if let Status::Running { rows, .. } = &mut self.status {
                     *rows += n;
                 }
-                if let Some(t) = &self.result {
+                if let Some(ResultTable::Direct(t)) = &self.result {
                     t.update(cx, |t, cx| {
                         let first = t.model.total == 0;
                         t.mutate(Anchor::Keep, cx, |m, _| m.push(batch));
@@ -543,9 +772,15 @@ impl SqlView {
             Status::Opening { since } => (0, since),
             _ => (0, Instant::now()),
         };
+        // A server's query that did not end has no rows to show.
+        let shown = matches!(self.state.read(cx).data, Data::Direct(..));
+        if !shown {
+            self.result = None;
+        }
         self.status = Status::Cancelled {
             rows,
             seconds: since.elapsed().as_secs_f64(),
+            shown,
         };
         cx.emit(BodyEvent::Changed);
         cx.notify();
@@ -569,8 +804,36 @@ impl SqlView {
         });
     }
 
-    pub(crate) fn table_entity(&self) -> Option<&Entity<SqlTable>> {
+    pub(crate) fn table_entity(&self) -> Option<&ResultTable> {
         self.result.as_ref()
+    }
+
+    /// `f` of the result's rows in this process (the self-check's view of them): the direct
+    /// table's, or natively a remote table's twin.
+    pub(crate) fn with_result<R>(&self, cx: &App, f: impl FnOnce(&SqlResult) -> R) -> Option<R> {
+        match self.result.as_ref()? {
+            ResultTable::Direct(t) => Some(f(&t.read(cx).model)),
+            ResultTable::Remote { table, .. } => match table.read(cx).model.src() {
+                Src::Direct(s) => Some(f(s)),
+                #[cfg(not(target_family = "wasm"))]
+                Src::Remote { twin, .. } => Some(f(twin)),
+                #[cfg(target_family = "wasm")]
+                Src::Remote { .. } | Src::Pending(_) => None,
+                #[cfg(not(target_family = "wasm"))]
+                Src::Pending(_) => None,
+            },
+        }
+    }
+
+    /// Bytes of the result's batches, where they are held.
+    pub(crate) fn held_bytes(&self, cx: &App) -> u64 {
+        match &self.result {
+            Some(ResultTable::Direct(t)) => {
+                u64::try_from(t.read(cx).model.held_bytes()).unwrap_or(u64::MAX)
+            }
+            Some(ResultTable::Remote { held_bytes, .. }) => *held_bytes,
+            None => 0,
+        }
     }
 
     /// The status line's text.
@@ -609,8 +872,21 @@ impl SqlView {
                 }
                 t
             }
-            Status::Cancelled { rows, seconds: s } => format!(
+            Status::Cancelled {
+                rows,
+                seconds: s,
+                shown: true,
+            } => format!(
                 "Cancelled after {}; the {} rows that came are shown",
+                seconds(*s),
+                group_digits(*rows)
+            ),
+            Status::Cancelled {
+                rows,
+                seconds: s,
+                shown: false,
+            } => format!(
+                "Cancelled after {}, with {} rows so far",
                 seconds(*s),
                 group_digits(*rows)
             ),
@@ -622,7 +898,7 @@ impl SqlView {
     fn render_schema(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let p = pal(cx);
         let mono = cx.theme().mono_font_family.clone();
-        let full = self.state.read(cx).heap.has_full();
+        let full = self.state.read(cx).info.has_full;
         let tag = move |needs_full: bool| {
             (needs_full && !full).then(|| {
                 div()
@@ -754,9 +1030,7 @@ impl EventEmitter<BodyEvent> for SqlView {}
 
 impl Body for SqlView {
     fn table(&self) -> Option<Rc<dyn AnyTable>> {
-        self.result
-            .as_ref()
-            .map(|t| Rc::new(t.clone()) as Rc<dyn AnyTable>)
+        self.result.as_ref().map(ResultTable::any)
     }
 
     fn busy(&self, _cx: &App) -> Option<SharedString> {
@@ -785,7 +1059,7 @@ impl Render for SqlView {
             let _ = write!(status, " ({n})");
         }
         let body = match &self.result {
-            Some(t) => t.clone().into_any_element(),
+            Some(t) => t.element(),
             None => crate::ui::style::centred_state(
                 crate::ui::style::StateTone::Empty,
                 "SQL over this dump",

@@ -89,6 +89,10 @@ pub(crate) struct SqlResult {
     order: Option<Vec<u32>>,
     /// The order the rows are in: (column, descending).
     pub sorted: Option<(usize, bool)>,
+    /// Whether the rows come in a defined order (the query orders them, or there is at most
+    /// one): another run of the query has them row for row (`RowSource::ordered`).
+    #[cfg(not(target_family = "wasm"))]
+    pub ordered: bool,
 }
 
 impl SqlResult {
@@ -113,6 +117,8 @@ impl SqlResult {
             id_col,
             order: None,
             sorted: None,
+            #[cfg(not(target_family = "wasm"))]
+            ordered: true,
         }
     }
 
@@ -383,8 +389,8 @@ fn key_at(a: &dyn Array, i: usize) -> Option<SortKey> {
     }
 }
 
-/// Cells come as the SQL view shows them; a null cell is the text `NULL` (a [`Row`] does not
-/// say which cells are null: [`SqlResult::format`] does).
+/// Cells come as the SQL view shows them; a null cell is the text `NULL`, and one of the row's
+/// [`RowSource::faint`] columns.
 impl RowSource for SqlResult {
     fn columns(&self) -> Vec<ColumnSpec> {
         // The first text column takes the width the others leave.
@@ -412,6 +418,17 @@ impl RowSource for SqlResult {
 
     fn fetch(&self, rows: Range<u64>) -> Vec<Row> {
         self.format(rows).cells
+    }
+
+    fn faint(&self, row: u64) -> Vec<u32> {
+        let Some((batch, i)) = self.locate(row) else {
+            return Vec::new();
+        };
+        (0..)
+            .zip(batch.columns())
+            .filter(|(_, a)| a.is_null(i))
+            .map(|(c, _)| c)
+            .collect()
     }
 
     fn row_key(&self, row: u64) -> Option<u32> {
@@ -447,6 +464,11 @@ impl RowSource for SqlResult {
         self.sorted
     }
 
+    #[cfg(not(target_family = "wasm"))]
+    fn ordered(&self) -> bool {
+        self.ordered
+    }
+
     fn sort_key(&self, row: u64, col: usize) -> Option<SortKey> {
         let (batch, i) = self.locate(row)?;
         key_at(batch.columns().get(col)?.as_ref(), i)
@@ -464,6 +486,8 @@ impl RowSource for SqlResult {
             id_col: self.id_col,
             order: None,
             sorted: None,
+            #[cfg(not(target_family = "wasm"))]
+            ordered: self.ordered,
         };
         sorted.sort(col, descending).then_some(sorted)
     }

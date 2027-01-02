@@ -39,6 +39,16 @@ pub(crate) trait RowSource: Send + Sync + 'static {
     fn target(&self, _row: u64) -> Option<Target> {
         None
     }
+    /// The columns of row `row` whose cells are drawn dimmed ([`TableModel::faint`]).
+    fn faint(&self, _row: u64) -> Vec<u32> {
+        Vec::new()
+    }
+    /// Whether the rows come in a defined order, so another run of the same source (a remote
+    /// copy) has them row for row: only then are its pages compared with this one's.
+    #[cfg(not(target_family = "wasm"))]
+    fn ordered(&self) -> bool {
+        true
+    }
     /// Whether column `col` sorts ([`TableModel::sortable`]).
     fn sortable(&self, _col: usize) -> bool {
         false
@@ -159,7 +169,9 @@ impl<S: RowSource> PagedModel<S> {
             let work = cx.background_executor().spawn(async move {
                 let page = fetch.await.ok();
                 #[cfg(not(target_family = "wasm"))]
-                if let Some(page) = &page {
+                if let Some(page) = &page
+                    && twin.ordered()
+                {
                     crate::data::count_page(same_page(&*twin, range, page));
                 }
                 page
@@ -203,6 +215,7 @@ fn same_page<S: RowSource>(twin: &S, rows: Range<u64>, page: &[PageRow]) -> bool
                 && d.kind == p.row.kind
                 && twin.row_key(i) == p.key
                 && twin.target(i) == p.target
+                && twin.faint(i) == p.faint
         })
 }
 
@@ -271,6 +284,13 @@ impl<S: RowSource> TableModel for PagedModel<S> {
         self.cache.get(row)?.row.kind
     }
 
+    fn faint(&self, row: u64, col: usize) -> bool {
+        let Ok(col) = u32::try_from(col) else {
+            return false;
+        };
+        self.cache.get(row).is_some_and(|r| r.faint.contains(&col))
+    }
+
     fn rows_needed(&mut self, rows: Range<u64>, cx: &mut Context<VTable<Self>>) {
         let count = self.src.row_count();
         let reqs = self.cache.want(rows, count);
@@ -283,12 +303,14 @@ impl<S: RowSource> TableModel for PagedModel<S> {
             let src = src.clone();
             let work = platform::background(cx, move || {
                 (!req.cancel.load(Ordering::Relaxed)).then(|| {
-                    src.fetch(req.rows)
+                    src.fetch(req.rows.clone())
                         .into_iter()
-                        .map(|row| PageRow {
+                        .zip(req.rows)
+                        .map(|(row, i)| PageRow {
                             row,
                             key: None,
                             target: None,
+                            faint: src.faint(i),
                         })
                         .collect()
                 })

@@ -2,7 +2,9 @@
 //! total), a `GROUP BY` over the classes (one row per class with instances), sorting its rows
 //! from the headers (checked in the model's order), selecting a row (its object in the panel),
 //! a query with a syntax error (the error shown, the last result kept), a 10,000-row result,
-//! and a long query cancelled (its tasks on the runtime end).
+//! and a long query cancelled (its tasks on the runtime end). With the index behind a server the
+//! rows are read from the result's direct twin, and the pages of the ordered results (the count,
+//! the `GROUP BY` and its sorts) are compared with it.
 //!
 //! Only counts reach the report: result rows can be a customer's.
 
@@ -13,7 +15,7 @@ use serde_json::json;
 
 use super::{Phase, SelfCheck, round3};
 use crate::metrics;
-use crate::ui::body::AnyTable as _;
+use crate::ui::body::Body as _;
 use crate::ui::main_view::MainView;
 use crate::ui::registry::{Arg, ViewKind};
 use crate::ui::shell::Shell;
@@ -21,9 +23,13 @@ use crate::ui::views::sql::{SqlView, Status};
 
 /// The objects, counted: the histogram's total.
 const COUNT: &str = "SELECT count(*) AS n FROM objects";
-/// One row per class with objects; `id` makes each row its class object.
+/// One row per class with objects; `id` makes each row its class object. Ordered, so a
+/// server's rows are the direct twin's row for row.
 const BY_CLASS: &str = "SELECT class_id AS id, class_name(class_id) AS class, count(*) AS objects, \
-                        sum(shallow_size) AS bytes FROM objects GROUP BY class_id";
+                        sum(shallow_size) AS bytes FROM objects GROUP BY class_id ORDER BY class_id";
+/// The header sorts of the `GROUP BY`: objects largest first, again smallest first, the names
+/// A to Z.
+const SORTS: [(usize, bool); 3] = [(2, true), (2, false), (1, false)];
 const BAD: &str = "SELEC count(*) FROM objects";
 /// Ten thousand rows (the default limit) of every column of `objects`.
 const ROWS: &str = "SELECT * FROM objects";
@@ -50,6 +56,10 @@ pub(super) struct State {
     /// Rows of the `GROUP BY` (kept through the error).
     classes: u64,
     times: Vec<(&'static str, f64)>,
+    /// The header sorts done: (column, descending, rows in order, the table says that order).
+    orders: Vec<(usize, bool, bool, bool)>,
+    /// The next sort's header was clicked.
+    clicked: bool,
 }
 
 impl SelfCheck {
@@ -132,7 +142,7 @@ impl SelfCheck {
                     v.run(cx);
                 });
             };
-        let result = |cx: &Context<Shell>| v.read(cx).table_entity().cloned();
+        let result = |cx: &Context<Shell>| v.read(cx).table();
         match self.sq.step {
             0 => {
                 run(&v, COUNT, window, cx);
@@ -144,8 +154,8 @@ impl SelfCheck {
                 }
                 let counts = m.read(cx).state.read(cx).counts;
                 let want = counts.reachable_objects.unwrap_or(counts.objects);
-                let got = result(cx).and_then(|t| t.read(cx).model.text_at(0, 0));
-                let rows = result(cx).map_or(0, |t| t.read(cx).count());
+                let got = v.read(cx).with_result(cx, |r| r.text_at(0, 0)).flatten();
+                let rows = result(cx).map_or(0, |t| t.count(cx));
                 self.check(
                     "sql_count_of_objects_is_the_histograms_total",
                     rows == 1 && got == Some(want.to_string()),
@@ -165,8 +175,7 @@ impl SelfCheck {
                 }
                 let classes = u32::try_from(heap.counts().classes).unwrap_or(u32::MAX);
                 let want = (0..classes).filter(|&c| heap.instances(c) > 0).count() as u64;
-                let t = result(cx);
-                let rows = t.as_ref().map_or(0, |t| t.read(cx).count());
+                let rows = result(cx).map_or(0, |t| t.count(cx));
                 let cut = matches!(
                     v.read(cx).status,
                     Status::Done {
@@ -180,56 +189,83 @@ impl SelfCheck {
                     format!("{rows} rows, want {want}"),
                 );
                 self.sq.classes = rows;
-                let Some(t) = t else {
+                self.sq_step(3);
+            }
+            3 => {
+                let Some(t) = result(cx) else {
                     self.sq_done();
                     return;
                 };
-                // Objects, largest first; again, smallest first; the names A to Z.
-                let mut orders = Vec::new();
-                for (col, clicks, desc) in [(2, 1, true), (2, 1, false), (1, 1, false)] {
-                    for _ in 0..clicks {
+                // Each sort lands before the next click (at once with the rows in this process).
+                while let Some(&(col, desc)) = SORTS.get(self.sq.orders.len()) {
+                    if !self.sq.clicked {
                         t.header_click(col, cx);
+                        self.sq.clicked = true;
                     }
-                    let model = &t.read(cx).model;
-                    let n = t.read(cx).count();
-                    let ordered = if col == 1 {
-                        (1..n).all(|r| model.text_at(r - 1, col) <= model.text_at(r, col))
-                    } else {
-                        (1..n).all(|r| {
-                            let (a, b) = (model.number_at(r - 1, col), model.number_at(r, col));
-                            if desc { a >= b } else { a <= b }
-                        })
-                    };
+                    if t.sort(cx) != Some((col, desc)) || t.busy(cx).is_some() {
+                        if self.timed_out("sql_header_sort_lands") {
+                            self.sq_done();
+                        }
+                        return;
+                    }
+                    let ordered = v.read(cx).with_result(cx, |res| {
+                        let n = res.total;
+                        if col == 1 {
+                            (1..n).all(|r| res.text_at(r - 1, col) <= res.text_at(r, col))
+                        } else {
+                            (1..n).all(|r| {
+                                let (a, b) = (res.number_at(r - 1, col), res.number_at(r, col));
+                                if desc { a >= b } else { a <= b }
+                            })
+                        }
+                    });
                     let sort = t.sort(cx);
-                    orders.push((col, desc, ordered, sort == Some((col, desc))));
+                    self.sq.orders.push((
+                        col,
+                        desc,
+                        ordered == Some(true),
+                        sort == Some((col, desc)),
+                    ));
+                    self.sq.clicked = false;
                 }
-                self.check(
-                    "sql_headers_sort_the_rows",
-                    orders.iter().all(|o| o.2 && o.3),
-                    format!("{orders:?}"),
-                );
+                // The first row's page, with its object, is there (at once in this process).
+                if t.target(0, cx).is_none() {
+                    if self.timed_out("sql_first_row_arrives") {
+                        self.sq_done();
+                    }
+                    return;
+                }
+                let sorted = self.sq.orders.iter().all(|o| o.2 && o.3);
+                let orders = format!("{:?}", self.sq.orders);
+                self.check("sql_headers_sort_the_rows", sorted, orders);
                 // A row is its class object: selecting it shows it in the panel.
                 t.act(crate::ui::vtable::ObjectAction::Select, 0, cx);
-                self.sq_step(3);
+                self.sq_step(4);
             }
-            3 if self.n.saturating_sub(self.sq.since) < 2 => {}
-            3 => {
+            4 if self.n.saturating_sub(self.sq.since) < 2 => {}
+            4 => {
                 let target = result(cx).and_then(|t| t.target(0, cx));
                 let shown = m.read(cx).panel.read(cx).subject;
+                if target.is_some()
+                    && shown != target.map(|t| t.object)
+                    && !self.timed_out("sql_row_shows_in_the_panel")
+                {
+                    return;
+                }
                 self.check(
                     "sql_row_with_an_id_opens_in_the_object_panel",
                     target.is_some() && shown == target.map(|t| t.object),
                     format!("{target:?}, panel {shown:?}"),
                 );
                 run(&v, BAD, window, cx);
-                self.sq_step(4);
+                self.sq_step(5);
             }
-            4 => {
+            5 => {
                 if !self.sq_finished(&v, "syntax_error", cx) {
                     return;
                 }
                 let status = v.read(cx).status.clone();
-                let rows = result(cx).map_or(0, |t| t.read(cx).count());
+                let rows = result(cx).map_or(0, |t| t.count(cx));
                 self.check(
                     "sql_syntax_error_is_shown_and_the_result_kept",
                     matches!(&status, Status::Failed(e) if !e.is_empty())
@@ -244,17 +280,15 @@ impl SelfCheck {
                         .update(cx, |i, cx| i.set_value("10000", window, cx));
                 });
                 run(&v, ROWS, window, cx);
-                self.sq_step(5);
+                self.sq_step(6);
             }
-            5 => {
+            6 => {
                 if !self.sq_finished(&v, "ten_thousand_rows", cx) {
                     return;
                 }
                 let status = v.read(cx).status.clone();
-                let (rows, held) = result(cx).map_or((0, 0), |t| {
-                    let t = t.read(cx);
-                    (t.count(), t.model.held_bytes())
-                });
+                let rows = result(cx).map_or(0, |t| t.count(cx));
+                let held = v.read(cx).held_bytes(cx);
                 let counts = m.read(cx).state.read(cx).counts;
                 let want = counts
                     .reachable_objects
@@ -271,9 +305,9 @@ impl SelfCheck {
                     self.field("sql_anon_bytes_after_10000_rows", json!(anon));
                 }
                 run(&v, &long_query(), window, cx);
-                self.sq_step(6);
+                self.sq_step(7);
             }
-            6 => {
+            7 => {
                 // Cancelled once it has run for a moment.
                 let running = matches!(v.read(cx).status, Status::Running { .. });
                 let ran = self
@@ -294,9 +328,11 @@ impl SelfCheck {
                     return;
                 }
                 v.update(cx, SqlView::cancel);
-                self.sq_step(7);
+                self.sq_step(8);
             }
             _ => {
+                // With a server, the view's session is the direct twins' (a cancelled query's
+                // twin never starts): the server's own is not in view here.
                 let session = v.read(cx).session().cloned();
                 let (tasks, producers) = session
                     .as_ref()
