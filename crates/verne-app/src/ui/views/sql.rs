@@ -37,7 +37,9 @@ use crate::adapter::Heap;
 use crate::format::{group_digits, seconds};
 use crate::platform;
 pub(crate) use crate::sql_result::MAX_LIMIT;
-use crate::sql_result::{Fmt, Formatted, SqlResult, error_text, open_stored};
+#[cfg(not(target_family = "wasm"))]
+use crate::sql_result::open_stored;
+use crate::sql_result::{Fmt, Formatted, SqlResult, error_text};
 use crate::ui::body::{AnyBody, AnyTable, Body, BodyEvent, DumpState, forward_objects};
 use crate::ui::paged::RowSource;
 use crate::ui::registry::Arg;
