@@ -108,6 +108,8 @@ mod testheap;
 mod tree;
 #[cfg(target_family = "wasm")]
 pub(crate) mod web;
+#[cfg(target_family = "wasm")]
+mod web_source;
 
 use std::sync::Arc;
 
