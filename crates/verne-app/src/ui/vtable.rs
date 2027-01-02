@@ -598,6 +598,16 @@ impl<M: TableModel> VTable<M> {
         self.reported = target;
     }
 
+    /// Reports the selected row's object when it was not known at selection (its remote
+    /// page arrived since).
+    pub(crate) fn report_selected(&mut self, cx: &mut Context<Self>) {
+        if let Some(row) = self.selected
+            && self.reported.is_none()
+        {
+            self.set_selected(row, cx);
+        }
+    }
+
     /// Runs `action` on the selected row's object.
     pub(crate) fn act(&mut self, action: ObjectAction, row: Option<u64>, cx: &mut Context<Self>) {
         let Some(row) = row.or(self.selected) else {

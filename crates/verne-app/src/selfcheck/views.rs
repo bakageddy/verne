@@ -639,7 +639,10 @@ impl SelfCheck {
             }
             1 => {
                 let t = h.read(cx);
-                if m.read(cx).queries_pending(cx) > 0 || t.sort() != Some((1, true)) {
+                if m.read(cx).queries_pending(cx) > 0
+                    || t.sort() != Some((1, true))
+                    || t.model.target(0).is_none()
+                {
                     let _ = self.timed_out("list_instances");
                     return;
                 }

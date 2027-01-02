@@ -179,10 +179,12 @@ impl<S: RowSource> PagedModel<S> {
                     let m = &mut table.model;
                     m.in_flight -= 1;
                     // A failed fetch leaves the rows as placeholders.
-                    if m.cache.arrived(page, generation, rows) {
+                    let arrived = m.cache.arrived(page, generation, rows);
+                    m.send_queued(cx);
+                    if arrived {
+                        table.report_selected(cx);
                         cx.notify();
                     }
-                    m.send_queued(cx);
                 });
             })
             .detach();
