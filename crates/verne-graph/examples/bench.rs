@@ -8,6 +8,22 @@
 //! `--graph-dir` reads little-endian `degree.u32`, `targets.u32`, `shallow.u32`, `roots.u32`.
 //! Prints one JSON object: per-stage wall time and peak RSS, counts, load average, and the
 //! result of cheap invariant checks (outside the timed region).
+//!
+//! ```text
+//! cargo run --release -p verne-graph --example bench -- --synthetic N --dominance
+//!     [--dir DIR] [--scratch memory|file] [--threads N] [--seed S] [--no-huge]
+//!     [--no-prefetch] [--no-check]
+//! ```
+//!
+//! `--dominance` runs the index build's kernels ([`verne_graph::dominance::dominance`], node
+//! ids kept) instead of the renumbering pipeline. Without `--dir` every array is in RAM. With
+//! `--dir` an index folder is created in DIR (which must not exist or be empty), every output
+//! array is mapped from a file there, and `--scratch file` puts the scratch arrays in scratch
+//! files of the same folder (`memory`, the default, keeps them in RAM). The folder is deleted
+//! when the run ends, so nothing is left on disk. The JSON has per-stage wall time and the
+//! anonymous and file-backed RSS at the end of each stage, one checksum per output array
+//! (equal across modes for the same graph, which is how the modes are compared), and cheap
+//! invariant checks. `generate_s` covers generating the graph and building its offsets.
 
 // A measuring tool: short names and lossy float conversions of byte counts are fine here.
 #![allow(clippy::many_single_char_names, clippy::cast_precision_loss)]
@@ -17,9 +33,11 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use serde_json::{Value, json};
+use verne_graph::dominance::{Dominance, DominanceStage, OutputNames, dominance};
 use verne_graph::pipeline::{self, Input, Output, Stage};
-use verne_graph::{Csr, NONE, Tuning, synth};
-use verne_store::{Backing, HugePageArray};
+use verne_graph::{Csr, NONE, Tuning, VIRTUAL_ROOT, synth};
+use verne_store::index::{DumpInfo, IndexWriter, WriterOptions};
+use verne_store::{Backing, Fingerprint, HugePageArray, MemorySource, Outputs, Placement};
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
@@ -46,6 +64,9 @@ struct Args {
     check: bool,
     dfs_only: usize,
     write_graph: Option<PathBuf>,
+    dominance: bool,
+    dir: Option<PathBuf>,
+    scratch: Placement,
 }
 
 fn parse_args() -> Res<Args> {
@@ -59,7 +80,11 @@ fn parse_args() -> Res<Args> {
         check: true,
         dfs_only: 0,
         write_graph: None,
+        dominance: false,
+        dir: None,
+        scratch: Placement::Ram,
     };
+    let mut scratch_given = false;
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         let mut value = || it.next().ok_or_else(|| format!("{arg} needs a value"));
@@ -73,11 +98,38 @@ fn parse_args() -> Res<Args> {
             "--no-check" => a.check = false,
             "--dfs-only" => a.dfs_only = value()?.parse()?,
             "--write-graph" => a.write_graph = Some(PathBuf::from(value()?)),
+            "--dominance" => a.dominance = true,
+            "--dir" => a.dir = Some(PathBuf::from(value()?)),
+            "--scratch" => {
+                a.scratch = match value()?.as_str() {
+                    "memory" => Placement::Ram,
+                    "file" => Placement::File,
+                    other => {
+                        return Err(format!("--scratch takes memory or file, not {other}").into());
+                    }
+                };
+                scratch_given = true;
+            }
             other => return Err(format!("unknown argument {other}").into()),
         }
     }
     if a.synthetic.is_none() == a.graph_dir.is_none() {
         return Err("give exactly one of --synthetic N or --graph-dir DIR".into());
+    }
+    if a.dominance {
+        if a.synthetic.is_none() {
+            return Err("--dominance needs --synthetic N".into());
+        }
+        if a.dfs_only > 0 || a.write_graph.is_some() {
+            return Err("--dominance does not combine with --dfs-only or --write-graph".into());
+        }
+        // Without an index folder there is nowhere to put scratch files; silently keeping them
+        // in RAM would measure something other than what was asked for.
+        if a.scratch == Placement::File && a.dir.is_none() {
+            return Err("--scratch file needs --dir DIR".into());
+        }
+    } else if a.dir.is_some() || scratch_given {
+        return Err("--dir and --scratch need --dominance".into());
     }
     Ok(a)
 }
@@ -335,6 +387,207 @@ fn dfs_only(a: &Args, input: &Input) -> Res<()> {
     Ok(())
 }
 
+/// Order-dependent FNV-1a-style fold of `xs` into `h`, one step per value (not per byte, so a
+/// pass over billions of elements stays cheap). Continue a fold by passing its result as `h`.
+fn fold<T: Copy + Into<u64>>(mut h: u64, xs: &[T]) -> u64 {
+    for &x in xs {
+        h = (h ^ x.into()).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+const FOLD_START: u64 = 0xcbf2_9ce4_8422_2325;
+
+/// `/proc/self/status` field `key` (in kB) as MiB.
+fn status_mib(key: &str) -> f64 {
+    proc_status(key) as f64 / 1024.0
+}
+
+fn round3(x: f64) -> f64 {
+    (x * 1000.0).round() / 1000.0
+}
+
+/// Creates the index folder for `--dir`, refusing a folder that holds anything: the run
+/// deletes the folder when it ends.
+fn create_writer(dir: &Path) -> Res<IndexWriter> {
+    // Absolute, so that discarding (which renames the folder inside its parent) has a parent
+    // even for a bare folder name.
+    let dir = std::path::absolute(dir)?;
+    if dir.exists() {
+        if !dir.is_dir() {
+            return Err(format!("{} is not a folder", dir.display()).into());
+        }
+        if std::fs::read_dir(&dir)?.next().is_some() {
+            return Err(format!(
+                "{} is not empty; give a new or empty folder (it is deleted at the end)",
+                dir.display()
+            )
+            .into());
+        }
+    }
+    // The dump information only labels the folder's metadata, which is never written.
+    let fp = Fingerprint::compute(&MemorySource::new(Vec::new()), std::time::UNIX_EPOCH)?;
+    let dump = DumpInfo::new(Path::new("synthetic"), &fp);
+    Ok(IndexWriter::create(&dir, dump, WriterOptions::default())?)
+}
+
+/// One checksum per output array, in one sequential pass over each after the timed region.
+fn checksums(d: &Dominance<'_>) -> Value {
+    let (low, base) = (d.in_offsets.low(), d.in_offsets.base());
+    json!({
+        "idom": fold(FOLD_START, &d.idom),
+        "retained": fold(FOLD_START, &d.retained),
+        "subtree": fold(FOLD_START, &d.subtree),
+        "dom_pos": fold(FOLD_START, &d.dom_pos),
+        "dom_order": fold(FOLD_START, &d.dom_order),
+        "in_sources": fold(FOLD_START, &d.in_sources),
+        "in_offsets": fold(fold(FOLD_START, low), base),
+    })
+}
+
+/// Cheap invariants of the result, each with the numbers it compared (sequential passes).
+fn dominance_checks(d: &Dominance<'_>, shallow: &[u32]) -> Value {
+    let reached = u64::from(d.dfs.reached);
+    let with_subtree = d.subtree.iter().filter(|&&s| s > 0).count() as u64;
+    // Reached nodes are those with an immediate dominator (NONE marks unreached); the top-level
+    // ones, dominated by the virtual root, together retain every reached byte exactly once.
+    let mut top_retained = 0u64;
+    let mut reached_shallow = 0u64;
+    for (v, &i) in d.idom.iter().enumerate() {
+        if i != NONE {
+            reached_shallow += u64::from(shallow[v]);
+        }
+        if i == VIRTUAL_ROOT {
+            top_retained += d.retained[v];
+        }
+    }
+    let order_len = d.dom_order.len() as u64;
+    let mut first_mismatch: Option<usize> = None;
+    for (p, &v) in d.dom_order.iter().enumerate() {
+        if d.dom_pos[v as usize] as usize != p {
+            first_mismatch = Some(p);
+            break;
+        }
+    }
+    let with_pos = d.dom_pos.iter().filter(|&&p| p != NONE).count() as u64;
+    let in_edges = d.in_offsets.num_edges();
+    let in_len = d.in_sources.len() as u64;
+    let subtree_ok = with_subtree == reached;
+    let retained_ok = top_retained == reached_shallow;
+    let order_ok = order_len == reached && first_mismatch.is_none() && with_pos == reached;
+    let inbound_ok = in_len == in_edges;
+    json!({
+        "all_ok": subtree_ok && retained_ok && order_ok && inbound_ok,
+        "subtree_count": {"ok": subtree_ok, "with_subtree": with_subtree, "reached": reached},
+        "top_retained": {"ok": retained_ok, "top_retained": top_retained, "reached_shallow": reached_shallow},
+        "dom_order": {"ok": order_ok, "len": order_len, "reached": reached, "with_pos": with_pos, "first_mismatch": first_mismatch},
+        "in_sources": {"ok": inbound_ok, "len": in_len, "offsets_edges": in_edges},
+    })
+}
+
+/// The `--dominance` mode: generates the graph, runs [`dominance`] on it and prints the report.
+fn run_dominance(a: &Args, load_before: &str) -> Res<()> {
+    let n = a.synthetic.ok_or("--dominance needs --synthetic")?;
+    let t = Instant::now();
+    let synth::SynthGraph {
+        degree,
+        targets,
+        shallow,
+        roots,
+    } = synth::generate(n, a.seed, a.backing);
+    let offsets = verne_graph::Offsets::from_degrees(&degree)?;
+    drop(degree);
+    let graph = Csr::new(offsets.view(), &targets)?;
+    graph.validate()?;
+    let generate_s = t.elapsed().as_secs_f64();
+
+    // The writer must outlive the result, whose file columns borrow it; it is discarded after
+    // the report is built whether the run succeeded or not, so no folder is left behind.
+    let writer = a.dir.as_deref().map(create_writer).transpose()?;
+    let all_files = |_: &str| Placement::File;
+    let report = (|| -> Res<Value> {
+        let outputs = match &writer {
+            Some(w) => Outputs::to_index(w, &all_files).with_scratch(a.scratch),
+            None => Outputs::ram(),
+        };
+        let base_rss = status_mib("VmRSS:");
+        reset_peak();
+        // Per stage: its start, and the memory when the next one begins.
+        let mut stages: Vec<(DominanceStage, Instant)> = Vec::new();
+        let mut ends: Vec<(f64, f64, f64)> = Vec::new();
+        let tuning = Tuning {
+            prefetch: a.prefetch,
+        };
+        let t0 = Instant::now();
+        let d = dominance(
+            graph,
+            &shallow,
+            &roots,
+            a.backing,
+            tuning,
+            &outputs,
+            &OutputNames::default(),
+            &mut |s| {
+                if !stages.is_empty() {
+                    ends.push((status_mib("RssAnon:"), status_mib("RssFile:"), peak_mib()));
+                    reset_peak();
+                }
+                stages.push((s, Instant::now()));
+            },
+        )?;
+        let total_s = t0.elapsed().as_secs_f64();
+        let load_after = loadavg();
+        let per_stage: Vec<Value> = stages
+            .windows(2)
+            .zip(&ends)
+            .map(|(w, &(anon, file, peak))| {
+                json!({
+                    "name": w[0].0.name(),
+                    "seconds": round3((w[1].1 - w[0].1).as_secs_f64()),
+                    "rss_anon_mib": round(anon),
+                    "rss_file_mib": round(file),
+                    "peak_rss_mib": round(peak),
+                })
+            })
+            .collect();
+        let sums = checksums(&d);
+        let checks = if a.check {
+            dominance_checks(&d, &shallow)
+        } else {
+            json!("skipped")
+        };
+        Ok(json!({
+            "mode": "dominance",
+            "nodes": graph.num_nodes(),
+            "edges": graph.num_edges(),
+            "roots": roots.len(),
+            "seed": a.seed,
+            "reached": d.dfs.reached,
+            "reached_edges": d.dfs.reached_edges,
+            "threads": verne_graph::threads(),
+            "huge_pages": a.backing == Backing::HugePages,
+            "prefetch": a.prefetch,
+            "scratch": if outputs.scratch().placement() == Placement::File { "file" } else { "memory" },
+            "outputs": if outputs.has_index() { "file" } else { "ram" },
+            "loadavg_before": load_before,
+            "loadavg_after": load_after,
+            "generate_s": round3(generate_s),
+            "rss_before_kernels_mib": round(base_rss),
+            "stages": per_stage,
+            "total_s": round3(total_s),
+            "peak_rss_mib": round(ends.iter().map(|e| e.2).fold(0.0, f64::max)),
+            "checksums": sums,
+            "checks": checks,
+        }))
+    })();
+    if let Some(w) = writer {
+        w.discard()?;
+    }
+    let mut stdout = std::io::stdout().lock();
+    writeln!(stdout, "{}", serde_json::to_string_pretty(&report?)?)?;
+    Ok(())
+}
+
 fn main() -> Res<()> {
     let a = parse_args()?;
     // Default: one thread per physical core, as the indexer uses.
@@ -342,6 +595,9 @@ fn main() -> Res<()> {
         .num_threads(verne_graph::worker_threads(a.threads.unwrap_or(0)))
         .build_global()?;
     let load_before = loadavg();
+    if a.dominance {
+        return run_dominance(&a, &load_before);
+    }
     if let Some(dir) = &a.write_graph {
         let n = a.synthetic.ok_or("--write-graph needs --synthetic")?;
         let g = synth::generate(n, a.seed, Backing::Heap);
