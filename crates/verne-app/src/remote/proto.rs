@@ -6,6 +6,7 @@
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+use super::dump::DumpInfo;
 use crate::ui::vtable::{ColumnSpec, Row, Target};
 
 /// The server's name of an open source.
@@ -23,6 +24,17 @@ pub(crate) enum RowsKind {
 pub(crate) enum AskKind {
     /// What the overview shows about the dump.
     DumpInfo,
+}
+
+/// Where the dump to open is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum DumpRef {
+    /// A file path, for a native server.
+    Path(String),
+    /// A URL the server reads with Range requests.
+    Url(String),
+    /// The file the user picked, which the host hands to the server beside the message.
+    Picked,
 }
 
 /// What a client asks the server.
@@ -45,9 +57,13 @@ pub(crate) enum Request {
     CloseRows { rows: Handle },
     /// A question of `kind` (`body` is its postcard); answered [`Reply::Answer`].
     Ask { kind: AskKind, body: Vec<u8> },
+    /// Index the dump at `source` and serve it from now on; answered with zero or more
+    /// [`Reply::Progress`], then [`Reply::Opened`]. Served without a heap.
+    OpenDump { source: DumpRef },
 }
 
-/// What the server answers to one [`Request`].
+/// What the server answers to one [`Request`] (one reply, except for
+/// [`Request::OpenDump`]).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) enum Reply {
     /// A source was opened.
@@ -60,6 +76,10 @@ pub(crate) enum Reply {
     Closed,
     /// The postcard of the question's answer.
     Answer(Vec<u8>),
+    /// A stage of building the index started (its name).
+    Progress(String),
+    /// The dump was opened and is served from now on.
+    Opened(Box<DumpInfo>),
     /// Why the request could not be served.
     Failed(String),
 }

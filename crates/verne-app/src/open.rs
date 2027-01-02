@@ -363,28 +363,39 @@ pub(crate) fn open_full(_: &Request, _: &Heap, _: &SharedProgress) -> anyhow::Re
 fn open_in_memory(req: &Request, progress: &SharedProgress) -> anyhow::Result<Heap> {
     let config = Config::load()?;
     let src: Arc<dyn DumpSource> = Arc::from(platform::open_dump(&req.path, &config)?);
-    Progress::push(progress, "scan");
-    let t = Instant::now();
-    let scan = verne_index::scan_cancellable(&*src, &req.cancel)?;
-    let scan_seconds = t.elapsed().as_secs_f64();
-    let index = verne_index::build_index_cancellable(
-        &*src,
-        &scan,
-        &index_options(),
-        &mut |stage| {
-            Progress::push(progress, stage);
-        },
+    index_in_memory(
+        src,
+        req.path.clone(),
         &req.cancel,
-    )?;
+        req.asked,
+        &mut |stage| Progress::push(progress, stage),
+    )
+}
+
+/// Scans and indexes `src` in memory, both stages at once; `progress` hears each stage as it
+/// starts (`scan` first). `path` and `asked` (when the open was asked for) go in the run's info.
+pub(crate) fn index_in_memory(
+    src: Arc<dyn DumpSource>,
+    path: PathBuf,
+    cancel: &Cancel,
+    asked: Instant,
+    progress: &mut (dyn FnMut(&'static str) + Send),
+) -> anyhow::Result<Heap> {
+    progress("scan");
+    let t = Instant::now();
+    let scan = verne_index::scan_cancellable(&*src, cancel)?;
+    let scan_seconds = t.elapsed().as_secs_f64();
+    let index =
+        verne_index::build_index_cancellable(&*src, &scan, &index_options(), progress, cancel)?;
     let mut graph_times = vec![("scan".to_owned(), scan_seconds)];
     graph_times.extend(index.times.iter().map(|t| (t.stage.to_owned(), t.seconds)));
     let run = RunInfo {
-        path: req.path.clone(),
+        path,
         file_bytes: src.len(),
         built_graph: true,
         built_full: true,
         graph_times,
-        open_seconds: req.asked.elapsed().as_secs_f64(),
+        open_seconds: asked.elapsed().as_secs_f64(),
         ..RunInfo::default()
     };
     Ok(Heap::new(Session::in_memory(index, scan, src)?, run))

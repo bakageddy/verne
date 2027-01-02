@@ -6,7 +6,7 @@ use std::sync::{Arc, Weak};
 use std::thread;
 
 use super::client::{Client, Transport};
-use super::server::Server;
+use super::server::{Opener, Server};
 use crate::adapter::Heap;
 
 /// Hands each message to the server thread.
@@ -20,15 +20,31 @@ impl Transport for Loopback {
     }
 }
 
-/// A client of a server that serves `heap` on a thread named `verne-remote`. The thread ends,
-/// and lets go of the heap, when the last `Arc` of the client is dropped.
+/// A client of a server that serves `heap` (see [`spawn`]).
 pub(crate) fn connect(heap: Arc<Heap>) -> Arc<Client> {
+    let mut server = Server::new();
+    server.set_heap(heap);
+    spawn(server)
+}
+
+/// A client of a server without a heap that opens dumps with `opener` (see [`spawn`]).
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the native host of a remote open calls this")
+)]
+pub(crate) fn connect_with(opener: Opener) -> Arc<Client> {
+    spawn(Server::with_opener(opener))
+}
+
+/// A client of `server` on a thread named `verne-remote`. The thread ends, and lets go of the
+/// server's heap, when the last `Arc` of the client is dropped.
+fn spawn(server: Server) -> Arc<Client> {
     let (tx, rx) = mpsc::channel::<Vec<u8>>();
     let client = Client::new(Loopback(tx));
     let weak = Arc::downgrade(&client);
     let spawned = thread::Builder::new()
         .name("verne-remote".to_owned())
-        .spawn(move || serve(&heap, &rx, &weak));
+        .spawn(move || serve(server, &rx, &weak));
     if spawned.is_err() {
         client.disconnect();
     }
@@ -36,15 +52,16 @@ pub(crate) fn connect(heap: Arc<Heap>) -> Arc<Client> {
 }
 
 /// Answers messages until the client, and with it the sending end, is gone.
-fn serve(heap: &Arc<Heap>, rx: &mpsc::Receiver<Vec<u8>>, client: &Weak<Client>) {
-    let mut server = Server::new();
-    server.set_heap(Arc::clone(heap));
+fn serve(mut server: Server, rx: &mpsc::Receiver<Vec<u8>>, client: &Weak<Client>) {
     while let Ok(msg) = rx.recv() {
-        let reply = server.handle_bytes(&msg);
-        let Some(client) = client.upgrade() else {
+        let mut gone = false;
+        server.handle_bytes(&msg, &mut |reply| match client.upgrade() {
+            Some(client) => client.deliver(&reply),
+            None => gone = true,
+        });
+        if gone {
             return;
-        };
-        client.deliver(&reply);
+        }
     }
 }
 
@@ -52,23 +69,156 @@ fn serve(heap: &Arc<Heap>, rx: &mpsc::Receiver<Vec<u8>>, client: &Weak<Client>) 
 mod tests {
     #![allow(clippy::unwrap_used)]
 
-    use std::sync::Arc;
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
     use futures::executor::block_on;
     use futures::future::join_all;
+    use verne_index::Cancel;
+    use verne_store::MemorySource;
 
     use super::super::client::{Client, RemoteRows, Transport};
-    use super::super::dump::GetDumpInfo;
-    use super::super::proto::{Reply, Request};
-    use super::super::testheap::{heap_of, tiny_dump};
+    use super::super::dump::{DumpInfo, GetDumpInfo};
+    use super::super::proto::{DumpRef, Envelope, Reply, Request, encode};
+    use super::super::server::Server;
+    use super::super::testheap::{heap_of, tiny_dump, tiny_opener};
     use super::super::{Ask, FromSpec};
-    use super::connect;
+    use super::{connect, connect_with, spawn};
+    use crate::adapter::Heap;
+    use crate::open::index_in_memory;
     use crate::sources::{HistInfo, HistQuery, Histogram};
     use crate::ui::paged::RowSource;
 
     fn failed(r: &Reply) -> bool {
         matches!(r, Reply::Failed(_))
+    }
+
+    fn tiny() -> DumpRef {
+        DumpRef::Path("tiny".to_owned())
+    }
+
+    /// The tiny dump indexed here, as the server does it, and the stages it reported.
+    fn direct_open() -> (Arc<Heap>, Vec<String>) {
+        let mut stages = Vec::new();
+        let heap = index_in_memory(
+            Arc::new(MemorySource::new(tiny_dump())),
+            PathBuf::from("tiny"),
+            &Cancel::default(),
+            web_time::Instant::now(),
+            &mut |s| stages.push(s.to_owned()),
+        )
+        .unwrap();
+        (Arc::new(heap), stages)
+    }
+
+    /// Opens `source` through `client`; the result and the stages reported on the way.
+    fn open_dump(client: &Client, source: DumpRef) -> (Result<DumpInfo, String>, Vec<String>) {
+        let stages = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&stages);
+        let got = block_on(client.open_dump(source, move |s| seen.lock().unwrap().push(s)));
+        let stages = stages.lock().unwrap().clone();
+        (got, stages)
+    }
+
+    fn no_heap(client: &Arc<Client>) -> bool {
+        block_on(RemoteRows::open::<Histogram>(client, &HistQuery::default())).is_err()
+    }
+
+    #[test]
+    fn open_dump_reports_its_stages_and_serves_the_dump() {
+        let client = connect_with(tiny_opener());
+        assert!(no_heap(&client));
+        let (got, stages) = open_dump(&client, tiny());
+        let got = got.unwrap();
+        let (heap, want_stages) = direct_open();
+        assert_eq!(stages.first().map(String::as_str), Some("scan"));
+        assert!(stages.len() > 1, "{stages:?}");
+        assert_eq!(stages, want_stages);
+
+        let want = GetDumpInfo.answer(&heap);
+        assert_eq!(got.counts, want.counts);
+        assert_eq!(got.has_full, want.has_full);
+        assert_eq!(got.fingerprint, want.fingerprint);
+        assert_eq!(got.run.path, want.run.path);
+        assert_eq!(got.run.file_bytes, want.run.file_bytes);
+        assert_eq!(got.run.built_graph, want.run.built_graph);
+        assert_eq!(got.run.built_full, want.run.built_full);
+        let names = |i: &DumpInfo| -> Vec<String> {
+            i.run.graph_times.iter().map(|(s, _)| s.clone()).collect()
+        };
+        assert_eq!(names(&got), names(&want));
+
+        let q = HistQuery::default();
+        let direct = <Histogram as FromSpec>::build(&heap, &q);
+        let rows = block_on(RemoteRows::open::<Histogram>(&client, &q)).unwrap();
+        let n = direct.row_count();
+        assert!(n >= 7);
+        assert_eq!(rows.head().row_count, n);
+        assert_eq!(rows.info::<Histogram>().unwrap(), direct.info());
+        let page = block_on(rows.fetch(0..n)).unwrap();
+        let want = direct.fetch(0..n);
+        assert_eq!(page.len(), want.len());
+        for ((got, want), i) in page.iter().zip(&want).zip(0u64..) {
+            assert_eq!(got.row.cells, want.cells, "row {i}");
+            assert_eq!(got.key, direct.row_key(i), "row {i}");
+            assert_eq!(got.target, direct.target(i), "row {i}");
+        }
+    }
+
+    #[test]
+    fn a_dump_that_does_not_open_leaves_no_heap() {
+        let client = connect_with(tiny_opener());
+        let (got, stages) = open_dump(&client, DumpRef::Path("missing".to_owned()));
+        assert!(got.unwrap_err().contains("missing"));
+        assert_eq!(stages, Vec::<String>::new());
+        assert!(no_heap(&client));
+        let (got, _) = open_dump(&client, DumpRef::Path("junk".to_owned()));
+        assert!(got.is_err());
+        assert!(no_heap(&client));
+        // A server given its heap opens no dumps.
+        let client = connect(heap_of(tiny_dump()));
+        assert!(open_dump(&client, tiny()).0.is_err());
+        assert!(!no_heap(&client));
+    }
+
+    #[test]
+    fn a_dump_over_the_object_limit_fails() {
+        let objects = direct_open().0.counts().objects;
+        let max = objects - 1;
+        let mut server = Server::with_opener(tiny_opener());
+        server.max_objects = Some(max);
+        let client = spawn(server);
+        let e = open_dump(&client, tiny()).0.unwrap_err();
+        assert!(e.contains(&format!("{objects} objects")), "{e}");
+        assert!(e.contains(&format!("the {max} ")), "{e}");
+        assert!(no_heap(&client));
+    }
+
+    #[test]
+    fn opening_another_dump_drops_the_open_sources() {
+        let client = connect_with(tiny_opener());
+        open_dump(&client, tiny()).0.unwrap();
+        let rows = block_on(RemoteRows::open::<Histogram>(
+            &client,
+            &HistQuery::default(),
+        ))
+        .unwrap();
+        assert!(block_on(rows.fetch(0..1)).is_ok());
+        open_dump(&client, tiny()).0.unwrap();
+        assert!(block_on(rows.fetch(0..1)).is_err());
+        assert!(!no_heap(&client));
+    }
+
+    #[test]
+    fn progress_for_a_call_that_takes_none_is_ignored() {
+        let client = Client::new(Silent);
+        let waiting = client.call(Request::CloseRows { rows: 0 });
+        // The first call's id.
+        let reply = |body| encode(&Envelope { id: 1, body }).unwrap();
+        client.deliver(&reply(Reply::Progress("scan".to_owned())));
+        client.deliver(&reply(Reply::Closed));
+        assert!(matches!(block_on(waiting), Reply::Closed));
     }
 
     #[test]

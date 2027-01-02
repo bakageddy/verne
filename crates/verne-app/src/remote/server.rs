@@ -1,16 +1,37 @@
-//! The server side of the protocol: holds the heap and the open sources, and answers each
-//! [`Request`] with one [`Reply`].
+//! The server side of the protocol: opens the dump, holds the heap and the open sources, and
+//! answers each [`Request`] with its [`Reply`] (after [`Reply::Progress`] messages for
+//! [`Request::OpenDump`]).
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
+
+use verne_index::Cancel;
+use verne_store::DumpSource;
+use web_time::Instant;
 
 use super::dump::GetDumpInfo;
 use super::proto::{
-    AskKind, Envelope, Handle, PageRow, Reply, Request, RowsHead, RowsKind, decode, encode,
+    AskKind, DumpRef, Envelope, Handle, PageRow, Reply, Request, RowsHead, RowsKind, decode, encode,
 };
 use super::{Ask, FromSpec};
 use crate::adapter::Heap;
+use crate::open::index_in_memory;
 use crate::sources::Histogram;
+
+/// Opens the dump a [`DumpRef`] names, for [`Request::OpenDump`].
+#[cfg_attr(
+    all(not(test), target_family = "wasm"),
+    expect(dead_code, reason = "the Web Worker host serves this")
+)]
+pub(crate) type Opener = Box<dyn Fn(&DumpRef) -> Result<Arc<dyn DumpSource>, String> + Send>;
+
+/// The most objects a wasm32 server indexes: the index must fit in 4 GiB.
+#[cfg_attr(
+    all(not(test), target_family = "wasm"),
+    expect(dead_code, reason = "the Web Worker host serves this")
+)]
+const WASM_MAX_OBJECTS: u64 = 55_000_000;
 
 /// An open source of any [`FromSpec`] type, as the server holds it.
 trait Open: Send + Sync {
@@ -71,13 +92,15 @@ impl<S: FromSpec> Open for S {
 }
 
 /// Serves one heap's sources and questions to a client that only sends messages.
-#[derive(Default)]
 pub(crate) struct Server {
-    /// `None` until [`Server::set_heap`].
+    /// `None` until [`Server::set_heap`] or an [`Request::OpenDump`].
     heap: Option<Arc<Heap>>,
     open: HashMap<Handle, Box<dyn Open>>,
     /// The handle the next opened source gets.
     next: Handle,
+    opener: Opener,
+    /// [`Request::OpenDump`] fails for a dump with more objects than this.
+    pub(crate) max_objects: Option<u64>,
 }
 
 fn unknown(rows: Handle) -> Reply {
@@ -85,8 +108,24 @@ fn unknown(rows: Handle) -> Reply {
 }
 
 impl Server {
+    /// A server that opens no dumps itself: its heap comes from [`Server::set_heap`].
     pub(crate) fn new() -> Self {
-        Self::default()
+        Self::with_opener(Box::new(|_| Err("this server opens no dumps".to_owned())))
+    }
+
+    /// A server that opens dumps with `opener`.
+    #[cfg_attr(
+        all(not(test), target_family = "wasm"),
+        expect(dead_code, reason = "the Web Worker host serves this")
+    )]
+    pub(crate) fn with_opener(opener: Opener) -> Self {
+        Self {
+            heap: None,
+            open: HashMap::new(),
+            next: 0,
+            opener,
+            max_objects: cfg!(target_arch = "wasm32").then_some(WASM_MAX_OBJECTS),
+        }
     }
 
     /// Serves this heap from now on; every open source is dropped.
@@ -95,8 +134,16 @@ impl Server {
         self.open.clear();
     }
 
-    /// Answers one request.
-    pub(crate) fn handle(&mut self, req: Request) -> Reply {
+    /// Answers one request; `progress` hears each stage of an [`Request::OpenDump`].
+    pub(crate) fn handle(
+        &mut self,
+        req: Request,
+        progress: &mut (dyn FnMut(&'static str) + Send),
+    ) -> Reply {
+        // Served without a heap.
+        if let Request::OpenDump { source } = &req {
+            return self.open_dump(source, progress);
+        }
         let Some(heap) = self.heap.clone() else {
             return Reply::Failed("no heap is open".to_owned());
         };
@@ -132,27 +179,63 @@ impl Server {
             Request::Ask { kind, body } => match kind {
                 AskKind::DumpInfo => answer::<GetDumpInfo>(&heap, &body),
             },
+            Request::OpenDump { source } => self.open_dump(&source, progress),
         }
     }
 
-    /// One encoded `Envelope<Request>` in, one encoded `Envelope<Reply>` out (same id).
-    pub(crate) fn handle_bytes(&mut self, msg: &[u8]) -> Vec<u8> {
+    /// One encoded `Envelope<Request>` in; each encoded `Envelope<Reply>` (same id) goes to
+    /// `out`: the progress of an [`Request::OpenDump`] while it runs, then the reply.
+    pub(crate) fn handle_bytes(&mut self, msg: &[u8], out: &mut (dyn FnMut(Vec<u8>) + Send)) {
         let (id, body) = match decode::<Envelope<Request>>(msg) {
-            Ok(env) => (env.id, self.handle(env.body)),
+            Ok(Envelope { id, body }) => {
+                let reply = self.handle(body, &mut |stage| {
+                    out(reply_bytes(id, Reply::Progress(stage.to_owned())));
+                });
+                (id, reply)
+            }
             // The id leads the envelope: answer under it when it at least decodes.
             Err(e) => (
                 postcard::take_from_bytes::<u64>(msg).map_or(0, |(id, _)| id),
                 Reply::Failed(format!("undecodable request: {e}")),
             ),
         };
-        encode(&Envelope { id, body })
-            .or_else(|e| {
-                encode(&Envelope {
-                    id,
-                    body: Reply::Failed(format!("cannot encode the reply: {e}")),
-                })
-            })
-            .unwrap_or_default()
+        out(reply_bytes(id, body));
+    }
+
+    /// Opens and indexes the dump at `source`; on success serves it instead of the heap it had.
+    #[cfg_attr(
+        all(not(test), target_family = "wasm"),
+        expect(dead_code, reason = "the Web Worker host serves this")
+    )]
+    fn open_dump(
+        &mut self,
+        source: &DumpRef,
+        progress: &mut (dyn FnMut(&'static str) + Send),
+    ) -> Reply {
+        let asked = Instant::now();
+        let src = match (self.opener)(source) {
+            Ok(src) => src,
+            Err(e) => return Reply::Failed(e),
+        };
+        let path = match source {
+            DumpRef::Path(p) | DumpRef::Url(p) => PathBuf::from(p),
+            DumpRef::Picked => PathBuf::new(),
+        };
+        let heap = match index_in_memory(src, path, &Cancel::default(), asked, progress) {
+            Ok(heap) => heap,
+            Err(e) => return Reply::Failed(format!("{e:#}")),
+        };
+        // The scan does not count objects, so the limit is checked on the built index.
+        let objects = heap.counts().objects;
+        if let Some(max) = self.max_objects.filter(|&max| objects > max) {
+            return Reply::Failed(format!(
+                "the dump has {objects} objects, more than the {max} this server can index"
+            ));
+        }
+        let heap = Arc::new(heap);
+        let info = GetDumpInfo.answer(&heap);
+        self.set_heap(heap);
+        Reply::Opened(Box::new(info))
     }
 
     /// Builds an `S` from the postcard `spec` and opens it.
@@ -178,6 +261,22 @@ impl Server {
             Err(e) => Reply::Failed(e),
         }
     }
+}
+
+/// `body` as an encoded `Envelope<Reply>` under `id` (a `Failed` one if it does not encode).
+#[cfg_attr(
+    all(not(test), target_family = "wasm"),
+    expect(dead_code, reason = "the Web Worker host serves this")
+)]
+fn reply_bytes(id: u64, body: Reply) -> Vec<u8> {
+    encode(&Envelope { id, body })
+        .or_else(|e| {
+            encode(&Envelope {
+                id,
+                body: Reply::Failed(format!("cannot encode the reply: {e}")),
+            })
+        })
+        .unwrap_or_default()
 }
 
 /// Answers the postcard question `body` of type `A`.
@@ -209,11 +308,19 @@ mod tests {
     use crate::sources::{HistCol, HistInfo, HistQuery, HistScope, Histogram};
     use crate::ui::paged::RowSource;
 
+    /// The one reply `server` sends to the encoded message `msg`.
+    fn reply_to(server: &mut Server, msg: &[u8]) -> Envelope<Reply> {
+        let mut out = Vec::new();
+        server.handle_bytes(msg, &mut |m| out.push(m));
+        assert_eq!(out.len(), 1);
+        decode(&out[0]).unwrap()
+    }
+
     /// Sends `req` through the codec with a fresh id; checks the reply carries it.
     fn call(server: &mut Server, id: &mut u64, req: Request) -> Reply {
         *id += 1;
         let msg = encode(&Envelope { id: *id, body: req }).unwrap();
-        let env: Envelope<Reply> = decode(&server.handle_bytes(&msg)).unwrap();
+        let env = reply_to(server, &msg);
         assert_eq!(env.id, *id);
         env.body
     }
@@ -407,10 +514,10 @@ mod tests {
             body: vec![1, 2, 3],
         };
         assert!(failed(&call(&mut server, &mut id, req)));
-        let env: Envelope<Reply> = decode(&server.handle_bytes(&[7, 0xff, 0xff])).unwrap();
+        let env = reply_to(&mut server, &[7, 0xff, 0xff]);
         assert_eq!(env.id, 7);
         assert!(failed(&env.body));
-        let env: Envelope<Reply> = decode(&server.handle_bytes(&[])).unwrap();
+        let env = reply_to(&mut server, &[]);
         assert!(failed(&env.body));
     }
 
