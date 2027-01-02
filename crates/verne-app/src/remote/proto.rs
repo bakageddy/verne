@@ -19,6 +19,8 @@ pub(crate) enum RowsKind {
     Histogram,
     /// An object's fields and elements (spec: the object id).
     Fields,
+    /// A collection's members (spec: the object id).
+    Contents,
 }
 
 /// The trees a client can open.
