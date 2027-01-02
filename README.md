@@ -4,7 +4,7 @@ A fast, low-memory analyzer for JVM heap dumps (HPROF), written in Rust.
 
 verne answers the questions Eclipse MAT answers (what is on the heap, what keeps it alive, what
 is leaking) in seconds instead of minutes. It is one engine with three faces: a command line
-meant for scripts and AI agents, a desktop app, and a core that also builds for WebAssembly.
+meant for scripts and AI agents, a desktop app, and the same app in a browser tab.
 
 The name joins the Tamil *ver* and the Japanese *ne*. Both mean "root", as in GC roots.
 
@@ -50,11 +50,12 @@ Early, and moving. What exists today:
 - Developer commands that run the pipeline and print timings and counts as JSON.
 - A desktop app (GPUI): open a dump, watch it index, and browse it through a sidebar of views
   that open as tabs (described at the end of "Build and try").
+- A web version: the app in a browser tab, served from this machine by `verne serve`, with
+  the dump read and indexed by the tab itself ("In the browser" under "Build and try").
 - Results identical to Eclipse MAT 1.17 on a 46-million-object dump: the same immediate
   dominator, retained size and class for every reachable object.
 
-Not built yet: the browser build (a feasibility spike is on the `web-spike` branch), a
-file-backed mode for dumps much larger than memory, and packaging. `docs/mat-parity.md`
+Not built yet: a file-backed mode for dumps much larger than memory, and packaging. `docs/mat-parity.md`
 compares the features with Eclipse MAT's.
 
 Known limits:
@@ -69,6 +70,11 @@ Known limits:
 - Cancelling an index build takes effect at the next stage boundary inside the dominator
   computation, which can be a few seconds on a large dump.
 - macOS and Windows builds are compiled and linted in CI but have not been run.
+- The web version holds the index in the tab's memory, which ends at 4 GiB, and works on one
+  thread: a dump of more than 48 million objects is refused, and the 46-million-object dump
+  above takes about 70 seconds to open in Firefox and 3.8 GiB of that memory. It keeps no
+  index between visits, leaves out the comparison views, and stops a running SQL query only
+  between the batches the query produces. It has been run in Firefox 162 on Linux only.
 
 ## Speed
 
@@ -234,6 +240,26 @@ differences. The menu also switches sizes between exact bytes and binary units. 
 Heap dumps contain whatever was in the process's memory, including secrets. verne only reads
 them, and `.gitignore` excludes dump and index files.
 
+### In the browser
+
+The app also runs in a browser tab. The page is served from this machine and the tab reads the
+dump itself: nothing is uploaded, and the server answers only on 127.0.0.1, under a random
+token in the address.
+
+```
+just web-build        # the site, into target/web/site
+cargo build --release -p verne-cli --features web
+./target/release/verne serve /path/to/dump.hprof --site target/web/site
+```
+
+`just web-build` needs the `wasm32-unknown-unknown` target, `wasm-bindgen-cli` 0.2.132 and
+node. `verne serve` prints the page's address. The page indexes the served dump in a Web
+Worker and shows the desktop app's views, SQL included. Without a dump
+(`verne serve --site target/web/site`) the page starts with "Open heap dump...", which reads a
+file picked in the browser. `--port` chooses the port (7878 by default); the site folder is
+`--site`, else `VERNE_WEB_DIR`, else `web` next to the executable. The built site is about
+185 MB (28 MB compressed), most of it the SQL engine.
+
 ## Repository layout
 
 | Path | What it is |
@@ -266,6 +292,11 @@ just app-selfcheck /path/to/dump.hprof   # scripted app run with layout and data
 just app-selfcheck-private /path/to/dump.hprof   # the same on a private X display (Xvfb)
 just app-selfcheck-private-compare /path/to/baseline.hprof /path/to/dump.hprof   # with the comparison views
 just app-shots   # the screenshot tour of the fixtures, both themes, into target/shots
+just serve-check   # clippy and tests of `verne serve` (the CLI's `web` feature)
+just web-check     # clippy of the app for wasm32, with SQL
+just web-build     # the browser site, into target/web/site
+just web-selftest /path/to/dump.hprof   # the site's worker and protocol in headless Firefox, JSON out
+just web-shot out.png /path/to/dump.hprof   # the browser app drawn by Firefox on a private X display
 ```
 
 `VERNE_APP_STARTUP_MARKS=1 verne-app dump.hprof` prints the start-up milestones once the first
@@ -289,14 +320,14 @@ CI runs `just ci` on Ubuntu, Fedora, Windows and macOS.
 
 ## Roadmap
 
-Done: the on-disk staged index, the commands, SQL over the index and the desktop app's views,
-with a SQL view, sorting by every table's headers and colour themes. Next:
+Done: the on-disk staged index, the commands, SQL over the index, the desktop app's views,
+with a SQL view, sorting by every table's headers and colour themes, and the web version.
+Next:
 
 1. Desktop app: "copy as SQL", settings, and less memory held after the collection and string
    views.
-2. Browser build, served by a small axum server.
-3. A file-backed mode for dumps much larger than memory.
-4. Packaging for Linux, macOS and Windows.
+2. A file-backed mode for dumps much larger than memory.
+3. Packaging for Linux, macOS and Windows.
 
 ## License
 

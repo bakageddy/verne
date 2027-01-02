@@ -25,8 +25,10 @@ use crate::ui::vtable::{
 
 /// The open dump, as every view sees it.
 pub(crate) struct DumpState {
+    /// The dump's index when it is in this process (the self-check reads it to know what the
+    /// views should show); in the browser a stand-in, since the index is in the worker.
     pub heap: Arc<Heap>,
-    /// Where the views that read through it get `heap`'s data.
+    /// Where the views get the dump's data.
     pub data: Data,
     /// The dump's facts (the [`GetDumpInfo`](crate::remote::dump::GetDumpInfo) answer for
     /// `heap`).
