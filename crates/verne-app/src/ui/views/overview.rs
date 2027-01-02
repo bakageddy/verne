@@ -9,6 +9,20 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use crate::adapter::Heap;
+use crate::format::{bytes, group_digits, percent, seconds};
+use crate::platform;
+use crate::remote::asks::{Biggest, ClassEntry, GetBiggest, GetJvm, Jvm, Slice};
+pub(crate) use crate::remote::asks::{MAX_SLICES, MIN_SHARE_PCT};
+use crate::ui::body::{AnyBody, AnyTable, Body, BodyEvent, DumpState};
+use crate::ui::object_panel::NEEDS_FULL;
+use crate::ui::registry::{Arg, Stage, ViewKind, spec};
+use crate::ui::style::{
+    LABEL_W, Palette, RADIUS, RADIUS_LG, TEXT_MD, TEXT_SM, heading, marker, middle_ellipsis,
+    name_runs, pal, share_bar, sp,
+};
+use crate::ui::views::pie;
+use crate::ui::vtable::ObjectAction;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -18,54 +32,13 @@ use gpui_kit::{
     MouseDownEvent, MouseMoveEvent, ParentElement as _, Pixels, Render, ScrollHandle, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Window, WindowId, canvas, div, px,
 };
-use verne_engine::{DomChildren, JvmInfo};
 
-use crate::adapter::Heap;
-use crate::format::{bytes, group_digits, percent, seconds};
-use crate::objects::labelled;
-use crate::platform;
-use crate::ui::body::{AnyBody, AnyTable, Body, BodyEvent, DumpState};
-use crate::ui::object_panel::NEEDS_FULL;
-use crate::ui::registry::{Arg, Stage, ViewKind, spec};
-use crate::ui::style::{
-    Kind, LABEL_W, Palette, RADIUS, RADIUS_LG, TEXT_MD, TEXT_SM, heading, marker, middle_ellipsis,
-    name_runs, pal, share_bar, sp,
-};
-use crate::ui::views::pie;
-use crate::ui::vtable::{ObjectAction, Target};
-
-/// Entries in the list of the biggest classes.
-const TOP: usize = 8;
-/// Slices of the pie, besides the remainder.
-pub(crate) const MAX_SLICES: usize = 12;
-/// A slice's least share of the reachable heap, in percent.
-pub(crate) const MIN_SHARE_PCT: u64 = 1;
 /// Widest the page is set.
 const PAGE_W: f32 = 1180.0;
 /// Narrowest a column of links is before the columns stack.
 const COLUMN_MIN_W: f32 = 280.0;
 /// The two lines describing a slice under the pie.
 const DESCRIBE_H: f32 = 44.0;
-
-/// One entry of the classes' list: what it opens, its name, and its retained bytes.
-#[derive(Debug, Clone)]
-struct Entry {
-    target: Target,
-    name: SharedString,
-    kind: Option<Kind>,
-    retained: u64,
-}
-
-/// A slice of the pie: one of the biggest objects, or (the last one) the remainder.
-#[derive(Debug, Clone)]
-pub(crate) struct Slice {
-    /// The object; `None` for the remainder.
-    pub target: Option<Target>,
-    pub name: SharedString,
-    pub kind: Option<Kind>,
-    pub shallow: u64,
-    pub retained: u64,
-}
 
 /// The pie's data, computed once per heap.
 #[derive(Debug, Default)]
@@ -86,90 +59,24 @@ impl Pie {
     }
 }
 
-/// What the full stage gives the overview.
-#[derive(Debug, Default)]
-struct Loaded {
-    pie: Rc<Pie>,
-    classes: Vec<Entry>,
-}
-
-/// The [`TOP`] classes by retained size, and the pie: the dominator tree's top entries of at
-/// least [`MIN_SHARE_PCT`] percent of the reachable heap (at most [`MAX_SLICES`]) and the rest
-/// as one slice.
-fn load(heap: &Heap) -> (Pie, Vec<Entry>) {
-    heap.with(|q| {
-        let v = q.index;
-        let Some(f) = v.full.as_ref() else {
-            return (Pie::default(), Vec::new());
-        };
-        let mut classes: Vec<(u32, u64)> = f
-            .class_retained
-            .iter()
-            .enumerate()
-            .filter_map(|(c, &r)| Some((u32::try_from(c).ok()?, r)))
-            .filter(|&(_, r)| r > 0)
-            .collect();
-        classes.sort_by_key(|&(c, r)| (std::cmp::Reverse(r), c));
-        classes.truncate(TOP);
-        let classes = classes
-            .into_iter()
-            .map(|(c, r)| Entry {
-                target: Target {
-                    object: c,
-                    class: Some(c),
-                },
-                name: v
-                    .classes
-                    .get(c)
-                    .map_or_else(|| "?".into(), |x| x.name.clone().into()),
-                kind: Some(Kind::Class),
-                retained: r,
-            })
-            .collect();
-        let total = f.reachable_bytes;
-        let mut slices = Vec::with_capacity(MAX_SLICES + 1);
-        if let Some(h) = q.heap.as_ref() {
-            // In retained order: the first too small ends the pie.
-            let top = DomChildren::new(h, None);
-            for i in 0..top.len().min(MAX_SLICES as u64) {
-                let Some(id) = top.get(h, i) else { break };
-                let retained = f.retained.get(id as usize).copied().unwrap_or(0);
-                if u128::from(retained) * 100 < u128::from(total) * u128::from(MIN_SHARE_PCT)
-                    || retained == 0
-                {
-                    break;
-                }
-                let (name, kind) = labelled(q, id, 60);
-                slices.push(Slice {
-                    target: Some(Target {
-                        object: id,
-                        class: v.class_of(id),
-                    }),
-                    name: name.into(),
-                    kind,
-                    shallow: v.shallow_of(id).unwrap_or(0),
-                    retained,
-                });
-            }
-        }
-        let rest = total.saturating_sub(slices.iter().map(|s| s.retained).sum());
-        slices.push(Slice {
-            target: None,
-            name: "Remainder".into(),
-            kind: None,
-            shallow: 0,
-            retained: rest,
-        });
+impl Pie {
+    /// The pie of the biggest objects' slices.
+    fn of(slices: Vec<Slice>, total: u64) -> Self {
         let values: Vec<u64> = slices.iter().map(|s| s.retained).collect();
-        let pie = Pie {
+        Self {
             angles: pie::angles(&values),
             labels: slices.iter().map(|s| bytes(s.retained).into()).collect(),
             slices,
             total,
-        };
-        (pie, classes)
-    })
-    .unwrap_or_default()
+        }
+    }
+}
+
+/// What the full stage gives the overview.
+#[derive(Debug, Default)]
+struct Loaded {
+    pie: Rc<Pie>,
+    classes: Vec<ClassEntry>,
 }
 
 // ---- sections ----
@@ -355,10 +262,8 @@ struct Geom {
 pub(crate) struct OverviewView {
     state: Entity<DumpState>,
     loaded: Option<Loaded>,
-    /// Class loaders (read once, in the background).
-    loaders: Option<usize>,
-    /// What the heap tells of the JVM (read once, in the background).
-    pub jvm: Option<JvmInfo>,
+    /// What the heap tells of the JVM, and its class loaders (read once, in the background).
+    pub jvm: Option<Jvm>,
     open: u16,
     window: WindowId,
     show_args: bool,
@@ -390,13 +295,11 @@ pub(crate) fn open(
         .and_then(|o| o.0.get(&window_id).copied())
         .unwrap_or_else(Section::default_open);
     Rc::new(cx.new(|cx| {
-        let heap = state.read(cx).heap.clone();
         let links = ACTIONS.len() + REPORTS.len() + EXPLORE.len();
         let v = OverviewView {
             _subs: vec![cx.observe(&state, |_, _, cx| cx.notify())],
             state,
             loaded: None,
-            loaders: None,
             jvm: None,
             open,
             window: window_id,
@@ -415,8 +318,8 @@ pub(crate) fn open(
             scroll: ScrollHandle::new(),
             probe: Rc::default(),
         };
-        OverviewView::load_jvm(heap.clone(), cx);
-        OverviewView::load(heap, cx);
+        v.load_jvm(cx);
+        v.load(cx);
         v
     }))
 }
@@ -424,37 +327,34 @@ pub(crate) fn open(
 impl OverviewView {
     /// The JVM's version and arguments (a read of the system properties and of the
     /// management classes' argument list), and the class loaders.
-    fn load_jvm(heap: Arc<Heap>, cx: &mut Context<Self>) {
-        let work = platform::background(cx, move || {
-            heap.with(|q| {
-                (
-                    verne_engine::jvm_info(&q.objects).unwrap_or_default(),
-                    verne_engine::class_loaders(&q.objects).map_or(0, |l| l.len()),
-                )
-            })
-            .unwrap_or_default()
-        });
+    fn load_jvm(&self, cx: &mut Context<Self>) {
+        let work = self.state.read(cx).data.ask(GetJvm, cx);
         cx.spawn(async move |this, cx| {
-            let (j, loaders) = work.await;
+            let jvm = work.await.unwrap_or_default();
             let _ = this.update(cx, |this: &mut Self, cx| {
-                this.jvm = Some(j);
-                this.loaders = Some(loaders);
+                this.jvm = Some(jvm);
                 cx.notify();
             });
         })
         .detach();
     }
 
-    fn load(heap: Arc<Heap>, cx: &mut Context<Self>) {
-        if !heap.has_full() {
+    /// The pie and the biggest classes, once the full stage is there.
+    fn load(&self, cx: &mut Context<Self>) {
+        let st = self.state.read(cx);
+        if !st.info.has_full {
             return;
         }
-        let work = platform::background(cx, move || load(&heap));
+        let work = st.data.ask(GetBiggest, cx);
         cx.spawn(async move |this, cx| {
-            let (pie, classes) = work.await;
+            let Biggest {
+                slices,
+                total,
+                classes,
+            } = work.await.unwrap_or_default();
             let _ = this.update(cx, |this: &mut Self, cx| {
                 this.loaded = Some(Loaded {
-                    pie: Rc::new(pie),
+                    pie: Rc::new(Pie::of(slices, total)),
                     classes,
                 });
                 cx.notify();
@@ -538,7 +438,7 @@ impl OverviewView {
     fn unavailable(&self, to: LinkTo, cx: &App) -> Option<SharedString> {
         let LinkTo::View(kind) = to else { return None };
         let st = self.state.read(cx);
-        if spec(kind).needs == Stage::Graph || st.heap.has_full() {
+        if spec(kind).needs == Stage::Graph || st.info.has_full {
             return None;
         }
         Some(match &st.full_error {
@@ -555,8 +455,8 @@ impl Body for OverviewView {
         None
     }
 
-    fn set_heap(&mut self, heap: Arc<Heap>, _: &mut Window, cx: &mut Context<Self>) {
-        Self::load(heap, cx);
+    fn set_heap(&mut self, _heap: Arc<Heap>, _: &mut Window, cx: &mut Context<Self>) {
+        self.load(cx);
     }
 }
 
@@ -698,11 +598,12 @@ impl OverviewView {
             .child(figure(
                 "d-loaders",
                 "Class loaders",
-                self.loaders
-                    .map_or_else(|| "\u{2026}".into(), |n| compact(n as u64)),
-                self.loaders.map_or_else(
+                self.jvm
+                    .as_ref()
+                    .map_or_else(|| "\u{2026}".into(), |j| compact(j.loaders)),
+                self.jvm.as_ref().map_or_else(
                     || "Counting the class loaders\u{2026}".into(),
-                    |n| format!("{} class loaders", group_digits(n as u64)),
+                    |j| format!("{} class loaders", group_digits(j.loaders)),
                 ),
             ))
             .child(figure(
@@ -1273,10 +1174,19 @@ impl OverviewView {
         let p = pal(cx);
         let mono = cx.theme().mono_font_family.clone();
         let st = self.state.read(cx);
-        let heap = st.heap.clone();
+        let run = &st.info.run;
+        let (path, file_bytes, index_bytes) = (
+            run.path.display().to_string(),
+            run.file_bytes,
+            run.index_bytes,
+        );
+        let index = run
+            .index_dir
+            .as_ref()
+            .map_or_else(|| "in memory".into(), |d| d.display().to_string());
         let counts = st.counts;
         let mem = st.memory.unwrap_or_default();
-        let stage = if heap.has_full() {
+        let stage = if st.info.has_full {
             "index complete: dominators, retained sizes and inbound references".to_owned()
         } else if let Some(e) = &st.full_error {
             format!("graph stage only: the full stage failed ({e})")
@@ -1292,22 +1202,8 @@ impl OverviewView {
         let with_bytes = |b: u64| format!("{} ({} bytes)", bytes(b), group_digits(b));
         v_flex()
             .gap(px(sp::XS))
-            .child(fact(
-                "f-file",
-                "File",
-                heap.run.path.display().to_string(),
-                p,
-                &mono,
-                cx,
-            ))
-            .child(fact(
-                "f-size",
-                "Size",
-                with_bytes(heap.run.file_bytes),
-                p,
-                &mono,
-                cx,
-            ))
+            .child(fact("f-file", "File", path, p, &mono, cx))
+            .child(fact("f-size", "Size", with_bytes(file_bytes), p, &mono, cx))
             .child(fact("f-stage", "Stage", stage, p, &mono, cx))
             .child(fact(
                 "f-objects",
@@ -1340,23 +1236,11 @@ impl OverviewView {
                 &mono,
                 cx,
             ))
-            .child(fact(
-                "f-index",
-                "Index",
-                heap.run
-                    .index_dir
-                    .as_ref()
-                    .map_or_else(|| "in memory".into(), |d| d.display().to_string()),
-                p,
-                &mono,
-                cx,
-            ))
+            .child(fact("f-index", "Index", index, p, &mono, cx))
             .child(fact(
                 "f-index-size",
                 "Index size",
-                heap.run
-                    .index_bytes
-                    .map_or_else(|| "n/a".into(), with_bytes),
+                index_bytes.map_or_else(|| "n/a".into(), with_bytes),
                 p,
                 &mono,
                 cx,
@@ -1486,16 +1370,16 @@ impl OverviewView {
     fn times(&self, cx: &mut Context<Self>) -> Div {
         let p = pal(cx);
         let mono = cx.theme().mono_font_family.clone();
-        let heap = self.state.read(cx).heap.clone();
-        let times: Vec<(String, f64)> = heap
-            .run
+        let run = &self.state.read(cx).info.run;
+        let times: Vec<(String, f64)> = run
             .graph_times
             .iter()
-            .chain(&heap.run.full_times)
+            .chain(&run.full_times)
             .map(|(s, t)| (s.replace('_', " "), *t))
             .collect();
         let total_s: f64 = times.iter().map(|t| t.1).sum();
-        let built_now = heap.run.built_graph || heap.run.built_full;
+        let built_now = run.built_graph || run.built_full;
+        let open_seconds = run.open_seconds;
         v_flex()
             .gap(px(sp::XS))
             .child(
@@ -1511,7 +1395,7 @@ impl OverviewView {
                             "when the index was built"
                         },
                         seconds(total_s),
-                        seconds(heap.run.open_seconds)
+                        seconds(open_seconds)
                     )),
             )
             .children(times.into_iter().map(|(s, t)| {
