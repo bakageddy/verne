@@ -66,7 +66,7 @@ pub(crate) trait RowSource: Send + Sync + 'static {
 }
 
 /// Page requests of one remote model sent at once; the others wait in the model.
-const REMOTE_IN_FLIGHT: usize = 2;
+pub(crate) const REMOTE_IN_FLIGHT: usize = 2;
 
 pub(crate) struct PagedModel<S: RowSource> {
     src: Src<S>,

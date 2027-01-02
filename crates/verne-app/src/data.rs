@@ -165,10 +165,6 @@ impl<S: FromSpec> Src<S> {
 }
 
 /// A tree a table shows: built here, or open on a server.
-#[cfg_attr(
-    not(target_family = "wasm"),
-    expect(dead_code, reason = "the tree table's remote mode lands next")
-)]
 pub(crate) enum TreeSrc<S> {
     Direct(Arc<S>),
     Remote {
