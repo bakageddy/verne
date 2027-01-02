@@ -16,6 +16,10 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # What is released carries no debug information and no symbols. The release profile keeps
+  # line tables for work on the code; these two switch that off for every build here.
+  CARGO_PROFILE_RELEASE_DEBUG: "false"
+  CARGO_PROFILE_RELEASE_STRIP: "true"
   APP_ID: com.github.bakageddy.verne
   HOMEPAGE: https://github.com/bakageddy/verne
 
