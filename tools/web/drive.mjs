@@ -3,16 +3,27 @@
 // then prints `EVAL <value>` of `--eval <js>` (a string as it is, anything else as JSON).
 // Exits 1 when `--until` is not truthy within `--timeout` ms (default 30000), or on an error.
 // Firefox runs headless with a throwaway profile that stops it from contacting anything.
+//   --xvfb                  a normal Firefox on the private X display `xvfb-run` made (where
+//                           Mesa's software GL and Vulkan give WebGL2 and WebGPU), not headless
+//   --click x,y[,after_ms]  a left click there after `--until` held (and after_ms more, default 0)
+//   --settle ms             wait that long after `--until` (and the click) before `--shot`
+//   --shot out.png          a screenshot of the page after `--until` held, or after the timeout
+//   --pref name=value       a Firefox preference (repeatable; true/false/numbers as such)
+//   --ff-log                print Firefox's own lines about GL, Vulkan and WebGPU at the end
 // usage: node drive.mjs <url> [--timeout ms] [--until js] [--eval js] [--set-file path]
+//        [--xvfb] [--click x,y[,after_ms]] [--settle ms] [--shot out.png] [--pref name=value]...
+//        [--ff-log]
 import { spawn } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
+const usage = 'usage: node drive.mjs <url> [--timeout ms] [--until js] [--eval js] [--set-file path] '
+  + '[--xvfb] [--click x,y[,after_ms]] [--settle ms] [--shot out.png] [--pref name=value]... [--ff-log]';
 const argv = process.argv.slice(2);
 const url = argv[0];
 if (!url || url.startsWith('--')) {
-  console.error('usage: node drive.mjs <url> [--timeout ms] [--until js] [--eval js] [--set-file path]');
+  console.error(usage);
   process.exit(2);
 }
 const opt = (name, dflt) => (argv.includes(name) ? argv[argv.indexOf(name) + 1] : dflt);
@@ -21,6 +32,21 @@ const until = opt('--until', null);
 const evalJs = opt('--eval', null);
 // --set-file <path>: put that file into the page's first <input type=file> (as if picked).
 const setFile = opt('--set-file', null);
+const xvfb = argv.includes('--xvfb');
+const click = opt('--click', null);
+const settle = Number(opt('--settle', '0'));
+const shot = opt('--shot', null) && resolve(opt('--shot', null));
+const ffLog = argv.includes('--ff-log');
+const prefs = [];
+argv.forEach((a, i) => a === '--pref' && prefs.push(argv[i + 1]));
+for (const p of prefs) {
+  if (!p || !p.includes('=')) { console.error(usage); process.exit(2); }
+}
+// A normal Firefox goes only on the display `xvfb-run` made, never on the user's desktop.
+if (xvfb && (!process.env.DISPLAY || !process.env.XAUTHORITY)) {
+  console.error('--xvfb needs DISPLAY and XAUTHORITY from xvfb-run');
+  process.exit(2);
+}
 
 const profile = mkdtempSync(join(tmpdir(), 'verne-ff-'));
 const userJs = [
@@ -32,15 +58,24 @@ const userJs = [
   ['extensions.update.enabled', false], ['browser.region.update.enabled', false],
   ['browser.newtabpage.enabled', false], ['browser.startup.homepage', 'about:blank'],
   ['network.dns.disablePrefetch', true], ['network.prefetch-next', false],
+  ...prefs.map((p) => {
+    const k = p.slice(0, p.indexOf('='));
+    const v = p.slice(p.indexOf('=') + 1);
+    return [k, v === 'true' ? true : v === 'false' ? false : v !== '' && !isNaN(Number(v)) ? Number(v) : v];
+  }),
 ].map(([k, v]) => `user_pref(${JSON.stringify(k)}, ${JSON.stringify(v)});`).join('\n');
 writeFileSync(join(profile, 'user.js'), userJs + '\n');
 
-// Headless only: never a window on the desktop.
-const env = { ...process.env, MOZ_HEADLESS: '1' };
+// Headless, or on the Xvfb display: never a window on the desktop.
+const env = { ...process.env };
+if (ffLog && !env.RUST_LOG) env.RUST_LOG = 'wgpu_core::instance=info,wgpu_hal=warn';
 delete env.WAYLAND_DISPLAY;
-delete env.DISPLAY;
+if (!xvfb) {
+  env.MOZ_HEADLESS = '1';
+  delete env.DISPLAY;
+}
 const port = 9300 + Math.floor(Math.random() * 500);
-const ff = spawn('firefox', ['--headless', '--no-remote', '--profile', profile,
+const ff = spawn('firefox', [...(xvfb ? [] : ['--headless']), '--no-remote', '--profile', profile,
   '--remote-debugging-port', String(port), '--window-size', '1280,800', 'about:blank'],
   { env, stdio: ['ignore', 'pipe', 'pipe'] });
 let ffOut = '';
@@ -88,7 +123,8 @@ try {
     await send('session.subscribe', { events: ['log.entryAdded'] });
     const tree = await send('browsingContext.getTree', {});
     const context = tree.contexts[0].context;
-    await send('browsingContext.setViewport', { context, viewport: { width: 1280, height: 800 } });
+    // Without a window manager (Xvfb) a viewport change never completes; --window-size sets it.
+    if (!xvfb) await send('browsingContext.setViewport', { context, viewport: { width: 1280, height: 800 } });
     await send('browsingContext.navigate', { context, url, wait: 'complete' });
     const evaluate = async (expr) => {
       const r = await send('script.evaluate', { expression: expr, target: { context }, awaitPromise: true });
@@ -120,9 +156,22 @@ try {
         await new Promise((r) => setTimeout(r, 100));
       }
     }
+    if (click) {
+      const [x, y, after = 0] = click.split(',').map(Number);
+      await new Promise((r) => setTimeout(r, after));
+      await send('input.performActions', { context, actions: [{ type: 'pointer', id: 'mouse',
+        parameters: { pointerType: 'mouse' }, actions: [{ type: 'pointerMove', x, y },
+          { type: 'pointerDown', button: 0 }, { type: 'pointerUp', button: 0 }] }] });
+    }
+    if (settle > 0) await new Promise((r) => setTimeout(r, settle));
     if (evalJs) {
       const v = await evaluate(evalJs);
       console.log('EVAL', v && v.type === 'string' ? v.value : JSON.stringify(v));
+    }
+    if (shot) {
+      const img = await send('browsingContext.captureScreenshot', { context });
+      writeFileSync(shot, Buffer.from(img.data, 'base64'));
+      console.log(`SHOT ${shot} after ${((Date.now() - t0) / 1000).toFixed(1)} s`);
     }
   } finally {
     try { await send('session.end', {}); } catch {}
@@ -131,6 +180,10 @@ try {
   console.log('ERROR', e.message);
   code = 1;
 } finally {
+  if (ffLog) {
+    const re = /GL|EGL|[Vv]ulkan|WebGPU|wgpu|adapter/;
+    console.log(ffOut.split('\n').filter((l) => re.test(l)).slice(0, 60).join('\n'));
+  }
   cleanup();
 }
 process.exit(code);

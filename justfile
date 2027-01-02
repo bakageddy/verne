@@ -66,6 +66,10 @@ web-build:
 web-selftest *args:
     bash tools/web/selftest.sh {{ args }}
 
+# Screenshot the browser app as Firefox draws it on a private Xvfb display (after `web-build`).
+web-shot out dump="":
+    bash tools/web/shot.sh "{{ out }}" {{ if dump == "" { "" } else { quote(dump) } }}
+
 # Everything CI runs on every platform (`sql-check` runs on Ubuntu as its own job).
 ci: fmt-check clippy test wasm-check
 
