@@ -29,6 +29,9 @@ pub enum Error {
     Index(#[from] verne_index::IndexError),
     #[error("the index is inconsistent ({0}); rebuild it with `verne index --force <dump>`")]
     BadIndex(&'static str),
+    /// [`crate::Sql::open_memory`] was given a session over a stored index.
+    #[error("the session's index is stored on disk, not held in memory; open it with Sql::open")]
+    NotInMemory,
     #[error("cannot start the query engine")]
     Runtime(#[source] std::io::Error),
     #[error("writing the result")]
@@ -46,7 +49,7 @@ impl Error {
             Self::NeedsFull { .. } => "needs_full",
             Self::Sql { .. } => "sql",
             Self::Timeout(_) => "timeout",
-            Self::Index(_) | Self::BadIndex(_) => "index",
+            Self::Index(_) | Self::BadIndex(_) | Self::NotInMemory => "index",
             Self::Runtime(_) | Self::Output(_) => "io",
         }
     }
