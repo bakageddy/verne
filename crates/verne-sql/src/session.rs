@@ -7,10 +7,11 @@
 //! (a timeout, a dropped future, stream or [`Rows`]) stops the query: `DataFusion`'s tasks are
 //! aborted and the scans yield at every batch.
 //!
-//! Natively the runtime has a worker thread per core and sorts spill into a scratch folder.
-//! On wasm32 it is a current-thread runtime that runs only while the caller drives it
-//! ([`Sql::run`], [`Sql::step`]), the query holds what it needs in memory (no spilling: a query
-//! over the budget fails) and a timeout is checked whenever the query hands over a part.
+//! Natively the runtime has a worker thread per core and sorts spill into a scratch folder
+//! when the options name one ([`Options::scratch_dir`]); without one nothing spills and a
+//! query over the memory limit fails. On wasm32 it is a current-thread runtime that runs only
+//! while the caller drives it ([`Sql::run`], [`Sql::step`]), nothing spills, and a timeout is
+//! checked whenever the query hands over a part.
 
 use std::num::NonZeroUsize;
 #[cfg(not(target_family = "wasm"))]
@@ -27,11 +28,9 @@ use datafusion::arrow::array::RecordBatch;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
-#[cfg(not(target_family = "wasm"))]
-use datafusion::execution::memory_pool::FairSpillPool;
-#[cfg(target_family = "wasm")]
-use datafusion::execution::memory_pool::GreedyMemoryPool;
-use datafusion::execution::memory_pool::TrackConsumersPool;
+use datafusion::execution::memory_pool::{
+    FairSpillPool, GreedyMemoryPool, MemoryPool, TrackConsumersPool,
+};
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::prelude::{SQLOptions, SessionConfig, SessionContext};
 use futures::{Stream, StreamExt};
@@ -52,9 +51,10 @@ pub struct Options {
     /// Memory `DataFusion` may hold for sorts, joins and aggregations before it spills
     /// (`None`: no limit). Batches that point into the index's mappings count too.
     pub memory_limit: Option<u64>,
-    /// Folder for spill files: a folder of this process is made inside it and removed when
-    /// the session is dropped (unused on wasm32, which does not spill).
-    pub scratch_dir: PathBuf,
+    /// Folder for spill files: a folder of this process, readable only by its user, is made
+    /// inside it and removed when the session is dropped. `None`: nothing spills, and a query
+    /// over [`Options::memory_limit`] fails (always so on wasm32).
+    pub scratch_dir: Option<PathBuf>,
     /// Rows per batch.
     pub batch_size: usize,
     /// The dump the index was built from, for what needs object contents: `path_to_root`
@@ -75,12 +75,21 @@ impl std::fmt::Debug for Options {
 }
 
 impl Options {
-    /// Defaults: one thread per physical core, no memory limit, 8192-row batches.
+    /// Defaults: one thread per physical core, no memory limit, 8192-row batches, spill files
+    /// under `scratch_dir`.
     pub fn new(scratch_dir: PathBuf) -> Self {
+        Self {
+            scratch_dir: Some(scratch_dir),
+            ..Self::without_spilling()
+        }
+    }
+
+    /// The defaults of [`Options::new`] without a scratch folder: nothing is written to disk.
+    pub fn without_spilling() -> Self {
         Self {
             threads: 0,
             memory_limit: None,
-            scratch_dir,
+            scratch_dir: None,
             batch_size: 8192,
             dump: None,
         }
@@ -112,13 +121,19 @@ pub trait Sink {
     fn batch(&mut self, batch: &RecordBatch) -> Result<(), Error>;
 }
 
-/// A per-process folder under the scratch root, removed on drop. Folders of earlier
-/// processes that were killed are removed when they are a day old.
+/// A session's own folder under the scratch root, readable only by its user (mode 0700 on
+/// Unix), removed on drop. Folders of earlier processes that were killed are removed when they
+/// are a day old.
 #[cfg(not(target_family = "wasm"))]
 #[derive(Debug)]
 struct Scratch {
     dir: PathBuf,
 }
+
+/// Numbers the scratch folders of this process: two sessions opened at the same instant get
+/// folders of their own.
+#[cfg(not(target_family = "wasm"))]
+static SCRATCH_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[cfg(not(target_family = "wasm"))]
 const STALE: Duration = Duration::from_hours(24);
@@ -143,8 +158,12 @@ impl Scratch {
         let stamp = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
-        let dir = root.join(format!("{}-{stamp}", std::process::id()));
-        std::fs::create_dir_all(&dir).map_err(Error::Runtime)?;
+        let seq = SCRATCH_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = root.join(format!("{}-{stamp}-{seq}", std::process::id()));
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.create(&dir).map_err(Error::Runtime)?;
         Ok(Self { dir })
     }
 }
@@ -181,9 +200,9 @@ pub struct Sql {
     attached: Vec<(String, Arc<Heap>)>,
     partitions: usize,
     /// Dropped after the session (field order), so no spill file of a finished query outlives
-    /// it.
+    /// it. `None` when nothing spills.
     #[cfg(not(target_family = "wasm"))]
-    scratch: Scratch,
+    scratch: Option<Scratch>,
 }
 
 impl std::fmt::Debug for Sql {
@@ -192,7 +211,7 @@ impl std::fmt::Debug for Sql {
         d.field("stage", &self.heap.stage())
             .field("partitions", &self.partitions);
         #[cfg(not(target_family = "wasm"))]
-        d.field("scratch", &self.scratch.dir);
+        d.field("scratch", &self.scratch.as_ref().map(|s| &s.dir));
         d.finish_non_exhaustive()
     }
 }
@@ -233,7 +252,7 @@ impl Sql {
         };
         let partitions = partitions_for(threads, opts.memory_limit);
         #[cfg(not(target_family = "wasm"))]
-        let scratch = Scratch::new(&opts.scratch_dir)?;
+        let scratch = opts.scratch_dir.as_deref().map(Scratch::new).transpose()?;
         #[cfg(not(target_family = "wasm"))]
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(threads)
@@ -247,15 +266,16 @@ impl Sql {
             .build()
             .map_err(Error::Runtime)?;
         #[cfg(not(target_family = "wasm"))]
-        let mut env = RuntimeEnvBuilder::new().with_disk_manager_builder(
-            DiskManagerBuilder::default()
-                .with_mode(DiskManagerMode::Directories(vec![scratch.dir.clone()])),
-        );
-        // Nothing spills: a query over the memory limit fails.
+        let spill_dir = scratch.as_ref().map(|s| s.dir.clone());
         #[cfg(target_family = "wasm")]
-        let mut env = RuntimeEnvBuilder::new().with_disk_manager_builder(
-            DiskManagerBuilder::default().with_mode(DiskManagerMode::Disabled),
-        );
+        let spill_dir: Option<PathBuf> = None;
+        let spills = spill_dir.is_some();
+        // Without a folder nothing spills: a query over the memory limit fails.
+        let mode = spill_dir.map_or(DiskManagerMode::Disabled, |d| {
+            DiskManagerMode::Directories(vec![d])
+        });
+        let mut env = RuntimeEnvBuilder::new()
+            .with_disk_manager_builder(DiskManagerBuilder::default().with_mode(mode));
         let mut config = SessionConfig::new()
             .with_target_partitions(partitions)
             .with_batch_size(opts.batch_size.max(1))
@@ -263,12 +283,13 @@ impl Sql {
         if let Some(limit) = opts.memory_limit {
             let limit = usize::try_from(limit).unwrap_or(usize::MAX);
             let top = NonZeroUsize::new(3).unwrap_or(NonZeroUsize::MIN);
-            #[cfg(not(target_family = "wasm"))]
-            let pool = FairSpillPool::new(limit);
-            // One partition, and nothing can spill: the whole budget for whoever asks.
-            #[cfg(target_family = "wasm")]
-            let pool = GreedyMemoryPool::new(limit);
-            env = env.with_memory_pool(Arc::new(TrackConsumersPool::new(pool, top)));
+            // Nothing can spill: the whole budget for whoever asks.
+            let pool: Arc<dyn MemoryPool> = if spills {
+                Arc::new(TrackConsumersPool::new(FairSpillPool::new(limit), top))
+            } else {
+                Arc::new(TrackConsumersPool::new(GreedyMemoryPool::new(limit), top))
+            };
+            env = env.with_memory_pool(pool);
             // What a sort holds back for merging its spill files: a share of its part of the
             // pool (DataFusion's default of 10 MiB per partition fails small pools).
             let per = limit / partitions.max(1);
@@ -345,10 +366,10 @@ impl Sql {
         self.partitions
     }
 
-    /// The folder this session spills into (removed on drop).
+    /// The folder this session spills into (removed on drop), if it spills.
     #[cfg(not(target_family = "wasm"))]
-    pub fn scratch_dir(&self) -> &Path {
-        &self.scratch.dir
+    pub fn scratch_dir(&self) -> Option<&Path> {
+        self.scratch.as_ref().map(|s| s.dir.as_path())
     }
 
     /// The `DataFusion` session, for callers that want its full API.

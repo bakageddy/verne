@@ -456,6 +456,25 @@ mod tests {
         assert!(server.sql_session().is_none());
     }
 
+    #[test]
+    fn a_session_in_memory_writes_no_spill_files() {
+        let heap = heap_of(tiny_dump());
+        assert!(heap.run.index_dir.is_none());
+        let pid = format!("{}-", std::process::id());
+        let ours = || {
+            std::fs::read_dir(std::env::temp_dir().join("verne-sql-scratch"))
+                .into_iter()
+                .flatten()
+                .flatten()
+                .any(|e| e.file_name().to_string_lossy().starts_with(&pid))
+        };
+        let sql = open_session(&heap).unwrap();
+        assert!(sql.scratch_dir().is_none());
+        let (sorted, _) = direct(&heap, "SELECT * FROM objects ORDER BY id DESC", 1000).unwrap();
+        assert!(sorted.row_count() > 0);
+        assert!(!ours(), "a spill folder of this process in the temp folder");
+    }
+
     /// The same comparison over `${VERNE_FIXTURES}/graph-g1.hprof`.
     #[test]
     #[ignore = "needs VERNE_FIXTURES"]

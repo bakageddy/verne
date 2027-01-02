@@ -678,8 +678,14 @@ fn sorts_larger_than_the_memory_pool_spill_and_finish() {
         })
         .sum::<u64>();
     assert!(spilled > 0, "{a}");
-    let scratch = sql.scratch_dir().to_path_buf();
+    let scratch = sql.scratch_dir().expect("spills").to_path_buf();
     assert!(scratch.exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(&scratch).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700, "scratch folder open to others");
+    }
     drop(sql);
     assert!(!scratch.exists(), "scratch folder left behind");
     // A larger pool keeps more partitions (32 MiB each).
