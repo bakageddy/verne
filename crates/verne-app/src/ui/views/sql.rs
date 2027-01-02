@@ -321,6 +321,7 @@ pub(crate) fn open(
 
 /// A session over `heap`'s index folder, as `verne sql` opens one: the configured threads and
 /// memory budget, spill files under the index root.
+#[cfg(not(target_family = "wasm"))]
 fn open_sql(heap: &Heap) -> Result<Sql, String> {
     let Some(dir) = heap.run.index_dir.as_deref() else {
         return Err(
@@ -328,6 +329,12 @@ fn open_sql(heap: &Heap) -> Result<Sql, String> {
         );
     };
     open_stored(heap, dir)
+}
+
+/// The browser has no index folder; its worker runs SQL over the in-memory index.
+#[cfg(target_family = "wasm")]
+fn open_sql(_heap: &Heap) -> Result<Sql, String> {
+    Err("the SQL view is not in the browser yet".to_owned())
 }
 
 impl SqlView {
