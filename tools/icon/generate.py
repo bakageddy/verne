@@ -5,12 +5,20 @@ that is left. The eyes are drawn on the ball's surface and projected onto the pa
 what makes the ball read as a solid thing turned sideways. Two flat colours, no gradient and
 no glow. Original artwork.
 
-    python3 tools/icon/generate.py            # writes packaging/verne.svg
+    python3 tools/icon/generate.py            # writes packaging/verne.svg, .icns and .ico
 
-Change the numbers below and run it again; do not edit the SVG by hand.
+The SVG is what the Linux packages install. `verne.icns` (for the macOS app bundle) and
+`verne.ico` (compiled into the Windows program) are made from it and kept in the repository,
+so the release builds need no drawing tools. Making them needs `rsvg-convert` (librsvg) and
+`convert` (ImageMagick) on this machine.
+
+Change the numbers below and run it again; do not edit the files by hand.
 """
 
 import math
+import struct
+import subprocess
+import tempfile
 from pathlib import Path
 
 DARK = "#262625"
@@ -105,7 +113,38 @@ def svg():
 """
 
 
+# The entries of an .icns file that hold a PNG: type code and pixel size. The "@2x" types
+# carry the same pictures again for high-density screens.
+ICNS = [(b"icp4", 16), (b"icp5", 32), (b"icp6", 64), (b"ic07", 128), (b"ic08", 256), (b"ic09", 512),
+        (b"ic10", 1024), (b"ic11", 32), (b"ic12", 64), (b"ic13", 256), (b"ic14", 512)]
+ICO_SIZES = [16, 24, 32, 48, 64, 256]
+
+
+def rasters(source, folder, sizes):
+    """The SVG as PNG files, one per size."""
+    files = {}
+    for size in sorted(set(sizes)):
+        files[size] = folder / f"{size}.png"
+        subprocess.run(["rsvg-convert", "-w", str(size), "-h", str(size), str(source), "-o", str(files[size])], check=True)
+    return files
+
+
+def icns(files):
+    body = b""
+    for code, size in ICNS:
+        data = files[size].read_bytes()
+        body += code + struct.pack(">I", len(data) + 8) + data
+    return b"icns" + struct.pack(">I", len(body) + 8) + body
+
+
 if __name__ == "__main__":
-    out = Path(__file__).resolve().parents[2] / "packaging" / "verne.svg"
-    out.write_text(svg())
-    print(f"wrote {out}")
+    folder = Path(__file__).resolve().parents[2] / "packaging"
+    source = folder / "verne.svg"
+    source.write_text(svg())
+    with tempfile.TemporaryDirectory() as tmp:
+        files = rasters(source, Path(tmp), [s for _, s in ICNS] + ICO_SIZES)
+        (folder / "verne.icns").write_bytes(icns(files))
+        # ImageMagick writes the small sizes as bitmaps and the 256 one as a PNG, which is
+        # what Windows and its resource compiler expect.
+        subprocess.run(["convert", *[str(files[s]) for s in ICO_SIZES], str(folder / "verne.ico")], check=True)
+    print(f"wrote verne.svg, verne.icns and verne.ico in {folder}")
