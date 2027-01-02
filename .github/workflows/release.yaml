@@ -1,0 +1,379 @@
+name: Release
+
+# A tag `v<version>` builds the packages below and publishes them as a GitHub release. A push
+# to main that changes this file, `packaging/` or the flake, and a manual run, build and
+# collect the same packages without publishing: that is how a change to the release is tried.
+on:
+  push:
+    tags: ["v*"]
+    branches: [main]
+    paths:
+      - .github/workflows/release.yaml
+      - packaging/**
+      - flake.nix
+      - flake.lock
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  APP_ID: com.github.bakageddy.verne
+  HOMEPAGE: https://github.com/bakageddy/verne
+
+jobs:
+  # A tag that does not name the version in Cargo.toml stops here, before anything is built.
+  version:
+    name: Version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.read.outputs.version }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Read the version from Cargo.toml
+        id: read
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::the tag is $GITHUB_REF_NAME, Cargo.toml says $version"
+            exit 1
+          fi
+
+  # The CLI and the desktop app as a .deb each. dpkg finds the libraries the binaries link;
+  # what the app loads when it starts (Vulkan, fontconfig, Wayland) is named by hand.
+  deb:
+    name: Ubuntu (deb)
+    needs: version
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install the GUI libraries the desktop app builds against
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libxcb-xkb-dev libx11-xcb-dev \
+            libwayland-dev libfontconfig-dev libfreetype-dev libvulkan-dev
+
+      - name: Build the CLI
+        run: cargo build --release --locked -p verne-cli
+
+      - name: Build the desktop app
+        run: cargo build --release --locked -p verne-app
+
+      - name: Package
+        run: |
+          umask 022
+          arch=$(dpkg --print-architecture)
+          mkdir -p dist shlibs/debian
+          printf 'Source: verne\n\nPackage: verne\nArchitecture: any\n' > shlibs/debian/control
+          for name in verne verne-app; do
+            stage=stage/$name
+            install -Dm755 "target/release/$name" "$stage/usr/bin/$name"
+            install -Dm644 -t "$stage/usr/share/doc/$name" LICENSE-MIT LICENSE-APACHE
+            depends=$(cd shlibs && dpkg-shlibdeps -O "$GITHUB_WORKSPACE/target/release/$name" | sed -n 's/^shlibs:Depends=//p')
+            summary='Fast analyzer for JVM heap dumps (HPROF), the command line'
+            recommends=
+            if [ "$name" = verne-app ]; then
+              install -Dm644 packaging/verne-app.desktop "$stage/usr/share/applications/$APP_ID.desktop"
+              depends="$depends, libvulkan1, libfontconfig1"
+              recommends='libwayland-client0, mesa-vulkan-drivers'
+              summary='Fast analyzer for JVM heap dumps (HPROF), the desktop app'
+            fi
+            mkdir -p "$stage/DEBIAN"
+            {
+              echo "Package: $name"
+              echo "Version: $VERSION"
+              echo "Architecture: $arch"
+              echo 'Maintainer: bakageddy <bakageddy@users.noreply.github.com>'
+              echo 'Section: devel'
+              echo 'Priority: optional'
+              echo "Homepage: $HOMEPAGE"
+              echo "Depends: $depends"
+              if [ -n "$recommends" ]; then echo "Recommends: $recommends"; fi
+              echo "Description: $summary"
+            } > "$stage/DEBIAN/control"
+            cat "$stage/DEBIAN/control"
+            dpkg-deb --root-owner-group --build "$stage" "dist/${name}_${VERSION}_${arch}.deb"
+          done
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: packages-deb
+          path: dist/
+          if-no-files-found: error
+
+  # GitHub has no Fedora runner, so the .rpm packages are built in a container on an Ubuntu
+  # host. rpmbuild finds the libraries the binaries link.
+  rpm:
+    name: Fedora (rpm)
+    needs: version
+    runs-on: ubuntu-latest
+    container: fedora:latest
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - name: Install build tools and the GUI libraries the desktop app builds against
+        run: |
+          dnf -y install git gcc gcc-c++ make cmake clang curl tar gzip rpm-build \
+            libxkbcommon-devel libxkbcommon-x11-devel libxcb-devel libX11-devel \
+            wayland-devel fontconfig-devel freetype-devel vulkan-loader-devel
+
+      - uses: actions/checkout@v6
+
+      - name: Install rustup and the pinned Rust toolchain
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          "$HOME/.cargo/bin/rustup" toolchain install
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build the CLI
+        run: cargo build --release --locked -p verne-cli
+
+      - name: Build the desktop app
+        run: cargo build --release --locked -p verne-app
+
+      - name: Package
+        run: |
+          umask 022
+          root=$PWD
+          mkdir -p dist
+          for name in verne verne-app; do
+            top=$root/rpmbuild/$name
+            mkdir -p "$top/SPECS"
+            summary='Fast analyzer for JVM heap dumps (HPROF), the command line'
+            if [ "$name" = verne-app ]; then
+              summary='Fast analyzer for JVM heap dumps (HPROF), the desktop app'
+            fi
+            {
+              echo '%global debug_package %{nil}'
+              echo '%global _build_id_links none'
+              echo "Name: $name"
+              echo "Version: $VERSION"
+              echo 'Release: 1'
+              echo "Summary: $summary"
+              echo 'License: MIT OR Apache-2.0'
+              echo "URL: $HOMEPAGE"
+              if [ "$name" = verne-app ]; then
+                echo 'Requires: vulkan-loader, fontconfig'
+                echo 'Recommends: libwayland-client, mesa-vulkan-drivers'
+              fi
+              echo '%description'
+              echo "$summary."
+              echo '%install'
+              echo "install -Dm755 $root/target/release/$name %{buildroot}%{_bindir}/$name"
+              echo "install -Dm644 -t %{buildroot}%{_datadir}/licenses/$name $root/LICENSE-MIT $root/LICENSE-APACHE"
+              if [ "$name" = verne-app ]; then
+                echo "install -Dm644 $root/packaging/verne-app.desktop %{buildroot}%{_datadir}/applications/$APP_ID.desktop"
+              fi
+              echo '%files'
+              echo "%{_bindir}/$name"
+              echo "%license %{_datadir}/licenses/$name"
+              if [ "$name" = verne-app ]; then
+                echo "%{_datadir}/applications/$APP_ID.desktop"
+              fi
+            } > "$top/SPECS/$name.spec"
+            rpmbuild -bb --define "_topdir $top" "$top/SPECS/$name.spec"
+            cp "$top"/RPMS/*/*.rpm dist/
+          done
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: packages-rpm
+          path: dist/
+          if-no-files-found: error
+
+  # The CLI as a .tar.gz and the app as Verne.app in a .zip, for Apple silicon.
+  macos:
+    name: macOS
+    needs: version
+    runs-on: macos-latest
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build the CLI
+        run: cargo build --release --locked -p verne-cli
+
+      - name: Build the desktop app
+        run: cargo build --release --locked -p verne-app
+
+      - name: Package
+        run: |
+          arch=$(uname -m)
+          mkdir -p dist
+          cli=verne-$VERSION-macos-$arch
+          mkdir -p "stage/$cli"
+          cp target/release/verne LICENSE-MIT LICENSE-APACHE "stage/$cli/"
+          tar -czf "dist/$cli.tar.gz" -C stage "$cli"
+
+          bundle=stage/Verne.app
+          mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources"
+          cp target/release/verne-app "$bundle/Contents/MacOS/verne-app"
+          cp LICENSE-MIT LICENSE-APACHE "$bundle/Contents/Resources/"
+          sed "s/@VERSION@/$VERSION/g" packaging/Info.plist > "$bundle/Contents/Info.plist"
+          # An ad-hoc signature, which Apple silicon needs to run a program at all. It is not
+          # a developer's signature: macOS still asks before a downloaded copy first starts.
+          codesign --force --sign - "$bundle"
+          ditto -c -k --keepParent "$bundle" "dist/verne-app-$VERSION-macos-$arch.zip"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: packages-macos
+          path: dist/
+          if-no-files-found: error
+
+  # The CLI and the app as a .zip each.
+  windows:
+    name: Windows
+    needs: version
+    runs-on: windows-latest
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build the CLI
+        run: cargo build --release --locked -p verne-cli
+
+      - name: Build the desktop app
+        run: cargo build --release --locked -p verne-app
+
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          foreach ($name in 'verne', 'verne-app') {
+            $folder = "stage/$name-$env:VERSION-windows-x86_64"
+            New-Item -ItemType Directory -Force $folder | Out-Null
+            Copy-Item "target/release/$name.exe", 'LICENSE-MIT', 'LICENSE-APACHE' $folder
+            Compress-Archive -Path $folder -DestinationPath "dist/$name-$env:VERSION-windows-x86_64.zip"
+          }
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: packages-windows
+          path: dist/
+          if-no-files-found: error
+
+  # The web version, for Linux: `verne` with `serve`, and beside it the site it serves (in
+  # `web`, where `verne serve` looks).
+  server:
+    name: Server (Linux)
+    needs: version
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v6
+
+      # The toolchain and the wasm32 target come from rust-toolchain.toml.
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just
+
+      # The tool has to be the version of the wasm-bindgen crate the app is built with.
+      - name: Install wasm-bindgen, in the version the lock file pins
+        run: |
+          version=$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/^version = "\(.*\)"$/\1/p')
+          cargo install wasm-bindgen-cli --version "$version" --locked
+
+      - name: Build the site
+        run: just web-build
+
+      - name: Build the CLI with the server
+        run: cargo build --release --locked -p verne-cli --features web
+
+      - name: Package
+        run: |
+          name=verne-server-$VERSION-linux-$(uname -m)
+          mkdir -p dist "stage/$name"
+          cp target/release/verne LICENSE-MIT LICENSE-APACHE "stage/$name/"
+          cp -r target/web/site "stage/$name/web"
+          {
+            echo "verne $VERSION with the web version."
+            echo
+            echo '    ./verne serve /path/to/dump.hprof'
+            echo
+            echo 'prints an address on 127.0.0.1. Open it in a browser: the tab reads and indexes'
+            echo 'the dump itself, nothing is uploaded. Without a dump the page offers a file picker.'
+          } > "stage/$name/README.txt"
+          tar -czf "dist/$name.tar.gz" -C stage "$name"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: packages-server
+          path: dist/
+          if-no-files-found: error
+
+  # The flake builds for Nix users (`nix build`, `nix run`). It is checked here and does not
+  # feed the release: the packages above are the ones that run on a stock system.
+  nix:
+    name: Nix flake
+    needs: version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: DeterminateSystems/nix-installer-action@main
+
+      - name: Build the CLI and the desktop app
+        run: nix build .#verne .#verne-app --print-build-logs
+
+  # Every package above with their checksums, and on a tag the GitHub release that holds them.
+  release:
+    name: Release
+    needs: [deb, rpm, macos, windows, server]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Checksums
+        run: |
+          cd dist
+          sha256sum * > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Create the release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --title "verne ${GITHUB_REF_NAME#v}" --generate-notes --verify-tag
