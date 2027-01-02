@@ -158,6 +158,15 @@ impl Session {
         }
     }
 
+    /// The in-memory index and the scan it was built from, when the session is over them.
+    pub fn memory_index(&self) -> Option<(&HeapIndex, &Scan)> {
+        match &self.owner {
+            #[cfg(not(target_family = "wasm"))]
+            Owner::Stored(_) => None,
+            Owner::Memory(m) => Some((&m.0, &m.1)),
+        }
+    }
+
     /// The index view (see the module documentation for its cost).
     pub fn index(&self) -> Result<IndexView<'_>, QueryError> {
         Ok(match &self.owner {
