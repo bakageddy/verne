@@ -12,7 +12,7 @@ verne-hprof.workspace = true
 verne-store.workspace = true
 verne-graph.workspace = true
 verne-index = { workspace = true, features = ["parallel"] }
-verne-engine.workspace = true
+verne-engine = { workspace = true, features = ["parallel"] }
 async-trait.workspace = true
 bytes.workspace = true
 datafusion.workspace = true

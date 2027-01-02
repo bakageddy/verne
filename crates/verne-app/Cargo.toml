@@ -33,6 +33,7 @@ web-time.workspace = true
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 # The parallel pipeline: without it the indexer runs on one thread.
 verne-index = { workspace = true, features = ["parallel"] }
+verne-engine = { workspace = true, features = ["parallel"] }
 gpui-kit.workspace = true
 rayon.workspace = true
 

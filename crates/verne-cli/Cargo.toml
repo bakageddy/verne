@@ -23,7 +23,7 @@ web = ["dep:axum", "dep:tokio", "dep:tower-http", "dep:getrandom"]
 verne-hprof.workspace = true
 verne-store.workspace = true
 verne-index = { workspace = true, features = ["parallel"] }
-verne-engine.workspace = true
+verne-engine = { workspace = true, features = ["parallel"] }
 verne-sql = { workspace = true, optional = true }
 anyhow.workspace = true
 clap.workspace = true
