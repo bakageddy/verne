@@ -674,6 +674,19 @@ fn path_rows(q: &Query<'_, '_>, m: &MergedPaths<'_, '_>, base: u64) -> Vec<PathR
 }
 
 impl PathTree {
+    /// The columns of a path tree (what a table shows before the tree arrives).
+    pub(crate) fn column_specs() -> Vec<ColumnSpec> {
+        let [s, r, p] = size_columns();
+        vec![
+            ColumnSpec::name("Object, then what refers to it", 360.),
+            ColumnSpec::mono("Through", 150.),
+            ColumnSpec::text("GC root", 280.),
+            s,
+            r,
+            p,
+        ]
+    }
+
     fn empty(object: u32, include_weak: bool) -> Self {
         Self {
             object,
@@ -800,20 +813,46 @@ impl PathTree {
     }
 }
 
+/// What a client opens a path tree with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PathSpec {
+    /// The object the paths lead to.
+    pub object: u32,
+    /// Follow weak, soft and phantom references.
+    pub include_weak: bool,
+}
+
+impl FromTreeSpec for PathTree {
+    const KIND: TreeKind = TreeKind::Paths;
+    type Spec = PathSpec;
+    /// What the search found, as the panel tells it.
+    type Info = String;
+
+    fn build(heap: &Arc<Heap>, spec: &PathSpec) -> Self {
+        Self::find(heap, spec.object, spec.include_weak)
+    }
+
+    fn info(&self) -> String {
+        self.status_text()
+    }
+
+    /// The first path (its first [`REVEAL_LEVELS`] levels) when `object` is the tree's own.
+    fn chain_to(&self, object: u32) -> Option<Vec<u32>> {
+        if object != self.object {
+            return None;
+        }
+        let mut chain = self.first_path();
+        chain.truncate(REVEAL_LEVELS);
+        (!chain.is_empty()).then_some(chain)
+    }
+}
+
 impl TreeSource for PathTree {
     type Node = u32;
     type Kids = Vec<u32>;
 
     fn columns(&self) -> Vec<ColumnSpec> {
-        let [s, r, p] = size_columns();
-        vec![
-            ColumnSpec::name("Object, then what refers to it", 360.),
-            ColumnSpec::mono("Through", 150.),
-            ColumnSpec::text("GC root", 280.),
-            s,
-            r,
-            p,
-        ]
+        Self::column_specs()
     }
 
     fn root(&self) -> u32 {

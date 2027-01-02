@@ -21,7 +21,7 @@ use super::{Ask, FromSpec, FromTreeSpec};
 use crate::adapter::Heap;
 use crate::contents::Contents;
 use crate::inspector::Fields;
-use crate::objects::RefTree;
+use crate::objects::{PathTree, RefTree};
 use crate::open::index_in_memory;
 use crate::sources::{Dominators, Histogram};
 
@@ -184,6 +184,7 @@ impl Server {
             Request::OpenTree { kind, spec } => match kind {
                 TreeKind::Dominators => self.open_tree::<Dominators>(&heap, &spec),
                 TreeKind::References => self.open_tree::<RefTree>(&heap, &spec),
+                TreeKind::Paths => self.open_tree::<PathTree>(&heap, &spec),
             },
             Request::TreeRows { tree, start, end } => match self.trees.get(&tree) {
                 Some(t) => Reply::TreePage(t.page(start, end)),
