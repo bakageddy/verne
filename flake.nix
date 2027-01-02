@@ -110,6 +110,8 @@
             postInstall = ''
               install -Dm644 packaging/verne-app.desktop \
                 $out/share/applications/com.github.bakageddy.verne.desktop
+              install -Dm644 packaging/verne.svg \
+                $out/share/icons/hicolor/scalable/apps/com.github.bakageddy.verne.svg
             '';
             postFixup = ''
               wrapProgram $out/bin/verne-app \
