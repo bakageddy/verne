@@ -2,7 +2,7 @@
 //! answers each [`Request`] with its [`Reply`] (after [`Reply::Progress`] messages for
 //! [`Request::OpenDump`]).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -28,6 +28,7 @@ use crate::open::index_in_memory;
 use crate::records::Records;
 use crate::sources::{Dominators, Histogram};
 use crate::ui::views::strings::{IdList, Props};
+use crate::ui::views::summary::{DiffSpec, NO_BASELINE};
 
 /// Opens the dump a [`DumpRef`] names, for [`Request::OpenDump`].
 pub(crate) type Opener = Box<dyn Fn(&DumpRef) -> Result<Arc<dyn DumpSource>, String> + Send>;
@@ -101,6 +102,10 @@ pub(crate) struct Server {
     heap: Option<Arc<Heap>>,
     open: HashMap<Handle, Box<dyn Open>>,
     trees: HashMap<Handle, Box<dyn OpenTree>>,
+    /// The dump `heap` is compared with, for [`Request::OpenDiff`].
+    baseline: Option<Arc<Heap>>,
+    /// The open trees that compare with the baseline.
+    diffs: HashSet<Handle>,
     /// The handle the next opened source or tree gets.
     next: Handle,
     opener: Opener,
@@ -128,6 +133,8 @@ impl Server {
             heap: None,
             open: HashMap::new(),
             trees: HashMap::new(),
+            baseline: None,
+            diffs: HashSet::new(),
             next: 0,
             opener,
             max_objects: cfg!(target_arch = "wasm32").then_some(WASM_MAX_OBJECTS),
@@ -139,6 +146,16 @@ impl Server {
         self.heap = Some(heap);
         self.open.clear();
         self.trees.clear();
+        self.diffs.clear();
+    }
+
+    /// Compares with this baseline from now on (`None`: with none); the open comparisons are
+    /// dropped.
+    pub(crate) fn set_baseline(&mut self, baseline: Option<Arc<Heap>>) {
+        self.baseline = baseline;
+        for h in self.diffs.drain() {
+            self.trees.remove(&h);
+        }
     }
 
     /// Answers one request; `progress` hears each stage of an [`Request::OpenDump`].
@@ -228,10 +245,8 @@ impl Server {
                 },
                 None => unknown_tree(tree),
             },
-            Request::CloseTree { tree } => match self.trees.remove(&tree) {
-                Some(_) => Reply::Closed,
-                None => unknown_tree(tree),
-            },
+            Request::OpenDiff { spec } => self.open_diff(&heap, &spec),
+            Request::CloseTree { tree } => self.close_tree(tree),
             Request::Ask { kind, body } => match kind {
                 AskKind::DumpInfo => answer::<GetDumpInfo>(&heap, &body),
                 AskKind::ServerMemory => answer::<GetServerMemory>(&heap, &body),
@@ -313,10 +328,41 @@ impl Server {
             Ok(spec) => spec,
             Err(e) => return Reply::Failed(format!("undecodable spec: {e}")),
         };
+        self.serve_tree(S::build(heap, &spec))
+    }
+
+    /// Builds the comparison the postcard `spec` describes and opens it as [`Self::open_tree`]
+    /// does.
+    fn open_diff(&mut self, heap: &Arc<Heap>, spec: &[u8]) -> Reply {
+        let spec = match decode::<DiffSpec>(spec) {
+            Ok(spec) => spec,
+            Err(e) => return Reply::Failed(format!("undecodable spec: {e}")),
+        };
+        let Some(baseline) = &self.baseline else {
+            return Reply::Failed(NO_BASELINE.to_owned());
+        };
+        let reply = self.serve_tree(spec.build(baseline, heap));
+        if let Reply::Tree(head) = &reply {
+            self.diffs.insert(head.handle);
+        }
+        reply
+    }
+
+    /// Drops a tree.
+    fn close_tree(&mut self, tree: Handle) -> Reply {
+        self.diffs.remove(&tree);
+        match self.trees.remove(&tree) {
+            Some(_) => Reply::Closed,
+            None => unknown_tree(tree),
+        }
+    }
+
+    /// Opens `tree` under a fresh handle, its first level listed.
+    fn serve_tree<S: FromTreeSpec>(&mut self, tree: S) -> Reply {
         let Some(handle) = self.fresh() else {
             return Reply::Failed("out of handles".to_owned());
         };
-        let tree = ServedTree::new(Arc::new(S::build(heap, &spec)));
+        let tree = ServedTree::new(Arc::new(tree));
         let reply = tree.head(handle).map_or_else(Reply::Failed, Reply::Tree);
         if matches!(reply, Reply::Tree(_)) {
             self.trees.insert(handle, Box::new(tree));

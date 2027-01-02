@@ -60,8 +60,8 @@ impl SelfCheck {
             .read(cx)
             .state
             .read(cx)
-            .baseline
-            .clone()
+            .data
+            .baseline()
             .ok_or("no baseline")?;
         let e = |e: &dyn std::fmt::Display| e.to_string();
         let bv = base.session.index().map_err(|x| e(&x))?;

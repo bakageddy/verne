@@ -9,19 +9,45 @@ use super::client::{Client, Transport};
 use super::server::{Opener, Server};
 use crate::adapter::Heap;
 
+/// What the server thread takes: a message of the protocol, or this process's baseline.
+enum Msg {
+    Request(Vec<u8>),
+    /// For [`Server::set_baseline`]: a heap never crosses the protocol.
+    Baseline(Option<Arc<Heap>>),
+}
+
 /// Hands each message to the server thread.
-struct Loopback(Sender<Vec<u8>>);
+struct Loopback(Sender<Msg>);
 
 impl Transport for Loopback {
     fn send(&self, msg: Vec<u8>) -> Result<(), String> {
         self.0
-            .send(msg)
+            .send(Msg::Request(msg))
             .map_err(|_| "the server is gone".to_owned())
     }
 }
 
+/// Hands the server thread what is not in the protocol, in order with the client's requests.
+#[derive(Clone)]
+pub(crate) struct Control(Sender<Msg>);
+
+impl Control {
+    /// The server compares with `baseline` from now on (see [`Server::set_baseline`]).
+    pub(crate) fn set_baseline(&self, baseline: Option<Arc<Heap>>) {
+        // A server gone has nothing to compare.
+        self.0.send(Msg::Baseline(baseline)).ok();
+    }
+}
+
 /// A client of a server that serves `heap` (see [`spawn`]).
+#[cfg(test)]
 pub(crate) fn connect(heap: Arc<Heap>) -> Arc<Client> {
+    connect_controlled(heap).0
+}
+
+/// A client of a server that serves `heap`, and the server's [`Control`]. The thread also
+/// lives while the control does.
+pub(crate) fn connect_controlled(heap: Arc<Heap>) -> (Arc<Client>, Control) {
     let mut server = Server::new();
     server.set_heap(heap);
     spawn(server)
@@ -33,13 +59,14 @@ pub(crate) fn connect(heap: Arc<Heap>) -> Arc<Client> {
     expect(dead_code, reason = "the native host of a remote open calls this")
 )]
 pub(crate) fn connect_with(opener: Opener) -> Arc<Client> {
-    spawn(Server::with_opener(opener))
+    spawn(Server::with_opener(opener)).0
 }
 
 /// A client of `server` on a thread named `verne-remote`. The thread ends, and lets go of the
 /// server's heap, when the last `Arc` of the client is dropped.
-fn spawn(server: Server) -> Arc<Client> {
-    let (tx, rx) = mpsc::channel::<Vec<u8>>();
+fn spawn(server: Server) -> (Arc<Client>, Control) {
+    let (tx, rx) = mpsc::channel::<Msg>();
+    let control = Control(tx.clone());
     let client = Client::new(Loopback(tx));
     let weak = Arc::downgrade(&client);
     let spawned = thread::Builder::new()
@@ -48,12 +75,19 @@ fn spawn(server: Server) -> Arc<Client> {
     if spawned.is_err() {
         client.disconnect();
     }
-    client
+    (client, control)
 }
 
 /// Answers messages until the client, and with it the sending end, is gone.
-fn serve(mut server: Server, rx: &mpsc::Receiver<Vec<u8>>, client: &Weak<Client>) {
+fn serve(mut server: Server, rx: &mpsc::Receiver<Msg>, client: &Weak<Client>) {
     while let Ok(msg) = rx.recv() {
+        let msg = match msg {
+            Msg::Request(msg) => msg,
+            Msg::Baseline(b) => {
+                server.set_baseline(b);
+                continue;
+            }
+        };
         let mut gone = false;
         server.handle_bytes(&msg, &mut |reply| match client.upgrade() {
             Some(client) => client.deliver(&reply),
@@ -85,14 +119,16 @@ mod tests {
     use super::super::testheap::{heap_of, tiny_dump, tiny_opener};
     use super::super::tree::tests::{check_flat, first_expandable};
     use super::super::{Ask, FromSpec, FromTreeSpec};
-    use super::{connect, connect_with, spawn};
+    use super::{connect, connect_controlled, connect_with, spawn};
     use crate::adapter::DOM_ROOT;
     use crate::adapter::Heap;
     use crate::lazy_tree::ChildList;
     use crate::open::index_in_memory;
+    use crate::records::Records;
     use crate::sources::{DomSpec, Dominators, HistInfo, HistQuery, Histogram};
     use crate::ui::paged::RowSource;
     use crate::ui::tree_table::TreeSource;
+    use crate::ui::views::summary::{DiffAsk, DiffKind, DiffSpec, NO_BASELINE};
 
     fn failed(r: &Reply) -> bool {
         matches!(r, Reply::Failed(_))
@@ -193,7 +229,7 @@ mod tests {
         let max = objects - 1;
         let mut server = Server::with_opener(tiny_opener());
         server.max_objects = Some(max);
-        let client = spawn(server);
+        let client = spawn(server).0;
         let e = open_dump(&client, tiny()).0.unwrap_err();
         assert!(e.contains(&format!("{objects} objects")), "{e}");
         assert!(e.contains(&format!("limit of {max}")), "{e}");
@@ -440,6 +476,29 @@ mod tests {
         let page = page.unwrap();
         assert_eq!(page.len() as u64, n);
         check_flat(&page, &direct);
+    }
+
+    #[test]
+    fn a_comparison_needs_the_baseline_and_goes_with_it() {
+        let heap = heap_of(tiny_dump());
+        let (client, control) = connect_controlled(Arc::clone(&heap));
+        let spec = DiffSpec {
+            kind: DiffKind::Histogram,
+            ask: DiffAsk::default(),
+        };
+        let Err(e) = block_on(RemoteTree::open_diff(&client, &spec)) else {
+            panic!("a comparison without a baseline opened");
+        };
+        assert_eq!(e, NO_BASELINE);
+        control.set_baseline(Some(Arc::clone(&heap)));
+        let tree = block_on(RemoteTree::open_diff(&client, &spec)).unwrap();
+        let direct = spec.build(&heap, &heap);
+        assert_eq!(tree.info::<Records>().unwrap().status, direct.info().status);
+        let n = tree.head().row_count;
+        assert!(n > 0);
+        assert_eq!(block_on(tree.rows(0..n)).unwrap().len() as u64, n);
+        control.set_baseline(None);
+        assert!(block_on(tree.rows(0..n)).is_err());
     }
 
     /// Takes every message and never answers.

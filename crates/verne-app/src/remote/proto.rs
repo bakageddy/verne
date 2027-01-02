@@ -115,6 +115,10 @@ pub(crate) enum Request {
     /// Expand the nodes down to the one that stands for `object`; answered
     /// [`Reply::Revealed`].
     RevealInTree { tree: Handle, object: u32 },
+    /// Build the comparison of the baseline and the heap that `spec` (the postcard of a
+    /// [`DiffSpec`](crate::ui::views::summary::DiffSpec)) describes, as a tree; answered
+    /// [`Reply::Tree`], or [`Reply::Failed`] when no baseline is open.
+    OpenDiff { spec: Vec<u8> },
     /// Drop a tree; answered [`Reply::Closed`].
     CloseTree { tree: Handle },
     /// A question of `kind` (`body` is its postcard); answered [`Reply::Answer`].

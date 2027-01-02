@@ -25,7 +25,6 @@ use serde::{Deserialize, Serialize};
 use crate::adapter::Heap;
 use crate::data::TreeSrc;
 use crate::format::seconds;
-use crate::platform;
 use crate::records::Records;
 use crate::remote::FromTreeSpec;
 use crate::remote::proto::TreeKind;
@@ -121,19 +120,22 @@ impl FromTreeSpec for Records {
         let t = Instant::now();
         match spec.kind.build()(heap, spec.arg, spec.mode) {
             Ok(b) => b.into_records(t.elapsed().as_secs_f64()),
-            Err(e) => {
-                Self::list(Arc::clone(heap), Vec::new(), Vec::new(), 0).with_facts(SummaryInfo {
-                    seconds: t.elapsed().as_secs_f64(),
-                    error: Some(e),
-                    ..SummaryInfo::default()
-                })
-            }
+            Err(e) => failed(heap, t, e),
         }
     }
 
     fn info(&self) -> SummaryInfo {
         self.facts().clone()
     }
+}
+
+/// No rows, for a build over `heap` started at `t` that failed with `e`.
+fn failed(heap: &Arc<Heap>, t: Instant, e: String) -> Records {
+    Records::list(Arc::clone(heap), Vec::new(), Vec::new(), 0).with_facts(SummaryInfo {
+        seconds: t.elapsed().as_secs_f64(),
+        error: Some(e),
+        ..SummaryInfo::default()
+    })
 }
 
 /// Computes a summary (on the background executor) in a mode (an index into the view's modes;
@@ -202,6 +204,27 @@ impl DiffKind {
             Self::Histogram => compare::build_histogram_diff,
             Self::Dominators => compare::build_dominator_diff,
             Self::Threads => compare::build_thread_diff,
+        }
+    }
+}
+
+/// Why a comparison cannot be built.
+pub(crate) const NO_BASELINE: &str = "No baseline is open: compare with another dump first";
+
+/// What a comparison tree is built from: the comparison and what its view asks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct DiffSpec {
+    pub kind: DiffKind,
+    pub ask: DiffAsk,
+}
+
+impl DiffSpec {
+    /// The comparison of `baseline` with `heap`; a failure is in the rows' facts.
+    pub(crate) fn build(&self, baseline: &Arc<Heap>, heap: &Arc<Heap>) -> Records {
+        let t = Instant::now();
+        match self.kind.build()(baseline, heap, &self.ask) {
+            Ok(b) => b.into_records(t.elapsed().as_secs_f64()),
+            Err(e) => failed(heap, t, e),
         }
     }
 }
@@ -364,16 +387,7 @@ impl SummaryView {
                         .map_or_else(String::new, |f| f.read(cx).value().trim().to_owned()),
                     changed_only: self.changed_only,
                 };
-                let s = self.state.read(cx);
-                let (heap, baseline) = (s.heap.clone(), s.baseline.clone());
-                platform::background(cx, move || {
-                    let t = Instant::now();
-                    let base =
-                        baseline.ok_or("No baseline is open: compare with another dump first")?;
-                    let records =
-                        kind.build()(&base, &heap, &ask)?.into_records(t.elapsed().as_secs_f64());
-                    Ok(TreeSrc::Direct(Arc::new(records)))
-                })
+                self.state.read(cx).data.diff(kind, ask, cx)
             }
         };
         cx.spawn(async move |this, cx| {
