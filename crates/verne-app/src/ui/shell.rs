@@ -502,30 +502,31 @@ impl Shell {
         self.index_ready = None;
         self.full_ready = None;
         self.showed_indexing = false;
-        let client = web::connect();
-        let progress: SharedProgress = Arc::new(Mutex::new(Progress::default()));
-        let p = progress.clone();
-        let on_progress = move |stage| Progress::push(&p, stage);
-        let (name, opened): (String, Opened) = match source {
-            Source::Served(name) => {
-                let url = format!("{}/dump", web::site_dir());
-                (
-                    name,
-                    Box::pin(client.open_dump(DumpRef::Url(url), on_progress)),
-                )
-            }
-            Source::Picked(file) => (
-                file.name(),
-                Box::pin(web::open_picked(&client, file, on_progress)),
-            ),
+        let (name, picked) = match source {
+            Source::Served(name) => (name, None),
+            Source::Picked(file) => (file.name(), Some(file)),
         };
-        self.remote = Some(client);
         let path = PathBuf::from(name);
+        let progress: SharedProgress = Arc::new(Mutex::new(Progress::default()));
+        // The old screen goes first: a main window holds its worker's client. Then that worker
+        // ends (the old views may still hold the client), so its memory is free before the new
+        // index is built.
         self.screen = Screen::Indexing(Indexing {
             path: path.clone(),
             started: Instant::now(),
-            progress,
+            progress: progress.clone(),
         });
+        web::end_all();
+        let client = web::connect();
+        let on_progress = move |stage| Progress::push(&progress, stage);
+        let opened: Opened = match picked {
+            None => {
+                let url = format!("{}/dump", web::site_dir());
+                Box::pin(client.open_dump(DumpRef::Url(url), on_progress))
+            }
+            Some(file) => Box::pin(web::open_picked(&client, file, on_progress)),
+        };
+        self.remote = Some(client);
         cx.spawn_in(window, async move |this, cx| {
             let res = opened.await;
             let _ = this.update_in(cx, |this, window, cx| {

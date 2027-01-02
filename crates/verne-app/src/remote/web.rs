@@ -175,6 +175,8 @@ type Outgoing = (Vec<u8>, Option<File>);
 /// The page's side of one worker.
 struct Conn {
     worker: Worker,
+    /// The page's client of the worker's server.
+    client: Weak<Client>,
     /// Whether the worker said it listens.
     ready: bool,
     /// What was sent before it did.
@@ -271,6 +273,16 @@ fn disconnect(key: u64, client: &Weak<Client>) {
     }
 }
 
+/// Ends every worker the page started; their clients fail every call from then on.
+pub(crate) fn end_all() {
+    for c in CONNS.take().into_values() {
+        c.worker.terminate();
+        if let Some(client) = c.client.upgrade() {
+            client.disconnect();
+        }
+    }
+}
+
 /// The page's role: starts a worker from `worker.js` next to the page and returns a client
 /// of the server in it. If the worker cannot start, the client is disconnected.
 pub(crate) fn connect() -> Arc<Client> {
@@ -310,6 +322,7 @@ pub(crate) fn connect() -> Arc<Client> {
             key,
             Conn {
                 worker,
+                client: Arc::downgrade(&client),
                 ready: false,
                 queue: Vec::new(),
             },
