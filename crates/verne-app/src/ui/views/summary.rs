@@ -8,7 +8,6 @@
 //! state where the table goes while it computes. When the full stage arrives the summary is
 //! computed again and its table keeps its scroll, selection, sort and expanded rows.
 
-use serde::{Deserialize, Serialize};
 use std::rc::Rc;
 use std::sync::Arc;
 use web_time::Instant;
@@ -20,11 +19,14 @@ use gpui_kit::{
     App, AppContext as _, Context, Entity, EventEmitter, IntoElement, ParentElement as _, Render,
     SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
 };
+use serde::{Deserialize, Serialize};
 
 use crate::adapter::Heap;
 use crate::format::seconds;
 use crate::platform;
 use crate::records::Records;
+use crate::remote::FromTreeSpec;
+use crate::remote::proto::TreeKind;
 use crate::ui::body::{AnyBody, AnyTable, Body, BodyEvent, DumpState, forward_objects};
 use crate::ui::registry::Arg;
 use crate::ui::style::{StateTone, TEXT_SM, centred_state, pal, sp};
@@ -65,6 +67,68 @@ impl Built {
     pub(crate) fn figures(mut self, f: Vec<Figure>) -> Self {
         self.figures = f;
         self
+    }
+
+    /// The rows, carrying what else the build said and that it took `seconds`.
+    fn into_records(self, seconds: f64) -> Records {
+        let info = SummaryInfo {
+            status: self.status,
+            default_action: self.default_action,
+            figures: self.figures,
+            instead: self.instead,
+            seconds,
+            error: None,
+        };
+        self.records.with_facts(info)
+    }
+}
+
+/// What a summary tree is built from: the summary, what its view was opened for, the mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct SummarySpec {
+    pub kind: SummaryKind,
+    pub arg: Arg,
+    pub mode: usize,
+}
+
+/// What a summary view shows besides the rows.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub(crate) struct SummaryInfo {
+    /// The table footer's line (without the time the build took).
+    pub status: String,
+    /// What Enter and a double click do on a row (`None`: inspecting its object).
+    pub default_action: Option<ObjectAction>,
+    /// Headline figures above the table (empty: none).
+    pub figures: Vec<Figure>,
+    /// Shown instead of the table: a title and why.
+    pub instead: Option<(String, String)>,
+    /// How long the build took.
+    pub seconds: f64,
+    /// Why the build failed (the rows are then empty).
+    pub error: Option<String>,
+}
+
+impl FromTreeSpec for Records {
+    const KIND: TreeKind = TreeKind::Summary;
+    type Spec = SummarySpec;
+    type Info = SummaryInfo;
+
+    fn build(heap: &Arc<Heap>, spec: &SummarySpec) -> Self {
+        let t = Instant::now();
+        match spec.kind.build()(heap, spec.arg, spec.mode) {
+            Ok(b) => b.into_records(t.elapsed().as_secs_f64()),
+            Err(e) => {
+                Self::list(Arc::clone(heap), Vec::new(), Vec::new(), 0).with_facts(SummaryInfo {
+                    seconds: t.elapsed().as_secs_f64(),
+                    error: Some(e),
+                    ..SummaryInfo::default()
+                })
+            }
+        }
+    }
+
+    fn info(&self) -> SummaryInfo {
+        self.facts().clone()
     }
 }
 
