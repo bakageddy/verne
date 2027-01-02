@@ -1159,10 +1159,24 @@ pub(crate) enum ThreadNode {
 pub(crate) struct ThreadTree {
     pub heap: Arc<Heap>,
     pub threads: Arc<Threads>,
+    /// Why the threads cannot be read (then there are none).
+    error: Option<String>,
+    /// Seconds reading the threads took.
+    seconds: f64,
     base: u64,
     /// The order of the threads and of the objects each frame holds: `(column, descending)`.
     /// Frames keep their stack order.
     sort: (usize, bool),
+}
+
+/// What the threads view reads of the built threads besides the rows.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ThreadsInfo {
+    /// Why the threads cannot be read.
+    pub error: Option<String>,
+    pub count: u64,
+    /// Seconds reading the threads took.
+    pub seconds: f64,
 }
 
 /// Columns of the threads tree.
@@ -1171,11 +1185,26 @@ const TH_CLASS: usize = 1;
 const TH_SHALLOW: usize = 2;
 
 impl ThreadTree {
+    /// Reads every thread with its frames (needs the full stage).
+    pub(crate) fn read(heap: Arc<Heap>) -> Self {
+        let t = web_time::Instant::now();
+        let (threads, error) = match Threads::build(&heap) {
+            Ok(threads) => (threads, None),
+            Err(e) => (Threads::default(), Some(e)),
+        };
+        let mut tree = Self::new(heap, Arc::new(threads));
+        tree.error = error;
+        tree.seconds = t.elapsed().as_secs_f64();
+        tree
+    }
+
     pub(crate) fn new(heap: Arc<Heap>, threads: Arc<Threads>) -> Self {
         let base = heap.reachable_bytes();
         Self {
             heap,
             threads,
+            error: None,
+            seconds: 0.,
             base,
             // The engine's order: largest retained first.
             sort: (3, true),
@@ -1431,9 +1460,29 @@ impl TreeSource for ThreadTree {
         Some(Self {
             heap: self.heap.clone(),
             threads: self.threads.clone(),
+            error: self.error.clone(),
+            seconds: self.seconds,
             base: self.base,
             sort: (col, descending),
         })
+    }
+}
+
+impl crate::remote::FromTreeSpec for ThreadTree {
+    const KIND: crate::remote::proto::TreeKind = crate::remote::proto::TreeKind::Threads;
+    type Spec = ();
+    type Info = ThreadsInfo;
+
+    fn build(heap: &Arc<Heap>, (): &()) -> Self {
+        Self::read(Arc::clone(heap))
+    }
+
+    fn info(&self) -> ThreadsInfo {
+        ThreadsInfo {
+            error: self.error.clone(),
+            count: self.threads.rows.len() as u64,
+            seconds: self.seconds,
+        }
     }
 }
 
