@@ -25,13 +25,11 @@ use gpui_kit::{
     ParentElement as _, Pixels, Render, SharedString, Styled as _, Subscription, Window, div, px,
 };
 
-use crate::adapter::Heap;
 use crate::contents::Contents;
-use crate::data::{Data, Src};
+use crate::data::{Data, Src, TreeSrc};
 use crate::format::{bytes, group_digits, percent};
 use crate::inspector::{Fields, FieldsInfo};
-use crate::objects::{Dir, PathTree, RefTree};
-use crate::platform;
+use crate::objects::{Dir, PathSpec, PathTree, RefSpec, RefTree};
 use crate::remote::asks::{Header, ObjectHeader};
 use crate::ui::paged::PagedModel;
 use crate::ui::registry::ViewKind;
@@ -82,9 +80,7 @@ pub(crate) type PanelEvent = TableEvent;
 pub(crate) const NEEDS_FULL: &str = "Computing dominators and retained sizes";
 
 pub(crate) struct ObjectPanel {
-    /// What the reference and path trees read.
-    heap: Arc<Heap>,
-    /// What the header, the fields and the contents read.
+    /// What the panel reads.
     data: Data,
     /// Whether the dump has the full stage (the header's actions that need it).
     full: bool,
@@ -93,6 +89,8 @@ pub(crate) struct ObjectPanel {
     header: Option<(u32, Header)>,
     /// Bumped by each header question: only the last one's answer is kept.
     header_gen: u64,
+    /// Bumped when the reference trees are asked for again: only the last ones are kept.
+    refs_gen: u64,
     pub tab: PanelTab,
     pub outgoing: Option<Entity<RefTable>>,
     pub incoming: Option<Entity<RefTable>>,
@@ -124,14 +122,14 @@ pub(crate) struct ObjectPanel {
 impl EventEmitter<PanelEvent> for ObjectPanel {}
 
 impl ObjectPanel {
-    pub(crate) fn new(heap: Arc<Heap>, data: Data, full: bool) -> Self {
+    pub(crate) fn new(data: Data, full: bool) -> Self {
         Self {
-            heap,
             data,
             full,
             subject: None,
             header: None,
             header_gen: 0,
+            refs_gen: 0,
             tab: PanelTab::Outgoing,
             outgoing: None,
             incoming: None,
@@ -155,24 +153,24 @@ impl ObjectPanel {
     }
 
     /// Swaps in the full stage: the outgoing tree keeps its place, the rest is read again.
-    pub(crate) fn set_heap(
-        &mut self,
-        heap: Arc<Heap>,
-        data: Data,
-        full: bool,
-        cx: &mut Context<Self>,
-    ) {
-        self.heap = heap;
+    pub(crate) fn set_heap(&mut self, data: Data, full: bool, cx: &mut Context<Self>) {
         self.data = data;
         self.full = full;
         self.full_step = None;
         let Some(id) = self.subject else { return };
         self.ask_header(cx);
-        if let Some(out) = &self.outgoing {
-            let src = Arc::new(RefTree::new(self.heap.clone(), id, Dir::Outgoing));
-            out.update(cx, |t, cx| {
-                t.mutate(Anchor::Keep, cx, |m, _| m.set_source(src));
-            });
+        self.refs_gen += 1;
+        if let Some(out) = self.outgoing.clone() {
+            match &self.data {
+                Data::Direct(heap) => {
+                    let src = Arc::new(RefTree::new(Arc::clone(heap), id, Dir::Outgoing));
+                    out.update(cx, |t, cx| {
+                        t.mutate(Anchor::Keep, cx, |m, _| m.set_source(src));
+                    });
+                }
+                // The tree shown stays until the new one arrives.
+                Data::Remote { .. } => self.open_refs(&out, id, Dir::Outgoing, cx),
+            }
         }
         let inc = self.ref_table(id, Dir::Incoming, cx);
         self.incoming = Some(inc);
@@ -188,12 +186,50 @@ impl ObjectPanel {
         cx.notify();
     }
 
+    /// A reference tree of `id`: built at once with the index here; a remote one is opened
+    /// and replaces the columns when it arrives.
     fn ref_table(&mut self, id: u32, dir: Dir, cx: &mut Context<Self>) -> Entity<RefTable> {
-        let src = Arc::new(RefTree::new(self.heap.clone(), id, dir));
-        let t = cx.new(|cx| VTable::new(TreeModel::new(src), cx));
+        let src = match &self.data {
+            Data::Direct(heap) => {
+                TreeSrc::Direct(Arc::new(RefTree::new(Arc::clone(heap), id, dir)))
+            }
+            Data::Remote { .. } => TreeSrc::Pending(RefTree::column_specs(dir)),
+        };
+        let pending = matches!(src, TreeSrc::Pending(_));
+        let t = cx.new(|cx| VTable::new(TreeModel::over(src), cx));
         self.subs
             .push(cx.subscribe(&t, |_, _, e: &TableEvent, cx| cx.emit(*e)));
+        if pending {
+            self.open_refs(&t, id, dir, cx);
+        }
         t
+    }
+
+    /// Opens the reference tree of `id` and puts it in `table` when it arrives, unless the
+    /// trees were asked for again meanwhile.
+    fn open_refs(&self, table: &Entity<RefTable>, id: u32, dir: Dir, cx: &mut Context<Self>) {
+        let generation = self.refs_gen;
+        let work = self.data.tree::<RefTree>(RefSpec { subject: id, dir }, cx);
+        let table = table.downgrade();
+        cx.spawn(async move |this, cx| {
+            let tree = work.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.refs_gen != generation {
+                    return;
+                }
+                let _ = table.update(cx, |t, cx| match tree {
+                    Ok(src) => {
+                        t.columns = src.columns();
+                        t.mutate(Anchor::Top, cx, |m, cx| m.set_tree(src, cx));
+                    }
+                    Err(e) => {
+                        t.status = format!("Cannot list the references: {e}").into();
+                        cx.notify();
+                    }
+                });
+            });
+        })
+        .detach();
     }
 
     /// Shows `id`: new reference trees (their first level is read in place, so this is cheap
@@ -205,6 +241,7 @@ impl ObjectPanel {
         self.subject = Some(id);
         self.header = None;
         self.ask_header(cx);
+        self.refs_gen += 1;
         self.subs.clear();
         let out = self.ref_table(id, Dir::Outgoing, cx);
         let inc = self.ref_table(id, Dir::Incoming, cx);
@@ -345,7 +382,7 @@ impl ObjectPanel {
     /// Searches the paths from GC roots to the subject in the background.
     fn find_path(&mut self, cx: &mut Context<Self>) {
         let Some(id) = self.subject else { return };
-        if !self.heap.has_full() {
+        if !self.full {
             return;
         }
         let key = (id, self.include_weak);
@@ -353,25 +390,30 @@ impl ObjectPanel {
             return;
         }
         self.path_pending = Some(key);
-        let heap = self.heap.clone();
-        let work = platform::background(cx, move || PathTree::find(&heap, key.0, key.1));
+        let spec = PathSpec {
+            object: id,
+            include_weak: key.1,
+        };
+        let work = self.data.tree::<PathTree>(spec, cx);
         cx.spawn(async move |this, cx| {
-            let path = Arc::new(work.await);
+            let path = work.await.and_then(|src| Ok((src.info()?, src)));
             let _ = this.update(cx, |this, cx| {
-                if this.path_pending != Some((path.object, path.include_weak)) {
+                if this.path_pending != Some(key) {
                     return; // the subject or the toggle changed while searching
                 }
                 this.path_pending = None;
-                let mut chain = path.first_path();
-                chain.truncate(crate::objects::REVEAL_LEVELS);
-                let status: SharedString = path.status_text().into();
-                let table = cx.new(|cx| VTable::new(TreeModel::new(path), cx));
+                let (status, src) = match path {
+                    Ok((status, src)) => (SharedString::from(status), src),
+                    Err(e) => (
+                        format!("The search failed: {e}").into(),
+                        TreeSrc::Pending(PathTree::column_specs()),
+                    ),
+                };
+                let table = cx.new(|cx| VTable::new(TreeModel::over(src), cx));
                 this.path_sub = Some(cx.subscribe(&table, |_, _, e: &TableEvent, cx| cx.emit(*e)));
                 table.update(cx, |t, cx| {
                     t.status = status;
-                    if !chain.is_empty() {
-                        t.reveal(chain, cx);
-                    }
+                    t.reveal_object(id, cx);
                 });
                 this.path = Some(table);
                 cx.notify();
@@ -580,7 +622,7 @@ impl ObjectPanel {
     }
 
     fn render_path(&self, cx: &mut Context<Self>) -> AnyElement {
-        if !self.heap.has_full() {
+        if !self.full {
             return self.waiting("Paths from GC roots", cx);
         }
         let toggle = self.weak_toggle.clone();
@@ -659,7 +701,7 @@ impl Render for ObjectPanel {
                 .outgoing
                 .clone()
                 .map_or_else(|| div().into_any_element(), IntoElement::into_any_element),
-            PanelTab::Incoming if !self.heap.has_full() => self.waiting("Incoming references", cx),
+            PanelTab::Incoming if !self.full => self.waiting("Incoming references", cx),
             PanelTab::Incoming => self
                 .incoming
                 .clone()

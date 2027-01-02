@@ -238,7 +238,7 @@ impl MainView {
     pub(crate) fn new(heap: Arc<Heap>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let info = GetDumpInfo.answer(&heap);
         let data = Data::of(heap.clone());
-        let panel = cx.new(|_| ObjectPanel::new(heap.clone(), data.clone(), info.has_full));
+        let panel = cx.new(|_| ObjectPanel::new(data.clone(), info.has_full));
         let state = cx.new(|_| DumpState {
             heap: heap.clone(),
             data,
@@ -507,8 +507,7 @@ impl MainView {
             let s = self.state.read(cx);
             (s.data.clone(), s.info.has_full)
         };
-        self.panel
-            .update(cx, |p, cx| p.set_heap(heap.clone(), data, full, cx));
+        self.panel.update(cx, |p, cx| p.set_heap(data, full, cx));
         for i in 0..self.tabs.len() {
             match self.tabs[i].body.clone() {
                 Some(b) => b.set_heap(heap.clone(), window, cx),
