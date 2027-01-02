@@ -2,17 +2,15 @@
 //! stage for retained sizes).
 
 use std::rc::Rc;
-use std::sync::Arc;
-use web_time::Instant;
 
 use gpui_kit::{
     App, AppContext as _, Context, Entity, EventEmitter, IntoElement, Render, SharedString, Window,
     div,
 };
 
+use crate::data::TreeSrc;
 use crate::format::seconds;
-use crate::objects::{ThreadTree, Threads};
-use crate::platform;
+use crate::objects::{ThreadTree, ThreadsInfo};
 use crate::ui::body::{AnyBody, AnyTable, Body, BodyEvent, DumpState, forward_objects};
 use crate::ui::registry::Arg;
 use crate::ui::tree_table::TreeModel;
@@ -32,34 +30,13 @@ pub(crate) fn open(
     _: &mut Window,
     cx: &mut App,
 ) -> Rc<dyn AnyBody> {
-    let heap = state.read(cx).heap.clone();
+    let data = state.read(cx).data.clone();
     Rc::new(cx.new(|cx| {
-        let h = heap.clone();
-        let work = platform::background(cx, move || {
-            let t = Instant::now();
-            let r = Threads::build(&h);
-            (r, t.elapsed().as_secs_f64())
-        });
+        let work = data.tree::<ThreadTree>((), cx);
         cx.spawn(async move |this, cx| {
-            let (r, s) = work.await;
+            let tree = work.await.and_then(|src| Ok((src.info()?, src)));
             let _ = this.update(cx, |this: &mut ThreadsView, cx| {
-                this.seconds = Some(s);
-                this.table = match r {
-                    Ok(threads) => {
-                        let count = threads.rows.len();
-                        let src = Arc::new(ThreadTree::new(heap, Arc::new(threads)));
-                        let table = cx.new(|cx| {
-                            let mut t = VTable::new(TreeModel::new(src), cx);
-                            t.status = format!("{count} threads, read in {}", seconds(s)).into();
-                            t
-                        });
-                        forward_objects(&table, cx).detach();
-                        Work::Done(table)
-                    }
-                    Err(e) => Work::Failed(format!("The threads cannot be read: {e}").into()),
-                };
-                cx.emit(BodyEvent::Changed);
-                cx.notify();
+                this.arrived(tree, cx);
             });
         })
         .detach();
@@ -68,6 +45,37 @@ pub(crate) fn open(
             seconds: None,
         }
     }))
+}
+
+impl ThreadsView {
+    /// The threads were read (or could not be): the table, or why there is none.
+    fn arrived(
+        &mut self,
+        tree: Result<(ThreadsInfo, TreeSrc<ThreadTree>), String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.table = match tree {
+            Ok((info, src)) => {
+                self.seconds = Some(info.seconds);
+                if let Some(e) = info.error {
+                    Work::Failed(format!("The threads cannot be read: {e}").into())
+                } else {
+                    let status =
+                        format!("{} threads, read in {}", info.count, seconds(info.seconds));
+                    let table = cx.new(|cx| {
+                        let mut t = VTable::new(TreeModel::over(src), cx);
+                        t.status = status.into();
+                        t
+                    });
+                    forward_objects(&table, cx).detach();
+                    Work::Done(table)
+                }
+            }
+            Err(e) => Work::Failed(format!("The threads cannot be read: {e}").into()),
+        };
+        cx.emit(BodyEvent::Changed);
+        cx.notify();
+    }
 }
 
 impl EventEmitter<BodyEvent> for ThreadsView {}

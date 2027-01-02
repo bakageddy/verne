@@ -1198,7 +1198,7 @@ impl ThreadTree {
         tree
     }
 
-    pub(crate) fn new(heap: Arc<Heap>, threads: Arc<Threads>) -> Self {
+    fn new(heap: Arc<Heap>, threads: Arc<Threads>) -> Self {
         let base = heap.reachable_bytes();
         Self {
             heap,
