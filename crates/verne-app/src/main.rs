@@ -198,9 +198,7 @@ fn main() {
             }
             cx.new(|cx| {
                 let mut shell = Shell::new(started, check);
-                if let Some(p) = pending {
-                    shell.adopt(p, window, cx);
-                }
+                shell.first_open(pending, window, cx);
                 shell
             })
         });

@@ -14,9 +14,10 @@ use std::sync::{Arc, Weak};
 use js_sys::{Array, Object, Reflect, Uint8Array};
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::{Closure, JsValue};
+use wasm_bindgen_futures::JsFuture;
 use web_sys::{
-    DedicatedWorkerGlobalScope, ErrorEvent, Event, File, MessageEvent, Worker, WorkerOptions,
-    WorkerType,
+    DedicatedWorkerGlobalScope, ErrorEvent, Event, File, MessageEvent, Response, Worker,
+    WorkerOptions, WorkerType,
 };
 
 use super::client::{Client, Transport};
@@ -48,6 +49,34 @@ pub(crate) fn site_dir() -> String {
     let end = href.find(['?', '#']).unwrap_or(href.len());
     let path = &href[..end];
     path[..path.rfind('/').unwrap_or(0)].to_owned()
+}
+
+/// Whether the page's URL query has `flag` (as `?flag` or `&flag`, without a value).
+pub(crate) fn query_has(flag: &str) -> bool {
+    web_sys::window()
+        .and_then(|w| w.location().search().ok())
+        .is_some_and(|q| q.trim_start_matches('?').split('&').any(|kv| kv == flag))
+}
+
+/// The name of the dump the site serves: `None` unless `dump.json` next to the page answers
+/// with a dump's facts.
+pub(crate) async fn served_dump() -> Option<String> {
+    let window = web_sys::window()?;
+    let url = format!("{}/dump.json", site_dir());
+    let resp = JsFuture::from(window.fetch_with_str(&url)).await.ok()?;
+    let resp = resp.dyn_into::<Response>().ok()?;
+    if !resp.ok() {
+        return None;
+    }
+    let text = JsFuture::from(resp.text().ok()?).await.ok()?.as_string()?;
+    let v = serde_json::from_str::<serde_json::Value>(&text).ok()?;
+    v.get("bytes")?;
+    Some(
+        v.get("name")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("dump")
+            .to_owned(),
+    )
 }
 
 /// Posts `bytes` as a `Uint8Array`, handing its buffer over; with a `file`, as the object

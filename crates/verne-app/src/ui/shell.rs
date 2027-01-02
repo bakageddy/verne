@@ -101,6 +101,10 @@ pub(crate) struct Shell {
     recents_loading: bool,
     /// Where the recent rows were painted.
     pub recent_rows: RecentRows,
+    /// The client of the worker indexing the served dump, until it is open: dropping it
+    /// terminates the worker.
+    #[cfg(target_family = "wasm")]
+    remote: Option<Arc<crate::remote::client::Client>>,
 }
 
 /// An open under way: started before the window (see [`Shell::begin`]).
@@ -127,6 +131,8 @@ impl Shell {
             recents: None,
             recents_loading: false,
             recent_rows: Rc::default(),
+            #[cfg(target_family = "wasm")]
+            remote: None,
         }
     }
 
@@ -165,6 +171,21 @@ impl Shell {
             progress,
             work,
         }
+    }
+
+    /// What the window opens first: `pending` when a dump was named, in the browser the dump
+    /// the site serves.
+    pub(crate) fn first_open(
+        &mut self,
+        pending: Option<Pending>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(p) = pending {
+            self.adopt(p, window, cx);
+        }
+        #[cfg(target_family = "wasm")]
+        Self::open_served(window, cx);
     }
 
     /// Shows the indexing screen for an open [`Shell::begin`] started, then the dump.
@@ -402,6 +423,92 @@ impl Shell {
         if let Some(c) = self.building.take() {
             c.cancel();
         }
+        #[cfg(target_family = "wasm")]
+        {
+            self.remote = None;
+        }
+    }
+
+    /// Opens the dump the site serves, if it serves one, through a new worker (not with
+    /// `?nodump` in the page's URL: the server has only a scratch file then).
+    #[cfg(target_family = "wasm")]
+    fn open_served(window: &mut Window, cx: &mut Context<Self>) {
+        if crate::remote::web::query_has("nodump") {
+            return;
+        }
+        cx.spawn_in(window, async move |this, cx| {
+            let Some(name) = crate::remote::web::served_dump().await else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                if matches!(this.screen, Screen::Start { .. }) {
+                    this.open_remote(name, window, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Indexes the served dump `name` in a new worker, with the indexing screen showing its
+    /// stages, then shows the main window over the worker.
+    #[cfg(target_family = "wasm")]
+    fn open_remote(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::remote::proto::DumpRef;
+        self.stop_building();
+        self.generation += 1;
+        let generation = self.generation;
+        self.index_ready = None;
+        self.full_ready = None;
+        self.showed_indexing = false;
+        let client = crate::remote::web::connect();
+        let progress: SharedProgress = Arc::new(Mutex::new(Progress::default()));
+        let p = progress.clone();
+        let url = format!("{}/dump", crate::remote::web::site_dir());
+        let opened = client.open_dump(DumpRef::Url(url), move |stage| Progress::push(&p, stage));
+        self.remote = Some(client);
+        let path = PathBuf::from(name);
+        self.screen = Screen::Indexing(Indexing {
+            path: path.clone(),
+            started: Instant::now(),
+            progress,
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let res = opened.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.generation != generation {
+                    return;
+                }
+                let Some(client) = this.remote.take() else {
+                    return;
+                };
+                let opened = res.and_then(|info| {
+                    let heap = open::stand_in().map_err(|e| format!("{e:#}"))?;
+                    Ok((info, heap))
+                });
+                match opened {
+                    Ok((mut info, heap)) => {
+                        // The server knows the dump by its URL; the window names it.
+                        info.run.path = path;
+                        this.index_ready = Some(this.started.elapsed());
+                        this.full_ready = this.index_ready.filter(|_| info.has_full);
+                        let data = crate::data::Data::Remote { client };
+                        let view =
+                            cx.new(|cx| MainView::over(Arc::new(heap), data, info, window, cx));
+                        this.screen = Screen::Ready(view);
+                    }
+                    Err(e) => {
+                        this.screen = Screen::Failed {
+                            path,
+                            failure: Failure::Unreadable(e),
+                            waiting: false,
+                        };
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     /// Shows the start screen, with its recent list read again.

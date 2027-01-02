@@ -415,6 +415,24 @@ pub(crate) fn index_in_memory(
     Ok(Heap::new(Session::in_memory(index, scan, src)?, run))
 }
 
+/// The index of a dump with a header and no records, held in memory. The browser's main window
+/// hands it to the views that do not read through [`crate::data::Data`] yet, which still hold a
+/// heap; the browser does not offer them.
+#[cfg(target_family = "wasm")]
+pub(crate) fn stand_in() -> anyhow::Result<Heap> {
+    let mut bytes = b"JAVA PROFILE 1.0.2\0".to_vec();
+    bytes.extend_from_slice(&8u32.to_be_bytes());
+    bytes.extend_from_slice(&0u64.to_be_bytes());
+    index_in_memory(
+        Arc::new(verne_store::MemorySource::new(bytes)),
+        PathBuf::new(),
+        &Cancel::default(),
+        Instant::now(),
+        None,
+        &mut |_| {},
+    )
+}
+
 /// A source whose file seems to change while it is read: its modification time now is a
 /// second later than when it was opened. Only for the self-check of that error.
 #[cfg(not(target_family = "wasm"))]
