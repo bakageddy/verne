@@ -5,22 +5,28 @@
 // Firefox runs headless with a throwaway profile that stops it from contacting anything.
 //   --xvfb                  a normal Firefox on the private X display `xvfb-run` made (where
 //                           Mesa's software GL and Vulkan give WebGL2 and WebGPU), not headless
+//   --script js             run once after `--until` held, before the clicks
 //   --click x,y[,after_ms]  a left click there after `--until` held (and after_ms more, default 0);
-//                           repeated, the clicks run in order, each after_ms after the one before
-//   --settle ms             wait that long after `--until` (and the click) before `--shot`
+//                           x,y in the screenshot's pixels (the page's CSS pixels times
+//                           devicePixelRatio); repeated, the clicks run in order, each after_ms
+//                           after the one before
+//   --then-file path        after the clicks, put that file into the page's first <input type=file>
+//   --then-until js         then wait until that is truthy (within `--timeout` ms more)
+//   --settle ms             wait that long after all the above before `--shot`
 //   --shot out.png          a screenshot of the page after `--until` held, or after the timeout
 //   --pref name=value       a Firefox preference (repeatable; true/false/numbers as such)
 //   --ff-log                print Firefox's own lines about GL, Vulkan and WebGPU at the end
 // usage: node drive.mjs <url> [--timeout ms] [--until js] [--eval js] [--set-file path]
-//        [--xvfb] [--click x,y[,after_ms]] [--settle ms] [--shot out.png] [--pref name=value]...
-//        [--ff-log]
+//        [--xvfb] [--script js] [--click x,y[,after_ms]]... [--then-file path] [--then-until js]
+//        [--settle ms] [--shot out.png] [--pref name=value]... [--ff-log]
 import { spawn } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
 const usage = 'usage: node drive.mjs <url> [--timeout ms] [--until js] [--eval js] [--set-file path] '
-  + '[--xvfb] [--click x,y[,after_ms]] [--settle ms] [--shot out.png] [--pref name=value]... [--ff-log]';
+  + '[--xvfb] [--script js] [--click x,y[,after_ms]]... [--then-file path] [--then-until js] '
+  + '[--settle ms] [--shot out.png] [--pref name=value]... [--ff-log]';
 const argv = process.argv.slice(2);
 const url = argv[0];
 if (!url || url.startsWith('--')) {
@@ -31,9 +37,13 @@ const opt = (name, dflt) => (argv.includes(name) ? argv[argv.indexOf(name) + 1] 
 const timeout = Number(opt('--timeout', '30000'));
 const until = opt('--until', null);
 const evalJs = opt('--eval', null);
-// --set-file <path>: put that file into the page's first <input type=file> (as if picked).
+// --set-file <path>: put that file into the page's first <input type=file> (as if picked), as soon
+// as the page has one.
 const setFile = opt('--set-file', null);
 const xvfb = argv.includes('--xvfb');
+const script = opt('--script', null);
+const thenFile = opt('--then-file', null);
+const thenUntil = opt('--then-until', null);
 const clicks = argv.flatMap((a, i) => (a === '--click' && i + 1 < argv.length ? [argv[i + 1]] : []));
 const settle = Number(opt('--settle', '0'));
 const shot = opt('--shot', null) && resolve(opt('--shot', null));
@@ -131,9 +141,9 @@ try {
       const r = await send('script.evaluate', { expression: expr, target: { context }, awaitPromise: true });
       return r.result;
     };
-    const deadline = Date.now() + timeout;
-    if (setFile) {
-      // The page may add its input after it loaded: wait for it.
+    // Puts `path` into the page's first <input type=file> (as if picked), waiting for the input
+    // until `deadline`.
+    const putFile = async (path, deadline) => {
       let el;
       for (;;) {
         el = await send('script.evaluate', { expression: "document.querySelector('input[type=file]')", target: { context }, awaitPromise: false });
@@ -141,29 +151,41 @@ try {
         if (Date.now() >= deadline) throw new Error('no <input type=file> to set the file in');
         await new Promise((r) => setTimeout(r, 100));
       }
-      await send('input.setFiles', { context, element: { sharedId: el.result.sharedId }, files: [resolve(setFile)] });
-    }
-    if (!until) {
-      await new Promise((r) => setTimeout(r, timeout));
-    } else {
+      await send('input.setFiles', { context, element: { sharedId: el.result.sharedId }, files: [resolve(path)] });
+    };
+    // Waits until `expr` is truthy; false (and code 1) at `deadline`.
+    const waitFor = async (expr, deadline) => {
       for (;;) {
-        const r = await evaluate(until);
-        if (r && r.value) break;
+        const r = await evaluate(expr);
+        if (r && r.value) return true;
         if (Date.now() >= deadline) {
-          console.log(`TIMEOUT after ${timeout} ms waiting for ${until}`);
+          console.log(`TIMEOUT after ${timeout} ms waiting for ${expr}`);
           code = 1;
-          break;
+          return false;
         }
         await new Promise((r) => setTimeout(r, 100));
       }
+    };
+    const deadline = Date.now() + timeout;
+    // The page may add its input after it loaded: it is waited for.
+    if (setFile) await putFile(setFile, deadline);
+    if (!until) {
+      await new Promise((r) => setTimeout(r, timeout));
+    } else {
+      await waitFor(until, deadline);
     }
+    if (script) await evaluate(script);
+    // The screenshot has devicePixelRatio pixels per CSS pixel; the pointer moves in CSS pixels.
+    const dpr = clicks.length ? Number((await evaluate('window.devicePixelRatio')).value) || 1 : 1;
     for (const click of clicks) {
       const [x, y, after = 0] = click.split(',').map(Number);
       await new Promise((r) => setTimeout(r, after));
       await send('input.performActions', { context, actions: [{ type: 'pointer', id: 'mouse',
-        parameters: { pointerType: 'mouse' }, actions: [{ type: 'pointerMove', x, y },
+        parameters: { pointerType: 'mouse' }, actions: [{ type: 'pointerMove', x: Math.round(x / dpr), y: Math.round(y / dpr) },
           { type: 'pointerDown', button: 0 }, { type: 'pointerUp', button: 0 }] }] });
     }
+    if (thenFile) await putFile(thenFile, Date.now() + timeout);
+    if (thenUntil) await waitFor(thenUntil, Date.now() + timeout);
     if (settle > 0) await new Promise((r) => setTimeout(r, settle));
     if (evalJs) {
       const v = await evaluate(evalJs);
