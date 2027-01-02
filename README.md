@@ -122,7 +122,8 @@ thread, in WebAssembly, inside the tab's 4 GiB (Firefox 162).
 
 ## Build and try
 
-Each release on GitHub carries packages built there: the CLI and the desktop app as `.deb`,
+Each release on GitHub carries packages built there: the CLI and the desktop app as `.deb`
+(a set built on Ubuntu 24.04 and a set built on 26.04),
 `.rpm`, a macOS archive (Apple silicon) and a Windows `.zip`, the app also as a macOS `.dmg`
 and, with the CLI, a Windows installer (`-setup.exe`), and the web version for Linux
 (`verne` with `serve` and its site). None is signed, so macOS and Windows ask before the first

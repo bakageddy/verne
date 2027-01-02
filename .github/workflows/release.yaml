@@ -55,27 +55,42 @@ jobs:
   # The CLI and the desktop app as a .deb each. dpkg finds the libraries the binaries link;
   # what the app loads when it starts (Vulkan, fontconfig, Wayland) is named by hand.
   deb:
-    name: Ubuntu (deb)
+    name: Ubuntu ${{ matrix.ubuntu }} (deb)
     needs: version
     runs-on: ubuntu-latest
+    # One build per Ubuntu release, each in that release's own image, so a package depends on
+    # the library versions its release ships. One failing does not stop the other.
+    strategy:
+      fail-fast: false
+      matrix:
+        ubuntu: ["24.04", "26.04"]
+    container: ubuntu:${{ matrix.ubuntu }}
     permissions:
       contents: write
     env:
       VERSION: ${{ needs.version.outputs.version }}
+      UBUNTU: ${{ matrix.ubuntu }}
+      DEBIAN_FRONTEND: noninteractive
     steps:
-      - uses: actions/checkout@v6
-
-      - name: Install the pinned Rust toolchain
-        run: rustup toolchain install
-
-      - uses: Swatinem/rust-cache@v2
-
-      - name: Install the GUI libraries the desktop app builds against
+      - name: Install build tools and the GUI libraries the desktop app builds against
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates curl git gh build-essential cmake clang pkg-config dpkg-dev \
             libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libxcb-xkb-dev libx11-xcb-dev \
             libwayland-dev libfontconfig-dev libfreetype-dev libvulkan-dev
+
+      - uses: actions/checkout@v6
+
+      - name: Install rustup and the pinned Rust toolchain
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          "$HOME/.cargo/bin/rustup" toolchain install
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ubuntu-${{ matrix.ubuntu }}
 
       - name: Build the CLI
         run: cargo build --release --locked -p verne-cli
@@ -117,12 +132,12 @@ jobs:
               echo "Description: $summary"
             } > "$stage/DEBIAN/control"
             cat "$stage/DEBIAN/control"
-            dpkg-deb --root-owner-group --build "$stage" "dist/${name}_${VERSION}_${arch}.deb"
+            dpkg-deb --root-owner-group --build "$stage" "dist/${name}_${VERSION}_ubuntu${UBUNTU}_${arch}.deb"
           done
 
       - uses: actions/upload-artifact@v7
         with:
-          name: packages-deb
+          name: packages-deb-${{ matrix.ubuntu }}
           path: dist/
           if-no-files-found: error
 
