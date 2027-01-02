@@ -2,11 +2,15 @@
 //! total), a `GROUP BY` over the classes (one row per class with instances), sorting its rows
 //! from the headers (checked in the model's order), selecting a row (its object in the panel),
 //! a query with a syntax error (the error shown, the last result kept), a 10,000-row result,
-//! and a long query cancelled (its tasks on the runtime end). With the index behind a server the
+//! a result wider than the table (scrolled to its right end and back, read from the header's
+//! layout), and a long query cancelled (its tasks on the runtime end). With the index behind a server the
 //! rows are read from the result's direct twin, and the pages of the ordered results (the count,
 //! the `GROUP BY` and its sorts) are compared with it.
 //!
 //! Only counts reach the report: result rows can be a customer's.
+
+use std::cell::RefCell;
+use std::rc::Rc;
 
 use web_time::Instant;
 
@@ -20,6 +24,7 @@ use crate::ui::main_view::MainView;
 use crate::ui::registry::{Arg, ViewKind};
 use crate::ui::shell::Shell;
 use crate::ui::views::sql::{SqlView, Status};
+use crate::ui::vtable::LayoutProbe;
 
 /// The objects, counted: the histogram's total.
 const COUNT: &str = "SELECT count(*) AS n FROM objects";
@@ -33,6 +38,20 @@ const SORTS: [(usize, bool); 3] = [(2, true), (2, false), (1, false)];
 const BAD: &str = "SELEC count(*) FROM objects";
 /// Ten thousand rows (the default limit) of every column of `objects`.
 const ROWS: &str = "SELECT * FROM objects";
+/// Thirty-six columns (three of `objects`, twelve times under other names): wider than the
+/// table on any screen, so it scrolls sideways.
+fn wide_query() -> String {
+    let cols: Vec<String> = (1..=12)
+        .map(|i| {
+            format!(
+                "id AS object_id_{i}, class_name(class_id) AS class_name_{i}, \
+                 shallow_size AS shallow_size_{i}"
+            )
+        })
+        .collect();
+    format!("SELECT {} FROM objects LIMIT 50", cols.join(", "))
+}
+
 /// Sixteen scans over every object, then a long series (so that it is long on the smallest
 /// dump too), each value repeated into a few hundred characters and run through a regular
 /// expression: flat memory. (A join would multiply the rows between the points where a query
@@ -60,6 +79,11 @@ pub(super) struct State {
     orders: Vec<(usize, bool, bool, bool)>,
     /// The next sort's header was clicked.
     clicked: bool,
+    /// The wide result's layout, and the probe its table had before.
+    probe: Rc<RefCell<LayoutProbe>>,
+    prev_probe: Option<Rc<RefCell<LayoutProbe>>>,
+    /// The wide result's first header cell's left edge, scrolled to the left.
+    first_left: f32,
 }
 
 impl SelfCheck {
@@ -304,10 +328,105 @@ impl SelfCheck {
                 if let Some((anon, _)) = metrics::rss_split() {
                     self.field("sql_anon_bytes_after_10000_rows", json!(anon));
                 }
-                run(&v, &long_query(), window, cx);
+                run(&v, &wide_query(), window, cx);
                 self.sq_step(7);
             }
             7 => {
+                if !self.sq_finished(&v, "wide", cx) {
+                    return;
+                }
+                let Some(t) = result(cx) else {
+                    self.check("sql_wide_result_has_a_table", false, "no table".into());
+                    self.sq_done();
+                    return;
+                };
+                self.sq.prev_probe = t.probe(cx);
+                t.set_probe(Some(self.sq.probe.clone()), cx);
+                self.sq_step(8);
+            }
+            8..=10 if self.n.saturating_sub(self.sq.since) < 3 => {}
+            8 => {
+                let Some(t) = result(cx) else {
+                    self.sq_done();
+                    return;
+                };
+                let (body, first) = {
+                    let p = self.sq.probe.borrow();
+                    (p.body, p.header_cells.first().copied())
+                };
+                let (Some(_), Some(first)) = (body, first) else {
+                    if self.timed_out("sql_wide_result_is_laid_out") {
+                        self.sq_done();
+                    }
+                    return;
+                };
+                self.sq.first_left = f32::from(first.origin.x);
+                let max = t.max_h_offset(cx);
+                self.check(
+                    "sql_wide_result_scrolls_sideways",
+                    max > 0.0,
+                    format!("{} columns, {max} px past the view", t.columns(cx)),
+                );
+                t.set_h_offset(max, cx);
+                self.sq_step(9);
+            }
+            9 => {
+                let Some(t) = result(cx) else {
+                    self.sq_done();
+                    return;
+                };
+                let (body, first, last) = {
+                    let p = self.sq.probe.borrow();
+                    (
+                        p.body,
+                        p.header_cells.first().copied(),
+                        p.header_cells.last().copied(),
+                    )
+                };
+                let (off, max) = (t.h_offset(cx), t.max_h_offset(cx));
+                let ok = match (body, first, last) {
+                    (Some(b), Some(f), Some(l)) => {
+                        let right = f32::from(l.origin.x + l.size.width);
+                        let body_right = f32::from(b.origin.x + b.size.width);
+                        right <= body_right + 0.5
+                            && right > f32::from(b.origin.x)
+                            && f.origin.x < b.origin.x
+                    }
+                    _ => false,
+                };
+                self.check(
+                    "sql_wide_result_at_its_right_end_shows_the_last_column",
+                    ok && (off - max).abs() < 0.5,
+                    format!("offset {off} of {max}: body {body:?}, first {first:?}, last {last:?}"),
+                );
+                t.set_h_offset(0.0, cx);
+                self.sq_step(10);
+            }
+            10 => {
+                let first = self
+                    .sq
+                    .probe
+                    .borrow()
+                    .header_cells
+                    .first()
+                    .map(|b| f32::from(b.origin.x));
+                let off = result(cx).map_or(-1.0, |t| t.h_offset(cx));
+                self.check(
+                    "sql_wide_result_back_at_the_left_is_where_it_was",
+                    off.abs() < f32::EPSILON
+                        && first.is_some_and(|x| (x - self.sq.first_left).abs() < 0.5),
+                    format!(
+                        "offset {off}: first at {first:?}, was {}",
+                        self.sq.first_left
+                    ),
+                );
+                if let Some(t) = result(cx) {
+                    t.set_probe(self.sq.prev_probe.take(), cx);
+                }
+                run(&v, &long_query(), window, cx);
+                self.sq_step(11);
+            }
+            11 => {
                 // Cancelled once it has run for a moment.
                 let running = matches!(v.read(cx).status, Status::Running { .. });
                 let ran = self
@@ -328,7 +447,7 @@ impl SelfCheck {
                     return;
                 }
                 v.update(cx, SqlView::cancel);
-                self.sq_step(8);
+                self.sq_step(12);
             }
             _ => {
                 // With a server, the view's session is the direct twins' (a cancelled query's
