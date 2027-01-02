@@ -55,6 +55,10 @@ fn describe(reply: &Reply) -> String {
         Reply::Answer(a) => format!("answer: {} bytes", a.len()),
         Reply::Progress(stage) => format!("progress: {stage}"),
         Reply::Opened(info) => format!("opened: {} objects", info.counts.objects),
+        Reply::Tree(head) => format!("tree: handle {}, {} rows", head.handle, head.row_count),
+        Reply::TreePage(page) => format!("tree page: {} rows", page.len()),
+        Reply::TreeChanged { row_count } => format!("tree changed: {row_count} rows"),
+        Reply::Revealed { row, row_count } => format!("revealed: {row:?} of {row_count}"),
     }
 }
 
