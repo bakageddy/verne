@@ -815,9 +815,16 @@ pub(crate) fn theme_choice(cx: &App) -> Choice {
 
 // ---- fonts ----
 
+/// The bundled family for the interface text ([`BUNDLED_FONTS`]).
+const BUNDLED_UI: &str = "IBM Plex Sans";
+
+/// The bundled family for numbers, ids and addresses ([`BUNDLED_FONTS`]).
+const BUNDLED_MONO: &str = "Geist Mono";
+
 /// Sans families tried, in order, for the interface text.
 #[cfg(not(target_family = "wasm"))]
 const UI_FONTS: &[&str] = &[
+    BUNDLED_UI,
     "Inter",
     "Noto Sans",
     "Cantarell",
@@ -831,7 +838,7 @@ const UI_FONTS: &[&str] = &[
 /// figures: every glyph is one width).
 #[cfg(not(target_family = "wasm"))]
 const MONO_FONTS: &[&str] = &[
-    "Geist Mono",
+    BUNDLED_MONO,
     "JetBrains Mono",
     "Cascadia Mono",
     "Fira Mono",
@@ -857,20 +864,20 @@ fn pick_fonts(cx: &App) -> (Option<&'static str>, Option<&'static str>) {
     (find(UI_FONTS), find(MONO_FONTS))
 }
 
-/// The browser has no system fonts: both families are the bundled one (a family the text
+/// The browser has no system fonts: both families are the bundled ones (a family the text
 /// system does not have would panic when resolved).
 #[cfg(target_family = "wasm")]
 fn pick_fonts(_: &App) -> (Option<&'static str>, Option<&'static str>) {
-    (Some(BUNDLED_FAMILY), Some(BUNDLED_FAMILY))
+    (Some(BUNDLED_UI), Some(BUNDLED_MONO))
 }
 
-/// The family name of [`BUNDLED_FONTS`].
-#[cfg(target_family = "wasm")]
-const BUNDLED_FAMILY: &str = "Geist Mono";
-
-/// The fonts built into the binary: Geist Mono (SIL Open Font License 1.1, `assets/fonts/
-/// geist-mono/OFL.txt`) in the weights the app draws in monospace.
+/// The fonts built into the binary, in the weights the app draws: IBM Plex Sans for the
+/// interface text and Geist Mono for monospace (both under the SIL Open Font License 1.1,
+/// `assets/fonts/ibm-plex-sans/OFL.txt` and `assets/fonts/geist-mono/OFL.txt`).
 const BUNDLED_FONTS: &[&[u8]] = &[
+    include_bytes!("../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf"),
+    include_bytes!("../../assets/fonts/ibm-plex-sans/IBMPlexSans-Medium.ttf"),
+    include_bytes!("../../assets/fonts/ibm-plex-sans/IBMPlexSans-SemiBold.ttf"),
     include_bytes!("../../assets/fonts/geist-mono/GeistMono-Regular.ttf"),
     include_bytes!("../../assets/fonts/geist-mono/GeistMono-Medium.ttf"),
     include_bytes!("../../assets/fonts/geist-mono/GeistMono-SemiBold.ttf"),
