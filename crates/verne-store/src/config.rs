@@ -3,10 +3,16 @@
 //! ```toml
 //! index_dir = "/data/verne-indexes"   # where indexes live (default: OS cache directory)
 //! memory_budget = "auto"              # "auto" (half of RAM), "unlimited", or a size: "2GiB"
+//! storage = "file"                    # index scratch arrays: "auto", "memory" or "file"
 //! threads = 8                         # worker threads (default: one per physical core)
 //! mmap = false                        # read dumps without mapping them (default: true)
 //! theme = "gruvbox-dark"              # the desktop app's theme (default: "system")
 //! ```
+//!
+//! `storage` says where an index build keeps its large scratch arrays. `auto` (the default)
+//! builds dumps over 2 GiB file-backed, which needs little memory but is slower; `memory` and
+//! `file` force either, whatever the dump's size. A command's `--storage` option, where it has
+//! one, overrides it.
 //!
 //! `mmap = false` (or `--no-mmap` on a command) reads dumps with positional reads instead of
 //! mapping them: for dumps on network file systems, where page faults on a mapping are slow and
@@ -45,6 +51,8 @@ pub struct Config {
     pub index_dir: Option<PathBuf>,
     /// Bound on the anonymous memory the indexer may use.
     pub memory_budget: MemoryBudget,
+    /// Where index builds keep their scratch arrays (`None`: `auto`). See [`Config::storage`].
+    pub storage: Option<StorageMode>,
     /// Worker threads; `None` means one per physical core.
     pub threads: Option<NonZero<usize>>,
     /// Whether to map dumps (`None`: yes). See [`Config::read_mode`].
@@ -104,6 +112,11 @@ impl Config {
         } else {
             crate::ReadMode::Mapped
         }
+    }
+
+    /// The storage mode: the configured one, or [`StorageMode::Auto`].
+    pub fn storage(&self) -> StorageMode {
+        self.storage.unwrap_or_default()
     }
 
     /// The configured thread count, or one per physical core.
@@ -413,6 +426,79 @@ impl<'de> serde::Deserialize<'de> for MemoryBudget {
     }
 }
 
+/// Dumps larger than this many bytes (2 GiB) are indexed file-backed in `auto` mode: below it
+/// the scratch arrays fit in memory on any machine verne targets, and building in memory is
+/// faster.
+pub const FILE_BACKED_ABOVE: u64 = 2 << 30;
+
+/// The `storage` setting: where an index build keeps its scratch arrays.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum StorageMode {
+    /// By the dump's size: a file larger than [`FILE_BACKED_ABOVE`] is built file-backed.
+    #[default]
+    Auto,
+    /// In memory, whatever the size.
+    Memory,
+    /// In scratch files in the index folder, whatever the size.
+    File,
+}
+
+impl StorageMode {
+    /// Where the scratch arrays of a build of a dump of `dump_len` bytes go.
+    pub fn placement(self, dump_len: u64) -> crate::Placement {
+        match self {
+            Self::File => crate::Placement::File,
+            Self::Auto if dump_len > FILE_BACKED_ABOVE => crate::Placement::File,
+            Self::Memory | Self::Auto => crate::Placement::Ram,
+        }
+    }
+}
+
+/// A `storage` value that is not `auto`, `memory` or `file`.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("invalid storage mode {0:?}: expected \"auto\", \"memory\" or \"file\"")]
+pub struct StorageParseError(pub String);
+
+impl FromStr for StorageMode {
+    type Err = StorageParseError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "auto" => Ok(Self::Auto),
+            "memory" => Ok(Self::Memory),
+            "file" => Ok(Self::File),
+            _ => Err(StorageParseError(s.to_owned())),
+        }
+    }
+}
+
+impl fmt::Display for StorageMode {
+    /// Writes the form that [`FromStr`] reads back: `auto`, `memory` or `file`.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Auto => "auto",
+            Self::Memory => "memory",
+            Self::File => "file",
+        })
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for StorageMode {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl serde::de::Visitor<'_> for Visitor {
+            type Value = StorageMode;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("\"auto\", \"memory\" or \"file\"")
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<StorageMode, E> {
+                v.parse().map_err(E::custom)
+            }
+        }
+        d.deserialize_str(Visitor)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -545,6 +631,9 @@ mod tests {
             "threads = 0",
             "threads = \"many\"",
             "mmap = \"no\"",
+            "storage = \"ram\"",
+            "storage = \"File\"",
+            "storage = 1",
             "index_dirr = \"/x\"",
             "this is not toml",
         ] {
@@ -662,5 +751,53 @@ mod tests {
         }
         assert_eq!(MemoryBudget::Bytes(2 << 30).to_string(), "2GiB");
         assert!("0".parse::<MemoryBudget>().is_err());
+    }
+
+    #[test]
+    fn storage_modes_parse_and_print() {
+        for (text, mode) in [
+            ("auto", StorageMode::Auto),
+            ("memory", StorageMode::Memory),
+            ("file", StorageMode::File),
+        ] {
+            assert_eq!(text.parse::<StorageMode>(), Ok(mode));
+            assert_eq!(mode.to_string(), text);
+            let c = parse(&format!("storage = \"{text}\"")).unwrap();
+            assert_eq!(c.storage, Some(mode));
+            assert_eq!(c.storage(), mode);
+        }
+        let err = "ram".parse::<StorageMode>().unwrap_err();
+        assert_eq!(err, StorageParseError("ram".to_owned()));
+        let msg = err.to_string();
+        assert!(
+            ["\"auto\"", "\"memory\"", "\"file\""]
+                .iter()
+                .all(|m| msg.contains(m)),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn storage_defaults_to_auto() {
+        assert_eq!(StorageMode::default(), StorageMode::Auto);
+        assert_eq!(parse("").unwrap().storage, None);
+        assert_eq!(parse("").unwrap().storage(), StorageMode::Auto);
+    }
+
+    #[test]
+    fn storage_placement_follows_the_dump_size() {
+        use crate::Placement;
+        assert_eq!(
+            StorageMode::Auto.placement(FILE_BACKED_ABOVE),
+            Placement::Ram
+        );
+        assert_eq!(
+            StorageMode::Auto.placement(FILE_BACKED_ABOVE + 1),
+            Placement::File
+        );
+        for len in [0, u64::MAX] {
+            assert_eq!(StorageMode::Memory.placement(len), Placement::Ram);
+            assert_eq!(StorageMode::File.placement(len), Placement::File);
+        }
     }
 }
