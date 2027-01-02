@@ -59,6 +59,8 @@ pub(crate) enum AskKind {
     Biggest,
     /// What the dump tells of the JVM.
     Jvm,
+    /// The leak report.
+    LeakReport,
 }
 
 /// Where the dump to open is.

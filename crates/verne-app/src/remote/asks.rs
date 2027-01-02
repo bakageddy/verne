@@ -1,5 +1,6 @@
 //! The main window's questions about objects and classes: what its tab titles, object
-//! actions, go-to box, object panel header and overview read of the index.
+//! actions, go-to box, object panel header and overview read of the index, and the leak
+//! report.
 
 use std::sync::Arc;
 
@@ -385,5 +386,18 @@ impl Ask for GetJvm {
             }
         })
         .unwrap_or_default()
+    }
+}
+
+/// Asks for the leak report ([`objects::LeakModel`]), or why it could not be built.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub(crate) struct GetLeakReport;
+
+impl Ask for GetLeakReport {
+    const KIND: AskKind = AskKind::LeakReport;
+    type Answer = Result<objects::LeakModel, String>;
+
+    fn answer(&self, heap: &Arc<Heap>) -> Self::Answer {
+        objects::leak_report(heap)
     }
 }

@@ -10,7 +10,9 @@ use verne_index::Cancel;
 use verne_store::DumpSource;
 use web_time::Instant;
 
-use super::asks::{ClassName, GetBiggest, GetJvm, GoMatches, ObjectFacts, ObjectHeader};
+use super::asks::{
+    ClassName, GetBiggest, GetJvm, GetLeakReport, GoMatches, ObjectFacts, ObjectHeader,
+};
 use super::dump::{GetDumpInfo, GetServerMemory};
 use super::proto::{
     AskKind, DumpRef, Envelope, Handle, PageRow, Reply, Request, RowsHead, RowsKind, TreeKind,
@@ -236,6 +238,7 @@ impl Server {
                 AskKind::ObjectHeader => answer::<ObjectHeader>(&heap, &body),
                 AskKind::Biggest => answer::<GetBiggest>(&heap, &body),
                 AskKind::Jvm => answer::<GetJvm>(&heap, &body),
+                AskKind::LeakReport => answer::<GetLeakReport>(&heap, &body),
             },
             Request::OpenDump { source } => self.open_dump(&source, progress),
         }
