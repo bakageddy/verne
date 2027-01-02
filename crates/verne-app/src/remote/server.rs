@@ -11,7 +11,7 @@ use verne_store::DumpSource;
 use web_time::Instant;
 
 use super::asks::{
-    ClassName, GetBiggest, GetJvm, GetLeakReport, GoMatches, ObjectFacts, ObjectHeader,
+    ClassName, GetBiggest, GetJvm, GetLeakReport, GoMatches, ObjectFacts, ObjectHeader, SearchText,
 };
 use super::dump::{GetDumpInfo, GetServerMemory};
 use super::proto::{
@@ -27,6 +27,7 @@ use crate::objects::{Instances, PathTree, RefTree, ThreadTree};
 use crate::open::index_in_memory;
 use crate::records::Records;
 use crate::sources::{Dominators, Histogram};
+use crate::ui::views::strings::IdList;
 
 /// Opens the dump a [`DumpRef`] names, for [`Request::OpenDump`].
 pub(crate) type Opener = Box<dyn Fn(&DumpRef) -> Result<Arc<dyn DumpSource>, String> + Send>;
@@ -159,6 +160,7 @@ impl Server {
                 RowsKind::Fields => self.open_rows::<Fields>(&heap, &spec),
                 RowsKind::Contents => self.open_rows::<Contents>(&heap, &spec),
                 RowsKind::Instances => self.open_rows::<Instances>(&heap, &spec),
+                RowsKind::FoundStrings => self.open_rows::<IdList>(&heap, &spec),
             },
             Request::Fetch { rows, start, end } => match self.open.get(&rows) {
                 Some(s) => Reply::Page(s.page(start, end)),
@@ -239,6 +241,7 @@ impl Server {
                 AskKind::Biggest => answer::<GetBiggest>(&heap, &body),
                 AskKind::Jvm => answer::<GetJvm>(&heap, &body),
                 AskKind::LeakReport => answer::<GetLeakReport>(&heap, &body),
+                AskKind::SearchText => answer::<SearchText>(&heap, &body),
             },
             Request::OpenDump { source } => self.open_dump(&source, progress),
         }

@@ -1,12 +1,12 @@
 //! The main window's questions about objects and classes: what its tab titles, object
 //! actions, go-to box, object panel header and overview read of the index, and the leak
-//! report.
+//! report, and find strings' text of a string.
 
 use std::sync::Arc;
 
 use gpui_kit::SharedString;
 use serde::{Deserialize, Serialize};
-use verne_engine::{DomChildren, JvmInfo};
+use verne_engine::{DomChildren, FIND_CHARS, JvmInfo};
 
 use super::Ask;
 use super::proto::AskKind;
@@ -399,5 +399,39 @@ impl Ask for GetLeakReport {
 
     fn answer(&self, heap: &Arc<Heap>) -> Self::Answer {
         objects::leak_report(heap)
+    }
+}
+
+/// Asks for the text find strings looks for to list the strings with string `id`'s text.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub(crate) struct SearchText {
+    pub id: u32,
+}
+
+/// A string's text as find strings matches it: its first [`FIND_CHARS`] characters.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Text {
+    pub text: String,
+    /// Whether that is the whole text.
+    pub complete: bool,
+}
+
+impl Ask for SearchText {
+    const KIND: AskKind = AskKind::SearchText;
+    /// `None` when the object is not a string with a text.
+    type Answer = Option<Text>;
+
+    fn answer(&self, heap: &Arc<Heap>) -> Option<Text> {
+        heap.with(|q| {
+            verne_engine::brief(&q.objects, self.id, FIND_CHARS)
+                .ok()
+                .and_then(|b| b.string)
+                .map(|s| Text {
+                    text: s.text,
+                    complete: s.complete,
+                })
+        })
+        .ok()
+        .flatten()
     }
 }

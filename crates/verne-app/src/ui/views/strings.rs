@@ -17,6 +17,7 @@ use gpui_kit::{
     App, AppContext as _, Context, Entity, EventEmitter, IntoElement, ParentElement as _, Render,
     SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
 };
+use serde::{Deserialize, Serialize};
 use verne_engine::{
     FIND_CHARS, Pattern, StringKind, StringsIn, char_array_waste, duplicate_strings, find_strings,
     system_properties,
@@ -30,6 +31,8 @@ use crate::objects::{
 use crate::open::query_threads;
 use crate::platform;
 use crate::records::{Name, Rec, Records, Val};
+use crate::remote::FromSpec;
+use crate::remote::proto::RowsKind;
 use crate::ui::body::{AnyBody, AnyTable, Body, BodyEvent, DumpState, forward_objects};
 use crate::ui::paged::{PagedModel, RowSource};
 use crate::ui::registry::Arg;
@@ -267,32 +270,146 @@ pub(crate) fn build_char_waste(heap: &Arc<Heap>, _: Arg, _: usize) -> Result<Bui
 
 // ---- a list of objects ----
 
-/// Objects by id, formatted a page at a time as the instance list is.
+/// What find strings searches for.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct FindSpec {
+    /// The regular expression.
+    pub pattern: String,
+    /// The pattern matches the whole text (else: it is found in the text).
+    pub whole: bool,
+    /// `(column, descending)`, else by object id.
+    pub sort: Option<(u32, bool)>,
+}
+
+impl FindSpec {
+    /// The pattern as the search reads it, or why it cannot.
+    pub(crate) fn compiled(&self) -> Result<Pattern, String> {
+        if self.whole {
+            Pattern::whole(&self.pattern)
+        } else {
+            Pattern::find(&self.pattern)
+        }
+        .map_err(|e| e.to_string())
+    }
+}
+
+/// What a search found besides the strings it lists.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub(crate) struct FindInfo {
+    /// Strings that match (more than are listed past [`FIND_MAX`]).
+    pub matches: u64,
+    /// Strings searched.
+    pub strings: u64,
+    pub seconds: f64,
+    /// Why the search failed.
+    pub error: Option<String>,
+}
+
+/// The strings a search found, formatted a page at a time as the instance list is.
 pub(crate) struct IdList {
     heap: Arc<Heap>,
     pub ids: Vec<u32>,
     base: u64,
-    first: &'static str,
     sort: Option<(usize, bool)>,
+    info: FindInfo,
 }
 
 impl IdList {
-    pub(crate) fn new(heap: Arc<Heap>, ids: Vec<u32>, first: &'static str) -> Self {
+    pub(crate) fn new(heap: Arc<Heap>, ids: Vec<u32>) -> Self {
         let base = heap.reachable_bytes();
         Self {
             heap,
             ids,
             base,
-            first,
             sort: None,
+            info: FindInfo::default(),
         }
+    }
+
+    /// The strings `spec` finds (the first [`FIND_MAX`]), by object id.
+    fn find(heap: &Arc<Heap>, spec: &FindSpec) -> Self {
+        let t = web_time::Instant::now();
+        let found = spec.compiled().and_then(|pattern| {
+            heap.with(|q| {
+                find_strings(
+                    &q.objects,
+                    StringsIn::Heap,
+                    &pattern,
+                    0,
+                    FIND_MAX,
+                    0,
+                    query_threads(),
+                )
+                .map(|f| (f.page.iter().map(|b| b.id).collect(), f.matches, f.strings))
+                .map_err(|e| e.to_string())
+            })
+            .map_err(|e| e.to_string())?
+        });
+        let seconds = t.elapsed().as_secs_f64();
+        let (ids, info) = match found {
+            Ok((ids, matches, strings)) => (
+                ids,
+                FindInfo {
+                    matches,
+                    strings,
+                    seconds,
+                    error: None,
+                },
+            ),
+            Err(e) => (
+                Vec::new(),
+                FindInfo {
+                    seconds,
+                    error: Some(e),
+                    ..FindInfo::default()
+                },
+            ),
+        };
+        Self {
+            heap: Arc::clone(heap),
+            ids,
+            base: heap.reachable_bytes(),
+            sort: None,
+            info,
+        }
+    }
+
+    /// The same strings ordered by column `col`.
+    pub(crate) fn sorted(&self, col: usize, descending: bool) -> Self {
+        let mut ids = self.ids.clone();
+        sort_objects(&self.heap, &mut ids, col, descending);
+        Self {
+            heap: Arc::clone(&self.heap),
+            ids,
+            base: self.base,
+            sort: Some((col, descending)),
+            info: self.info.clone(),
+        }
+    }
+}
+
+impl FromSpec for IdList {
+    const KIND: RowsKind = RowsKind::FoundStrings;
+    type Spec = FindSpec;
+    type Info = FindInfo;
+
+    fn build(heap: &Arc<Heap>, spec: &FindSpec) -> Self {
+        let list = Self::find(heap, spec);
+        match spec.sort {
+            Some((col, desc)) => list.sorted(usize::try_from(col).unwrap_or(usize::MAX), desc),
+            None => list,
+        }
+    }
+
+    fn info(&self) -> FindInfo {
+        self.info.clone()
     }
 }
 
 impl RowSource for IdList {
     fn columns(&self) -> Vec<ColumnSpec> {
         let [s, r, p] = size_columns();
-        vec![ColumnSpec::name(self.first, 420.), s, r, p]
+        vec![ColumnSpec::name("String", 420.), s, r, p]
     }
 
     fn row_count(&self) -> u64 {
@@ -342,15 +459,7 @@ impl RowSource for IdList {
     }
 
     fn sorted_by(&self, col: usize, descending: bool) -> Option<Self> {
-        let mut ids = self.ids.clone();
-        sort_objects(&self.heap, &mut ids, col, descending);
-        Some(Self {
-            heap: self.heap.clone(),
-            ids,
-            base: self.base,
-            first: self.first,
-            sort: Some((col, descending)),
-        })
+        Some(self.sorted(col, descending))
     }
 }
 
@@ -540,7 +649,7 @@ impl FindView {
                     Err(e) => Work::Failed(e.into()),
                     Ok((ids, matches, strings)) => {
                         let shown = ids.len() as u64;
-                        let list = Arc::new(IdList::new(heap, ids, "String"));
+                        let list = Arc::new(IdList::new(heap, ids));
                         let table = cx.new(|cx| {
                             let mut t = VTable::new(PagedModel::new(list), cx);
                             t.status = if matches > shown {
