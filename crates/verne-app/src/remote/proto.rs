@@ -31,6 +31,8 @@ pub(crate) enum TreeKind {
 pub(crate) enum AskKind {
     /// What the overview shows about the dump.
     DumpInfo,
+    /// How much memory the server holds.
+    ServerMemory,
 }
 
 /// Where the dump to open is.
