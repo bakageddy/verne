@@ -56,9 +56,7 @@
             cargo = toolchain;
             rustc = toolchain;
           };
-        in
-        platform.buildRustPackage (
-          {
+          base = {
             pname = crate;
             inherit version;
             src = self;
@@ -67,6 +65,9 @@
               "-p"
               crate
             ];
+            # zstd-sys, which Arrow pulls in, links the system zstd and finds it with pkg-config.
+            nativeBuildInputs = [ pkgs.pkg-config ];
+            buildInputs = [ pkgs.zstd ];
             # The tests run in CI, with the fixtures they need.
             doCheck = false;
             meta = {
@@ -76,8 +77,17 @@
                 asl20
               ];
             };
-          }
+          };
+        in
+        # A package's own input lists and meta are added to the ones above, not put in their place.
+        platform.buildRustPackage (
+          base
           // extra
+          // {
+            nativeBuildInputs = base.nativeBuildInputs ++ extra.nativeBuildInputs or [ ];
+            buildInputs = base.buildInputs ++ extra.buildInputs or [ ];
+            meta = base.meta // extra.meta or { };
+          }
         );
     in
     {
