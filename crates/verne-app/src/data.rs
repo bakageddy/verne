@@ -42,6 +42,15 @@ pub(crate) fn count_page(same: bool) {
     }
 }
 
+/// `(compared, differed)`: remote pages compared with their direct twin's so far.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn pages_compared() -> (u64, u64) {
+    (
+        PAGES_COMPARED.load(Ordering::Relaxed),
+        PAGES_DIFFERED.load(Ordering::Relaxed),
+    )
+}
+
 /// Rows a table pages through: built here, or open on a server.
 pub(crate) enum Src<S> {
     Direct(Arc<S>),

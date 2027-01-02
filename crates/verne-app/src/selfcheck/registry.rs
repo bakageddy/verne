@@ -503,6 +503,13 @@ impl SelfCheck {
         match self.rs.step {
             0 => {
                 m.update(cx, |v, cx| v.set_tab(ViewKind::Histogram, window, cx));
+                // Remote rows know the row's object once its page arrived.
+                if h.target(0, cx).is_none() {
+                    if self.timed_out("row_actions_first_row_loads") {
+                        self.next(Phase::Leaks);
+                    }
+                    return;
+                }
                 h.act(ObjectAction::ListInstances, 0, cx);
                 self.rs_step(1);
             }

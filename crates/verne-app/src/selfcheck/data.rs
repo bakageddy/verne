@@ -164,6 +164,32 @@ fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
+/// Whether the histogram knows the object of `class`'s row (remote rows know it once its
+/// page arrived); if not, shows that row so that its page is fetched.
+fn hist_row_loaded(
+    m: &Entity<MainView>,
+    class: Option<u32>,
+    window: &mut Window,
+    cx: &mut Context<Shell>,
+) -> bool {
+    let Some(t) = m.read(cx).table_of(ViewKind::Histogram, cx) else {
+        return true;
+    };
+    let row = m.read(cx).hist_table(cx).and_then(|h| {
+        let h = h.read(cx);
+        let src = h.model.source();
+        (0..h.count()).find(|&r| src.class_at(r) == class)
+    });
+    let Some(r) = row else { return true };
+    if t.target(r, cx).is_some() {
+        return true;
+    }
+    m.update(cx, |v, cx| v.set_tab(ViewKind::Histogram, window, cx));
+    let frac = |n: u64| f64::from(u32::try_from(n).unwrap_or(u32::MAX));
+    t.set_fraction(frac(r) / frac(t.count(cx).max(1)), cx);
+    false
+}
+
 /// The engine's answer for a summary case.
 fn summary_want(
     heap: &Heap,
@@ -379,6 +405,12 @@ impl SelfCheck {
                         return;
                     }
                 };
+                if self.ds.step == 0 && class && !hist_row_loaded(m, map_class, window, cx) {
+                    if self.timed_out(&format!("data_{name}_opens")) {
+                        self.ds_next();
+                    }
+                    return;
+                }
                 if self.ds.step == 0 {
                     self.ds.opened = Some(Instant::now());
                     let h = heap.clone();
