@@ -1,19 +1,11 @@
 name: Release
 
 # A tag `v<version>` creates a GitHub release and builds the packages below; each job adds its
-# packages to the release as soon as it has them, so one that fails holds nothing back. A push
-# to main that changes this file, `packaging/` or the flake, and a manual run, build and
-# collect the same packages without publishing: that is how a change to the release is tried.
+# packages to the release as soon as it has them, so one that fails holds nothing back.
+# Nothing else starts it: a push to main builds no packages.
 on:
   push:
     tags: ["v*"]
-    branches: [main]
-    paths:
-      - .github/workflows/release.yaml
-      - packaging/**
-      - flake.nix
-      - flake.lock
-  workflow_dispatch:
 
 permissions:
   contents: read
