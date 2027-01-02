@@ -19,7 +19,7 @@ use verne_index::{
     AddressIndex, ClassTable, HeapView, Roots, SHALLOW_OVERFLOW, StackTraces, StringTable,
     UnreachableClass, names,
 };
-use verne_store::index::Stage;
+use verne_store::Stage;
 use verne_store::{Borrowed, Element};
 
 use crate::error::Error;

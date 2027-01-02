@@ -7,7 +7,7 @@ use verne_engine::Session;
 use verne_index::{
     AddressIndex, Graph, HeapIndex, HeapView, Scan, StringTable, UnreachableClass, names,
 };
-use verne_store::index::Stage;
+use verne_store::Stage;
 use verne_store::{Borrowed, as_bytes};
 
 use crate::error::Error;

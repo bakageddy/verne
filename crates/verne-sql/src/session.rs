@@ -24,7 +24,7 @@ use datafusion::prelude::{SQLOptions, SessionConfig, SessionContext};
 use futures::{Stream, StreamExt};
 use tokio::runtime::Runtime;
 use verne_index::disk::StoredIndex;
-use verne_store::index::Stage;
+use verne_store::Stage;
 
 use crate::error::Error;
 use crate::heap::Heap;

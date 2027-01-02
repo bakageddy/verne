@@ -5,7 +5,7 @@ use std::sync::Arc;
 use verne_index::disk::StoredIndex;
 use verne_index::{AddressIndex, HeapView, StringTable, UnreachableClass};
 use verne_store::Borrowed;
-use verne_store::index::Stage;
+use verne_store::Stage;
 
 use crate::error::Error;
 use crate::heap::{Facts, FullFacts, Source, Tables};
