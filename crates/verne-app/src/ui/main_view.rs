@@ -39,6 +39,8 @@ use crate::data::Data;
 use crate::format::{bytes, group_digits};
 use crate::metrics;
 use crate::platform;
+use crate::remote::Ask as _;
+use crate::remote::dump::GetDumpInfo;
 use crate::ui::body::{AnyBody, AnyTable, BodyEvent, DumpState, Memory};
 use crate::ui::object_panel::{NEEDS_FULL, ObjectPanel, PanelTab};
 use crate::ui::registry::{self, Arg, Stage, ViewKind, ViewSpec};
@@ -254,13 +256,15 @@ impl Drop for Baseline {
 
 impl MainView {
     pub(crate) fn new(heap: Arc<Heap>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let info = GetDumpInfo.answer(&heap);
         let state = cx.new(|_| DumpState {
             heap: heap.clone(),
             data: Data::of(heap.clone()),
+            counts: info.counts,
+            info,
             full_step: None,
             full_error: None,
             memory: None,
-            counts: heap.counts(),
             baseline: None,
         });
         let panel = cx.new(|_| ObjectPanel::new(heap.clone()));
@@ -451,6 +455,11 @@ impl MainView {
         self.state.read(cx).heap.clone()
     }
 
+    /// Whether the open dump has its full stage.
+    fn has_full(&self, cx: &App) -> bool {
+        self.state.read(cx).info.has_full
+    }
+
     /// Reads the process's memory every two seconds, off the UI thread: `smaps_rollup` walks
     /// every mapping, tens of milliseconds with a large index mapped, too slow for a frame.
     fn watch_memory(window: &mut Window, cx: &mut Context<Self>) {
@@ -487,7 +496,7 @@ impl MainView {
                 let ok = this.update(cx, |this, cx| {
                     let building = {
                         let s = this.state.read(cx);
-                        !s.heap.has_full() && s.full_error.is_none()
+                        !s.info.has_full && s.full_error.is_none()
                     };
                     if building || this.active_busy(cx).is_some() {
                         cx.notify();
@@ -514,7 +523,8 @@ impl MainView {
         self.state.update(cx, |s, cx| {
             s.heap = heap.clone();
             s.data = Data::of(heap.clone());
-            s.counts = heap.counts();
+            s.info = GetDumpInfo.answer(&heap);
+            s.counts = s.info.counts;
             s.full_step = None;
             cx.notify();
         });
@@ -658,7 +668,7 @@ impl MainView {
                 body: None,
             });
             let i = self.tabs.len() - 1;
-            if spec.needs == Stage::Graph || heap.has_full() {
+            if spec.needs == Stage::Graph || self.has_full(cx) {
                 self.create_body(i, window, cx);
             }
             i
@@ -950,7 +960,7 @@ impl MainView {
         cx: &mut Context<Self>,
     ) {
         self.open_view(ViewKind::Dominators, Arg::None, window, cx);
-        if !self.heap(cx).has_full() {
+        if !self.has_full(cx) {
             self.note = format!("{NEEDS_FULL}\u{2026}").into();
             return;
         }
@@ -1085,8 +1095,7 @@ impl MainView {
         match *item {
             GoItem::Class { id, .. } => self.list_instances(id, window, cx),
             GoItem::Object { id, .. } => {
-                if self.heap(cx).has_full()
-                    && crate::objects::dominators_of(&self.heap(cx), id).is_some()
+                if self.has_full(cx) && crate::objects::dominators_of(&self.heap(cx), id).is_some()
                 {
                     self.show_in_dominator_tree(id, window, cx);
                 } else {
@@ -1197,7 +1206,8 @@ impl MainView {
     fn open_menu(&mut self, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         let this = cx.entity().downgrade();
         let comparing = self.baseline.is_some();
-        let current = self.heap(cx).run.path.clone();
+        let run = &self.state.read(cx).info.run;
+        let current = run.path.clone();
         let recent: Vec<PathBuf> = self
             .recent_dumps
             .iter()
@@ -1452,14 +1462,13 @@ impl MainView {
     #[allow(clippy::too_many_lines)] // the bar's parts, in display order
     fn render_topbar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let p = pal(cx);
-        let heap = self.heap(cx);
-        let name = heap
-            .run
+        let run = &self.state.read(cx).info.run;
+        let name = run
             .path
             .file_name()
             .map_or_else(String::new, |f| f.to_string_lossy().into_owned());
-        let size = bytes(heap.run.file_bytes);
-        let full_path: SharedString = heap.run.path.display().to_string().into();
+        let size = bytes(run.file_bytes);
+        let full_path: SharedString = run.path.display().to_string().into();
         let theme_button = self.theme_button.clone();
         let dark = pal(cx).dark;
         let results = self.render_goto_results(cx);
@@ -1668,7 +1677,7 @@ impl MainView {
         let open = self.sidebar_open;
         let active = self.active_kind();
         let focused = self.sidebar_focus.is_focused(window);
-        let waiting = !self.heap(cx).has_full();
+        let waiting = !self.has_full(cx);
         let mut col = v_flex()
             .id("sidebar")
             .track_focus(&self.sidebar_focus)
@@ -1768,7 +1777,7 @@ impl MainView {
 
     fn render_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let p = pal(cx);
-        let waiting = !self.heap(cx).has_full();
+        let waiting = !self.has_full(cx);
         let tabs = self.tabs.iter().enumerate().map(|(i, t)| {
             let active = self.active == Some(i);
             let spec = registry::spec(t.kind);
@@ -1910,9 +1919,8 @@ impl MainView {
     fn render_status(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let p = pal(cx);
         let st = self.state.read(cx);
-        let heap = &st.heap;
         let c = st.counts;
-        let (dot, stage): (gpui_kit::Hsla, SharedString) = if heap.has_full() {
+        let (dot, stage): (gpui_kit::Hsla, SharedString) = if st.info.has_full {
             (p.success, "Index complete".into())
         } else if let Some(_e) = &st.full_error {
             (p.danger, "Dominators failed: graph views only".into())
