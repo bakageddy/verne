@@ -11,13 +11,14 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::sync::{Arc, Weak};
 
+use futures::channel::mpsc;
 use js_sys::{Array, Object, Reflect, Uint8Array};
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::{Closure, JsValue};
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{
-    DedicatedWorkerGlobalScope, ErrorEvent, Event, File, MessageEvent, Response, Worker,
-    WorkerOptions, WorkerType,
+    DedicatedWorkerGlobalScope, ErrorEvent, Event, File, HtmlInputElement, MessageEvent, Response,
+    Worker, WorkerOptions, WorkerType,
 };
 
 use super::client::{Client, Transport};
@@ -31,6 +32,9 @@ const READY: &str = "ready";
 
 /// What leads the message the worker posts when it panics.
 const PANIC: &str = "panic: ";
+
+/// The id of the page's `<input type=file>` that dumps are picked with (`index.html`).
+const PICKER: &str = "verne-pick";
 
 /// The properties of a message that carries a picked file.
 const BYTES: &str = "bytes";
@@ -312,6 +316,36 @@ pub(crate) fn connect() -> Arc<Client> {
         );
     });
     client
+}
+
+/// The page's `<input type=file>` that dumps are picked with.
+pub(crate) fn picker() -> Option<HtmlInputElement> {
+    web_sys::window()?
+        .document()?
+        .get_element_by_id(PICKER)?
+        .dyn_into()
+        .ok()
+}
+
+/// The files set in the page's picker: one already set (before the app started), then each
+/// one set from now on. The input is cleared after each, so that the same file can be set
+/// again.
+pub(crate) fn picked_files() -> Option<mpsc::UnboundedReceiver<File>> {
+    let input = picker()?;
+    let (tx, rx) = mpsc::unbounded();
+    let take = move |el: &HtmlInputElement| {
+        if let Some(file) = el.files().and_then(|files| files.get(0)) {
+            tx.unbounded_send(file).ok();
+        }
+        el.set_value("");
+    };
+    take(&input);
+    let el = input.clone();
+    let on_change = Closure::<dyn FnMut()>::new(move || take(&el));
+    input.set_onchange(Some(on_change.as_ref().unchecked_ref()));
+    // The handler lives as long as the page.
+    on_change.forget();
+    Some(rx)
 }
 
 /// Opens the picked `file` on the client's server ([`Client::open_dump`] with

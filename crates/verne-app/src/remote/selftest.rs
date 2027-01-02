@@ -18,9 +18,9 @@ use std::time::Duration;
 use futures::FutureExt as _;
 use futures::future::{Either, join, select};
 use serde_json::Value;
-use wasm_bindgen::{JsCast, JsValue};
+use wasm_bindgen::JsValue;
 use wasm_bindgen_futures::JsFuture;
-use web_sys::{File, HtmlInputElement};
+use web_sys::File;
 
 use super::client::Client;
 use super::dump::GetDumpInfo;
@@ -146,7 +146,7 @@ async fn by_url() -> Result<Value, String> {
     within(DUMP_LIMIT, opened).await
 }
 
-/// Waits for a file set in a new `<input type=file>`, and opens it.
+/// Waits for a file set in the page's `<input type=file>`, and opens it.
 async fn picked() -> Result<Value, String> {
     let file = pick().await?;
     let client: Arc<Client> = web::connect();
@@ -156,31 +156,14 @@ async fn picked() -> Result<Value, String> {
     within(DUMP_LIMIT, opened).await
 }
 
-/// Adds an `<input type=file>` to the page and resolves to the first file set in it.
+/// Resolves to the first file set in the page's `<input type=file>`.
 async fn pick() -> Result<File, String> {
-    let document = web_sys::window()
-        .and_then(|w| w.document())
-        .ok_or("no document")?;
-    let input = document
-        .create_element("input")
-        .map_err(|e| format!("cannot create an input: {e:?}"))?
-        .dyn_into::<HtmlInputElement>()
-        .map_err(|_| "the input is no input element")?;
-    input.set_type("file");
-    let changed = js_sys::Promise::new(&mut |resolve, _| input.set_onchange(Some(&resolve)));
-    document
-        .body()
-        .ok_or("the page has no body")?
-        .append_child(&input)
-        .map_err(|e| format!("cannot add the input: {e:?}"))?;
-    JsFuture::from(changed)
+    use futures::StreamExt as _;
+    web::picked_files()
+        .ok_or("the page has no input to pick a file with")?
+        .next()
         .await
-        .map_err(|e| format!("no file was set: {e:?}"))?;
-    input.set_onchange(None);
-    input
-        .files()
-        .and_then(|files| files.get(0))
-        .ok_or_else(|| "the input has no file".to_owned())
+        .ok_or_else(|| "no file was set".to_owned())
 }
 
 /// Resolves after `d` (the page's `setTimeout`).
