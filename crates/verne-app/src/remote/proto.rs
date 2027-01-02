@@ -23,6 +23,10 @@ pub(crate) enum RowsKind {
     Contents,
     /// A class's instances (spec: an `InstSpec`).
     Instances,
+    /// The strings a search finds (spec: a `FindSpec`).
+    FoundStrings,
+    /// The system properties (spec: a `PropsSpec`).
+    Properties,
 }
 
 /// The trees a client can open.
@@ -59,6 +63,10 @@ pub(crate) enum AskKind {
     Biggest,
     /// What the dump tells of the JVM.
     Jvm,
+    /// The leak report.
+    LeakReport,
+    /// The text find strings looks for to list the strings with a string's text.
+    SearchText,
 }
 
 /// Where the dump to open is.

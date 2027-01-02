@@ -15,14 +15,17 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{Sizable as _, v_flex};
 use gpui_kit::{
     App, AppContext as _, Context, Entity, EventEmitter, IntoElement, ParentElement as _, Render,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div,
+    px,
 };
+use serde::{Deserialize, Serialize};
 use verne_engine::{
     FIND_CHARS, Pattern, StringKind, StringsIn, char_array_waste, duplicate_strings, find_strings,
     system_properties,
 };
 
 use crate::adapter::Heap;
+use crate::data::Src;
 use crate::format::{bytes, group_digits, seconds};
 use crate::objects::{
     ROW_STRING_CHARS, labelled, object_key, size_cells, size_columns, sort_objects, target_in,
@@ -30,13 +33,18 @@ use crate::objects::{
 use crate::open::query_threads;
 use crate::platform;
 use crate::records::{Name, Rec, Records, Val};
+use crate::remote::FromSpec;
+use crate::remote::asks::SearchText;
+use crate::remote::proto::RowsKind;
 use crate::ui::body::{AnyBody, AnyTable, Body, BodyEvent, DumpState, forward_objects};
 use crate::ui::paged::{PagedModel, RowSource};
 use crate::ui::registry::Arg;
 use crate::ui::style::{Kind, TEXT_SM, pal};
 use crate::ui::views::summary::{Built, SummaryKind, open_with};
 use crate::ui::views::{Figure, Work, chip, toolbar};
-use crate::ui::vtable::{Anchor, ColumnSpec, ObjectAction, Row, SortKey, Target, VTable};
+use crate::ui::vtable::{
+    Anchor, ColumnSpec, ObjectAction, Row, SortKey, TableEvent, Target, VTable,
+};
 
 /// Groups of duplicate strings listed, most waste first.
 pub(crate) const DUPLICATE_GROUPS: usize = 10_000;
@@ -49,8 +57,9 @@ const WASTE_ROWS: usize = 10_000;
 /// Arrays of fewer unused characters are not listed (MAT's default).
 const WASTE_MIN: u64 = 0;
 
-fn status_words(heap: &Heap) -> &'static str {
-    if heap.has_full() {
+/// Which strings a search reads, with the full stage or without.
+fn status_words(full: bool) -> &'static str {
+    if full {
         "reachable strings"
     } else {
         "strings (reachable or not, until the dominators are computed)"
@@ -153,7 +162,7 @@ pub(crate) fn build_duplicates(heap: &Arc<Heap>, _: Arg, _: usize) -> Result<Bui
     };
     let status = format!(
         "Texts held by two {} or more: {shown}. Enter lists a text's strings",
-        status_words(heap)
+        status_words(heap.has_full())
     );
     Ok(Built::new(
         // The engine's order: most waste first.
@@ -267,32 +276,135 @@ pub(crate) fn build_char_waste(heap: &Arc<Heap>, _: Arg, _: usize) -> Result<Bui
 
 // ---- a list of objects ----
 
-/// Objects by id, formatted a page at a time as the instance list is.
+/// What find strings searches for.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct FindSpec {
+    /// The regular expression.
+    pub pattern: String,
+    /// The pattern matches the whole text (else: it is found in the text).
+    pub whole: bool,
+    /// `(column, descending)`, else by object id.
+    pub sort: Option<(u32, bool)>,
+}
+
+impl FindSpec {
+    /// The pattern as the search reads it, or why it cannot.
+    pub(crate) fn compiled(&self) -> Result<Pattern, String> {
+        if self.whole {
+            Pattern::whole(&self.pattern)
+        } else {
+            Pattern::find(&self.pattern)
+        }
+        .map_err(|e| e.to_string())
+    }
+}
+
+/// What a search found besides the strings it lists.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub(crate) struct FindInfo {
+    /// Strings that match (more than are listed past [`FIND_MAX`]).
+    pub matches: u64,
+    /// Strings searched.
+    pub strings: u64,
+    pub seconds: f64,
+    /// Why the search failed.
+    pub error: Option<String>,
+}
+
+/// The strings a search found, formatted a page at a time as the instance list is.
 pub(crate) struct IdList {
     heap: Arc<Heap>,
     pub ids: Vec<u32>,
     base: u64,
-    first: &'static str,
     sort: Option<(usize, bool)>,
+    info: FindInfo,
 }
 
 impl IdList {
-    pub(crate) fn new(heap: Arc<Heap>, ids: Vec<u32>, first: &'static str) -> Self {
-        let base = heap.reachable_bytes();
+    /// The strings `spec` finds (the first [`FIND_MAX`]), by object id.
+    fn find(heap: &Arc<Heap>, spec: &FindSpec) -> Self {
+        let t = web_time::Instant::now();
+        let found = spec.compiled().and_then(|pattern| {
+            heap.with(|q| {
+                find_strings(
+                    &q.objects,
+                    StringsIn::Heap,
+                    &pattern,
+                    0,
+                    FIND_MAX,
+                    0,
+                    query_threads(),
+                )
+                .map(|f| (f.page.iter().map(|b| b.id).collect(), f.matches, f.strings))
+                .map_err(|e| e.to_string())
+            })
+            .map_err(|e| e.to_string())?
+        });
+        let seconds = t.elapsed().as_secs_f64();
+        let (ids, info) = match found {
+            Ok((ids, matches, strings)) => (
+                ids,
+                FindInfo {
+                    matches,
+                    strings,
+                    seconds,
+                    error: None,
+                },
+            ),
+            Err(e) => (
+                Vec::new(),
+                FindInfo {
+                    seconds,
+                    error: Some(e),
+                    ..FindInfo::default()
+                },
+            ),
+        };
         Self {
-            heap,
+            heap: Arc::clone(heap),
             ids,
-            base,
-            first,
+            base: heap.reachable_bytes(),
             sort: None,
+            info,
         }
+    }
+
+    /// The same strings ordered by column `col`.
+    pub(crate) fn sorted(&self, col: usize, descending: bool) -> Self {
+        let mut ids = self.ids.clone();
+        sort_objects(&self.heap, &mut ids, col, descending);
+        Self {
+            heap: Arc::clone(&self.heap),
+            ids,
+            base: self.base,
+            sort: Some((col, descending)),
+            info: self.info.clone(),
+        }
+    }
+}
+
+impl FromSpec for IdList {
+    const KIND: RowsKind = RowsKind::FoundStrings;
+    type Spec = FindSpec;
+    type Info = FindInfo;
+
+    fn build(heap: &Arc<Heap>, spec: &FindSpec) -> Self {
+        let list = Self::find(heap, spec);
+        match spec.sort {
+            Some((col, desc)) => list.sorted(usize::try_from(col).unwrap_or(usize::MAX), desc),
+            None => list,
+        }
+    }
+
+    fn info(&self) -> FindInfo {
+        self.info.clone()
     }
 }
 
 impl RowSource for IdList {
     fn columns(&self) -> Vec<ColumnSpec> {
         let [s, r, p] = size_columns();
-        vec![ColumnSpec::name(self.first, 420.), s, r, p]
+        vec![ColumnSpec::name("String", 420.), s, r, p]
     }
 
     fn row_count(&self) -> u64 {
@@ -341,16 +453,9 @@ impl RowSource for IdList {
         object_key(&self.heap, *self.ids.get(usize::try_from(row).ok()?)?, col)
     }
 
-    fn sorted_by(&self, col: usize, descending: bool) -> Option<Self> {
-        let mut ids = self.ids.clone();
-        sort_objects(&self.heap, &mut ids, col, descending);
-        Some(Self {
-            heap: self.heap.clone(),
-            ids,
-            base: self.base,
-            first: self.first,
-            sort: Some((col, descending)),
-        })
+    /// The view sorts: it lists the strings again, or sorts the copy it has.
+    fn owner_sorts(&self) -> bool {
+        true
     }
 }
 
@@ -376,8 +481,14 @@ pub(crate) struct FindView {
     /// Said above the results: a bad pattern, or how a cut text is matched.
     pub note: Option<SharedString>,
     pub found: Option<Work<Found>>,
+    /// A sort in flight (the table stays until it lands).
+    pub pending: Option<SharedString>,
     generation: u64,
+    /// Bumped by each sort: only the last one's rows replace the table's.
+    sort_generation: u64,
     _subs: Vec<Subscription>,
+    /// The table's: its object actions and its sorts.
+    table_subs: Vec<Subscription>,
 }
 
 /// A regular expression matching `text` literally.
@@ -421,8 +532,11 @@ pub(crate) fn open_find(
             pattern: String::new(),
             note: None,
             found: None,
+            pending: None,
             generation: 0,
+            sort_generation: 0,
             _subs: subs,
+            table_subs: Vec::new(),
         };
         // Opened for one string: the strings with its text.
         if let Arg::Object(id) = arg {
@@ -436,34 +550,29 @@ impl FindView {
     /// Searches for the strings with the text of string `id`: its first [`FIND_CHARS`]
     /// characters, matched whole (the engine matches that many characters of each string).
     fn same_text_as(&mut self, id: u32, window: &mut Window, cx: &mut Context<Self>) {
-        let heap = self.state.read(cx).heap.clone();
-        let text = heap
-            .with(|q| {
-                verne_engine::brief(&q.objects, id, FIND_CHARS)
-                    .ok()
-                    .and_then(|b| b.string)
-            })
-            .ok()
-            .flatten();
-        let Some(s) = text else {
-            self.note = Some("That object is not a string with a text to look for".into());
-            return;
-        };
-        let pattern = escape(&s.text);
-        self.whole = true;
-        self.input
-            .update(cx, |i, cx| i.set_value(pattern.clone(), window, cx));
-        self.search(pattern, cx);
-        if !s.complete {
-            self.note = Some(
-                format!(
-                    "The text is longer than {} characters: strings are matched on their first {}, so longer strings that start the same way are listed too.",
-                    group_digits(FIND_CHARS as u64),
-                    group_digits(FIND_CHARS as u64)
-                )
-                .into(),
-            );
-        }
+        let data = self.state.read(cx).data.clone();
+        data.ask_then_in(SearchText { id }, self, window, cx, |this, text, window, cx| {
+            let Some(s) = text.ok().flatten() else {
+                this.note = Some("That object is not a string with a text to look for".into());
+                cx.notify();
+                return;
+            };
+            let pattern = escape(&s.text);
+            this.whole = true;
+            this.input
+                .update(cx, |i, cx| i.set_value(pattern.clone(), window, cx));
+            this.search(pattern, cx);
+            if !s.complete {
+                this.note = Some(
+                    format!(
+                        "The text is longer than {} characters: strings are matched on their first {}, so longer strings that start the same way are listed too.",
+                        group_digits(FIND_CHARS as u64),
+                        group_digits(FIND_CHARS as u64)
+                    )
+                    .into(),
+                );
+            }
+        });
     }
 
     pub(crate) fn set_whole(&mut self, on: bool, cx: &mut Context<Self>) {
@@ -488,82 +597,116 @@ impl FindView {
             cx.notify();
             return;
         }
-        let pattern = if self.whole {
-            Pattern::whole(&text)
-        } else {
-            Pattern::find(&text)
+        let spec = FindSpec {
+            pattern: text,
+            whole: self.whole,
+            sort: None,
         };
-        let pattern = match pattern {
-            Ok(p) => p,
-            Err(e) => {
-                self.found = None;
-                self.note = Some(format!("Not a regular expression this search reads: {e}").into());
-                cx.notify();
-                return;
-            }
-        };
+        if let Err(e) = spec.compiled() {
+            self.found = None;
+            self.note = Some(format!("Not a regular expression this search reads: {e}").into());
+            cx.notify();
+            return;
+        }
         self.found = Some(Work::running("Searching every string"));
+        self.pending = None;
         cx.emit(BodyEvent::Changed);
-        let heap = self.state.read(cx).heap.clone();
-        let work = platform::background(cx, move || {
-            let t = web_time::Instant::now();
-            let r = heap
-                .with(|q| {
-                    find_strings(
-                        &q.objects,
-                        StringsIn::Heap,
-                        &pattern,
-                        0,
-                        FIND_MAX,
-                        0,
-                        query_threads(),
-                    )
-                    .map(|f| {
-                        (
-                            f.page.iter().map(|b| b.id).collect::<Vec<u32>>(),
-                            f.matches,
-                            f.strings,
-                        )
-                    })
-                })
-                .map_err(|e| e.to_string())
-                .and_then(|r| r.map_err(|e| e.to_string()));
-            (heap, r, t.elapsed().as_secs_f64())
-        });
+        let work = self.state.read(cx).data.rows::<IdList>(spec, cx);
         cx.spawn(async move |this, cx| {
-            let (heap, r, s) = work.await;
+            let found = work.await.and_then(|src| {
+                let info = src.info()?;
+                match info.error.clone() {
+                    Some(e) => Err(e),
+                    None => Ok((info, src)),
+                }
+            });
             let _ = this.update(cx, |this: &mut Self, cx| {
                 if this.generation != generation {
                     return;
                 }
-                this.found = Some(match r {
+                this.found = Some(match found {
                     Err(e) => Work::Failed(e.into()),
-                    Ok((ids, matches, strings)) => {
-                        let shown = ids.len() as u64;
-                        let list = Arc::new(IdList::new(heap, ids, "String"));
-                        let table = cx.new(|cx| {
-                            let mut t = VTable::new(PagedModel::new(list), cx);
-                            t.status = if matches > shown {
-                                format!(
-                                    "The first {} of {} matches, by object id",
-                                    group_digits(shown),
-                                    group_digits(matches)
-                                )
-                            } else {
-                                format!("{} matches, by object id", group_digits(matches))
-                            }
-                            .into();
-                            t
-                        });
-                        forward_objects(&table, cx).detach();
-                        Work::Done(Found {
-                            table,
-                            matches,
-                            strings,
-                            seconds: s,
-                        })
-                    }
+                    Ok((info, src)) => Work::Done(this.found_table(&info, src, cx)),
                 });
+                cx.emit(BodyEvent::Changed);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// The table of what a search found.
+    fn found_table(&mut self, info: &FindInfo, src: Src<IdList>, cx: &mut Context<Self>) -> Found {
+        let shown = src.row_count();
+        let matches = info.matches;
+        let table = cx.new(|cx| {
+            let mut t = VTable::new(PagedModel::over(src), cx);
+            t.status = if matches > shown {
+                format!(
+                    "The first {} of {} matches, by object id",
+                    group_digits(shown),
+                    group_digits(matches)
+                )
+            } else {
+                format!("{} matches, by object id", group_digits(matches))
+            }
+            .into();
+            t
+        });
+        self.table_subs = vec![
+            forward_objects(&table, cx),
+            cx.subscribe(&table, |this, t, e: &TableEvent, cx| {
+                if let TableEvent::Sort { col, descending } = *e {
+                    let src = t.read(cx).model.src().clone();
+                    this.sort(src, col, descending, cx);
+                }
+            }),
+        ];
+        Found {
+            table,
+            matches,
+            strings: info.strings,
+            seconds: info.seconds,
+        }
+    }
+
+    /// Orders the strings found by a column: remote ones are listed again with the sort, the
+    /// ones here are sorted as a copy.
+    fn sort(&mut self, from: Src<IdList>, col: usize, descending: bool, cx: &mut Context<Self>) {
+        self.sort_generation += 1;
+        let (generation, sort_generation) = (self.generation, self.sort_generation);
+        let work: Task<Result<Src<IdList>, String>> = match from {
+            Src::Direct(list) => platform::background(cx, move || {
+                Ok(Src::Direct(Arc::new(list.sorted(col, descending))))
+            }),
+            _ => self.state.read(cx).data.rows::<IdList>(
+                FindSpec {
+                    pattern: self.pattern.clone(),
+                    whole: self.whole,
+                    sort: Some((u32::try_from(col).unwrap_or(u32::MAX), descending)),
+                },
+                cx,
+            ),
+        };
+        self.pending = Some("Sorting the strings".into());
+        cx.emit(BodyEvent::Changed);
+        cx.spawn(async move |this, cx| {
+            let sorted = work.await;
+            let _ = this.update(cx, |this: &mut Self, cx| {
+                if (this.generation, this.sort_generation) != (generation, sort_generation) {
+                    return;
+                }
+                this.pending = None;
+                if let Some(Work::Done(f)) = &this.found {
+                    f.table.update(cx, |t, cx| match sorted {
+                        Ok(src) => t.replace(Anchor::Top, src, cx),
+                        Err(e) => {
+                            t.status = format!("The strings cannot be sorted: {e}").into();
+                            cx.notify();
+                        }
+                    });
+                }
                 cx.emit(BodyEvent::Changed);
                 cx.notify();
             });
@@ -586,7 +729,7 @@ impl Body for FindView {
     }
 
     fn busy(&self, _cx: &App) -> Option<SharedString> {
-        self.found.as_ref()?.busy()
+        self.pending.clone().or_else(|| self.found.as_ref()?.busy())
     }
 
     fn set_heap(&mut self, _heap: Arc<Heap>, _: &mut Window, cx: &mut Context<Self>) {
@@ -613,7 +756,7 @@ impl Render for FindView {
                     "{} of {} {} match, in {}",
                     group_digits(f.matches),
                     group_digits(f.strings),
-                    status_words(&self.state.read(cx).heap),
+                    status_words(self.state.read(cx).info.has_full),
                     seconds(f.seconds)
                 )
                 .into(),
@@ -686,6 +829,24 @@ pub(crate) struct PropRow {
     pub object: Option<u32>,
 }
 
+/// Which system properties to list.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct PropsSpec {
+    /// Text the key or the value contains (any case); empty for all.
+    pub filter: String,
+    /// `(column, descending)`: key or value.
+    pub sort: (u32, bool),
+}
+
+/// What the properties' view shows besides the rows.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct PropsInfo {
+    /// Properties in all, filtered or not.
+    pub all: u64,
+    /// Where the properties were found, or why they could not be read.
+    pub note: Result<String, String>,
+}
+
 /// The properties that pass the filter.
 pub(crate) struct Props {
     heap: Arc<Heap>,
@@ -694,6 +855,8 @@ pub(crate) struct Props {
     shown: Vec<u32>,
     /// `(column, descending)`: key or value, ties by index.
     sort: (usize, bool),
+    /// Where the properties were found, or why they could not be read.
+    note: Arc<Result<String, String>>,
 }
 
 impl Props {
@@ -702,6 +865,7 @@ impl Props {
         rows: Arc<Vec<PropRow>>,
         filter: &str,
         sort: (usize, bool),
+        note: Arc<Result<String, String>>,
     ) -> Self {
         let needle = filter.to_lowercase();
         let shown = (0..u32::try_from(rows.len()).unwrap_or(u32::MAX))
@@ -718,6 +882,31 @@ impl Props {
             rows,
             shown,
             sort,
+            note,
+        };
+        me.order();
+        me
+    }
+
+    /// The same properties with another filter.
+    pub(crate) fn refiltered(&self, filter: &str) -> Self {
+        Self::filtered(
+            Arc::clone(&self.heap),
+            Arc::clone(&self.rows),
+            filter,
+            self.sort,
+            Arc::clone(&self.note),
+        )
+    }
+
+    /// The same properties ordered by column `col`.
+    pub(crate) fn sorted(&self, col: usize, descending: bool) -> Self {
+        let mut me = Self {
+            heap: self.heap.clone(),
+            rows: self.rows.clone(),
+            shown: self.shown.clone(),
+            sort: (col, descending),
+            note: self.note.clone(),
         };
         me.order();
         me
@@ -742,10 +931,6 @@ impl Props {
 
     pub(crate) fn len(&self) -> usize {
         self.shown.len()
-    }
-
-    pub(crate) fn all(&self) -> usize {
-        self.rows.len()
     }
 
     fn row(&self, row: u64) -> Option<&PropRow> {
@@ -798,15 +983,37 @@ impl RowSource for Props {
         Some(SortKey::Text(self.text(i, col).to_owned()))
     }
 
-    fn sorted_by(&self, col: usize, descending: bool) -> Option<Self> {
-        let mut me = Self {
-            heap: self.heap.clone(),
-            rows: self.rows.clone(),
-            shown: self.shown.clone(),
-            sort: (col, descending),
+    /// The view sorts: it sorts the copy it has, or lists the properties again.
+    fn owner_sorts(&self) -> bool {
+        true
+    }
+}
+
+impl FromSpec for Props {
+    const KIND: RowsKind = RowsKind::Properties;
+    type Spec = PropsSpec;
+    type Info = PropsInfo;
+
+    fn build(heap: &Arc<Heap>, spec: &PropsSpec) -> Self {
+        let (rows, note) = match read_props(heap) {
+            Ok((rows, words)) => (rows, Ok(words)),
+            Err(e) => (Vec::new(), Err(e)),
         };
-        me.order();
-        Some(me)
+        let (col, desc) = spec.sort;
+        Self::filtered(
+            Arc::clone(heap),
+            Arc::new(rows),
+            &spec.filter,
+            (usize::try_from(col).unwrap_or(usize::MAX), desc),
+            Arc::new(note),
+        )
+    }
+
+    fn info(&self) -> PropsInfo {
+        PropsInfo {
+            all: self.rows.len() as u64,
+            note: (*self.note).clone(),
+        }
     }
 }
 
@@ -816,10 +1023,14 @@ pub(crate) struct PropsView {
     state: Entity<DumpState>,
     pub filter: Entity<InputState>,
     pub table: Work<Entity<PropTable>>,
-    rows: Option<Arc<Vec<PropRow>>>,
-    /// Where the properties were found, for the footer.
-    source: SharedString,
+    /// A listing with a new filter or sort in flight (the table stays until it lands).
+    pub pending: Option<SharedString>,
+    /// `(column, descending)` asked for last.
+    sort: (usize, bool),
+    generation: u64,
     _subs: Vec<Subscription>,
+    /// The table's: its object actions and its sorts.
+    table_subs: Vec<Subscription>,
 }
 
 pub(crate) fn open_props(
@@ -843,11 +1054,13 @@ pub(crate) fn open_props(
             state,
             filter,
             table: Work::running("Reading the system properties"),
-            rows: None,
-            source: SharedString::default(),
+            pending: None,
+            sort: (0, false),
+            generation: 0,
             _subs: subs,
+            table_subs: Vec::new(),
         };
-        v.load(cx);
+        v.list(String::new(), cx);
         v
     }))
 }
@@ -896,35 +1109,44 @@ fn read_props(heap: &Heap) -> Result<(Vec<PropRow>, String), String> {
     .map_err(|e| e.to_string())?
 }
 
+/// The footer of the properties that pass `filter`.
+fn props_status(filter: &str, shown: u64, info: &PropsInfo) -> SharedString {
+    if filter.is_empty() {
+        info.note.clone().unwrap_or_else(|e| e).into()
+    } else {
+        format!(
+            "{} of {} properties contain the text",
+            group_digits(shown),
+            group_digits(info.all)
+        )
+        .into()
+    }
+}
+
 impl PropsView {
-    fn load(&mut self, cx: &mut Context<Self>) {
-        let heap = self.state.read(cx).heap.clone();
-        let work = platform::background(cx, move || {
-            let r = read_props(&heap);
-            (heap, r)
-        });
+    /// Lists the properties that pass `filter`, in the order asked for last, in the
+    /// background.
+    fn list(&mut self, filter: String, cx: &mut Context<Self>) {
+        self.generation += 1;
+        let generation = self.generation;
+        let (col, desc) = self.sort;
+        let spec = PropsSpec {
+            filter,
+            sort: (u32::try_from(col).unwrap_or(u32::MAX), desc),
+        };
+        let work = self.state.read(cx).data.rows::<Props>(spec, cx);
+        if self.table.done().is_some() {
+            self.pending = Some("Listing the system properties".into());
+            cx.emit(BodyEvent::Changed);
+        }
         cx.spawn(async move |this, cx| {
-            let (heap, r) = work.await;
+            let list = work.await.and_then(|src| Ok((src.info()?, src)));
             let _ = this.update(cx, |this: &mut Self, cx| {
-                match r {
-                    Err(e) => this.table = Work::Failed(e.into()),
-                    Ok((rows, words)) => {
-                        let rows = Arc::new(rows);
-                        this.source = words.into();
-                        let filter = this.filter.read(cx).value().to_string();
-                        let src =
-                            Arc::new(Props::filtered(heap, rows.clone(), &filter, (0, false)));
-                        let status = this.source.clone();
-                        let table = cx.new(|cx| {
-                            let mut t = VTable::new(PagedModel::new(src), cx);
-                            t.status = status;
-                            t
-                        });
-                        forward_objects(&table, cx).detach();
-                        this.rows = Some(rows);
-                        this.table = Work::Done(table);
-                    }
+                if this.generation != generation {
+                    return;
                 }
+                this.pending = None;
+                this.arrived(list, cx);
                 cx.emit(BodyEvent::Changed);
                 cx.notify();
             });
@@ -932,27 +1154,86 @@ impl PropsView {
         .detach();
     }
 
+    fn arrived(&mut self, list: Result<(PropsInfo, Src<Props>), String>, cx: &mut Context<Self>) {
+        let list = list.and_then(|(info, src)| match &info.note {
+            Ok(_) => Ok((info, src)),
+            Err(e) => Err(e.clone()),
+        });
+        let (info, src) = match list {
+            Ok(list) => list,
+            Err(e) => {
+                if let Work::Done(t) = &self.table {
+                    t.update(cx, |t, cx| {
+                        t.status = format!("The system properties cannot be listed: {e}").into();
+                        cx.notify();
+                    });
+                } else {
+                    self.table = Work::Failed(e.into());
+                }
+                return;
+            }
+        };
+        let filter = self.filter.read(cx).value().to_string();
+        let status = props_status(&filter, src.row_count(), &info);
+        if let Work::Done(t) = &self.table {
+            t.update(cx, |t, cx| {
+                t.status = status;
+                t.replace(Anchor::Top, src, cx);
+            });
+            return;
+        }
+        let table = cx.new(|cx| {
+            let mut t = VTable::new(PagedModel::over(src), cx);
+            t.status = status;
+            t
+        });
+        self.table_subs = vec![
+            forward_objects(&table, cx),
+            cx.subscribe(&table, |this, t, e: &TableEvent, cx| {
+                if let TableEvent::Sort { col, descending } = *e {
+                    let src = t.read(cx).model.src().clone();
+                    this.resort(&src, col, descending, cx);
+                }
+            }),
+        ];
+        self.table = Work::Done(table);
+        // A filter typed while the properties were read.
+        if !filter.is_empty() {
+            self.refilter(&filter, cx);
+        }
+    }
+
+    /// Filters the properties again: the ones here as they were read, remote ones listed
+    /// again.
     pub(crate) fn refilter(&mut self, text: &str, cx: &mut Context<Self>) {
-        let (Some(rows), Work::Done(t)) = (&self.rows, &self.table) else {
+        let Work::Done(t) = &self.table else {
             return;
         };
-        let heap = self.state.read(cx).heap.clone();
-        let sort = t.read(cx).model.source().sort;
-        let src = Arc::new(Props::filtered(heap, rows.clone(), text, sort));
-        let status: SharedString = if text.is_empty() {
-            self.source.clone()
-        } else {
-            format!(
-                "{} of {} properties contain the text",
-                group_digits(src.len() as u64),
-                group_digits(src.all() as u64)
-            )
-            .into()
+        let Src::Direct(props) = t.read(cx).model.src().clone() else {
+            self.list(text.to_owned(), cx);
+            return;
         };
+        let src = props.refiltered(text);
+        let status = props_status(text, src.row_count(), &src.info());
         t.update(cx, |t, cx| {
             t.status = status;
-            t.mutate(Anchor::Top, cx, |m, _| m.set_source(src));
+            t.replace(Anchor::Top, Src::Direct(Arc::new(src)), cx);
         });
+        cx.notify();
+    }
+
+    /// Orders the properties by a column: the ones here as a copy, remote ones listed again.
+    fn resort(&mut self, from: &Src<Props>, col: usize, descending: bool, cx: &mut Context<Self>) {
+        self.sort = (col, descending);
+        let Src::Direct(props) = from else {
+            let filter = self.filter.read(cx).value().to_string();
+            self.list(filter, cx);
+            return;
+        };
+        let sorted = Src::Direct(Arc::new(props.sorted(col, descending)));
+        if let Work::Done(t) = &self.table {
+            t.update(cx, |t, cx| t.replace(Anchor::Top, sorted, cx));
+        }
         cx.notify();
     }
 
@@ -971,7 +1252,7 @@ impl Body for PropsView {
     }
 
     fn busy(&self, _cx: &App) -> Option<SharedString> {
-        self.table.busy()
+        self.pending.clone().or_else(|| self.table.busy())
     }
 
     fn focus_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {

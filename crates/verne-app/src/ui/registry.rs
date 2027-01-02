@@ -156,7 +156,7 @@ pub(crate) static VIEWS: &[ViewSpec] = &[
         needs: Stage::Full,
         takes: Takes::Nothing,
         panel: false,
-        through_data: false,
+        through_data: true,
         open: crate::ui::views::leaks::open,
     },
     ViewSpec {
@@ -332,7 +332,7 @@ pub(crate) static VIEWS: &[ViewSpec] = &[
         needs: Stage::Graph,
         takes: Takes::OptionalObject,
         panel: true,
-        through_data: false,
+        through_data: true,
         open: strings::open_find,
     },
     ViewSpec {
@@ -354,7 +354,7 @@ pub(crate) static VIEWS: &[ViewSpec] = &[
         needs: Stage::Graph,
         takes: Takes::Nothing,
         panel: true,
-        through_data: false,
+        through_data: true,
         open: strings::open_props,
     },
     ViewSpec {

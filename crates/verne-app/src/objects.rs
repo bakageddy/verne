@@ -1556,7 +1556,7 @@ impl TableModel for Lines {
 }
 
 /// One object of the leak report, as the view shows it.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct LeakObject {
     pub id: u32,
     pub label: SharedString,
@@ -1565,7 +1565,7 @@ pub(crate) struct LeakObject {
 }
 
 /// What a suspect's accumulation point holds, by class.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct HeldClass {
     pub class: u32,
     pub name: SharedString,
@@ -1575,7 +1575,7 @@ pub(crate) struct HeldClass {
 }
 
 /// One leak suspect, as the view shows it.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct LeakSuspect {
     pub title: SharedString,
     pub retained: u64,
@@ -1596,7 +1596,7 @@ pub(crate) struct LeakSuspect {
 /// The leak report: its verdict, its suspects, and its text (the "copy as text" and the text
 /// view). Bounded by the report: a few suspects, each with a path, a chain and the classes its
 /// accumulation point holds as the engine lists them.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct LeakModel {
     pub verdict: SharedString,
     pub suspects: Vec<LeakSuspect>,
