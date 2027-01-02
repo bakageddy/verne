@@ -19,6 +19,7 @@ use super::proto::{
 use super::tree::{OpenTree, ServedTree};
 use super::{Ask, FromSpec, FromTreeSpec};
 use crate::adapter::Heap;
+use crate::inspector::Fields;
 use crate::open::index_in_memory;
 use crate::sources::{Dominators, Histogram};
 
@@ -150,6 +151,7 @@ impl Server {
         match req {
             Request::OpenRows { kind, spec } => match kind {
                 RowsKind::Histogram => self.open_rows::<Histogram>(&heap, &spec),
+                RowsKind::Fields => self.open_rows::<Fields>(&heap, &spec),
             },
             Request::Fetch { rows, start, end } => match self.open.get(&rows) {
                 Some(s) => Reply::Page(s.page(start, end)),

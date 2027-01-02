@@ -17,6 +17,8 @@ pub(crate) type Handle = u32;
 pub(crate) enum RowsKind {
     /// The class histogram (spec: a `HistQuery`).
     Histogram,
+    /// An object's fields and elements (spec: the object id).
+    Fields,
 }
 
 /// The trees a client can open.
