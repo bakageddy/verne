@@ -26,8 +26,13 @@ verne-hprof.workspace = true
 verne-sql = { workspace = true, optional = true }
 anyhow.workspace = true
 gpui-kit.workspace = true
+postcard.workspace = true
 rayon.workspace = true
+serde.workspace = true
 serde_json.workspace = true
+
+[dev-dependencies]
+verne-hprof = { workspace = true, features = ["testkit"] }
 
 [lints]
 workspace = true

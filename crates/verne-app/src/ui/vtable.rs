@@ -33,6 +33,7 @@ use gpui_kit::{
     ScrollEvent, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window,
     actions, anchored, deferred, div, point, px,
 };
+use serde::{Deserialize, Serialize};
 
 use crate::format::group_digits;
 use crate::platform;
@@ -99,7 +100,7 @@ pub(crate) fn px64(x: f64) -> Pixels {
 }
 
 /// How a column's cells are drawn.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum ColKind {
     /// Plain text.
     Text,
@@ -113,7 +114,7 @@ pub(crate) enum ColKind {
     Mono,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct ColumnSpec {
     pub name: SharedString,
     /// The width; for the flex column, the least it takes.
@@ -187,7 +188,7 @@ impl ColumnSpec {
 }
 
 /// The object a row stands for, which every view can select, inspect and navigate from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Target {
     /// Object id (for a class, the id of its class object).
     pub object: u32,
@@ -245,7 +246,7 @@ impl ObjectAction {
 }
 
 /// The formatted cells of one row, with what the row stands for.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct Row {
     pub cells: Box<[SharedString]>,
     pub kind: Option<Kind>,

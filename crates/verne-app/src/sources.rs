@@ -6,6 +6,7 @@ use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
 use gpui_kit::SharedString;
+use serde::{Deserialize, Serialize};
 use verne_engine::{
     DomChildren, HistogramGrouping, HistogramOptions, HistogramScope, HistogramSort, Pattern, Query,
 };
@@ -15,13 +16,15 @@ use crate::adapter::{DOM_ROOT, DomNode, Heap};
 use crate::format::{group_digits, percent, size};
 use crate::lazy_tree::ChildList;
 use crate::objects::{size_cells, target_in};
+use crate::remote::FromSpec;
+use crate::remote::proto::RowsKind;
 use crate::ui::paged::RowSource;
 use crate::ui::style::Kind;
 use crate::ui::tree_table::TreeSource;
 use crate::ui::vtable::{ColumnSpec, Row, SortKey, Target};
 
 /// Histogram columns.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum HistCol {
     Name,
     Objects,
@@ -56,7 +59,7 @@ impl HistCol {
 }
 
 /// Which objects a histogram counts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum HistScope {
     /// Every object with the graph stage, the reachable ones with the full stage.
     Heap,
@@ -65,7 +68,7 @@ pub(crate) enum HistScope {
 }
 
 /// A sort, a grouping and a filter of the histogram.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct HistQuery {
     pub sort: HistCol,
     pub descending: bool,
@@ -73,8 +76,19 @@ pub(crate) struct HistQuery {
     /// empty keeps every row.
     pub filter: String,
     pub regex: bool,
+    #[serde(with = "GroupingDef")]
     pub grouping: HistogramGrouping,
     pub scope: HistScope,
+}
+
+/// The engine's [`HistogramGrouping`] as serde sees it (the engine does not deserialize it).
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "HistogramGrouping")]
+enum GroupingDef {
+    Class,
+    Superclass,
+    ClassLoader,
+    Package,
 }
 
 impl Default for HistQuery {
@@ -123,6 +137,15 @@ pub(crate) struct Histogram {
     retained: bool,
     /// Why there are no rows, when the query could not run (a bad regular expression).
     pub error: Option<String>,
+}
+
+/// What a histogram's view reads about its rows besides the rows ([`FromSpec::Info`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct HistInfo {
+    /// [`Histogram::error`].
+    pub error: Option<String>,
+    /// [`Histogram::has_retained`].
+    pub has_retained: bool,
 }
 
 fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
@@ -448,6 +471,23 @@ impl RowSource for Histogram {
                 object: key,
                 class: Some(key),
             }),
+        }
+    }
+}
+
+impl FromSpec for Histogram {
+    const KIND: RowsKind = RowsKind::Histogram;
+    type Spec = HistQuery;
+    type Info = HistInfo;
+
+    fn build(heap: &Arc<Heap>, spec: &HistQuery) -> Self {
+        Histogram::build(Arc::clone(heap), spec)
+    }
+
+    fn info(&self) -> HistInfo {
+        HistInfo {
+            error: self.error.clone(),
+            has_retained: self.has_retained(),
         }
     }
 }

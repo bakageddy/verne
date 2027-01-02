@@ -41,6 +41,7 @@ mod out;
 mod paging;
 mod platform;
 mod records;
+mod remote;
 mod scroll;
 mod selfcheck;
 mod sources;

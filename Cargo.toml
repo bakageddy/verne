@@ -58,6 +58,8 @@ getrandom = "0.4.4"
 gpui-kit = "1.2.0"
 libc = "0.2.192"
 memmap2 = "0.9.12"
+# The app's message protocol (`crates/verne-app/src/remote`): serde in, bytes out, no std needed.
+postcard = { version = "1.2.0", default-features = false, features = ["alloc"] }
 rayon = "1.12.0"
 # Regular expressions for filters, skip patterns and exclude lists (small, no unsafe, wasm32).
 regex-lite = "0.1.8"
