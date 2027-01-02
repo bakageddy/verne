@@ -437,6 +437,11 @@ impl<S: TreeSource> TreeModel<S> {
         }
     }
 
+    /// Whether the tree has not arrived yet.
+    pub(crate) fn is_pending(&self) -> bool {
+        matches!(self.mode, Mode::Pending(_))
+    }
+
     /// Whether the tree is built in this process.
     pub(crate) fn is_direct(&self) -> bool {
         matches!(self.mode, Mode::Direct(_))

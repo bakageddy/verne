@@ -26,6 +26,8 @@ pub(crate) struct DominatorView {
     pub table: Entity<DomTable>,
     /// A reveal sent to a remote tree whose answer is not seen yet.
     revealing: bool,
+    /// An object to reveal once the remote tree opens.
+    waiting: Option<u32>,
     _subs: Vec<Subscription>,
 }
 
@@ -57,25 +59,16 @@ pub(crate) fn open(
         ];
         if pending {
             let work = data.tree::<Dominators>(DomSpec::default(), cx);
-            let table = table.clone();
-            cx.spawn(async move |_, cx| {
+            cx.spawn(async move |this, cx| {
                 let tree = work.await;
-                table.update(cx, |t, cx| match tree {
-                    Ok(src) => {
-                        t.columns = src.columns();
-                        t.mutate(Anchor::Top, cx, |m, cx| m.set_tree(src, cx));
-                    }
-                    Err(e) => {
-                        t.status = format!("Cannot open the dominator tree: {e}").into();
-                        cx.notify();
-                    }
-                });
+                let _ = this.update(cx, |this, cx| this.opened(tree, cx));
             })
             .detach();
         }
         DominatorView {
             table,
             revealing: false,
+            waiting: None,
             _subs: subs,
         }
     }))
@@ -86,8 +79,12 @@ impl DominatorView {
     /// (unreachable). A remote tree answers later: then an object not in it is told in the
     /// table's status.
     pub(crate) fn reveal(&mut self, id: u32, cx: &mut Context<Self>) -> bool {
-        let direct = self.table.read(cx).model.is_direct();
-        if !direct {
+        let m = &self.table.read(cx).model;
+        if m.is_pending() {
+            self.waiting = Some(id);
+            return true;
+        }
+        if !m.is_direct() {
             self.revealing = true;
             self.table.update(cx, |t, cx| t.reveal_object(id, cx));
             return true;
@@ -98,6 +95,24 @@ impl DominatorView {
         };
         self.table.update(cx, |t, cx| t.reveal(chain, cx));
         true
+    }
+
+    /// The remote tree opened (or failed to): it replaces the columns, and an object asked
+    /// for meanwhile is revealed.
+    fn opened(&mut self, tree: Result<TreeSrc<Dominators>, String>, cx: &mut Context<Self>) {
+        self.table.update(cx, |t, cx| match tree {
+            Ok(src) => {
+                t.columns = src.columns();
+                t.mutate(Anchor::Top, cx, |m, cx| m.set_tree(src, cx));
+            }
+            Err(e) => {
+                t.status = format!("Cannot open the dominator tree: {e}").into();
+                cx.notify();
+            }
+        });
+        if let Some(id) = self.waiting.take() {
+            self.reveal(id, cx);
+        }
     }
 
     /// Tells a remote reveal's miss once its answer is in.
