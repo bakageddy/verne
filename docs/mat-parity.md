@@ -233,8 +233,8 @@ Value, Find Strings and the reports. Resolvers registered in the `api` plugin un
 
 MAT's OQL is a SQL-like language over heap objects. verne has no OQL; `verne sql` answers SQL
 over tables of the index (objects, classes, references, GC roots, threads, frames, statics;
-`docs/sql-schema.md`) with table functions for graph navigation. What it lacks is object field
-values and collection contents: those rows stay `not yet`.
+`docs/sql-schema.md`) with table functions for graph navigation, and functions that read an
+object's fields, an array's elements and a collection's entries.
 
 | MAT name | Category | What it answers | Needs | verne today | Notes |
 |---|---|---|---|---|---|
