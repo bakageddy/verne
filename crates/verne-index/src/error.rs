@@ -43,6 +43,9 @@ pub enum IndexError {
     /// More objects (or classes) than 32-bit object ids can number.
     #[error("too many objects for 32-bit object ids")]
     TooManyObjects,
+    /// More objects than [`crate::FrontOptions::max_objects`] allows.
+    #[error("the dump has {objects} objects, more than the limit of {max}")]
+    ObjectLimit { objects: u64, max: u64 },
     /// A later pass saw different objects than pass 1: the file changed while indexing.
     #[error("the dump changed while it was being indexed")]
     DumpChanged,
