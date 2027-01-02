@@ -19,6 +19,13 @@ pub(crate) enum RowsKind {
     Histogram,
 }
 
+/// The trees a client can open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum TreeKind {
+    /// The dominator tree (spec: a `DomSpec`).
+    Dominators,
+}
+
 /// The questions a client can ask.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum AskKind {
@@ -55,6 +62,25 @@ pub(crate) enum Request {
     RowOfKey { rows: Handle, key: u32 },
     /// Drop a source; answered [`Reply::Closed`].
     CloseRows { rows: Handle },
+    /// Build a tree of `kind` from `spec` (the postcard of its spec) with its first level
+    /// listed; answered [`Reply::Tree`].
+    OpenTree { kind: TreeKind, spec: Vec<u8> },
+    /// Visible rows `start..end` of a tree; answered [`Reply::TreePage`].
+    TreeRows { tree: Handle, start: u64, end: u64 },
+    /// Expand or collapse visible row `row`; answered [`Reply::TreeChanged`].
+    ToggleTree { tree: Handle, row: u64 },
+    /// Order every level by column `col`, keeping the expanded nodes expanded; answered
+    /// [`Reply::Tree`] under the same handle.
+    SortTree {
+        tree: Handle,
+        col: u32,
+        descending: bool,
+    },
+    /// Expand the nodes down to the one that stands for `object`; answered
+    /// [`Reply::Revealed`].
+    RevealInTree { tree: Handle, object: u32 },
+    /// Drop a tree; answered [`Reply::Closed`].
+    CloseTree { tree: Handle },
     /// A question of `kind` (`body` is its postcard); answered [`Reply::Answer`].
     Ask { kind: AskKind, body: Vec<u8> },
     /// Index the dump at `source` and serve it from now on; answered with zero or more
@@ -72,8 +98,17 @@ pub(crate) enum Reply {
     Page(Vec<PageRow>),
     /// The row of the key, if the source has it.
     RowOfKey(Option<u64>),
-    /// The source was dropped.
+    /// The source or tree was dropped.
     Closed,
+    /// A tree was opened or sorted.
+    Tree(TreeHead),
+    /// The visible rows asked for, in order.
+    TreePage(Vec<TreeRow>),
+    /// A row was toggled (or was a leaf): the visible rows now.
+    TreeChanged { row_count: u64 },
+    /// The row of the revealed node (`None` when the tree does not show the object, and
+    /// then nothing changed), and the visible rows now.
+    Revealed { row: Option<u64>, row_count: u64 },
     /// The postcard of the question's answer.
     Answer(Vec<u8>),
     /// A stage of building the index started (its name).
@@ -109,6 +144,36 @@ pub(crate) struct PageRow {
     /// Its stable key (`RowSource::row_key`).
     pub key: Option<u32>,
     /// The object it stands for (`RowSource::target`).
+    pub target: Option<Target>,
+}
+
+/// What a client knows about an open tree without fetching rows.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct TreeHead {
+    /// The name later requests use.
+    pub handle: Handle,
+    pub columns: Vec<ColumnSpec>,
+    /// Visible rows.
+    pub row_count: u64,
+    /// Per column, whether it sorts.
+    pub sortable: Vec<bool>,
+    /// The order of each level's children: `(column, descending)`.
+    pub sort_order: Option<(u32, bool)>,
+    /// The postcard of the tree's [`FromTreeSpec::Info`](super::FromTreeSpec::Info).
+    pub info: Vec<u8>,
+}
+
+/// One visible row of a tree, with its place in it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct TreeRow {
+    pub row: Row,
+    /// 0 for the first level.
+    pub depth: u32,
+    pub expandable: bool,
+    pub expanded: bool,
+    /// The child indices from the root down to it: its key while the order stays.
+    pub path: Vec<u32>,
+    /// The object it stands for.
     pub target: Option<Target>,
 }
 

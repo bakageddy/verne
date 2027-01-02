@@ -16,8 +16,8 @@ use crate::adapter::{DOM_ROOT, DomNode, Heap};
 use crate::format::{group_digits, percent, size};
 use crate::lazy_tree::ChildList;
 use crate::objects::{size_cells, target_in};
-use crate::remote::FromSpec;
-use crate::remote::proto::RowsKind;
+use crate::remote::proto::{RowsKind, TreeKind};
+use crate::remote::{FromSpec, FromTreeSpec};
 use crate::ui::paged::RowSource;
 use crate::ui::style::Kind;
 use crate::ui::tree_table::TreeSource;
@@ -803,6 +803,36 @@ impl TreeSource for Dominators {
             base: self.base,
             sort: (col, descending),
         })
+    }
+}
+
+/// What a client opens the dominator tree with.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct DomSpec {
+    /// The order of each level: `(column, descending)`; `None` for the stored order
+    /// (largest retained first). A column that does not sort keeps the stored order.
+    pub sort: Option<(u32, bool)>,
+}
+
+impl FromTreeSpec for Dominators {
+    const KIND: TreeKind = TreeKind::Dominators;
+    type Spec = DomSpec;
+    type Info = ();
+
+    fn build(heap: &Arc<Heap>, spec: &DomSpec) -> Self {
+        let tree = Self::new(Arc::clone(heap));
+        spec.sort
+            .and_then(|(col, desc)| {
+                let col = usize::try_from(col).ok().filter(|&c| tree.sortable(c))?;
+                tree.sorted_by(col, desc)
+            })
+            .unwrap_or(tree)
+    }
+
+    fn info(&self) {}
+
+    fn chain_to(&self, object: u32) -> Option<Vec<DomNode>> {
+        crate::objects::dominators_of(&self.heap, object)
     }
 }
 

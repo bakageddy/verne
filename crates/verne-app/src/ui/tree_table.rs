@@ -21,7 +21,7 @@ use crate::ui::vtable::{
 };
 
 /// Children of a list looked at for rows to expand again after a sort.
-const REEXPAND_SCAN: u64 = 50_000;
+pub(crate) const REEXPAND_SCAN: u64 = 50_000;
 
 /// Children lists at most this expensive are computed on the UI thread.
 pub(crate) const SYNC_COST: u64 = 1 << 16;

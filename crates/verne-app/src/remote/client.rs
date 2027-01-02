@@ -57,6 +57,10 @@ fn unexpected(reply: Reply) -> String {
         Reply::Answer(_) => "an answer",
         Reply::Progress(_) => "progress",
         Reply::Opened(_) => "opened",
+        Reply::Tree(_) => "a tree",
+        Reply::TreePage(_) => "a page of a tree",
+        Reply::TreeChanged { .. } => "a changed tree",
+        Reply::Revealed { .. } => "revealed",
     };
     format!("unexpected reply: {name}")
 }

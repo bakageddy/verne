@@ -12,12 +12,14 @@ use web_time::Instant;
 
 use super::dump::GetDumpInfo;
 use super::proto::{
-    AskKind, DumpRef, Envelope, Handle, PageRow, Reply, Request, RowsHead, RowsKind, decode, encode,
+    AskKind, DumpRef, Envelope, Handle, PageRow, Reply, Request, RowsHead, RowsKind, TreeKind,
+    decode, encode,
 };
-use super::{Ask, FromSpec};
+use super::tree::{OpenTree, ServedTree};
+use super::{Ask, FromSpec, FromTreeSpec};
 use crate::adapter::Heap;
 use crate::open::index_in_memory;
-use crate::sources::Histogram;
+use crate::sources::{Dominators, Histogram};
 
 /// Opens the dump a [`DumpRef`] names, for [`Request::OpenDump`].
 pub(crate) type Opener = Box<dyn Fn(&DumpRef) -> Result<Arc<dyn DumpSource>, String> + Send>;
@@ -88,7 +90,8 @@ pub(crate) struct Server {
     /// `None` until [`Server::set_heap`] or an [`Request::OpenDump`].
     heap: Option<Arc<Heap>>,
     open: HashMap<Handle, Box<dyn Open>>,
-    /// The handle the next opened source gets.
+    trees: HashMap<Handle, Box<dyn OpenTree>>,
+    /// The handle the next opened source or tree gets.
     next: Handle,
     opener: Opener,
     /// [`Request::OpenDump`] fails for a dump with more objects than this.
@@ -97,6 +100,10 @@ pub(crate) struct Server {
 
 fn unknown(rows: Handle) -> Reply {
     Reply::Failed(format!("no open rows with handle {rows}"))
+}
+
+fn unknown_tree(tree: Handle) -> Reply {
+    Reply::Failed(format!("no open tree with handle {tree}"))
 }
 
 impl Server {
@@ -110,16 +117,18 @@ impl Server {
         Self {
             heap: None,
             open: HashMap::new(),
+            trees: HashMap::new(),
             next: 0,
             opener,
             max_objects: cfg!(target_arch = "wasm32").then_some(WASM_MAX_OBJECTS),
         }
     }
 
-    /// Serves this heap from now on; every open source is dropped.
+    /// Serves this heap from now on; every open source and tree is dropped.
     pub(crate) fn set_heap(&mut self, heap: Arc<Heap>) {
         self.heap = Some(heap);
         self.open.clear();
+        self.trees.clear();
     }
 
     /// Answers one request; `progress` hears each stage of an [`Request::OpenDump`].
@@ -163,6 +172,46 @@ impl Server {
             Request::CloseRows { rows } => match self.open.remove(&rows) {
                 Some(_) => Reply::Closed,
                 None => unknown(rows),
+            },
+            Request::OpenTree { kind, spec } => match kind {
+                TreeKind::Dominators => self.open_tree::<Dominators>(&heap, &spec),
+            },
+            Request::TreeRows { tree, start, end } => match self.trees.get(&tree) {
+                Some(t) => Reply::TreePage(t.page(start, end)),
+                None => unknown_tree(tree),
+            },
+            Request::ToggleTree { tree, row } => match self.trees.get_mut(&tree) {
+                Some(t) => {
+                    t.toggle(row);
+                    Reply::TreeChanged {
+                        row_count: t.row_count(),
+                    }
+                }
+                None => unknown_tree(tree),
+            },
+            Request::SortTree {
+                tree,
+                col,
+                descending,
+            } => {
+                let Some(t) = self.trees.get_mut(&tree) else {
+                    return unknown_tree(tree);
+                };
+                if !t.sort(usize::try_from(col).unwrap_or(usize::MAX), descending) {
+                    return Reply::Failed(format!("this tree does not sort by column {col}"));
+                }
+                t.head(tree).map_or_else(Reply::Failed, Reply::Tree)
+            }
+            Request::RevealInTree { tree, object } => match self.trees.get_mut(&tree) {
+                Some(t) => Reply::Revealed {
+                    row: t.reveal(object),
+                    row_count: t.row_count(),
+                },
+                None => unknown_tree(tree),
+            },
+            Request::CloseTree { tree } => match self.trees.remove(&tree) {
+                Some(_) => Reply::Closed,
+                None => unknown_tree(tree),
             },
             Request::Ask { kind, body } => match kind {
                 AskKind::DumpInfo => answer::<GetDumpInfo>(&heap, &body),
@@ -230,13 +279,35 @@ impl Server {
         }
     }
 
-    /// Opens `src` under a fresh handle.
-    fn insert(&mut self, src: Box<dyn Open>) -> Reply {
-        let handle = self.next;
-        let Some(next) = handle.checked_add(1) else {
+    /// Builds a tree `S` from the postcard `spec` and opens it, its first level listed.
+    fn open_tree<S: FromTreeSpec>(&mut self, heap: &Arc<Heap>, spec: &[u8]) -> Reply {
+        let spec = match decode::<S::Spec>(spec) {
+            Ok(spec) => spec,
+            Err(e) => return Reply::Failed(format!("undecodable spec: {e}")),
+        };
+        let Some(handle) = self.fresh() else {
             return Reply::Failed("out of handles".to_owned());
         };
-        self.next = next;
+        let tree = ServedTree::new(Arc::new(S::build(heap, &spec)));
+        let reply = tree.head(handle).map_or_else(Reply::Failed, Reply::Tree);
+        if matches!(reply, Reply::Tree(_)) {
+            self.trees.insert(handle, Box::new(tree));
+        }
+        reply
+    }
+
+    /// A handle no source or tree of this server has had.
+    fn fresh(&mut self) -> Option<Handle> {
+        let handle = self.next;
+        self.next = handle.checked_add(1)?;
+        Some(handle)
+    }
+
+    /// Opens `src` under a fresh handle.
+    fn insert(&mut self, src: Box<dyn Open>) -> Reply {
+        let Some(handle) = self.fresh() else {
+            return Reply::Failed("out of handles".to_owned());
+        };
         match src.head(handle) {
             Ok(head) => {
                 self.open.insert(handle, src);
@@ -272,7 +343,7 @@ fn answer<A: Ask>(heap: &Arc<Heap>, body: &[u8]) -> Reply {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     #![allow(clippy::unwrap_used)]
 
     use std::sync::Arc;
@@ -289,7 +360,7 @@ mod tests {
     use crate::ui::paged::RowSource;
 
     /// The one reply `server` sends to the encoded message `msg`.
-    fn reply_to(server: &mut Server, msg: &[u8]) -> Envelope<Reply> {
+    pub(in crate::remote) fn reply_to(server: &mut Server, msg: &[u8]) -> Envelope<Reply> {
         let mut out = Vec::new();
         server.handle_bytes(msg, &mut |m| out.push(m));
         assert_eq!(out.len(), 1);
@@ -297,7 +368,7 @@ mod tests {
     }
 
     /// Sends `req` through the codec with a fresh id; checks the reply carries it.
-    fn call(server: &mut Server, id: &mut u64, req: Request) -> Reply {
+    pub(in crate::remote) fn call(server: &mut Server, id: &mut u64, req: Request) -> Reply {
         *id += 1;
         let msg = encode(&Envelope { id: *id, body: req }).unwrap();
         let env = reply_to(server, &msg);
@@ -305,7 +376,7 @@ mod tests {
         env.body
     }
 
-    fn open(server: &mut Server, id: &mut u64, q: &HistQuery) -> RowsHead {
+    pub(in crate::remote) fn open(server: &mut Server, id: &mut u64, q: &HistQuery) -> RowsHead {
         let req = Request::OpenRows {
             kind: Histogram::KIND,
             spec: encode(q).unwrap(),
@@ -316,7 +387,7 @@ mod tests {
         }
     }
 
-    fn failed(r: &Reply) -> bool {
+    pub(in crate::remote) fn failed(r: &Reply) -> bool {
         matches!(r, Reply::Failed(_))
     }
 
