@@ -10,6 +10,8 @@
 //!     last-used                empty; its modification time is the last open (for eviction)
 //!     <array>.bin              raw little-endian elements, no header; type and length are in
 //!                              meta.json
+//!     <name>.scratch           a stage's temporary array, only while it is built; never listed
+//!                              in meta.json, removed when dropped or by the next writer
 //!   .trash-<fingerprint>-<pid> a folder being deleted
 //! ```
 //!
@@ -29,6 +31,7 @@ compile_error!("the index format is little-endian and verne-store does not byte-
 mod map;
 mod meta;
 mod read;
+mod reserve;
 mod root;
 mod write;
 
@@ -51,6 +54,8 @@ pub const LOCK_FILE: &str = "lock";
 pub const USED_FILE: &str = "last-used";
 /// Extension of array files.
 pub const ARRAY_EXT: &str = "bin";
+/// Extension of scratch files (see [`IndexWriter::scratch_array`]).
+pub const SCRATCH_EXT: &str = "scratch";
 /// Longest array name.
 pub const MAX_NAME_LEN: usize = 64;
 
@@ -64,6 +69,8 @@ pub enum IndexError {
         #[source]
         source: io::Error,
     },
+    #[error("not enough disk space for {} ({bytes} bytes)", path.display())]
+    NoSpace { path: PathBuf, bytes: u64 },
     #[error("no complete index in {} (no {META_FILE})", dir.display())]
     Missing { dir: PathBuf },
     #[error(
@@ -136,6 +143,19 @@ pub(crate) fn io_err(path: &Path) -> impl FnOnce(io::Error) -> IndexError + '_ {
     }
 }
 
+/// The error for `source`, raised while creating the `bytes` long file `path`: a full disk is
+/// [`IndexError::NoSpace`], so the user is told what to free rather than shown an I/O error.
+pub(crate) fn create_err(path: &Path, bytes: u64, source: io::Error) -> IndexError {
+    if source.kind() == io::ErrorKind::StorageFull {
+        IndexError::NoSpace {
+            path: path.to_path_buf(),
+            bytes,
+        }
+    } else {
+        io_err(path)(source)
+    }
+}
+
 /// Checks an array name (it becomes a file name).
 pub(crate) fn check_name(name: &str) -> Result<(), IndexError> {
     let ok = !name.is_empty()
@@ -159,6 +179,11 @@ pub(crate) fn check_name(name: &str) -> Result<(), IndexError> {
 /// File name of an array.
 pub(crate) fn array_file(name: &str) -> String {
     format!("{name}.{ARRAY_EXT}")
+}
+
+/// File name of a scratch array.
+pub(crate) fn scratch_file(name: &str) -> String {
+    format!("{name}.{SCRATCH_EXT}")
 }
 
 /// Size in bytes of `len` elements of `ty`, if it fits in a `u64`.

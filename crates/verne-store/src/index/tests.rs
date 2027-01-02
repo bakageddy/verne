@@ -505,3 +505,126 @@ fn arrays_by_position_are_arrays_by_name() {
     ));
     assert_eq!(idx.position("missing"), None);
 }
+
+#[test]
+fn a_full_disk_is_its_own_error() {
+    let path = Path::new("/index/a.bin");
+    let full = std::io::Error::from(std::io::ErrorKind::StorageFull);
+    assert!(matches!(
+        create_err(path, 42, full),
+        IndexError::NoSpace { path: p, bytes: 42 } if p == path
+    ));
+    #[cfg(target_os = "linux")]
+    assert!(matches!(
+        create_err(path, 42, std::io::Error::from_raw_os_error(libc::ENOSPC)),
+        IndexError::NoSpace { .. }
+    ));
+    let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+    assert!(matches!(
+        create_err(path, 42, denied),
+        IndexError::Io { path: p, .. } if p == path
+    ));
+}
+
+/// The space is reserved with the asked length. Allocated blocks are not checked: the test
+/// folder's file system may not reserve space, and then the file is sparse.
+#[cfg(target_os = "linux")]
+#[test]
+fn reserved_file_arrays_have_their_length() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = folder(&tmp);
+    let w = new_writer(&dir);
+    let mut a = w.array::<u64>("reserved", 1 << 19).unwrap();
+    assert_eq!(
+        std::fs::metadata(dir.join("reserved.bin")).unwrap().len(),
+        4 << 20
+    );
+    assert!(a.iter().all(|&x| x == 0));
+    a[(1 << 19) - 1] = 7;
+    drop(a);
+    w.finish(Stage::Graph, &()).unwrap();
+    assert_eq!(
+        Index::open(&dir).unwrap().array::<u64>("reserved").unwrap()[(1 << 19) - 1],
+        7
+    );
+}
+
+#[test]
+fn scratch_arrays_live_in_files_outside_the_index() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = folder(&tmp);
+    let w = new_writer(&dir);
+    w.write_array("kept", &[1u32, 2]).unwrap();
+    // A scratch name may repeat an array's; truncating it leaves the array's length alone.
+    let mut s = w.scratch_array::<u32>("kept", 1000).unwrap();
+    let file = dir.join("kept.scratch");
+    assert!(file.exists());
+    assert!(s.iter().all(|&x| x == 0));
+    for (i, x) in s.iter_mut().enumerate() {
+        *x = u32::try_from(i).unwrap();
+    }
+    assert_eq!(&s[..], values_u32(1000).as_slice());
+    s.truncate(10);
+    assert_eq!(&s[..], values_u32(10).as_slice());
+    assert!(!w.has_array("nope") && w.has_array("kept"));
+    drop(s);
+    assert!(!file.exists());
+    assert!(matches!(
+        w.scratch_array::<u8>("Bad", 1),
+        Err(IndexError::InvalidName { .. })
+    ));
+    let empty = w.scratch_array::<u64>("empty", 0).unwrap();
+    assert!(empty.is_empty());
+    drop(empty);
+    let meta = w.finish(Stage::Graph, &()).unwrap();
+    assert_eq!(meta.arrays.len(), 1);
+    assert_eq!(meta.array("kept").unwrap().len, 2);
+    let json = std::fs::read_to_string(dir.join(META_FILE)).unwrap();
+    assert!(!json.contains("scratch") && !json.contains("empty"));
+    assert!(!dir.join("empty.scratch").exists());
+}
+
+#[test]
+fn scratch_places_arrays_in_ram_or_files() {
+    use crate::{Backing, Placement, Scratch};
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = folder(&tmp);
+    let w = new_writer(&dir);
+    assert_eq!(Scratch::ram().placement(), Placement::Ram);
+    assert_eq!(Scratch::RAM.placement(), Placement::Ram);
+    assert_eq!(Scratch::default().placement(), Placement::Ram);
+    let files = Scratch::files(&w);
+    assert_eq!(files.placement(), Placement::File);
+
+    let mut r = Scratch::ram()
+        .array::<u32>("s", 100, Backing::Heap)
+        .unwrap();
+    let mut f = files.array::<u32>("s", 100, Backing::Heap).unwrap();
+    assert_eq!(r.placement(), Placement::Ram);
+    assert_eq!(f.placement(), Placement::File);
+    for c in [&mut r, &mut f] {
+        assert_eq!(c.len(), 100);
+        assert!(c.iter().all(|&x| x == 0));
+        c[99] = 5;
+        c.truncate(50);
+        assert_eq!(c.len(), 50);
+    }
+    assert!(dir.join("s.scratch").exists());
+    drop((r, f));
+    assert!(!dir.join("s.scratch").exists());
+    w.finish(Stage::Graph, &()).unwrap();
+}
+
+#[test]
+fn extending_removes_stray_scratch_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = folder(&tmp);
+    let w = new_writer(&dir);
+    w.write_array("a", &[1u32]).unwrap();
+    w.finish(Stage::Graph, &()).unwrap();
+    std::fs::write(dir.join("x.scratch"), b"left by a crash").unwrap();
+    let w = IndexWriter::extend(&dir, WriterOptions::default()).unwrap();
+    assert!(!dir.join("x.scratch").exists());
+    assert!(dir.join("a.bin").exists());
+    drop(w);
+}

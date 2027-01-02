@@ -20,6 +20,7 @@ mod huge;
 #[cfg(not(target_family = "wasm"))]
 pub mod index;
 pub mod mem;
+mod scratch;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod sigbus;
 mod source;
@@ -30,6 +31,7 @@ pub use column::{Column, Outputs, Placement};
 pub use element::{Element, ElementType, as_bytes, as_bytes_mut, from_bytes, from_bytes_mut};
 pub use fingerprint::{EDGE_BYTES, Fingerprint, INDEX_FORMAT_VERSION, unix_nanos};
 pub use huge::{Backing, HugePageArray, Zeroable};
+pub use scratch::Scratch;
 pub use source::{
     AccessPattern, DumpSource, FileSource, MemorySource, PositionalOnly, ReadMode, SourceStat,
     StoreError,
