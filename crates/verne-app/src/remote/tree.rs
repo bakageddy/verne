@@ -543,4 +543,28 @@ mod tests {
         let third = f.open(DomSpec::default()).handle;
         assert!(![tree, rows, second].contains(&third));
     }
+
+    /// Open, expand, sort and reveal over `${VERNE_FIXTURES}/graph-g1.hprof`.
+    #[test]
+    #[ignore = "needs VERNE_FIXTURES"]
+    fn fixture_tree_through_the_server_matches() {
+        let dir = std::env::var("VERNE_FIXTURES")
+            .expect("set VERNE_FIXTURES to the folder that holds graph-g1.hprof");
+        let path = std::path::Path::new(&dir).join("graph-g1.hprof");
+        let dump =
+            std::fs::read(&path).unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()));
+        let heap = heap_of(dump);
+        let direct = Dominators::new(Arc::clone(&heap));
+        let mut f = Fixture::new(&heap);
+        let opened = f.open(DomSpec::default());
+        check_flat(&f.rows(opened.handle, 0, 500), &direct);
+        let (i, top) = first_expandable(&direct, DOM_ROOT).unwrap();
+        let n = f.toggle(opened.handle, u64::from(i));
+        assert_eq!(n, opened.row_count + direct.children(top).count());
+        check_flat(&f.rows(opened.handle, 0, 500), &direct);
+        check_sorts(&mut f, &direct, &opened, &[top]);
+        let kids = direct.children(top);
+        let second = kids.at(0).unwrap();
+        check_reveal(&mut f, &direct, &[top, second]);
+    }
 }
