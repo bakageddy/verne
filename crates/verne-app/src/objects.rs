@@ -8,6 +8,7 @@ use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
 use gpui_kit::SharedString;
+use serde::{Deserialize, Serialize};
 use verne_engine::{
     AllReferences, Excludes, InstanceOrder, MergedPaths, ObjectBrief, ObjectKind, Options,
     PathFilter, PathOptions, PathStatus, Query, RefCursor, Referrers, brief, dominator_chain,
@@ -19,6 +20,8 @@ use verne_index::verne_graph::NONE;
 use crate::adapter::Heap;
 use crate::format::{group_digits, percent, size};
 use crate::lazy_tree::ChildList;
+use crate::remote::FromTreeSpec;
+use crate::remote::proto::TreeKind;
 use crate::sources::Window;
 use crate::ui::paged::RowSource;
 use crate::ui::style::Kind;
@@ -116,7 +119,7 @@ fn empty_row(n: usize) -> Row {
 // ---- references ----
 
 /// Which references a tree follows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub(crate) enum Dir {
     /// The objects an object refers to (its first reference is its class).
     Outgoing,
@@ -246,6 +249,22 @@ impl RefTree {
             cursors: Mutex::default(),
             sort: None,
         }
+    }
+
+    /// The columns of a tree in direction `dir` (what a table shows before the tree opens).
+    pub(crate) fn column_specs(dir: Dir) -> Vec<ColumnSpec> {
+        let [s, r, p] = size_columns();
+        let (first, how) = match dir {
+            Dir::Outgoing => ("Refers to", "Held in"),
+            Dir::Incoming => ("Referred to by", "Through"),
+        };
+        vec![
+            ColumnSpec::name(first, 360.),
+            ColumnSpec::mono(how, 170.),
+            s,
+            r,
+            p,
+        ]
     }
 
     /// How each outgoing reference of `from` is held (one walk of its references; an array's
@@ -427,18 +446,7 @@ impl TreeSource for RefTree {
     type Kids = RefKids;
 
     fn columns(&self) -> Vec<ColumnSpec> {
-        let [s, r, p] = size_columns();
-        let (first, how) = match self.dir {
-            Dir::Outgoing => ("Refers to", "Held in"),
-            Dir::Incoming => ("Referred to by", "Through"),
-        };
-        vec![
-            ColumnSpec::name(first, 360.),
-            ColumnSpec::mono(how, 170.),
-            s,
-            r,
-            p,
-        ]
+        Self::column_specs(self.dir)
     }
 
     fn root(&self) -> RefNode {
@@ -576,6 +584,26 @@ pub(crate) struct PathRow {
     pub id: u32,
     pub parent: Option<u32>,
     pub cells: Row,
+}
+
+/// What a client opens a reference tree with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct RefSpec {
+    /// The tree's root object.
+    pub subject: u32,
+    pub dir: Dir,
+}
+
+impl FromTreeSpec for RefTree {
+    const KIND: TreeKind = TreeKind::References;
+    type Spec = RefSpec;
+    type Info = ();
+
+    fn build(heap: &Arc<Heap>, spec: &RefSpec) -> Self {
+        Self::new(Arc::clone(heap), spec.subject, spec.dir)
+    }
+
+    fn info(&self) {}
 }
 
 /// The merged shortest paths from GC roots to one object, as a tree from the object down to
