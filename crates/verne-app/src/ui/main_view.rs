@@ -41,7 +41,7 @@ use crate::metrics;
 use crate::platform;
 use crate::remote::Ask as _;
 use crate::remote::asks::{ClassName, GoItem, GoMatches, ObjectFacts};
-use crate::remote::dump::GetDumpInfo;
+use crate::remote::dump::{DumpInfo, GetDumpInfo};
 use crate::ui::body::{AnyBody, AnyTable, BodyEvent, DumpState, Memory};
 use crate::ui::object_panel::{NEEDS_FULL, ObjectPanel, PanelTab};
 use crate::ui::registry::{self, Arg, Stage, ViewKind, ViewSpec};
@@ -235,9 +235,22 @@ impl Drop for Baseline {
 }
 
 impl MainView {
+    /// The main window of `heap`, read here (or through the `--remote` loopback).
     pub(crate) fn new(heap: Arc<Heap>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let info = GetDumpInfo.answer(&heap);
         let data = Data::of(heap.clone());
+        Self::over(heap, data, info, window, cx)
+    }
+
+    /// The main window of the dump `info` describes, its views reading through `data`; `heap`
+    /// is for the views that still read it directly.
+    pub(crate) fn over(
+        heap: Arc<Heap>,
+        data: Data,
+        info: DumpInfo,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let panel = cx.new(|_| ObjectPanel::new(data.clone(), info.has_full));
         let state = cx.new(|_| DumpState {
             heap: heap.clone(),
