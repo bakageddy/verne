@@ -368,25 +368,29 @@ fn open_in_memory(req: &Request, progress: &SharedProgress) -> anyhow::Result<He
         req.path.clone(),
         &req.cancel,
         req.asked,
+        None,
         &mut |stage| Progress::push(progress, stage),
     )
 }
 
 /// Scans and indexes `src` in memory, both stages at once; `progress` hears each stage as it
 /// starts (`scan` first). `path` and `asked` (when the open was asked for) go in the run's info.
+/// A dump with more than `max_objects` objects is refused before its graph is built.
 pub(crate) fn index_in_memory(
     src: Arc<dyn DumpSource>,
     path: PathBuf,
     cancel: &Cancel,
     asked: Instant,
+    max_objects: Option<u64>,
     progress: &mut (dyn FnMut(&'static str) + Send),
 ) -> anyhow::Result<Heap> {
     progress("scan");
     let t = Instant::now();
     let scan = verne_index::scan_cancellable(&*src, cancel)?;
     let scan_seconds = t.elapsed().as_secs_f64();
-    let index =
-        verne_index::build_index_cancellable(&*src, &scan, &index_options(), progress, cancel)?;
+    let mut opts = index_options();
+    opts.front.max_objects = max_objects;
+    let index = verne_index::build_index_cancellable(&*src, &scan, &opts, progress, cancel)?;
     let mut graph_times = vec![("scan".to_owned(), scan_seconds)];
     graph_times.extend(index.times.iter().map(|t| (t.stage.to_owned(), t.seconds)));
     let run = RunInfo {

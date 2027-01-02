@@ -106,6 +106,7 @@ mod tests {
             PathBuf::from("tiny"),
             &Cancel::default(),
             web_time::Instant::now(),
+            None,
             &mut |s| stages.push(s.to_owned()),
         )
         .unwrap();
@@ -191,7 +192,7 @@ mod tests {
         let client = spawn(server);
         let e = open_dump(&client, tiny()).0.unwrap_err();
         assert!(e.contains(&format!("{objects} objects")), "{e}");
-        assert!(e.contains(&format!("the {max} ")), "{e}");
+        assert!(e.contains(&format!("limit of {max}")), "{e}");
         assert!(no_heap(&client));
     }
 

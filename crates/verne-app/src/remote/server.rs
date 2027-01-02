@@ -255,17 +255,17 @@ impl Server {
             DumpRef::Path(p) | DumpRef::Url(p) => PathBuf::from(p),
             DumpRef::Picked => PathBuf::new(),
         };
-        let heap = match index_in_memory(src, path, &Cancel::default(), asked, progress) {
+        let heap = match index_in_memory(
+            src,
+            path,
+            &Cancel::default(),
+            asked,
+            self.max_objects,
+            progress,
+        ) {
             Ok(heap) => heap,
             Err(e) => return Reply::Failed(format!("{e:#}")),
         };
-        // The scan does not count objects, so the limit is checked on the built index.
-        let objects = heap.counts().objects;
-        if let Some(max) = self.max_objects.filter(|&max| objects > max) {
-            return Reply::Failed(format!(
-                "the dump has {objects} objects, more than the {max} this server can index"
-            ));
-        }
         let heap = Arc::new(heap);
         let info = GetDumpInfo.answer(&heap);
         self.set_heap(heap);
