@@ -74,7 +74,10 @@ Known limits:
   thread: a dump of more than 48 million objects is refused, and the 46-million-object dump
   above takes about 70 seconds to open in Firefox and 3.8 GiB of that memory. It keeps no
   index between visits, leaves out the comparison views, and stops a running SQL query only
-  between the batches the query produces. It has been run in Firefox 162 on Linux only.
+  between the batches the query produces. A SQL query there has 256 MiB to work in and no disk
+  to spill to: on that dump a join of `refs` with `objects` fails with "Resources exhausted",
+  while scans, filters and aggregates over all its objects answer in about a second. It has
+  been run in Firefox 162 on Linux only.
 
 ## Speed
 
