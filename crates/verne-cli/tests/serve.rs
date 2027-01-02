@@ -1,5 +1,5 @@
 //! `verne serve` over plain HTTP/1.1: the site, the dump with Range, the token, the `Host`
-//! check, path traversal and the headers every response carries.
+//! check, path traversal, the headers every response carries, and serving no dump.
 
 #![cfg(feature = "web")]
 #![allow(
@@ -40,10 +40,11 @@ impl Drop for Server {
 }
 
 impl Server {
-    fn start(dump: &Path, site: &Path) -> Self {
+    /// Serves `site`, and `dump` if given; `note` is what the printed line adds to the URL.
+    fn start(dump: Option<&Path>, site: &Path, note: &str) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_verne"))
             .arg("serve")
-            .arg(dump)
+            .args(dump)
             .args(["--port", "0", "--site"])
             .arg(site)
             .env_remove("VERNE_WEB_DIR")
@@ -62,6 +63,8 @@ impl Server {
         read.unwrap();
         let rest = line
             .trim_end()
+            .strip_suffix(note)
+            .unwrap_or_else(|| panic!("not {note:?} at the end: {line:?}"))
             .strip_prefix("http://127.0.0.1:")
             .unwrap_or_else(|| panic!("not the URL: {line:?}"));
         let (port, token) = rest.split_once('/').unwrap();
@@ -199,7 +202,7 @@ fn serves_the_site_and_the_dump_on_localhost_only() {
     std::fs::write(&dump, &bytes).unwrap();
     let n = bytes.len();
 
-    let s = Server::start(&dump, &site);
+    let s = Server::start(Some(&dump), &site, "");
     let t = s.token.clone();
 
     // The site.
@@ -321,6 +324,32 @@ fn serves_the_site_and_the_dump_on_localhost_only() {
             r.status
         );
         assert_ne!(r.status, 200, "{p}");
+    }
+}
+
+#[test]
+fn serves_only_the_site_without_a_dump() {
+    let tmp = tempfile::tempdir().unwrap();
+    let site = tmp.path().join("site");
+    std::fs::create_dir_all(&site).unwrap();
+    std::fs::write(site.join("index.html"), INDEX).unwrap();
+    // Files the site happens to hold under the dump's paths are not served there either.
+    std::fs::write(site.join("dump"), SECRET).unwrap();
+    std::fs::write(site.join("dump.json"), SECRET).unwrap();
+
+    let s = Server::start(None, &site, " (no dump served)");
+    let t = s.token.clone();
+    let r = s.get(&format!("/{t}/"), &[]);
+    assert_eq!(r.status, 200);
+    assert_eq!(r.text(), INDEX);
+    r.check_headers("index");
+    for p in [format!("/{t}/dump"), format!("/{t}/dump.json")] {
+        for extra in [&[][..], &["Range: bytes=0-9"][..]] {
+            let r = s.get(&p, extra);
+            assert_eq!(r.status, 404, "{p} {extra:?}");
+            assert!(r.body.is_empty(), "{p} {extra:?}");
+            r.check_headers(&p);
+        }
     }
 }
 
