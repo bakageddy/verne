@@ -51,9 +51,14 @@
     )
 )]
 
+pub(crate) mod client;
 pub(crate) mod dump;
+#[cfg(not(target_family = "wasm"))]
+pub(crate) mod loopback;
 pub(crate) mod proto;
 mod server;
+#[cfg(test)]
+mod testheap;
 
 use std::sync::Arc;
 
