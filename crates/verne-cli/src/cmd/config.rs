@@ -2,7 +2,7 @@
 
 use serde_json::json;
 use verne_store::ReadMode;
-use verne_store::config::MemoryBudget;
+use verne_store::config::{FILE_BACKED_ABOVE, MemoryBudget, StorageMode};
 use verne_store::index::RootSource;
 
 use super::Context;
@@ -42,11 +42,26 @@ fn budget(b: MemoryBudget) -> String {
     }
 }
 
+fn storage(s: StorageMode) -> String {
+    match s {
+        StorageMode::Auto => format!(
+            "auto (file-backed above {})",
+            output::bytes(FILE_BACKED_ABOVE)
+        ),
+        StorageMode::Memory | StorageMode::File => s.to_string(),
+    }
+}
+
 /// `verne config show`: the effective settings and where each came from.
 pub(crate) fn show(ctx: &Context) -> anyhow::Result<()> {
     let c = &ctx.config;
     let threads = c.threads();
     let threads_from = if c.threads.is_some() {
+        "config file"
+    } else {
+        "default"
+    };
+    let storage_from = if c.storage.is_some() {
         "config file"
     } else {
         "default"
@@ -72,6 +87,8 @@ pub(crate) fn show(ctx: &Context) -> anyhow::Result<()> {
             "threads": threads,
             "threads_from": threads_from,
             "memory_budget_bytes": c.memory_budget.resolve(),
+            "storage": c.storage().to_string(),
+            "storage_from": storage_from,
             "mmap": c.read_mode() == ReadMode::Mapped,
             "mmap_from": mmap_from,
             "theme": theme,
@@ -94,6 +111,10 @@ pub(crate) fn show(ctx: &Context) -> anyhow::Result<()> {
             ),
             ("threads", format!("{threads} ({threads_from})")),
             ("memory budget", budget(c.memory_budget)),
+            (
+                "storage",
+                format!("{} ({storage_from})", storage(c.storage())),
+            ),
             (
                 "mmap",
                 format!("{} ({mmap_from})", c.read_mode() == ReadMode::Mapped),
