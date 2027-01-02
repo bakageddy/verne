@@ -399,7 +399,7 @@ pub(crate) static VIEWS: &[ViewSpec] = &[
         needs: Stage::Graph,
         takes: Takes::Nothing,
         panel: true,
-        through_data: false,
+        through_data: true,
         open: crate::ui::views::sql::open,
     },
 ];
