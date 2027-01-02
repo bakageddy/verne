@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use serde_json::{Value as Json, json};
-use verne_index::disk::{BuildReport, PlacementPolicy};
+use verne_index::disk::{BuildReport, PlacementPolicy, storage_name};
 use verne_store::index::Stage;
 
 use super::{Context, Dump};
@@ -46,6 +46,7 @@ pub(crate) fn report_json(dump: &Dump, r: &BuildReport) -> Json {
         "stage": r.stage.name(),
         "built": stages(&r.built),
         "rebuilt_because": r.rebuilt,
+        "storage": storage_name(dump.scratch),
         "counts": {
             "objects": m.graph.objects,
             "classes": m.graph.classes,
@@ -75,6 +76,7 @@ fn report_table(dump: &Dump, r: &BuildReport) -> String {
         ("dump", dump.path.display().to_string()),
         ("index", r.dir.display().to_string()),
         ("stage", r.stage.name().to_owned()),
+        ("storage", storage_name(dump.scratch).to_owned()),
         ("built", built),
         ("objects", output::count(m.graph.objects)),
         ("classes", output::count(m.graph.classes)),

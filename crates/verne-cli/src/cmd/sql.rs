@@ -20,6 +20,7 @@ use serde_json::json;
 use verne_index::disk::{PlacementPolicy, StoredIndex};
 use verne_sql::format::{Format as SqlFormat, Writer};
 use verne_sql::{Options, Query, Sql};
+use verne_store::config::StorageMode;
 use verne_store::index::Stage;
 
 use super::{Common, Context, Dump, exit};
@@ -84,6 +85,8 @@ pub(crate) struct Args {
                 else the OS cache directory)"
     )]
     index_dir: Option<PathBuf>,
+    #[arg(long, value_name = "auto|memory|file", help = super::STORAGE_HELP)]
+    storage: Option<StorageMode>,
 }
 
 fn parse_seconds(s: &str) -> Result<Duration, String> {
@@ -180,6 +183,7 @@ fn run(a: &Args, format: Format) -> anyhow::Result<()> {
     let ctx = Context::new(Common {
         index_dir: a.index_dir.as_deref(),
         format: None,
+        storage: a.storage,
     })?;
     let dump = Dump::open(&ctx, &a.dump, a.no_mmap)?;
     let threads = ctx.threads(a.threads);

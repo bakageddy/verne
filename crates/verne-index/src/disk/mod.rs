@@ -85,7 +85,7 @@ fn memory_storage() -> String {
 }
 
 /// The `storage` recorded for a stage whose scratch arrays were placed by `scratch`.
-pub(crate) fn storage_name(scratch: Placement) -> &'static str {
+pub fn storage_name(scratch: Placement) -> &'static str {
     match scratch {
         Placement::Ram => "memory",
         Placement::File => "file",
