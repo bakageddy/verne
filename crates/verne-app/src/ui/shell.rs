@@ -105,6 +105,9 @@ pub(crate) struct Shell {
     /// terminates the worker.
     #[cfg(target_family = "wasm")]
     remote: Option<Arc<crate::remote::client::Client>>,
+    /// The screen last told to the page's driver ([`Shell::tell_screen`]).
+    #[cfg(target_family = "wasm")]
+    told: &'static str,
 }
 
 /// An open under way: started before the window (see [`Shell::begin`]).
@@ -133,6 +136,8 @@ impl Shell {
             recent_rows: Rc::default(),
             #[cfg(target_family = "wasm")]
             remote: None,
+            #[cfg(target_family = "wasm")]
+            told: "",
         }
     }
 
@@ -511,6 +516,24 @@ impl Shell {
         cx.notify();
     }
 
+    /// Tells the page's driver which screen shows: `window.__verne_screen`.
+    #[cfg(target_family = "wasm")]
+    fn tell_screen(&mut self) {
+        let name = match self.screen {
+            Screen::Start { .. } => "start",
+            Screen::Indexing(_) => "indexing",
+            Screen::Ready(_) => "ready",
+            Screen::Failed { .. } => "failed",
+        };
+        if self.told == name {
+            return;
+        }
+        self.told = name;
+        if let Some(w) = web_sys::window() {
+            let _ = js_sys::Reflect::set(&w, &"__verne_screen".into(), &name.into());
+        }
+    }
+
     /// Shows the start screen, with its recent list read again.
     pub(crate) fn go_start(&mut self, error: Option<SharedString>, cx: &mut Context<Self>) {
         // A dump closed while its full stage builds: that build stops too.
@@ -637,6 +660,8 @@ impl Render for Shell {
             // The overview, the first view, draws from counts the open already read.
             crate::metrics::report_startup_once("overview_frame_started");
         }
+        #[cfg(target_family = "wasm")]
+        self.tell_screen();
         let theme = cx.theme().clone();
         let content = match &self.screen {
             Screen::Start { error } => {
