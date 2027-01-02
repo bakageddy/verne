@@ -76,6 +76,8 @@ pub(crate) mod proto;
 mod server;
 #[cfg(test)]
 mod testheap;
+#[cfg(target_family = "wasm")]
+pub(crate) mod web;
 
 use std::sync::Arc;
 

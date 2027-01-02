@@ -8622,6 +8622,7 @@ dependencies = [
  "anyhow",
  "futures",
  "gpui-kit",
+ "js-sys",
  "postcard",
  "rayon",
  "serde",
@@ -8631,6 +8632,9 @@ dependencies = [
  "verne-index",
  "verne-sql",
  "verne-store",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
  "web-time",
 ]
 

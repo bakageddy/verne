@@ -40,6 +40,21 @@ rayon.workspace = true
 # (gpui-kit's default `web-threads` needs nightly). Same version as the workspace entry.
 [target.'cfg(target_family = "wasm")'.dependencies]
 gpui-kit = { version = "1.2.0", default-features = false, features = ["gpui-pre", "component", "assets"] }
+# The Web Worker that serves the protocol, and the page's end of it (`src/remote/web.rs`).
+js-sys.workspace = true
+wasm-bindgen.workspace = true
+wasm-bindgen-futures.workspace = true
+web-sys = { workspace = true, features = [
+    "console",
+    "DedicatedWorkerGlobalScope",
+    "ErrorEvent",
+    "Location",
+    "MessageEvent",
+    "Window",
+    "Worker",
+    "WorkerOptions",
+    "WorkerType",
+] }
 
 [dev-dependencies]
 verne-hprof = { workspace = true, features = ["testkit"] }
