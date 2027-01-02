@@ -236,6 +236,8 @@ jobs:
           mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources"
           cp target/release/verne-app "$bundle/Contents/MacOS/verne-app"
           cp LICENSE-MIT LICENSE-APACHE "$bundle/Contents/Resources/"
+          # The icon Info.plist names (CFBundleIconFile).
+          cp packaging/verne.icns "$bundle/Contents/Resources/verne.icns"
           sed "s/@VERSION@/$VERSION/g" packaging/Info.plist > "$bundle/Contents/Info.plist"
           # An ad-hoc signature, which Apple silicon needs to run a program at all. It is not
           # a developer's signature: macOS still asks before a downloaded copy first starts.
