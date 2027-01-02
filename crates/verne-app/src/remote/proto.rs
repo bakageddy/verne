@@ -28,6 +28,10 @@ pub(crate) enum RowsKind {
 pub(crate) enum TreeKind {
     /// The dominator tree (spec: a `DomSpec`).
     Dominators,
+    /// An object's outgoing or incoming references (spec: a `RefSpec`).
+    References,
+    /// The shortest paths from GC roots to an object (spec: a `PathSpec`).
+    Paths,
 }
 
 /// The questions a client can ask.

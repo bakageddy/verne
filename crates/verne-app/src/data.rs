@@ -235,10 +235,6 @@ impl<S: TreeSource> TreeSrc<S> {
 }
 
 impl<S: FromTreeSpec> TreeSrc<S> {
-    #[cfg_attr(
-        not(target_family = "wasm"),
-        expect(dead_code, reason = "no tree has an info to show yet")
-    )]
     pub(crate) fn info(&self) -> Result<S::Info, String> {
         match self {
             Self::Direct(s) => Ok(s.info()),
