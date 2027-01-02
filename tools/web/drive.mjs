@@ -10,23 +10,27 @@
 //                           x,y in the screenshot's pixels (the page's CSS pixels times
 //                           devicePixelRatio); repeated, the clicks run in order, each after_ms
 //                           after the one before
-//   --then-file path        after the clicks, put that file into the page's first <input type=file>
+//   --type text             after the clicks, type that text (one key press a character)
+//   --key combo             then press that key or chord (`ctrl+Enter`, `Escape`; repeatable)
+//   --then-file path        after the keys, put that file into the page's first <input type=file>
 //   --then-until js         then wait until that is truthy (within `--timeout` ms more)
 //   --settle ms             wait that long after all the above before `--shot`
 //   --shot out.png          a screenshot of the page after `--until` held, or after the timeout
 //   --pref name=value       a Firefox preference (repeatable; true/false/numbers as such)
 //   --ff-log                print Firefox's own lines about GL, Vulkan and WebGPU at the end
 // usage: node drive.mjs <url> [--timeout ms] [--until js] [--eval js] [--set-file path]
-//        [--xvfb] [--script js] [--click x,y[,after_ms]]... [--then-file path] [--then-until js]
-//        [--settle ms] [--shot out.png] [--pref name=value]... [--ff-log]
+//        [--xvfb] [--script js] [--click x,y[,after_ms]]... [--type text] [--key combo]...
+//        [--then-file path] [--then-until js] [--settle ms] [--shot out.png]
+//        [--pref name=value]... [--ff-log]
 import { spawn } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
 const usage = 'usage: node drive.mjs <url> [--timeout ms] [--until js] [--eval js] [--set-file path] '
-  + '[--xvfb] [--script js] [--click x,y[,after_ms]]... [--then-file path] [--then-until js] '
-  + '[--settle ms] [--shot out.png] [--pref name=value]... [--ff-log]';
+  + '[--xvfb] [--script js] [--click x,y[,after_ms]]... [--type text] [--key combo]... '
+  + '[--then-file path] [--then-until js] [--settle ms] [--shot out.png] '
+  + '[--pref name=value]... [--ff-log]';
 const argv = process.argv.slice(2);
 const url = argv[0];
 if (!url || url.startsWith('--')) {
@@ -45,6 +49,10 @@ const script = opt('--script', null);
 const thenFile = opt('--then-file', null);
 const thenUntil = opt('--then-until', null);
 const clicks = argv.flatMap((a, i) => (a === '--click' && i + 1 < argv.length ? [argv[i + 1]] : []));
+const typed = opt('--type', null);
+const chords = argv.flatMap((a, i) => (a === '--key' && i + 1 < argv.length ? [argv[i + 1]] : []));
+// WebDriver's code points for the keys a chord may name.
+const KEYS = { ctrl: '\uE009', shift: '\uE008', alt: '\uE00A', enter: '\uE007', escape: '\uE00C', tab: '\uE004' };
 const settle = Number(opt('--settle', '0'));
 const shot = opt('--shot', null) && resolve(opt('--shot', null));
 const ffLog = argv.includes('--ff-log');
@@ -183,6 +191,13 @@ try {
       await send('input.performActions', { context, actions: [{ type: 'pointer', id: 'mouse',
         parameters: { pointerType: 'mouse' }, actions: [{ type: 'pointerMove', x: Math.round(x / dpr), y: Math.round(y / dpr) },
           { type: 'pointerDown', button: 0 }, { type: 'pointerUp', button: 0 }] }] });
+    }
+    const press = (actions) => send('input.performActions', { context, actions: [{ type: 'key', id: 'keys', actions }] });
+    if (typed) await press([...typed].flatMap((c) => [{ type: 'keyDown', value: c }, { type: 'keyUp', value: c }]));
+    for (const chord of chords) {
+      const keys = chord.split('+').map((k) => KEYS[k.toLowerCase()] ?? k);
+      await press([...keys.map((value) => ({ type: 'keyDown', value })),
+        ...keys.toReversed().map((value) => ({ type: 'keyUp', value }))]);
     }
     if (thenFile) await putFile(thenFile, Date.now() + timeout);
     if (thenUntil) await waitFor(thenUntil, Date.now() + timeout);
