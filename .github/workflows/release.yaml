@@ -404,6 +404,11 @@ jobs:
       - name: Build the site
         run: just web-build
 
+      # The same site, for GitHub Pages (the `pages` job below publishes it).
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: target/web/site
+
       - name: Build the CLI with the server
         run: cargo build --release --locked -p verne-cli --features web
 
@@ -437,6 +442,24 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: gh release upload "$GITHUB_REF_NAME" dist/* --clobber
 
+  # The web version on GitHub Pages: the site the server job built, as it is. The page reads
+  # a dump the visitor picks on their own machine; nothing is uploaded. Pages has to be
+  # switched on in the repository settings (source: GitHub Actions), and its `github-pages`
+  # environment has to allow `v*` tags to deploy.
+  pages:
+    name: GitHub Pages
+    needs: server
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@v5
+
   # The flake builds for Nix users (`nix build`, `nix run`). It is checked here and does not
   # feed the release: the packages above are the ones that run on a stock system.
   nix:
@@ -463,6 +486,8 @@ jobs:
     steps:
       - uses: actions/download-artifact@v8
         with:
+          # The packages only, not the site for GitHub Pages.
+          pattern: packages-*
           path: dist
           merge-multiple: true
 
