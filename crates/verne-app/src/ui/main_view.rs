@@ -37,7 +37,6 @@ use gpui_kit::{
 use crate::adapter::Heap;
 use crate::data::Data;
 use crate::format::{bytes, group_digits};
-use crate::metrics;
 use crate::platform;
 use crate::remote::Ask as _;
 use crate::remote::asks::{ClassName, GoItem, GoMatches, ObjectFacts};
@@ -456,12 +455,16 @@ impl MainView {
 
     /// Reads the process's memory every two seconds, off the UI thread: `smaps_rollup` walks
     /// every mapping, tens of milliseconds with a large index mapped, too slow for a frame.
+    #[cfg(not(target_family = "wasm"))]
     fn watch_memory(window: &mut Window, cx: &mut Context<Self>) {
         cx.spawn_in(window, async move |this, cx| {
             loop {
-                let read = cx
-                    .background_executor()
-                    .spawn(async { (metrics::rss_split(), metrics::peak_rss_bytes()) });
+                let read = cx.background_executor().spawn(async {
+                    (
+                        crate::metrics::rss_split(),
+                        crate::metrics::peak_rss_bytes(),
+                    )
+                });
                 let (split, peak) = read.await;
                 let ok = this.update(cx, |this, cx| {
                     this.state.update(cx, |s, cx| {
@@ -475,6 +478,43 @@ impl MainView {
                 });
                 if ok.is_err() {
                     return;
+                }
+                cx.background_executor().timer(MEMORY_EVERY).await;
+            }
+        })
+        .detach();
+    }
+
+    /// Asks the worker for its memory every two seconds: it holds the index, and a tab's
+    /// memory ends at 4 GiB. A failed ask keeps the last figure; a server that cannot tell
+    /// is not asked again.
+    #[cfg(target_family = "wasm")]
+    fn watch_memory(window: &mut Window, cx: &mut Context<Self>) {
+        use crate::remote::dump::GetServerMemory;
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                let Ok(ask) = this.update(cx, |this, cx| {
+                    this.state.read(cx).data.ask(GetServerMemory, cx)
+                }) else {
+                    return;
+                };
+                match ask.await {
+                    Ok(Some(b)) => {
+                        let ok = this.update(cx, |this, cx| {
+                            this.state.update(cx, |s, cx| {
+                                s.memory = Some(Memory {
+                                    anon: Some(b),
+                                    ..Memory::default()
+                                });
+                                cx.notify();
+                            });
+                        });
+                        if ok.is_err() {
+                            return;
+                        }
+                    }
+                    Ok(None) => return,
+                    Err(_) => {}
                 }
                 cx.background_executor().timer(MEMORY_EVERY).await;
             }

@@ -31,7 +31,8 @@ use crate::format::{bytes, seconds};
 use crate::platform::Scripted;
 use crate::ui::shell::{Indexing, Shell};
 use crate::ui::style::{
-    MEASURE, RADIUS_LG, TEXT_LG, TEXT_MD, TEXT_SM, heading, key_cap, middle_ellipsis, pal, sp,
+    MEASURE, Palette, RADIUS_LG, TEXT_LG, TEXT_MD, TEXT_SM, heading, key_cap, middle_ellipsis, pal,
+    sp,
 };
 
 /// The most dumps the start screen lists.
@@ -297,8 +298,34 @@ pub(crate) fn render_start(
         .into_any_element()
 }
 
+/// The indexing screen's line under the title: the dump's path, left out when it is only the
+/// title's name (in the browser, which has no path).
+fn path_line(path: &std::path::Path, name: &str, p: &Palette) -> Option<impl IntoElement> {
+    let path = path.display().to_string();
+    (path != name).then(|| {
+        div()
+            .text_size(px(TEXT_SM))
+            .text_color(p.text_faint)
+            .child(middle_ellipsis(&path, 80))
+    })
+}
+
+/// The indexing screen's memory clause: natively the process's memory. The browser leaves it
+/// out: the worker answers one request at a time, so it cannot tell its memory while it
+/// indexes.
+fn indexing_memory() -> String {
+    if cfg!(target_family = "wasm") {
+        String::new()
+    } else {
+        format!(
+            ", memory {}",
+            crate::metrics::rss_bytes().map_or_else(|| "n/a".into(), bytes)
+        )
+    }
+}
+
 /// The indexing screen: the dump, the stages run so far with their times (the current one
-/// marked), the elapsed time and the process's memory, and "Back to start".
+/// marked), the elapsed time and (natively) the process's memory, and "Back to start".
 pub(crate) fn render_indexing(ix: &Indexing, cx: &mut Context<Shell>) -> AnyElement {
     let p = pal(cx);
     let now = Instant::now();
@@ -344,6 +371,7 @@ pub(crate) fn render_indexing(ix: &Indexing, cx: &mut Context<Shell>) -> AnyElem
         || ix.path.display().to_string(),
         |n| n.to_string_lossy().into_owned(),
     );
+    let memory = indexing_memory();
     v_flex()
         .size_full()
         .items_center()
@@ -358,20 +386,14 @@ pub(crate) fn render_indexing(ix: &Indexing, cx: &mut Context<Shell>) -> AnyElem
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(format!("Indexing {name}")),
                 )
-                .child(
-                    div()
-                        .text_size(px(TEXT_SM))
-                        .text_color(p.text_faint)
-                        .child(middle_ellipsis(&ix.path.display().to_string(), 80)),
-                )
+                .children(path_line(&ix.path, &name, p))
                 .child(
                     div()
                         .text_size(px(TEXT_SM))
                         .text_color(p.text_muted)
                         .child(format!(
-                            "{INDEX_KEPT} Elapsed {}, memory {}.",
+                            "{INDEX_KEPT} Elapsed {}{memory}.",
                             seconds(ix.started.elapsed().as_secs_f64()),
-                            crate::metrics::rss_bytes().map_or_else(|| "n/a".into(), bytes)
                         )),
                 )
                 .child(
