@@ -1,9 +1,9 @@
 //! SQL over a verne index, on Apache `DataFusion`: what `verne sql` and `verne schema` run.
 //!
 //! Rules for this crate:
-//! - No `unsafe`. Arrow buffers point into the index's mappings through
-//!   [`verne_store::index::SharedArray`] and `bytes::Bytes::from_owner`; nothing large is
-//!   copied. Every copy that remains is listed where it is made.
+//! - No `unsafe`. Arrow buffers point into the index through `bytes::Bytes::from_owner` (of
+//!   a [`verne_store::index::SharedArray`] of a stored index's mapping, or of the owner of an
+//!   in-memory index, [`SessionOwner`]); nothing large is copied. Every copy that remains is listed where it is made.
 //! - Tokio lives here and nowhere else: the blocking API ([`Sql::run`]), the stream
 //!   ([`Sql::stream`]) and a started query's parts ([`Sql::start`]) can be used from any thread
 //!   or executor.
@@ -11,7 +11,9 @@
 //!   `verne schema` prints it, so the documentation is the implementation's.
 //! - Native only: not part of the wasm32 build.
 //!
-//! Another dump can be attached to a session ([`Sql::attach`]): its tables under a schema of
+//! A session opens over a stored index ([`Sql::open`]) or over the in-memory index of a
+//! [`verne_engine::Session`] ([`Sql::open_memory`]), with the same tables and functions.
+//! Another (stored) dump can be attached to a session ([`Sql::attach`]): its tables under a schema of
 //! their own, its functions prefixed with that name.
 //!
 //! Tables: `objects` and `all_objects` (scans over the object arrays), `refs` and `all_refs`
@@ -33,12 +35,14 @@ mod heap;
 mod hints;
 mod inside;
 mod members;
+mod memory;
 mod passes;
 mod pushdown;
 mod scan;
 pub mod schema;
 mod session;
 mod small;
+mod stored;
 mod stream;
 mod tables;
 
@@ -55,6 +59,7 @@ use datafusion::prelude::SessionContext;
 /// Arrow, as `DataFusion` pins it (the batches [`Sql`] produces are of this version).
 pub use datafusion::arrow;
 pub use error::Error;
+pub use memory::SessionOwner;
 pub use session::{Options, Outcome, Part, Query, QueryStream, Rows, Sink, Sql};
 
 use crate::heap::Heap;

@@ -736,7 +736,7 @@ impl ObjectsExec {
         let h = &*self.heap;
         let ai = h.address_index().ok();
         let tables = h.tables().ok();
-        let overflow: &[(u32, u64)] = tables.map_or(&[], |t| &t.shallow_overflow);
+        let overflow: &[(u32, u64)] = tables.map_or(&[], |t| t.shallow_overflow);
         let order = h.full.as_ref().map(|f| &f.dom_order);
         // The ids of a listed batch, borrowed (from the mapping or the picked list).
         let id_slice: &[u32] = match ids {

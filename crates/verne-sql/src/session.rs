@@ -28,6 +28,7 @@ use verne_store::index::Stage;
 
 use crate::error::Error;
 use crate::heap::Heap;
+use crate::memory::{Memory, SessionOwner};
 
 /// Settings of a [`Sql`] session.
 #[derive(Clone)]
@@ -182,6 +183,25 @@ impl Sql {
     pub fn open(index: Arc<StoredIndex>, opts: &Options) -> Result<Self, Error> {
         let mut heap = Heap::open(index)?;
         heap.dump.clone_from(&opts.dump);
+        Self::over(heap, opts)
+    }
+
+    /// A session over the in-memory index of `owner`'s [`verne_engine::Session`], with the
+    /// same tables and functions as over the stored index of the same dump: shares its arrays
+    /// (nothing is copied; `owner` is kept alive), registers the tables and functions, starts
+    /// the runtime. Object contents are read from [`Options::dump`], else from the session's
+    /// own dump. Fails with [`Error::NotInMemory`] if the session is over a stored index.
+    pub fn open_memory(owner: Arc<dyn SessionOwner>, opts: &Options) -> Result<Self, Error> {
+        let dump = opts
+            .dump
+            .clone()
+            .unwrap_or_else(|| owner.session().source_arc());
+        let mut heap = Heap::open(Arc::new(Memory(owner)))?;
+        heap.dump = Some(dump);
+        Self::over(heap, opts)
+    }
+
+    fn over(heap: Heap, opts: &Options) -> Result<Self, Error> {
         let heap = Arc::new(heap);
         let threads = if opts.threads == 0 {
             verne_store::cpu::physical_cores().max(1)

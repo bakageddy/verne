@@ -198,9 +198,8 @@ fn referrers_by_scan(h: &Heap, id: u32) -> Vec<u32> {
 /// leaves out weak, soft and phantom referents as MAT does, when the dump can be read; else
 /// over every reference.
 fn path_to_root(h: &Heap, id: u32) -> Result<Vec<u32>> {
-    let index_err = |e| Error::Index(e).into_datafusion();
     let query_err = |e: verne_engine::QueryError| plan_error(format!("path_to_root({id}): {e}"));
-    let view = h.index.view().map_err(index_err)?;
+    let view = h.view().map_err(Error::into_datafusion)?;
     let opts = verne_engine::PathOptions::default();
     let limit = opts.search_limit;
     let (status, path) = if let Some(src) = &h.dump {
@@ -265,10 +264,7 @@ impl TableFunctionImpl for InstancesOf {
             Some(_) => return Err(usage()),
         };
         let h = &self.heap;
-        let view = h
-            .index
-            .view()
-            .map_err(|e| Error::Index(e).into_datafusion())?;
+        let view = h.view().map_err(Error::into_datafusion)?;
         // The classes `verne instances` counts.
         let matched = verne_engine::classes_named(&view, name, subclasses);
         if matched.is_empty() {

@@ -1,10 +1,12 @@
 //! [`Heap`]: the arrays of an opened index as `'static` owners, and the per-object lookups the
 //! tables compute (class, address, shallow size).
 //!
-//! Every large array is held as a [`Column`]: a [`bytes::Bytes`] owning a
-//! [`verne_store::index::SharedArray`], that is a reference count on the index's own mapping.
-//! Scans cut one Arrow buffer per batch out of it ([`Column::buffer`]), so a batch points into
-//! the mapping and reports exactly its own bytes to `DataFusion`'s memory accounting.
+//! The index comes from a [`Source`]: the stored index (`crate::stored`) or an in-memory one
+//! (`crate::memory`). Every large array is held as a [`Column`]: a [`bytes::Bytes`] holding a
+//! reference count on what owns the array (the stored index's mapping, or the in-memory
+//! index). Scans cut one Arrow buffer per batch out of it ([`Column::buffer`]), so a batch
+//! points into the index and reports exactly its own bytes to `DataFusion`'s memory
+//! accounting.
 
 use std::marker::PhantomData;
 use std::sync::Arc;
@@ -12,14 +14,70 @@ use std::sync::Arc;
 use datafusion::arrow::buffer::{Buffer, ScalarBuffer};
 use datafusion::arrow::datatypes::ArrowNativeType;
 use verne_graph::{NONE, Offsets, OffsetsRef};
-use verne_index::disk::{FullTables, StoredIndex, Tables};
-use verne_index::{AddressIndex, SHALLOW_OVERFLOW, names};
+use verne_hprof::{LoadClass, StackFrame, StartThread};
+use verne_index::{
+    AddressIndex, ClassTable, HeapView, Roots, SHALLOW_OVERFLOW, StackTraces, StringTable,
+    UnreachableClass, names,
+};
 use verne_store::index::Stage;
 use verne_store::{Borrowed, Element};
 
 use crate::error::Error;
 
-/// One index array, owned through a reference count on its mapping.
+/// What owns an index: its arrays, its small tables and the facts about it.
+pub(crate) trait Source: Send + Sync + 'static {
+    /// The array `name` (of [`names`]) as bytes that keep this owner alive (no copy).
+    fn column(self: Arc<Self>, name: &'static str) -> Result<bytes::Bytes, Error>;
+    fn stage(&self) -> Stage;
+    fn facts(&self) -> Result<Facts, Error>;
+    fn tables(&self) -> Result<Tables<'_>, Error>;
+    /// Unreachable objects per class (empty without the full stage).
+    fn unreachable(&self) -> Result<&[UnreachableClass], Error>;
+    fn address_index(&self) -> Result<AddressIndex<Borrowed<'_>>, Error>;
+    fn strings(&self) -> Result<StringTable<Borrowed<'_>>, Error>;
+    fn view(&self) -> Result<HeapView<'_>, Error>;
+    /// What the index is, for `Debug`.
+    fn label(&self) -> String;
+}
+
+/// The small tables of an index, borrowed from its owner.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Tables<'a> {
+    pub(crate) classes: &'a ClassTable,
+    pub(crate) roots: &'a Roots,
+    pub(crate) shallow_overflow: &'a [(u32, u64)],
+    /// `LOAD_CLASS`, `STACK_FRAME`, `STACK_TRACE` and `START_THREAD` records of the dump.
+    pub(crate) load_classes: &'a [LoadClass],
+    pub(crate) frames: &'a [StackFrame],
+    pub(crate) traces: &'a StackTraces,
+    pub(crate) threads: &'a [StartThread],
+}
+
+/// The counts and header facts of an index (`summary`).
+#[derive(Debug, Clone)]
+pub(crate) struct Facts {
+    /// Where the dump is, when the owner knows (empty otherwise).
+    pub(crate) dump_path: String,
+    pub(crate) objects: u64,
+    pub(crate) classes: u64,
+    pub(crate) refs: u64,
+    /// GC roots and thread-local roots.
+    pub(crate) roots: u64,
+    pub(crate) id_size: u32,
+    pub(crate) timestamp_ms: u64,
+    pub(crate) full: Option<FullFacts>,
+}
+
+/// The full stage's counts.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FullFacts {
+    pub(crate) reachable_objects: u64,
+    pub(crate) reachable_bytes: u64,
+    pub(crate) unreachable_objects: u64,
+    pub(crate) unreachable_bytes: u64,
+}
+
+/// One index array, owned through a reference count on what holds it.
 #[derive(Debug, Clone)]
 pub(crate) struct Column<T> {
     bytes: bytes::Bytes,
@@ -27,13 +85,13 @@ pub(crate) struct Column<T> {
 }
 
 impl<T: Element + ArrowNativeType> Column<T> {
-    fn open(index: &StoredIndex, name: &'static str) -> Result<Self, Error> {
-        let shared = index.files().shared_array(name).map_err(Error::store)?;
-        if shared.elements::<T>().is_none() {
+    fn open(source: &Arc<dyn Source>, name: &'static str) -> Result<Self, Error> {
+        let bytes = Arc::clone(source).column(name)?;
+        if verne_store::from_bytes::<T>(&bytes).is_none() {
             return Err(Error::BadIndex(name));
         }
         Ok(Self {
-            bytes: bytes::Bytes::from_owner(shared),
+            bytes,
             _t: PhantomData,
         })
     }
@@ -41,7 +99,7 @@ impl<T: Element + ArrowNativeType> Column<T> {
     /// The elements, borrowed from the mapping.
     #[inline]
     pub(crate) fn as_slice(&self) -> &[T] {
-        // Checked in `open`: the mapping is aligned and a whole number of elements.
+        // Checked in `open`: the bytes are aligned and a whole number of elements.
         verne_store::from_bytes(&self.bytes).unwrap_or_default()
     }
 
@@ -88,12 +146,13 @@ pub(crate) struct FullColumns {
 
 /// An opened index, shared by every table, function and scan of a session.
 pub(crate) struct Heap {
-    pub(crate) index: Arc<StoredIndex>,
+    pub(crate) source: Arc<dyn Source>,
+    pub(crate) facts: Facts,
     /// Object ids are `0..objects`.
     pub(crate) objects: u32,
     pub(crate) graph: GraphColumns,
     pub(crate) full: Option<FullColumns>,
-    /// Reachable objects (full stage), from `meta.json`.
+    /// Reachable objects (full stage).
     pub(crate) reachable: Option<u64>,
     /// Batches the scans of `objects` and `refs` tables made (tests watch queries stop).
     pub(crate) batches: std::sync::atomic::AtomicU64,
@@ -106,7 +165,7 @@ pub(crate) struct Heap {
 impl std::fmt::Debug for Heap {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Heap")
-            .field("index", &self.index.dir())
+            .field("index", &self.source.label())
             .field("objects", &self.objects)
             .field("full", &self.full.is_some())
             .field("dump", &self.dump.is_some())
@@ -115,11 +174,11 @@ impl std::fmt::Debug for Heap {
 }
 
 impl Heap {
-    /// Maps the arrays (nothing is read) and checks their lengths against the object count.
-    pub(crate) fn open(index: Arc<StoredIndex>) -> Result<Self, Error> {
-        let meta = index.meta();
-        let objects = u32::try_from(meta.graph.objects).map_err(|_| Error::BadIndex("objects"))?;
-        let classes = u32::try_from(meta.graph.classes).map_err(|_| Error::BadIndex("classes"))?;
+    /// Takes the arrays (nothing is read) and checks their lengths against the object count.
+    pub(crate) fn open(index: Arc<dyn Source>) -> Result<Self, Error> {
+        let facts = index.facts()?;
+        let objects = u32::try_from(facts.objects).map_err(|_| Error::BadIndex("objects"))?;
+        let classes = u32::try_from(facts.classes).map_err(|_| Error::BadIndex("classes"))?;
         let n = objects as usize;
         let graph = GraphColumns {
             out_low: Column::open(&index, names::OUT_LOW)?,
@@ -174,9 +233,10 @@ impl Heap {
         } else {
             None
         };
-        let reachable = meta.full.as_ref().map(|f| f.reachable_objects);
+        let reachable = facts.full.as_ref().map(|f| f.reachable_objects);
         Ok(Self {
-            index,
+            source: index,
+            facts,
             objects,
             graph,
             full,
@@ -202,16 +262,25 @@ impl Heap {
         })
     }
 
-    pub(crate) fn tables(&self) -> Result<&Tables, Error> {
-        self.index.tables().map_err(Error::Index)
+    pub(crate) fn tables(&self) -> Result<Tables<'_>, Error> {
+        self.source.tables()
     }
 
-    pub(crate) fn full_tables(&self) -> Result<Option<&FullTables>, Error> {
-        self.index.full_tables().map_err(Error::Index)
+    pub(crate) fn unreachable(&self) -> Result<&[UnreachableClass], Error> {
+        self.source.unreachable()
     }
 
     pub(crate) fn address_index(&self) -> Result<AddressIndex<Borrowed<'_>>, Error> {
-        self.index.address_index().map_err(Error::Index)
+        self.source.address_index()
+    }
+
+    pub(crate) fn strings(&self) -> Result<StringTable<Borrowed<'_>>, Error> {
+        self.source.strings()
+    }
+
+    /// The whole index, borrowed.
+    pub(crate) fn view(&self) -> Result<HeapView<'_>, Error> {
+        self.source.view()
     }
 
     pub(crate) fn outbound_offsets(&self) -> OffsetsRef<'_> {
