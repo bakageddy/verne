@@ -33,7 +33,9 @@ use crate::ui::body::{AnyBody, AnyTable, Body, BodyEvent, DumpState, forward_obj
 use crate::ui::registry::Arg;
 use crate::ui::style::{StateTone, TEXT_SM, centred_state, pal, sp};
 use crate::ui::tree_table::{TreeModel, TreeSource as _};
-use crate::ui::views::{Figure, Work, chip, collections, figures, strings, summaries, toolbar};
+use crate::ui::views::{
+    Figure, Work, chip, collections, compare, figures, strings, summaries, toolbar,
+};
 use crate::ui::vtable::{Anchor, ObjectAction, TableModel as _, VTable};
 
 pub(crate) type RecTable = VTable<TreeModel<Records>>;
@@ -174,7 +176,7 @@ impl SummaryKind {
 }
 
 /// What a comparison view asks for: its mode, the name filter and whether unchanged rows go.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct DiffAsk {
     pub mode: usize,
     /// A regular expression the names must contain a match of (empty: all).
@@ -185,12 +187,31 @@ pub(crate) struct DiffAsk {
 /// Computes a comparison of the baseline (first) and the dump open (second).
 pub(crate) type BuildDiff = fn(&Arc<Heap>, &Arc<Heap>, &DiffAsk) -> Result<Built, String>;
 
+/// The comparisons a comparison view computes, named so a server can build them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum DiffKind {
+    Histogram,
+    Dominators,
+    Threads,
+}
+
+impl DiffKind {
+    /// The function that computes this comparison.
+    pub(crate) fn build(self) -> BuildDiff {
+        match self {
+            Self::Histogram => compare::build_histogram_diff,
+            Self::Dominators => compare::build_dominator_diff,
+            Self::Threads => compare::build_thread_diff,
+        }
+    }
+}
+
 /// How a summary view computes its rows.
 #[derive(Clone, Copy)]
 pub(crate) enum Builder {
     One(SummaryKind),
     /// Over the baseline and the dump open; `bool`: it offers the filter and "changed only".
-    Two(BuildDiff, bool),
+    Two(DiffKind, bool),
 }
 
 /// What the table shows, once built.
@@ -264,7 +285,7 @@ pub(crate) fn open_modes(
 pub(crate) fn open_diff(
     state: &Entity<DumpState>,
     what: &'static str,
-    build: BuildDiff,
+    kind: DiffKind,
     modes: &'static [&'static str],
     options: bool,
     window: &mut Window,
@@ -291,7 +312,7 @@ pub(crate) fn open_diff(
             table: Work::running(what),
             what,
             arg: Arg::None,
-            build: Builder::Two(build, options),
+            build: Builder::Two(kind, options),
             filter,
             changed_only: options,
             _filter_sub: sub,
@@ -334,7 +355,7 @@ impl SummaryView {
                 };
                 self.state.read(cx).data.tree::<Records>(spec, cx)
             }
-            Builder::Two(build, _) => {
+            Builder::Two(kind, _) => {
                 let ask = DiffAsk {
                     mode: self.mode,
                     filter: self
@@ -350,7 +371,7 @@ impl SummaryView {
                     let base =
                         baseline.ok_or("No baseline is open: compare with another dump first")?;
                     let records =
-                        build(&base, &heap, &ask)?.into_records(t.elapsed().as_secs_f64());
+                        kind.build()(&base, &heap, &ask)?.into_records(t.elapsed().as_secs_f64());
                     Ok(TreeSrc::Direct(Arc::new(records)))
                 })
             }
