@@ -153,8 +153,8 @@ impl Client {
     /// source of the dump before is dropped); `on_progress` hears each stage of the index
     /// build as it starts.
     #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the browser's open dialog calls this")
+        not(any(test, target_family = "wasm")),
+        expect(dead_code, reason = "the native host of a remote open calls this")
     )]
     pub(crate) fn open_dump<P: FnMut(String) + Send + 'static>(
         &self,

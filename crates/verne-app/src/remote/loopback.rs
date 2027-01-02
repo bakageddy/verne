@@ -378,4 +378,28 @@ mod tests {
         // A call whose client is gone resolves anyway.
         drop(block_on(pending));
     }
+
+    /// What the browser's self-test reports of each fixture, natively, to compare with it:
+    /// prints one JSON line per dump in `${VERNE_FIXTURES}`.
+    #[test]
+    #[ignore = "needs VERNE_FIXTURES"]
+    fn fixture_probe_for_the_browser() {
+        let dir = std::env::var("VERNE_FIXTURES")
+            .expect("set VERNE_FIXTURES to the folder that holds the fixtures");
+        for name in ["graph-g1", "collections-g1"] {
+            let path = PathBuf::from(&dir).join(format!("{name}.hprof"));
+            let client = connect_with(Box::new(|source| match source {
+                DumpRef::Path(p) => verne_store::FileSource::open(p)
+                    .map(|s| Arc::new(s) as Arc<dyn verne_store::DumpSource>)
+                    .map_err(|e| e.to_string()),
+                other => Err(format!("no such dump: {other:?}")),
+            }));
+            let source = DumpRef::Path(path.display().to_string());
+            let report = block_on(super::super::probe::probe(&client, "path", |stages| {
+                client.open_dump(source, stages)
+            }))
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+            println!("{name}: {report}");
+        }
+    }
 }

@@ -94,11 +94,18 @@ try {
       const r = await send('script.evaluate', { expression: expr, target: { context }, awaitPromise: true });
       return r.result;
     };
+    const deadline = Date.now() + timeout;
     if (setFile) {
-      const el = await send('script.evaluate', { expression: "document.querySelector('input[type=file]')", target: { context }, awaitPromise: false });
+      // The page may add its input after it loaded: wait for it.
+      let el;
+      for (;;) {
+        el = await send('script.evaluate', { expression: "document.querySelector('input[type=file]')", target: { context }, awaitPromise: false });
+        if (el.result && el.result.sharedId) break;
+        if (Date.now() >= deadline) throw new Error('no <input type=file> to set the file in');
+        await new Promise((r) => setTimeout(r, 100));
+      }
       await send('input.setFiles', { context, element: { sharedId: el.result.sharedId }, files: [resolve(setFile)] });
     }
-    const deadline = Date.now() + timeout;
     if (!until) {
       await new Promise((r) => setTimeout(r, timeout));
     } else {

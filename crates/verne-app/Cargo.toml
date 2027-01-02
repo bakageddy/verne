@@ -33,6 +33,7 @@ web-time.workspace = true
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 # The parallel pipeline: without it the indexer runs on one thread.
 verne-index = { workspace = true, features = ["parallel"] }
+verne-engine = { workspace = true, features = ["parallel"] }
 gpui-kit.workspace = true
 rayon.workspace = true
 
@@ -45,16 +46,28 @@ js-sys.workspace = true
 wasm-bindgen.workspace = true
 wasm-bindgen-futures.workspace = true
 web-sys = { workspace = true, features = [
+    "Blob",
     "console",
     "DedicatedWorkerGlobalScope",
+    "Document",
+    "Element",
     "ErrorEvent",
     "Event",
+    "File",
+    "FileList",
+    "FileReaderSync",
+    "HtmlElement",
+    "HtmlInputElement",
     "Location",
     "MessageEvent",
+    "Node",
+    "Response",
     "Window",
     "Worker",
     "WorkerOptions",
     "WorkerType",
+    "XmlHttpRequest",
+    "XmlHttpRequestResponseType",
 ] }
 
 [dev-dependencies]

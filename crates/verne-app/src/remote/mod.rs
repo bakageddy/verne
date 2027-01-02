@@ -99,6 +99,8 @@ pub(crate) mod client;
 pub(crate) mod dump;
 #[cfg(not(target_family = "wasm"))]
 pub(crate) mod loopback;
+#[cfg(any(target_family = "wasm", test))]
+mod probe;
 pub(crate) mod proto;
 #[cfg(target_family = "wasm")]
 pub(crate) mod selftest;
@@ -108,6 +110,8 @@ mod testheap;
 mod tree;
 #[cfg(target_family = "wasm")]
 pub(crate) mod web;
+#[cfg(target_family = "wasm")]
+mod web_source;
 
 use std::sync::Arc;
 
