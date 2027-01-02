@@ -196,10 +196,6 @@ impl<S> Clone for TreeSrc<S> {
     }
 }
 
-#[cfg_attr(
-    not(target_family = "wasm"),
-    expect(dead_code, reason = "the tree table's remote mode lands next")
-)]
 impl<S: TreeSource> TreeSrc<S> {
     pub(crate) fn columns(&self) -> Vec<ColumnSpec> {
         match self {
@@ -209,6 +205,10 @@ impl<S: TreeSource> TreeSrc<S> {
         }
     }
 
+    #[cfg_attr(
+        not(target_family = "wasm"),
+        expect(dead_code, reason = "the tree table reads these from the open tree")
+    )]
     pub(crate) fn sortable(&self, col: usize) -> bool {
         match self {
             Self::Direct(s) => s.sortable(col),
@@ -218,6 +218,10 @@ impl<S: TreeSource> TreeSrc<S> {
     }
 
     /// The order of each level's children; for a remote tree, as opened.
+    #[cfg_attr(
+        not(target_family = "wasm"),
+        expect(dead_code, reason = "the tree table reads these from the open tree")
+    )]
     pub(crate) fn sort_order(&self) -> Option<(usize, bool)> {
         match self {
             Self::Direct(s) => s.sort_order(),
@@ -230,11 +234,11 @@ impl<S: TreeSource> TreeSrc<S> {
     }
 }
 
-#[cfg_attr(
-    not(target_family = "wasm"),
-    expect(dead_code, reason = "the tree table's remote mode lands next")
-)]
 impl<S: FromTreeSpec> TreeSrc<S> {
+    #[cfg_attr(
+        not(target_family = "wasm"),
+        expect(dead_code, reason = "no tree has an info to show yet")
+    )]
     pub(crate) fn info(&self) -> Result<S::Info, String> {
         match self {
             Self::Direct(s) => Ok(s.info()),
@@ -307,10 +311,6 @@ impl Data {
     }
 
     /// Builds the tree `spec` describes, off the UI thread.
-    #[cfg_attr(
-        not(target_family = "wasm"),
-        expect(dead_code, reason = "the tree table's remote mode lands next")
-    )]
     pub(crate) fn tree<S: FromTreeSpec>(
         &self,
         spec: S::Spec,

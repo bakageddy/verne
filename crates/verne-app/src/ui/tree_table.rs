@@ -390,6 +390,11 @@ impl<S: TreeSource> TreeModel<S> {
         }
     }
 
+    /// Whether the tree is built in this process.
+    pub(crate) fn is_direct(&self) -> bool {
+        matches!(self.mode, Mode::Direct(_))
+    }
+
     /// Whether a [`VTable::reveal`] is still walking, or a reveal sent is not answered yet.
     pub(crate) fn revealing(&self) -> bool {
         match &self.mode {
@@ -1050,7 +1055,6 @@ where
     /// Expands the tree down to the node that stands for `object`, selects it and scrolls it
     /// into view; the result lands in [`TreeModel::revealed`] (its row `None` when the tree
     /// does not show the object, and nothing else changes).
-    #[expect(dead_code, reason = "the dominator view reveals through this next")]
     pub(crate) fn reveal_object(&mut self, object: u32, cx: &mut Context<Self>) {
         let serial = self.model.serial;
         let reply = match &mut self.model.mode {

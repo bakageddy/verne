@@ -324,10 +324,6 @@ impl Drop for RemoteTree {
     }
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the tree table's remote mode lands next")
-)]
 impl RemoteTree {
     /// Opens the `S` that `spec` describes; fails early if the head's info does not decode as
     /// `S::Info`.
