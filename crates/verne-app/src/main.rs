@@ -30,6 +30,7 @@
 
 mod adapter;
 mod contents;
+mod data;
 mod format;
 mod gpu;
 mod inspector;
