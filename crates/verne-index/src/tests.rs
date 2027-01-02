@@ -2352,6 +2352,38 @@ fn class_layouts_past_the_cap_are_refused_before_they_are_built() {
 }
 
 #[test]
+fn dumps_over_the_object_limit_are_refused_before_the_graph_is_built() {
+    let data = class_chain_dump(5, 1);
+    let n = u64::from(build(data.clone(), &opts(1)).index.len());
+    let src = MemorySource::new(data);
+    let s = scan(&src).unwrap();
+    let limit = |max| FrontOptions {
+        max_objects: Some(max),
+        ..opts(1)
+    };
+    assert_eq!(
+        u64::from(build_raw_graph(&src, &s, &limit(n)).unwrap().index.len()),
+        n
+    );
+    match build_raw_graph(&src, &s, &limit(n - 1)) {
+        Err(IndexError::ObjectLimit { objects, max }) => {
+            assert_eq!((objects, max), (n, n - 1));
+        }
+        other => panic!("{:?}", other.map(|fe| fe.index.len())),
+    }
+    let io = IndexOptions {
+        front: limit(n - 1),
+        ..IndexOptions::default()
+    };
+    let mut stages = Vec::new();
+    assert!(matches!(
+        build_index(&src, &s, &io, &mut |st| stages.push(st)),
+        Err(IndexError::ObjectLimit { .. })
+    ));
+    assert_eq!(stages, ["front"]);
+}
+
+#[test]
 fn class_cycles_are_reported() {
     let mut b = HprofBuilder::new(IdSize::U8);
     names(&mut b);

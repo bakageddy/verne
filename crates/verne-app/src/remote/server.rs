@@ -24,8 +24,10 @@ use crate::sources::{Dominators, Histogram};
 /// Opens the dump a [`DumpRef`] names, for [`Request::OpenDump`].
 pub(crate) type Opener = Box<dyn Fn(&DumpRef) -> Result<Arc<dyn DumpSource>, String> + Send>;
 
-/// The most objects a wasm32 server indexes: the index must fit in 4 GiB.
-const WASM_MAX_OBJECTS: u64 = 55_000_000;
+/// The most objects a wasm32 server indexes: the index must fit in 4 GiB. A dump of 46.2
+/// million objects ended with 4.03 GB of wasm memory (about 87 bytes per object at the peak),
+/// so 48 million is what still fits.
+const WASM_MAX_OBJECTS: u64 = 48_000_000;
 
 /// An open source of any [`FromSpec`] type, as the server holds it.
 trait Open: Send + Sync {
@@ -255,17 +257,17 @@ impl Server {
             DumpRef::Path(p) | DumpRef::Url(p) => PathBuf::from(p),
             DumpRef::Picked => PathBuf::new(),
         };
-        let heap = match index_in_memory(src, path, &Cancel::default(), asked, progress) {
+        let heap = match index_in_memory(
+            src,
+            path,
+            &Cancel::default(),
+            asked,
+            self.max_objects,
+            progress,
+        ) {
             Ok(heap) => heap,
             Err(e) => return Reply::Failed(format!("{e:#}")),
         };
-        // The scan does not count objects, so the limit is checked on the built index.
-        let objects = heap.counts().objects;
-        if let Some(max) = self.max_objects.filter(|&max| objects > max) {
-            return Reply::Failed(format!(
-                "the dump has {objects} objects, more than the {max} this server can index"
-            ));
-        }
         let heap = Arc::new(heap);
         let info = GetDumpInfo.answer(&heap);
         self.set_heap(heap);

@@ -41,6 +41,9 @@ pub struct FrontOptions {
     pub pending_limit: u64,
     /// See [`crate::Pass1Options::fine_unit`].
     pub fine_unit: u64,
+    /// Refuse dumps with more objects than this (synthetic object included), with
+    /// [`IndexError::ObjectLimit`], before the object graph is built.
+    pub max_objects: Option<u64>,
 }
 
 impl Default for FrontOptions {
@@ -52,6 +55,7 @@ impl Default for FrontOptions {
             unit_target: DEFAULT_UNIT_TARGET,
             pending_limit: DEFAULT_PENDING_LIMIT,
             fine_unit: DEFAULT_FINE_UNIT,
+            max_objects: None,
         }
     }
 }
@@ -206,8 +210,14 @@ pub(crate) fn build_raw_graph_in<'o, S: DumpSource + ?Sized>(
     }
     let class_count = u32::try_from(classes.len()).map_err(|_| IndexError::TooManyObjects)?;
     let non_class = p1.bitmap.len();
-    if u64::from(class_count) + u64::from(non_class) + 1 > u64::from(u32::MAX) {
+    let objects = u64::from(class_count) + u64::from(non_class) + 1;
+    if objects > u64::from(u32::MAX) {
         return Err(IndexError::TooManyObjects);
+    }
+    if let Some(max) = opts.max_objects
+        && objects > max
+    {
+        return Err(IndexError::ObjectLimit { objects, max });
     }
     times.class_table = seconds(t);
     cancel.check()?;
