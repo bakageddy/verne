@@ -10,7 +10,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use futures::channel::oneshot;
 
-use super::proto::{Envelope, PageRow, Reply, Request, RowsHead, decode, encode};
+use super::dump::DumpInfo;
+use super::proto::{DumpRef, Envelope, PageRow, Reply, Request, RowsHead, decode, encode};
 use super::{Ask, FromSpec};
 
 /// Carries encoded `Envelope<Request>`s to the server; replies come back through
@@ -20,8 +21,25 @@ pub(crate) trait Transport: Send + Sync + 'static {
     fn send(&self, msg: Vec<u8>) -> Result<(), String>;
 }
 
+/// What a call hands each [`Reply::Progress`] to.
+type OnProgress = Arc<Mutex<dyn FnMut(String) + Send>>;
+
+/// A call waiting for its reply.
+struct Pending {
+    tx: oneshot::Sender<Reply>,
+    /// `None` for a call that takes no progress.
+    #[cfg_attr(
+        all(not(test), target_family = "wasm"),
+        expect(
+            dead_code,
+            reason = "read by `deliver`, which the Web Worker host calls"
+        )
+    )]
+    on_progress: Option<OnProgress>,
+}
+
 /// The calls waiting for a reply, by id; `None` once disconnected.
-type Waiting = Option<HashMap<u64, oneshot::Sender<Reply>>>;
+type Waiting = Option<HashMap<u64, Pending>>;
 
 /// Talks to one server: pairs every reply with the call that waits for it.
 pub(crate) struct Client {
@@ -44,6 +62,8 @@ fn unexpected(reply: Reply) -> String {
         Reply::RowOfKey(_) => "a row of a key",
         Reply::Closed => "closed",
         Reply::Answer(_) => "an answer",
+        Reply::Progress(_) => "progress",
+        Reply::Opened(_) => "opened",
     };
     format!("unexpected reply: {name}")
 }
@@ -63,11 +83,20 @@ impl Client {
 
     /// Sends `req`; resolves to its reply, or `Reply::Failed` when the server is gone.
     pub(crate) fn call(&self, req: Request) -> impl Future<Output = Reply> + Send + use<> {
+        self.send(req, None)
+    }
+
+    /// [`Client::call`], handing each [`Reply::Progress`] for it to `on_progress`.
+    fn send(
+        &self,
+        req: Request,
+        on_progress: Option<OnProgress>,
+    ) -> impl Future<Output = Reply> + Send + use<> {
         let (tx, rx) = oneshot::channel();
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let queued = match self.waiting().as_mut() {
             Some(waiting) => {
-                waiting.insert(id, tx);
+                waiting.insert(id, Pending { tx, on_progress });
                 None
             }
             None => Some((tx, gone())),
@@ -77,8 +106,8 @@ impl Client {
                 .map_err(|e| format!("cannot encode the request: {e}"))
                 .and_then(|msg| self.transport.send(msg));
             let e = sent.err()?;
-            let tx = self.waiting().as_mut().and_then(|w| w.remove(&id))?;
-            Some((tx, Reply::Failed(e)))
+            let pending = self.waiting().as_mut().and_then(|w| w.remove(&id))?;
+            Some((pending.tx, Reply::Failed(e)))
         });
         if let Some((tx, reply)) = failed {
             // The receiver is still here, so this cannot fail.
@@ -96,18 +125,52 @@ impl Client {
                 Err(_) => return,
             },
         };
-        let tx = self.waiting().as_mut().and_then(|w| w.remove(&id));
-        if let Some(tx) = tx {
+        if let Reply::Progress(stage) = body {
+            let on_progress = self
+                .waiting()
+                .as_ref()
+                .and_then(|w| w.get(&id))
+                .and_then(|p| p.on_progress.clone());
+            // Called without the lock held, so it may call the client.
+            if let Some(on_progress) = on_progress {
+                (on_progress.lock().unwrap_or_else(PoisonError::into_inner))(stage);
+            }
+            return;
+        }
+        let pending = self.waiting().as_mut().and_then(|w| w.remove(&id));
+        if let Some(pending) = pending {
             // The caller may have stopped waiting.
-            tx.send(body).ok();
+            pending.tx.send(body).ok();
         }
     }
 
     /// Every call waiting now, and every later one, resolves to `Reply::Failed`.
     pub(crate) fn disconnect(&self) {
         let waiting = self.waiting().take();
-        for tx in waiting.into_iter().flat_map(HashMap::into_values) {
-            tx.send(gone()).ok();
+        for pending in waiting.into_iter().flat_map(HashMap::into_values) {
+            pending.tx.send(gone()).ok();
+        }
+    }
+
+    /// Opens the dump at `source` on the server, which serves it from then on (every open
+    /// source of the dump before is dropped); `on_progress` hears each stage of the index
+    /// build as it starts.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the browser's open dialog calls this")
+    )]
+    pub(crate) fn open_dump<P: FnMut(String) + Send + 'static>(
+        &self,
+        source: DumpRef,
+        on_progress: P,
+    ) -> impl Future<Output = Result<DumpInfo, String>> + Send + use<P> {
+        let on_progress: OnProgress = Arc::new(Mutex::new(on_progress));
+        let call = self.send(Request::OpenDump { source }, Some(on_progress));
+        async move {
+            match call.await {
+                Reply::Opened(info) => Ok(*info),
+                r => Err(unexpected(r)),
+            }
         }
     }
 

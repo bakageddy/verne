@@ -2,11 +2,23 @@
 //! build, where the index lives in a Web Worker). Nothing here uses GPUI's `App`, `Context` or
 //! `Window`: the server side runs wherever the index is.
 //!
-//! The client sends [`Request`]s and the server answers each with one [`Reply`]. On the wire
+//! The client sends [`Request`]s and the server answers each with one [`Reply`] (an
+//! [`Request::OpenDump`] has [`Reply::Progress`] messages before it). On the wire
 //! both travel in an [`Envelope`] with an id the client picks; the reply carries the id of its
 //! request, so replies may be matched to requests in any order. Messages are `postcard`
 //! ([`encode`], [`decode`]); specs, infos, questions and answers are nested postcard byte
 //! strings, so the envelope does not change when a source or a question is added.
+//!
+//! The server opens the dump itself, since it holds the index: [`Request::OpenDump`] names
+//! it with a [`DumpRef`] (a file path, a URL read with Range requests, or the file the user
+//! picked, which the host hands the server beside the message). The server's opener turns
+//! that into a source, then the server scans and indexes it in memory, sending a
+//! [`Reply::Progress`] with the name of each stage as it starts (`scan` first), and answers
+//! [`Reply::Opened`] with the dump's [`DumpInfo`]. From then on it serves that dump and every
+//! source opened before is dropped; when the open fails ([`Reply::Failed`]: the opener refused,
+//! the bytes are not a dump, or the dump has more objects than the server's limit, which on
+//! wasm32 keeps the index within 4 GiB) it keeps what it had. This is the one request served
+//! without a heap; all replies to it carry its id.
 //!
 //! A flat source ([`FromSpec`]) is opened with [`Request::OpenRows`]: its [`RowsKind`] and the
 //! postcard of its spec (the view's query). The server builds it and answers
@@ -33,9 +45,14 @@
 //! [`Request::SortRows`]: proto::Request::SortRows
 //! [`Request::CloseRows`]: proto::Request::CloseRows
 //! [`Request::Ask`]: proto::Request::Ask
+//! [`Request::OpenDump`]: proto::Request::OpenDump
+//! [`DumpRef`]: proto::DumpRef
+//! [`DumpInfo`]: dump::DumpInfo
 //! [`Reply`]: proto::Reply
 //! [`Reply::Rows`]: proto::Reply::Rows
 //! [`Reply::Answer`]: proto::Reply::Answer
+//! [`Reply::Progress`]: proto::Reply::Progress
+//! [`Reply::Opened`]: proto::Reply::Opened
 //! [`Reply::Failed`]: proto::Reply::Failed
 //! [`Envelope`]: proto::Envelope
 //! [`RowsHead`]: proto::RowsHead

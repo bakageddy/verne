@@ -10,6 +10,8 @@ use verne_hprof::{BasicType, GcRoot, GcRootKind, IdSize, LoadClass, Value};
 use verne_index::{IndexOptions, build_index, scan};
 use verne_store::MemorySource;
 
+use super::proto::DumpRef;
+use super::server::Opener;
 use crate::adapter::{Heap, RunInfo};
 
 /// Indexes `dump` in memory (both stages).
@@ -19,6 +21,18 @@ pub(crate) fn heap_of(dump: Vec<u8>) -> Arc<Heap> {
     let index = build_index(&src, &scan, &IndexOptions::default(), &mut |_| {}).unwrap();
     let session = Session::in_memory(index, scan, Arc::new(src)).unwrap();
     Arc::new(Heap::new(session, RunInfo::default()))
+}
+
+/// Opens `Path("tiny")` as [`tiny_dump`] and `Path("junk")` as bytes that are not a dump;
+/// refuses anything else.
+pub(crate) fn tiny_opener() -> Opener {
+    Box::new(|source| match source {
+        DumpRef::Path(p) if p == "tiny" => Ok(Arc::new(MemorySource::new(tiny_dump()))),
+        DumpRef::Path(p) if p == "junk" => {
+            Ok(Arc::new(MemorySource::new(b"not a heap dump".to_vec())))
+        }
+        other => Err(format!("no such dump: {other:?}")),
+    })
 }
 
 /// A few classes in two packages, one with its own loader, a reference chain, an array,
