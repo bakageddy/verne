@@ -168,6 +168,8 @@ impl Session {
     }
 
     /// The dump's stack metadata (frames, traces), borrowing `index`'s strings.
+    // In the browser only the in-memory index exists, which cannot fail here.
+    #[cfg_attr(target_family = "wasm", expect(clippy::unnecessary_wraps))]
     pub fn stacks<'v>(&'v self, index: &'v IndexView<'_>) -> Result<Stacks<'v>, QueryError> {
         Ok(match &self.owner {
             #[cfg(not(target_family = "wasm"))]

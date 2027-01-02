@@ -158,6 +158,8 @@ impl<'w> Outputs<'w> {
     }
 
     /// Whether arrays go to an index at all.
+    // In the browser there is no index, so these stay the same shape without using it.
+    #[cfg_attr(target_family = "wasm", expect(clippy::unused_self))]
     pub fn has_index(&self) -> bool {
         #[cfg(not(target_family = "wasm"))]
         return self.writer.is_some();
@@ -175,6 +177,11 @@ impl<'w> Outputs<'w> {
 
     /// A zeroed array of `len` elements for the output `name`. `backing` applies when it is
     /// placed in RAM.
+    // In the browser there is no index, so these stay the same shape without using it.
+    #[cfg_attr(
+        target_family = "wasm",
+        expect(clippy::unused_self, clippy::unnecessary_wraps)
+    )]
     pub fn array<T: Element>(
         &self,
         name: &str,
@@ -204,6 +211,11 @@ impl<'w> Outputs<'w> {
     }
 
     /// Writes an array that is not a column (computed in RAM by other means) to the index.
+    // In the browser there is no index, so these stay the same shape without using it.
+    #[cfg_attr(
+        target_family = "wasm",
+        expect(clippy::unused_self, clippy::unnecessary_wraps)
+    )]
     pub fn save_slice<T: Element>(
         &self,
         name: &str,
