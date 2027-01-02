@@ -200,8 +200,8 @@ says why and, when `VK_ICD_FILENAMES` is set, restarts once without it.
 The theme button in the top bar opens a menu of colour themes: Verne (the default, which follows
 the system's light or dark appearance), Gruvbox, GitHub, Everforest, One, Rosé Pine and Classic.
 A pick applies at once and is remembered as `theme = "<id>"` in the config file (`verne config`
-shows it; `theme = "system"` or no key follows the system). Figures and addresses are set in
-the bundled Geist Mono.
+shows it; `theme = "system"` or no key follows the system). Text is set in the bundled IBM Plex
+Sans; figures and addresses in the bundled Geist Mono.
 
 The app's views are listed in a sidebar (overview, leak report, system properties, histogram,
 dominator tree, top consumers, big drops, unreachable objects, collections, arrays, duplicate
@@ -345,5 +345,7 @@ Unless you explicitly state otherwise, any contribution intentionally submitted 
 this project by you, as defined in the Apache-2.0 license, shall be dual licensed as above,
 without any additional terms or conditions.
 
-The desktop app bundles the Geist Mono font under the SIL Open Font License 1.1
+The app bundles two fonts under the SIL Open Font License 1.1: IBM Plex Sans
+([crates/verne-app/assets/fonts/ibm-plex-sans/OFL.txt](crates/verne-app/assets/fonts/ibm-plex-sans/OFL.txt))
+and Geist Mono
 ([crates/verne-app/assets/fonts/geist-mono/OFL.txt](crates/verne-app/assets/fonts/geist-mono/OFL.txt)).

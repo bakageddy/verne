@@ -69,11 +69,19 @@ impl SelfCheck {
         self.phase_start = web_time::Instant::now();
     }
 
+    /// Clicks the failure screen's button once this frame is painted. The place is read then,
+    /// not now: this runs while the frame renders, when the cell still holds where the screen
+    /// before painted its button, and two failure screens need not wrap their text alike.
     fn click_failure_button(shell: &Shell, window: &mut Window, cx: &mut Context<Shell>) -> bool {
-        let Some(b) = shell.failure_button.get() else {
+        if shell.failure_button.get().is_none() {
             return false;
-        };
-        window.defer(cx, move |window, cx| click(window, cx, b));
+        }
+        let button = shell.failure_button.clone();
+        window.defer(cx, move |window, cx| {
+            if let Some(b) = button.get() {
+                click(window, cx, b);
+            }
+        });
         true
     }
 
