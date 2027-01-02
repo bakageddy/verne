@@ -434,13 +434,9 @@ impl Shell {
         }
     }
 
-    /// Opens the dump the site serves, if it serves one, through a new worker (not with
-    /// `?nodump` in the page's URL: the server has only a scratch file then).
+    /// Opens the dump the site serves, if it serves one, through a new worker.
     #[cfg(target_family = "wasm")]
     fn open_served(window: &mut Window, cx: &mut Context<Self>) {
-        if crate::remote::web::query_has("nodump") {
-            return;
-        }
         cx.spawn_in(window, async move |this, cx| {
             let Some(name) = crate::remote::web::served_dump().await else {
                 return;

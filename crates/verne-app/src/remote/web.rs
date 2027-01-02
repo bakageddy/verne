@@ -51,13 +51,6 @@ pub(crate) fn site_dir() -> String {
     path[..path.rfind('/').unwrap_or(0)].to_owned()
 }
 
-/// Whether the page's URL query has `flag` (as `?flag` or `&flag`, without a value).
-pub(crate) fn query_has(flag: &str) -> bool {
-    web_sys::window()
-        .and_then(|w| w.location().search().ok())
-        .is_some_and(|q| q.trim_start_matches('?').split('&').any(|kv| kv == flag))
-}
-
 /// The name of the dump the site serves: `None` unless `dump.json` next to the page answers
 /// with a dump's facts.
 pub(crate) async fn served_dump() -> Option<String> {
