@@ -1,5 +1,5 @@
 //! The main window's questions about objects and classes: what its tab titles, object
-//! actions and go-to box read of the index.
+//! actions, go-to box and object panel header read of the index.
 
 use std::sync::Arc;
 
@@ -56,6 +56,58 @@ impl Ask for ObjectFacts {
             class,
             class_name: class.map(|c| heap.class_name(c)),
             dominated: objects::dominators_of(heap, id).is_some(),
+        }
+    }
+}
+
+/// Asks for an object's [`Header`].
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub(crate) struct ObjectHeader {
+    pub id: u32,
+}
+
+/// What the object panel's header shows of one object.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Header {
+    /// Its label (`object {id}` when it cannot be read).
+    pub label: SharedString,
+    pub kind: Option<style::Kind>,
+    pub address: u64,
+    pub class: Option<u32>,
+    pub shallow: u64,
+    /// `(retained bytes, reachable bytes)`, with the full stage.
+    pub retained: Option<(u64, u64)>,
+    /// Its GC root kinds (empty when it is not a root).
+    pub roots: String,
+}
+
+impl Ask for ObjectHeader {
+    const KIND: AskKind = AskKind::ObjectHeader;
+    type Answer = Header;
+
+    fn answer(&self, heap: &Arc<Heap>) -> Header {
+        let id = self.id;
+        let (label, kind, address, class) = heap
+            .with(|q| {
+                let (label, kind) = objects::labelled(q, id, objects::ROW_STRING_CHARS);
+                (
+                    label,
+                    kind,
+                    q.index.address_of(id).unwrap_or(0),
+                    q.index.class_of(id),
+                )
+            })
+            .unwrap_or_else(|_| (format!("object {id}"), None, 0, None));
+        Header {
+            label: label.into(),
+            kind,
+            address,
+            class,
+            shallow: heap.shallow(id),
+            retained: heap
+                .has_full()
+                .then(|| (heap.retained(id), heap.reachable_bytes())),
+            roots: objects::root_kinds_of(heap, id),
         }
     }
 }

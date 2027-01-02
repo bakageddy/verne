@@ -43,6 +43,8 @@ pub(crate) enum AskKind {
     ClassName,
     /// The go-to box's matches.
     GoMatches,
+    /// What the object panel's header shows of an object.
+    ObjectHeader,
 }
 
 /// Where the dump to open is.
