@@ -24,8 +24,10 @@ use crate::sources::{Dominators, Histogram};
 /// Opens the dump a [`DumpRef`] names, for [`Request::OpenDump`].
 pub(crate) type Opener = Box<dyn Fn(&DumpRef) -> Result<Arc<dyn DumpSource>, String> + Send>;
 
-/// The most objects a wasm32 server indexes: the index must fit in 4 GiB.
-const WASM_MAX_OBJECTS: u64 = 55_000_000;
+/// The most objects a wasm32 server indexes: the index must fit in 4 GiB. A dump of 46.2
+/// million objects ended with 4.03 GB of wasm memory (about 87 bytes per object at the peak),
+/// so 48 million is what still fits.
+const WASM_MAX_OBJECTS: u64 = 48_000_000;
 
 /// An open source of any [`FromSpec`] type, as the server holds it.
 trait Open: Send + Sync {
