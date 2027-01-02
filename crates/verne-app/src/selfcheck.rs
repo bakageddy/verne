@@ -387,6 +387,8 @@ pub(crate) struct SelfCheck {
     tour: shots::Tour,
     unfiltered: u64,
     anchor_node: Option<(DomNode, u64, DomNode)>,
+    /// The anchor test scrolled to row 20 (after the collapse landed).
+    anchor_scrolled: bool,
     power: PowerSeen,
     pub done: bool,
 }
@@ -598,6 +600,7 @@ impl SelfCheck {
             tour: shots::Tour::default(),
             unfiltered: 0,
             anchor_node: None,
+            anchor_scrolled: false,
             power: PowerSeen::default(),
             done: false,
         }
@@ -1751,10 +1754,23 @@ impl SelfCheck {
                 if t.model.row(0).is_some_and(|r| r.expanded) {
                     t.toggle(0, cx);
                 }
-                t.scroll_to_row(20);
-                t.select(25, cx);
             }),
-            1 => {
+            // A remote tree collapses when its answer arrives.
+            _ if !self.anchor_scrolled => {
+                let t = d.read(cx);
+                if t.model.pending > 0 || !t.model.loaded() {
+                    if self.timed_out("dominator_anchor_kept") {
+                        self.next(Phase::Instances);
+                    }
+                    return;
+                }
+                self.anchor_scrolled = true;
+                d.update(cx, |t, cx| {
+                    t.scroll_to_row(20);
+                    t.select(25, cx);
+                });
+            }
+            _ if self.anchor_node.is_none() => {
                 let t = d.read(cx);
                 let first = t.scroll.first;
                 let node = t.model.row(first).map(|r| r.node);
