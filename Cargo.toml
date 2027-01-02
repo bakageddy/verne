@@ -112,9 +112,11 @@ print_stderr = "deny"
 [profile.dev]
 opt-level = 1
 
+# No debug information and no symbols in anything built for release.
 [profile.release]
 lto = "thin"
-debug = "line-tables-only"
+debug = false
+strip = true
 
 # Packaging profile: slowest to build, fastest to run.
 [profile.dist]
