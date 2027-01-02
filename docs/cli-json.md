@@ -1516,6 +1516,8 @@ that loader defined) and `--ids-from <file|->` (one id or `0x` address per line)
 | `threads` | integer | Worker threads in effect. |
 | `threads_from` | string | Where that comes from. |
 | `memory_budget_bytes` | integer | The memory budget for building indexes. |
+| `storage` | string ("auto", "memory", "file") | Where index builds keep their scratch arrays (`"auto"`: file-backed for dumps over 2 GiB, in memory otherwise). |
+| `storage_from` | string ("config file", "default") | Where that comes from. |
 | `mmap` | boolean | Whether dumps are memory-mapped (`false` with `mmap = false`; `--no-mmap` overrides it per command). |
 | `mmap_from` | string ("config file", "default") | Where that comes from. |
 | `theme` | string | The desktop app's theme id (`"system"`: follow the system's appearance). The CLI does not use it. |

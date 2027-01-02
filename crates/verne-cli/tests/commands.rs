@@ -312,9 +312,15 @@ fn no_mmap_and_the_config_setting_read_positionally_with_the_same_result() {
     assert_eq!(c["mmap"], true);
     assert_eq!(c["mmap_from"], "default");
     assert_eq!(c["theme"], "system");
+    assert_eq!(c["storage"], "auto");
+    assert_eq!(c["storage_from"], "default");
     let cfg = e.tmp.path().join("positional.toml");
     // The app's theme key, even one the app does not know, does not stop the CLI.
-    std::fs::write(&cfg, "mmap = false\ntheme = \"no-such-theme\"\n").unwrap();
+    std::fs::write(
+        &cfg,
+        "mmap = false\ntheme = \"no-such-theme\"\nstorage = \"file\"\n",
+    )
+    .unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_verne"))
         .args(["config", "show", "--format", "json"])
         .env("VERNE_INDEX_DIR", e.root())
@@ -326,6 +332,8 @@ fn no_mmap_and_the_config_setting_read_positionally_with_the_same_result() {
     assert_eq!(c["mmap_from"], "config file");
     assert_eq!(c["theme"], "no-such-theme");
     assert_eq!(c["theme_from"], "config file");
+    assert_eq!(c["storage"], "file");
+    assert_eq!(c["storage_from"], "config file");
     let g: Json = serde_json::from_slice(
         &Command::new(env!("CARGO_BIN_EXE_verne"))
             .args(["debug", "graph", d, "--no-mmap"])
