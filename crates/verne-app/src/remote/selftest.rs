@@ -53,6 +53,8 @@ fn describe(reply: &Reply) -> String {
         Reply::RowOfKey(row) => format!("row of key: {row:?}"),
         Reply::Closed => "closed".to_owned(),
         Reply::Answer(a) => format!("answer: {} bytes", a.len()),
+        Reply::Progress(stage) => format!("progress: {stage}"),
+        Reply::Opened(info) => format!("opened: {} objects", info.counts.objects),
     }
 }
 

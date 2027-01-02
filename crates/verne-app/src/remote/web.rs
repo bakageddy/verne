@@ -46,22 +46,24 @@ fn post(
     send(&arr, &Array::of1(&arr.buffer())).map_err(|e| format!("cannot post a message: {e:?}"))
 }
 
+/// Posts one encoded reply from the worker to the page. A function, not a closure over the
+/// scope: the server's callback must be `Send`, which a JS handle is not.
+fn reply(bytes: Vec<u8>) {
+    let scope: DedicatedWorkerGlobalScope = js_sys::global().unchecked_into();
+    if let Err(e) = post(|m, t| scope.post_message_with_transfer(m, t), &bytes) {
+        web_sys::console::error_1(&e.into());
+    }
+}
+
 /// The worker's role: answers every request the page posts, until the worker is terminated.
 pub(crate) fn serve() {
     let scope: DedicatedWorkerGlobalScope = js_sys::global().unchecked_into();
     let mut server = Server::new();
-    let replier = scope.clone();
     let on_message = Closure::<dyn FnMut(MessageEvent)>::new(move |ev: MessageEvent| {
         let Ok(msg) = ev.data().dyn_into::<Uint8Array>() else {
             return;
         };
-        let reply = |bytes: Vec<u8>| {
-            let sent = post(|m, t| replier.post_message_with_transfer(m, t), &bytes);
-            if let Err(e) = sent {
-                web_sys::console::error_1(&e.into());
-            }
-        };
-        reply(server.handle_bytes(&msg.to_vec()));
+        server.handle_bytes(&msg.to_vec(), &mut reply);
     });
     scope.set_onmessage(Some(on_message.as_ref().unchecked_ref()));
     // The handler lives as long as the worker.

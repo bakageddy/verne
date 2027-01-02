@@ -28,13 +28,6 @@ type OnProgress = Arc<Mutex<dyn FnMut(String) + Send>>;
 struct Pending {
     tx: oneshot::Sender<Reply>,
     /// `None` for a call that takes no progress.
-    #[cfg_attr(
-        all(not(test), target_family = "wasm"),
-        expect(
-            dead_code,
-            reason = "read by `deliver`, which the Web Worker host calls"
-        )
-    )]
     on_progress: Option<OnProgress>,
 }
 
