@@ -16,8 +16,9 @@ use gpui_kit::{
 };
 
 use crate::format::{bytes, group_digits, seconds};
-use crate::objects::{LeakModel, LeakObject, Lines, leak_report};
+use crate::objects::{LeakModel, LeakObject, Lines};
 use crate::platform;
+use crate::remote::asks::GetLeakReport;
 use crate::ui::body::{AnyBody, AnyTable, Body, BodyEvent, DumpState};
 use crate::ui::registry::Arg;
 use crate::ui::style::{
@@ -45,15 +46,13 @@ pub(crate) fn open(
     _: &mut Window,
     cx: &mut App,
 ) -> Rc<dyn AnyBody> {
-    let heap = state.read(cx).heap.clone();
+    let data = state.read(cx).data.clone();
     Rc::new(cx.new(|cx| {
-        let work = platform::background(cx, move || {
-            let t = Instant::now();
-            let r = leak_report(&heap);
-            (r, t.elapsed().as_secs_f64())
-        });
+        let t = Instant::now();
+        let work = data.ask(GetLeakReport, cx);
         cx.spawn(async move |this, cx| {
-            let (r, s) = work.await;
+            let r = work.await.and_then(|r| r);
+            let s = t.elapsed().as_secs_f64();
             let _ = this.update(cx, |this: &mut LeakView, cx| {
                 this.seconds = Some(s);
                 this.table = match r {
