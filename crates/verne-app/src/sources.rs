@@ -655,13 +655,22 @@ pub(crate) fn sort_by_key_par<T: Send, K: Ord + Send>(
     desc: bool,
     key: impl Fn(&T) -> K + Sync,
 ) {
-    use rayon::slice::ParallelSliceMut as _;
     use std::cmp::Reverse;
-    match (items.len() >= 1 << 15, desc) {
-        (true, false) => items.par_sort_unstable_by_key(|x| key(x)),
-        (true, true) => items.par_sort_unstable_by_key(|x| Reverse(key(x))),
-        (false, false) => items.sort_unstable_by_key(|x| key(x)),
-        (false, true) => items.sort_unstable_by_key(|x| Reverse(key(x))),
+    // One thread in the browser.
+    #[cfg(not(target_family = "wasm"))]
+    if items.len() >= 1 << 15 {
+        use rayon::slice::ParallelSliceMut as _;
+        if desc {
+            items.par_sort_unstable_by_key(|x| Reverse(key(x)));
+        } else {
+            items.par_sort_unstable_by_key(|x| key(x));
+        }
+        return;
+    }
+    if desc {
+        items.sort_unstable_by_key(|x| Reverse(key(x)));
+    } else {
+        items.sort_unstable_by_key(|x| key(x));
     }
 }
 

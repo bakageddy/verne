@@ -111,6 +111,9 @@ fn parse_args() -> Result<Args, String> {
 }
 
 fn main() {
+    // The browser: panics and logs go to its console.
+    #[cfg(target_family = "wasm")]
+    gpui_kit::platform::web_init();
     let started = Instant::now();
     metrics::set_start(started);
     // Before `main`: loading and linking the binary (10 ms resolution).
@@ -119,9 +122,11 @@ fn main() {
         Ok(a) => a,
         Err(e) => {
             out::err(&e);
-            std::process::exit(2);
+            exit(2);
+            return;
         }
     };
+    #[cfg(not(target_family = "wasm"))]
     gpu::watch(started);
     let mode = args.selfcheck;
     let selfcheck = mode.is_some();
@@ -219,5 +224,14 @@ fn main() {
         })
         .detach();
     });
-    std::process::exit(selfcheck::EXIT_CODE.load(Ordering::Acquire));
+    exit(selfcheck::EXIT_CODE.load(Ordering::Acquire));
+}
+
+/// Ends the process with status `code`. In the browser there is no process to end: `run`
+/// returns at once and the page's event loop keeps the app going.
+fn exit(code: i32) {
+    #[cfg(not(target_family = "wasm"))]
+    std::process::exit(code);
+    #[cfg(target_family = "wasm")]
+    let _ = code;
 }
